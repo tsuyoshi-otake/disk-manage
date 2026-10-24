@@ -166,6 +166,7 @@ $sys = $disks | Where-Object IsBoot
 $blank = @($disks | Where-Object { $_.PartitionStyle -eq 'RAW' })
 $data = Get-Volume -FileSystemLabel Data -ErrorAction SilentlyContinue | Select-Object -First 1
 $bde = Test-Path "$dir\bitlocker.flag"
+$bdeOS = $bde -and (Get-Content "$dir\bitlocker.flag" -Raw) -match 'os'
 
 if ($blank.Count -eq 1) {
     Say 'PHASE clone'
@@ -183,7 +184,7 @@ if ($blank.Count -eq 1) {
         ConvertTo-Json -Depth 4 | Set-Content "$dir\before.json"
     Say "recorded $($hashes.Count) file hashes and the partition layout"
 
-    $bdeOS = $false
+    $bdeOSok = $false
     if ($bde) {
         if ($data) {
             if (Bde-Enable $data.DriveLetter 15) { Bde-Investigate $data.DriveLetter }
@@ -191,7 +192,7 @@ if ($blank.Count -eq 1) {
         } else { Say 'bde: no Data volume found' }
         # the OS volume too, if it works without a TPM: password protector + "no TPM" policy.
         # Bounded: whatever state it ends in, it is fully encrypted or fully decrypted before cloning.
-        try {
+        if ($bdeOS) { try {
             $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\FVE'
             New-Item $pol -Force | Out-Null
             Set-ItemProperty $pol UseAdvancedStartup -Value 1
@@ -200,13 +201,13 @@ if ($blank.Count -eq 1) {
             Enable-BitLocker -MountPoint 'C:' -EncryptionMethod XtsAes256 -UsedSpaceOnly -SkipHardwareTest `
                 -PasswordProtector -Password (ConvertTo-SecureString 'ssdclone-bde-test' -AsPlainText -Force) -ErrorAction Stop | Out-Null
             Enable-BitLocker -MountPoint 'C:' -RecoveryPasswordProtector -ErrorAction Stop | Out-Null
-            if (Wait-Bde 'C:' 'FullyEncrypted' 45) { Bde-Status 'C:'; Bde-Investigate 'C'; $bdeOS = $true }
+            if (Wait-Bde 'C:' 'FullyEncrypted' 45) { Bde-Status 'C:'; Bde-Investigate 'C'; $bdeOSok = $true }
             else {
                 Bde-Status 'C:'
                 Say 'bde: C: did not finish encrypting in 45 min; turning it off again'
                 Bde-Off 'C' 20
             }
-        } catch { Say "bde: OS volume attempt failed: $_" }
+        } catch { Say "bde: OS volume attempt failed: $_" } }
     }
     $extra = @(); if ($bde) { $extra = '--decrypt' }
     & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number @extra 2>&1 | ForEach-Object { Say "$_" }
@@ -218,7 +219,7 @@ if ($blank.Count -eq 1) {
     if ($bde) {
         # undo the encryption so the source VM copy still boots for the next run
         if ($data) { Bde-Off $data.DriveLetter 15 }
-        if ($bdeOS) { Bde-Off 'C' 30 }
+        if ($bdeOSok) { Bde-Off 'C' 30 }
     }
     if ($rc -eq 0) { Say 'PHASE clone OK' } else { Say "PHASE clone FAILED (ssdclone exit $rc)" }
     Off

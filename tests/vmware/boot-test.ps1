@@ -19,9 +19,9 @@ param(
     [int]$TargetGB = 48,
     [ValidateSet('all', 'build', 'provision', 'payload', 'clone', 'boot')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 120,
-    # encrypt the Data volume (and, if it works, C:) with BitLocker before the clone, and check
-    # that the --decrypt clone boots as plain NTFS; marker file on C:\ssdtest steers guest.ps1
-    [switch]$BitLocker
+    # '' off; 'data' encrypts the Data volume before the clone; 'os' also tries C: (bounded wait).
+    # Marker file on C:\ssdtest steers guest.ps1; the --decrypt clone is checked in the boot stage.
+    [ValidateSet('', 'data', 'os')] [string]$BitLocker = ''
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path (Split-Path $PSScriptRoot)
@@ -247,7 +247,7 @@ function Payload {
         }
         Copy-Item -Force $exe, "$PSScriptRoot\guest.ps1" "$($win.DriveLetter):\ssdtest\"
         $flag = "$($win.DriveLetter):\ssdtest\bitlocker.flag"
-        if ($BitLocker) { Set-Content -Encoding ascii $flag '1' } else { Remove-Item -ErrorAction SilentlyContinue $flag }
+        if ($BitLocker) { Set-Content -Encoding ascii $flag $BitLocker } else { Remove-Item -ErrorAction SilentlyContinue $flag }
         Write-Host "refreshed $($win.DriveLetter):\ssdtest"
     } finally { Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk" }
     New-Target
