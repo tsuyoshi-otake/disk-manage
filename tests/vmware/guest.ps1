@@ -209,7 +209,7 @@ if ($blank.Count -eq 1) {
             }
         } catch { Say "bde: OS volume attempt failed: $_" } }
     }
-    $extra = @(); if ($bde) { $extra = '--decrypt' }
+    $extra = @(); if ($bde) { $extra += '--decrypt' }
     & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number @extra 2>&1 | ForEach-Object { Say "$_" }
     & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number @extra --apply 2>&1 | ForEach-Object { Say "$_" }
     $rc = $LASTEXITCODE
