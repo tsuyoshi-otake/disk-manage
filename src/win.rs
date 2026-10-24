@@ -33,6 +33,7 @@ fn last_err(what: &str) -> String {
     format!("{what} failed (Win32 error {e})")
 }
 
+const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_HANDLE_EOF: u32 = 38;
 const ERROR_MORE_DATA: u32 = 234;
@@ -448,16 +449,27 @@ pub fn volume_label_for(disk: u32, start: u64) -> Option<String> {
     Some(if s.is_empty() { "(no letter)".into() } else { s.join(" ") })
 }
 
-/// Lock and dismount every volume with an extent overlapping [start, start + len).
+/// Lock and dismount every volume device with an extent overlapping [start, start + len).
+/// Probes the \Device\HarddiskVolumeN namespace rather than FindFirstVolumeW: a volume
+/// dismounted while its partition was retyped (our crash window) loses its \\?\Volume{guid}
+/// name but keeps a mounted filesystem that still write-protects the extent — invisible to
+/// the MountManager enumeration. Absent numbers fail with ERROR_FILE_NOT_FOUND; anything
+/// else that cannot be opened or queried is a hard error, never a silent skip.
 fn lock_volumes_overlapping(disk: u32, start: u64, len: u64) -> Result<Vec<Handle>, String> {
     let mut out = Vec::new();
-    for v in volumes()? {
-        if !covers(&v, disk, start, len) {
+    for n in 1..=4096 {
+        let dev = format!(r"\\.\HarddiskVolume{n}");
+        let q = match Handle::open_query(&dev, 0) {
+            Ok(h) => h,
+            Err(e) if err_code(&e) == Some(ERROR_FILE_NOT_FOUND) => continue,
+            Err(e) => return Err(e),
+        };
+        if !disk_extents(&q)?.iter().any(|&(d, off, x)| d == disk && off < start + len && off + x > start) {
             continue;
         }
-        let h = Handle::open(&v.dev, true, 0)?;
+        let h = Handle::open(&dev, true, 0)?;
         h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut [])
-            .map_err(|e| format!("cannot lock {} (files open? pagefile?): {e}", v.dev))?;
+            .map_err(|e| format!("cannot lock {dev} (files open? pagefile?): {e}"))?;
         h.ioctl(FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
         out.push(h);
     }
