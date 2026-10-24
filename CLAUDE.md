@@ -1,0 +1,98 @@
+# disk-manage
+
+Two Windows CLIs in one Rust crate (`partmove`): `partmove` slides a GPT partition with its data
+to another offset on the same disk; `ssdclone` clones the running system disk to another disk.
+README.md (Japanese) is the user-facing doc: usage, safety design, verification results.
+
+## Never touch the dev host's real disks
+
+- Disk 0 of the dev machine is its only system SSD (C:, D:, recovery). Never run either tool with
+  `--apply` against a real disk, and never write to disk 0 by any other means, without the user's
+  explicit consent for that specific operation.
+- All destructive testing happens on VHDX files or VMware virtual disks. Before passing a disk
+  number, check with `Get-Disk` that it is the VHDX/virtual disk you just attached.
+- C: is short on space: scratch VHDXs live in `X:\disk-manage-testenv`, the VMware test VM in
+  `X:\Virtual Machines\ssdclone-test`. Do not put large files under the repo.
+
+## Layout
+
+- `src/lib.rs` re-exports the Win32-free core, so it can be tested on an in-memory disk:
+  - `engine.rs`: the move algorithm (plan, journal, chunked copy, resume).
+  - `guid.rs`: GUIDs, including the `MOVING` type GUID.
+  - `gpt.rs`: parse and build GPT.
+  - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
+- `src/win.rs`: every Win32 call (disk/volume IOCTLs, volume bitmap, retrieval pointers,
+  SeBackupPrivilege). It is covered only by the VHDX/VMware tests.
+- `src/main.rs` is the partmove CLI. `src/bin/ssdclone.rs` is the ssdclone CLI: it creates and
+  deletes snapshots through `Win32_ShadowCopy` (CIM via powershell), plans each partition,
+  copies, and writes the GPT.
+- `spec/PartMove.tla` models engine.rs. `tests/pbt.rs` checks the same invariants (JournalSound,
+  SourceIntact, MountableIsWhole, Done, termination).
+
+## Invariants that must not regress
+
+partmove:
+- chunk <= move distance, so re-copying a torn chunk never clobbers uncopied source;
+- fsync + atomic rename of the journal after every chunk;
+- the type is set to `MOVING` before copying, and start + type are restored in a single
+  `IOCTL_DISK_SET_DRIVE_LAYOUT_EX`;
+- resume checks the journal against the disk GUID, partition GUID, position, length and type.
+
+ssdclone:
+- the source is opened read-only;
+- the target GPT is wiped first, then data, then backup GPT, primary GPT, protective MBR;
+- NTFS is read from a VSS snapshot (allocated clusters only);
+- files the snapshot does not freeze (VSS store files, pagefile, swapfile, hiberfil) are left out
+  of the bitmap, and the VSS store and hiberfil are zeroed;
+- disk and partition GUIDs are kept as they are;
+- BitLocker volumes are refused.
+
+If you change engine.rs semantics, update the TLA+ spec and rerun TLC and the PBTs. If you change
+the copy or exclusion logic, rerun the VMware test.
+
+## Commands
+
+```bash
+cargo test --release            # 31 tests; proptest is slow in debug
+cargo mutants --file src/gpt.rs --file src/clone.rs     # expect 0 missed; also engine.rs/guid.rs
+java -cp ~/tools/tla2tools.jar tlc2.TLC -config spec/Right.cfg spec/PartMove.tla
+#   also Left/Big/BigLeft/RightSmallChunk; BugChunkTooBig/BugNoHide must FAIL
+```
+
+Elevated pwsh 7, from the repo root:
+```
+pwsh -File tests\vhdx-test.ps1 [-CrashTest]   # partmove on a 4 GB VHDX (-CrashTest: --crash-after 7, exit 99, resume)
+pwsh -File tests\clone-vhdx-test.ps1          # ssdclone test.vhdx -> clone.vhdx (run vhdx-test first)
+pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
+```
+The VMware test needs the Windows 11 eval ISO at `X:\Download\win11eval\` and VMware Workstation
+15.5.7 (`C:\Program Files (x86)\VMware\VMware Workstation`, WHP mode). The guest's COM1 output
+lands in `<Dir>\serial-clone.log` and `serial-boot.log`, and is echoed to stdout as `guest | ...`.
+Tee stdout into `testenv/` (gitignored).
+
+## Gotchas
+
+- `python` on PATH is the WindowsApps stub. Script with `pwsh` (PS 7). `tests/vmware/guest.ps1`
+  runs inside the VM under Windows PowerShell 5.1 and must stay 5.1-compatible.
+- `diskpart /s` needs an absolute script path. Write it to `$env:TEMP` and run it via pwsh.
+- PowerShell names are case-insensitive and some collide with aliases (`R` = Invoke-History,
+  `rd` = Remove-Item). Don't name helpers like that.
+- Bash heredocs and sed mangle backslashes (`\\.\`, `\v`). Write .ps1 files with the Write/Edit
+  tools.
+- `pwsh -File script -Stage a,b` passes one string. Use `pwsh -Command "& script -Stage a,b"`.
+- Release and guest binaries are built with `RUSTFLAGS=-C target-feature=+crt-static`, because a
+  fresh Windows has no VC++ runtime.
+
+## Release
+
+Bump `version` in Cargo.toml, then build with the static CRT
+(`cargo build --release --target-dir target/dist`). Zip `partmove.exe`, `ssdclone.exe` and
+README.md as `disk-manage-vX.Y.Z-windows-x64.zip`, add `SHA256SUMS.txt`, tag `vX.Y.Z`, and run
+`gh release create`. Mark it as a pre-release while there is no real-hardware track record.
+
+## Style
+
+- Comments are sparse and explain *why* (crash-safety, Win32 quirks), not *what*.
+- Error strings are lowercase English.
+- README is Japanese; code, comments and this file are English.
+- Commit only when asked.

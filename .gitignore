@@ -1,0 +1,8 @@
+target/
+testenv/
+partmove.journal*
+# cargo mutants output
+mutants.out*/
+# TLC counterexample traces and state dirs
+spec/*_TTrace_*
+spec/states/
