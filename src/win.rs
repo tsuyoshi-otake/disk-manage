@@ -297,6 +297,13 @@ pub fn system_disk() -> Option<u32> {
     first_extent(&h).map(|(d, _)| d)
 }
 
+/// Disk number and byte offset of the partition that holds the Windows directory (C:).
+pub fn system_partition() -> Option<(u32, u64)> {
+    let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let h = Handle::open(&format!(r"\\.\{}", windir.get(..2)?), false, 0).ok()?;
+    first_extent(&h)
+}
+
 /// Mount points (drive letters) of the volume at disk/offset, for display.
 pub fn volume_label_for(disk: u32, start: u64) -> Option<String> {
     let (dev, ..) = volumes().into_iter().find(|(_, d, s)| *d == disk && *s == start)?;

@@ -9,6 +9,8 @@
 //!   `unstable_files`.
 //! - the target GPT is rebuilt for the target's size (backup header at its end) and written
 //!   last; everything copied is read back and compared unless --no-verify.
+//! - --grow-c writes the partitions after C: at the end of a larger target instead (same
+//!   GUIDs, sizes and order; `layout::grow_after`), so C: can be extended after the swap.
 
 #[path = "../win.rs"]
 mod win;
@@ -16,6 +18,7 @@ mod win;
 use partmove::clone::{self, Extent, NtfsGeom};
 use partmove::engine::Dev;
 use partmove::gpt;
+use partmove::layout;
 use std::process::{exit, Command};
 use win::{AlignedBuf, Disk, RawVol};
 
@@ -28,13 +31,14 @@ fn main() {
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let r = match pos.first().map(|s| s.as_str()) {
         Some("clone") if pos.len() == 3 => match (pos[1].parse(), pos[2].parse()) {
-            (Ok(s), Ok(d)) => cmd_clone(s, d, flag("--apply"), !flag("--no-vss"), !flag("--no-verify")),
+            (Ok(s), Ok(d)) => cmd_clone(s, d, flag("--apply"), !flag("--no-vss"), !flag("--no-verify"), flag("--grow-c")),
             _ => Err("bad disk number".into()),
         },
         _ => {
             eprintln!(
-                "usage:\n  ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify]\n\
-                 Dry run unless --apply. The target must have no volumes (diskpart: clean)."
+                "usage:\n  ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--grow-c]\n\
+                 Dry run unless --apply. The target must have no volumes (diskpart: clean).\n\
+                 --grow-c: on a larger target, move the partitions after C: to its end, so C: can be extended."
             );
             exit(2);
         }
@@ -234,7 +238,52 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool) -
     })
 }
 
-fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> Result<(), String> {
+/// --grow-c: the target layout with the partitions after C: moved to the target's end.
+fn grow_layout(src_no: u32, hdr: &gpt::Header, entries: &[gpt::Entry], ss: u64, dst_lba: u64) -> Result<Vec<gpt::Entry>, String> {
+    let c = match win::system_partition() {
+        Some((disk, off)) if disk == src_no => entries.iter().find(|e| e.first_lba * ss == off),
+        _ => None,
+    }
+    .ok_or(format!("--grow-c: the running Windows (C:) is not on disk {src_no}"))?;
+    let (first, last) = gpt::target_usable(hdr, ss, dst_lba)?;
+    let placed = layout::grow_after(entries, c.index, MIB / ss, hdr.last_usable, first, last)?;
+    let after = |es: &[gpt::Entry]| es.iter().filter(|e| e.first_lba > c.first_lba).map(|e| e.first_lba).min();
+    let free = after(&placed).unwrap_or(last + 1) - (c.last_lba + 1);
+    match (after(&entries), after(&placed)) {
+        (Some(a), Some(b)) if a != b => println!(
+            "--grow-c: the partitions after C: (#{}) move {} towards the end; {} free right after C:",
+            c.index + 1,
+            gib((b - a) * ss),
+            gib(free * ss)
+        ),
+        _ => println!("--grow-c: nothing to move (target not larger, or C: is last); {} free right after C:", gib(free * ss)),
+    }
+    Ok(placed)
+}
+
+/// The boot sectors of an NTFS volume that moved (the first sector, and the backup at the
+/// volume's end) still carry the source's start in "hidden sectors"; point them at the new one.
+fn fix_hidden_sectors(dst: &Disk, e: &gpt::Entry, ss: u64) -> Result<(), String> {
+    let start = e.first_lba * ss;
+    let Some(geom) = NtfsGeom::parse(&read_sector(dst, start, ss)?) else { return Ok(()) };
+    let mut at = vec![start, e.last_lba * ss];
+    let backup = start + geom.total_sectors * geom.bytes_per_sector;
+    if backup % ss == 0 && backup < e.last_lba * ss {
+        at.push(backup);
+    }
+    for off in at {
+        let mut s = read_sector(dst, off, ss)?;
+        if layout::set_hidden_sectors(&mut s, e.first_lba) {
+            write_aligned(dst, off, &s)?;
+            if read_sector(dst, off, ss)? != s {
+                return Err(format!("verify failed: boot sector at target offset {off}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, grow_c: bool) -> Result<(), String> {
     if src_no == dst_no {
         return Err("source and target are the same disk".into());
     }
@@ -256,8 +305,11 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
     let hdr = gpt::Header::parse(&read_sector(&src, ss, ss)?).map_err(|e| format!("source GPT: {e}"))?;
     let raw_entries = read_sector(&src, hdr.entries_lba * ss, hdr.entries_bytes().div_ceil(ss) * ss)?;
     let entries = gpt::parse_entries(&raw_entries, &hdr).map_err(|e| format!("source GPT: {e}"))?;
-    let target_gpt = gpt::build_target(&hdr, &raw_entries, ss, dst.size / ss)?;
-    let used_end = entries.iter().map(|e| (e.last_lba + 1) * ss).max().unwrap_or(0);
+    // where each partition goes on the target: where it is, unless --grow-c moves it
+    let placed = if grow_c { grow_layout(src_no, &hdr, &entries, ss, dst.size / ss)? } else { entries.clone() };
+    let (target_hdr, target_raw) = gpt::relocate(&hdr, &raw_entries, &placed);
+    let target_gpt = gpt::build_target(&target_hdr, &target_raw, ss, dst.size / ss)?;
+    let used_end = placed.iter().map(|e| (e.last_lba + 1) * ss).max().unwrap_or(0);
 
     println!(
         "clone disk {src_no} ({}) -> disk {dst_no} ({}), disk GUID {}, {} partitions",
@@ -268,7 +320,7 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
     );
     let mut plans = Vec::new();
     for e in &entries {
-        let p = plan_partition(&src, e, ss, apply, vss)?;
+        let mut p = plan_partition(&src, e, ss, apply, vss)?;
         let bytes: u64 = p.extents.iter().chain(&p.raw_tail).map(|x| x.len).sum();
         println!(
             "  #{:<2} {:<6} {:>10} @ {:>10}  {}{}",
@@ -281,6 +333,14 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
         );
         if !p.left_out.is_empty() {
             println!("        not copied (not frozen by VSS): {}", p.left_out.join(", "));
+        }
+        let to = placed.iter().find(|x| x.index == e.index).map_or(p.offset, |x| x.first_lba * ss);
+        if to != p.offset {
+            // the same copy, written at the new place
+            for x in p.extents.iter_mut().chain(&mut p.zero).chain(&mut p.raw_tail) {
+                x.dst = x.dst - p.offset + to;
+            }
+            println!("        goes to {} on the target (--grow-c)", gib(to));
         }
         plans.push(p);
     }
@@ -325,6 +385,11 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
         eprintln!("\r  {label}: done{}                              ", if verify { ", verified" } else { "" });
     }
     drop(plans); // delete snapshots
+    for (e, to) in entries.iter().zip(&placed) {
+        if e.first_lba != to.first_lba {
+            fix_hidden_sectors(&dst, to, ss)?;
+        }
+    }
 
     // 3. GPT (backup, primary, protective MBR), then check it reads back valid
     for (off, data) in &target_gpt {
@@ -334,7 +399,7 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
     let primary = gpt::Header::parse(&read_sector(&dst, ss, ss)?)?;
     let backup = gpt::Header::parse(&read_sector(&dst, primary.alt_lba * ss, ss)?)?;
     let back_entries = read_sector(&dst, backup.entries_lba * ss, hdr.entries_bytes().div_ceil(ss) * ss)?;
-    if gpt::parse_entries(&back_entries, &backup)? != entries || primary.disk_guid != hdr.disk_guid {
+    if gpt::parse_entries(&back_entries, &backup)? != placed || primary.disk_guid != hdr.disk_guid {
         return Err("target GPT read-back mismatch".into());
     }
     println!(
@@ -342,5 +407,12 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
          are attached. Shut down, remove/swap the source disk, and boot from the target.",
         t0.elapsed().as_secs_f64()
     );
+    if placed != entries {
+        println!(
+            "After booting from the target, extend C: into the free space after it (elevated PowerShell):\n  \
+             Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax\n\
+             (or diskpart: select volume C, extend)"
+        );
+    }
     Ok(())
 }
