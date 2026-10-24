@@ -9,7 +9,7 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumePathNamesForVolumeNameW,
+    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers, GetVolumePathNamesForVolumeNameW,
     MoveFileExW, ReadFile, SetFilePointerEx, WriteFile, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING,
     FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
     MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
@@ -311,7 +311,20 @@ impl Dev for Disk {
         let size = HEAD + count * ENTRY;
         let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, size) };
         self.h.ioctl(IOCTL_DISK_SET_DRIVE_LAYOUT_EX, bytes, &mut [])?;
+        if unsafe { FlushFileBuffers(self.h.0) } == 0 {
+            return Err(last_err("flush after layout change"));
+        }
         let _ = self.h.ioctl(IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+        // read the table back: the entry on disk must really carry the new start + type
+        let (mut buf, got) = self.raw_layout()?;
+        let (_, entries) = Self::split_layout(&mut buf, got);
+        let e = entries
+            .iter()
+            .find(|e| e.PartitionLength > 0 && guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionId }) == *id)
+            .ok_or("partition vanished from the table after layout update")?;
+        if e.StartingOffset as u64 != start || guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionType }) != ptype {
+            return Err("layout update did not stick".into());
+        }
         Ok(())
     }
 
