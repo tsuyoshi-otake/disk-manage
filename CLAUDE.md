@@ -24,6 +24,9 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   - `support.rs`: which disks are accepted (basic GPT only; no MBR, LDM, Storage Spaces; same
     logical sector size on both sides of a clone).
   - `bitlocker.rs`: the `-FVE-FS-` check and the guidance printed when ssdclone refuses.
+  - `layout.rs`: `ssdclone --grow-c` placement (`grow_after`) and the NTFS hidden-sectors fix.
+  - `confirm.rs`, `runlog.rs`: the `--apply` gate (target identity + typed token, `--yes`)
+    and the run log.
 - `src/win.rs`: every Win32 call (disk/volume IOCTLs, volume bitmap, retrieval pointers,
   SeBackupPrivilege). It is covered only by the VHDX/VMware tests.
 - `src/vss.rs`: the VSS requester (IVssBackupComponents through raw vtables, vssapi.dll via
@@ -38,20 +41,29 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
 
 partmove:
 - chunk <= move distance, so re-copying a torn chunk never clobbers uncopied source;
-- fsync + atomic rename of the journal after every chunk;
+- fsync + durable rename (`MoveFileExW` with `MOVEFILE_WRITE_THROUGH`) of the journal after
+  every chunk;
 - the type is set to `MOVING` before copying, and start + type are restored in a single
   `IOCTL_DISK_SET_DRIVE_LAYOUT_EX`;
 - resume checks the journal against the disk GUID, partition GUID, position, length and type.
 
+both tools:
+- `--apply` shows the target's identity and needs its token typed (last 4 serial characters, or
+  the size) or `--yes`; a non-interactive run without `--yes` is refused. The gate runs before
+  any snapshot or write, and every `--apply` run is logged. Test scripts pass `--yes`;
+- volume enumeration fails closed: a volume that cannot be queried is an error, not skipped.
+
 ssdclone:
 - the source is opened read-only;
+- the target must have an empty partition table (not just no volumes) and be a basic disk;
 - the target GPT is wiped first, then data, then backup GPT, primary GPT, protective MBR;
 - NTFS is read from a VSS snapshot (allocated clusters only), all volumes in one snapshot set with
   the writers involved, auto-recovery off (else FilesNotToSnapshot files vanish from the clone),
-  BitLocker refused before anything is frozen;
+  created only after the gate and after the BitLocker checks;
 - files the snapshot does not freeze (VSS store files, pagefile, swapfile, hiberfil) are left out
   of the bitmap, and the VSS store and hiberfil are zeroed;
-- disk and partition GUIDs are kept as they are;
+- disk and partition GUIDs are kept as they are; `--grow-c` moves only the partitions after C:
+  and rewrites the moved NTFS boot sectors' hidden sectors (and shifts the BitLocker tail fix);
 - BitLocker volumes are refused, except with `--decrypt`: then every encrypted volume must be
   unlocked + fully encrypted per `Win32_EncryptableVolume`, and it is copied through its VSS
   snapshot (the decrypted NTFS view) to a plaintext NTFS on the target, with a loud warning.
@@ -65,7 +77,7 @@ the copy or exclusion logic, rerun the VMware test.
 ## Commands
 
 ```bash
-cargo test --release            # 37 tests; proptest is slow in debug
+cargo test --release            # ~70 tests; proptest is slow in debug
 cargo mutants --file src/gpt.rs --file src/clone.rs     # expect 0 missed; also engine.rs/guid.rs
 java -cp ~/tools/tla2tools.jar tlc2.TLC -config spec/Right.cfg spec/PartMove.tla
 #   also Left/Big/BigLeft/RightSmallChunk; BugChunkTooBig/BugNoHide must FAIL
