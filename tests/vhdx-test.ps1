@@ -22,6 +22,9 @@ function PM { & $exe @args; if ($LASTEXITCODE -ne 0) { throw "partmove $args -> 
 # fresh disk
 Remove-Item -ErrorAction SilentlyContinue $jnl
 if (Test-Path $vhd) { Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk noerr"; Remove-Item $vhd }
+# an earlier clone-vhdx-test leaves clone.vhdx attached holding R:/S: — free the letters
+$clone = Join-Path $env_ 'clone.vhdx'
+if (Test-Path $clone) { Invoke-DP "select vdisk file=`"$clone`"`ndetach vdisk noerr"; Remove-Item $clone }
 $create = "create vdisk file=`"$vhd`" maximum=4096 type=expandable"
 if ($SectorSize -ne 512) { # diskpart cannot set the sector size
     & "$PSScriptRoot\new-vhdx.ps1" -Path $vhd -SizeMB 4096 -SectorSize $SectorSize
