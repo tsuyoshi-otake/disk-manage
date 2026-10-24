@@ -134,6 +134,32 @@ pub fn parse_entries(raw: &[u8], h: &Header) -> Result<Vec<Entry>, String> {
     Ok(out)
 }
 
+/// The usable LBA range (first, last) of the GPT that `build_target` writes on a disk of
+/// `total_lba` sectors.
+pub fn target_usable(src: &Header, sector_size: u64, total_lba: u64) -> Result<(u64, u64), String> {
+    let entry_sectors = src.entries_bytes().div_ceil(sector_size);
+    // primary entries at LBA 2.., backup entries right before the backup header (last LBA),
+    // and at least one usable sector in between
+    let first_usable = src.first_usable.max(2 + entry_sectors);
+    if total_lba < first_usable + entry_sectors + 2 {
+        return Err("target disk too small for a GPT".into());
+    }
+    Ok((first_usable, total_lba - 2 - entry_sectors))
+}
+
+/// The entry array with each of `placed`'s LBAs written into its slot (all other bytes as they
+/// are), and `h` with the CRC of that array. `raw` holds the whole array, as `parse_entries`
+/// accepted it.
+pub fn relocate(h: &Header, raw: &[u8], placed: &[Entry]) -> (Header, Vec<u8>) {
+    let mut out = raw[..h.entries_bytes() as usize].to_vec();
+    for e in placed {
+        let slot = &mut out[(e.index as usize * h.entry_size as usize)..][..h.entry_size as usize];
+        slot[32..40].copy_from_slice(&e.first_lba.to_le_bytes());
+        slot[40..48].copy_from_slice(&e.last_lba.to_le_bytes());
+    }
+    (Header { entries_crc: crc32(&out), ..h.clone() }, out)
+}
+
 /// Everything to write on the target, as (byte offset, bytes) in write order: backup GPT
 /// first, then primary, then the protective MBR last, so a half-written target never looks
 /// like a valid disk.
@@ -141,15 +167,9 @@ pub fn build_target(src: &Header, raw_entries: &[u8], sector_size: u64, total_lb
     let ss = sector_size;
     let ebytes = src.entries_bytes();
     let entry_sectors = ebytes.div_ceil(ss);
-    // primary entries at LBA 2.., backup entries right before the backup header (last LBA),
-    // and at least one usable sector in between
-    let first_usable = src.first_usable.max(2 + entry_sectors);
-    if total_lba < first_usable + entry_sectors + 2 {
-        return Err("target disk too small for a GPT".into());
-    }
+    let (first_usable, last_usable) = target_usable(src, ss, total_lba)?;
     let last_lba = total_lba - 1;
     let backup_entries_lba = last_lba - entry_sectors;
-    let last_usable = backup_entries_lba - 1;
     let entries = &raw_entries[..ebytes as usize];
     for e in parse_entries(entries, src)? {
         if e.first_lba < first_usable || e.last_lba > last_usable {

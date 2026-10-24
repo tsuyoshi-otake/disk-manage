@@ -62,16 +62,47 @@ partmove resume [--journal <file>] [--apply] [--allow-system-disk]
 # ssdclone
 
 ```
-ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify]
+ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--grow-c]
 ```
 
 手順:
 
 1. 新 SSD を USB ケースか空きスロットで接続し、`diskpart` → `select disk N` → `clean`
-2. `ssdclone clone 0 N` で計画表示 (dry run) → `ssdclone clone 0 N --apply`
+2. `ssdclone clone 0 N` で計画表示 (dry run) → `ssdclone clone 0 N --apply`。
+   大きい SSD へ移して C を広げたいときは、どちらにも `--grow-c` を付ける ([下記](#--grow-c))
 3. シャットダウンして SSD を入れ替え、起動
-4. 増えた容量は末尾に未割り当てとして残る。D を `extend`、または `partmove` で
-   回復/D を後ろへスライドしてから C を `extend`
+4. 増えた容量を使う:
+   - `--grow-c` 付きで複製した場合、増えた容量は C の直後に未割り当てとして空いている。
+     管理者 PowerShell で C を広げる (diskpart なら `select volume C` → `extend`):
+     ```
+     Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax
+     ```
+   - 付けずに複製した場合、増えた容量は末尾に未割り当てとして残る。D を `extend`、または
+     `partmove` で回復/D を後ろへスライドしてから C を `extend`
+
+## --grow-c
+
+宛先が元より大きいとき、C (起動中の Windows のパーティション) より後ろにあるパーティション
+(回復、D など) を、増えた容量ぶん (1 MiB 単位に切り捨て) まとめて後ろへずらして書く。
+
+- 後ろのパーティションは順序・サイズ・互いの間隔・パーティション GUID・属性をそのまま保ち、
+  移動量が 1 MiB の倍数なので 1 MiB アライメントも保つ。ディスク末尾からの距離は元と同じになる
+- C とそれより前 (ESP、MSR) は元と同じ位置。増えた容量がそのまま C の直後に空く
+- コピーと読み戻し照合は通常の複製と同じで、書き込み先の位置だけが変わる。ディスク GUID も同じ
+- 宛先が元と同じ容量なら何も動かない。元より小さい宛先でも動かさない (通常の複製と同じく、
+  最後のパーティションが収まらなければ拒否。詰めて小さい SSD へ移す方向は未対応)
+- 移動した NTFS ボリュームは、ブートセクタ (と末尾のバックアップ) の hidden sectors
+  (パーティション開始 LBA) を新しい位置に書き換える。`format` が書く値と同じにするため
+- 回復パーティションが移動しても WinRE は有効なまま。BCD 側はパーティションを GUID で
+  特定するので変わらず、ReAgent.xml の記録位置 (offset) も初回起動時に新しい位置へ
+  自動更新される (VMware テストで確認)
+- 元ディスクが起動中の Windows のディスクのときだけ使える (C をそこから特定する)
+
+C 自体は ssdclone では広げず、入れ替えて起動した後に Windows 標準の拡張 (`Resize-Partition`
+/ diskpart `extend`) で広げる。起動中のボリュームをパーティション表と NTFS ごと拡張する処理は
+Windows 自身のものが最も確実で、同じことを自前で実装しても得るものがない。複製時にオフラインで
+NTFS のメタデータ ($Bitmap、ブートセクタ等) を書き換える方式は、誤ればシステムボリュームを壊し、
+しかも読み戻し照合では検出できないので採らない。
 
 ## 安全設計
 
@@ -91,7 +122,8 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify]
 Storage Spaces も拒否。MBR の宛先は消去して使えるため可)、元と宛先の論理セクタサイズが違う、
 最後のパーティションが宛先に収まらない、BitLocker で暗号化された
 パーティションがある (先に `manage-bde -off` で解除する。VSS から使用中クラスタだけを読む方式は
-暗号化ボリュームに使えず、生コピーでは稼働中の不整合な状態になるため)。
+暗号化ボリュームに使えず、生コピーでは稼働中の不整合な状態になるため)、`--grow-c` で元ディスクが
+起動中の Windows のディスクでない。
 
 注意:
 
@@ -124,11 +156,12 @@ Storage Spaces も拒否。MBR の宛先は消去して使えるため可)、元
 | 反例確認 | チャンク > 距離 (`BugChunkTooBig.cfg`)、タイプ変更なし (`BugNoHide.cfg`) で TLC が違反を検出することを確認 | 同上 |
 | ステートフル PBT | `tests/pbt.rs`: インメモリディスクに操作数ベースのクラッシュ注入 (破れた書き込み、GPT/ジャーナルは原子的に反映 or 未反映)。crash/resume/偽ジャーナル/再計画のランダム列の各ステップで TLA+ と同じ不変条件、最後に完走 (liveness) | `cargo test --release` |
 | PBT | `tests/clone_pbt.rs`: GPT の生成→書き込み→両コピーの解析が元と一致、ヘッダ/エントリ 1 バイト破損の検出、小さすぎる宛先の拒否、ビットマップ→ラン変換が立っているビットを過不足なく覆う、NTFS ブートセクタ解析 (spc 全 256 値)、`copy_extents` が範囲外を書かない・書き込み化けを verify で検出、読むたびに変わるクラスタ (VSS ストアのモデル) を除外すれば verify が通り、除外しなければ失敗する | `cargo test --release` |
+| PBT (`--grow-c`) | `tests/layout_pbt.rs`: ランダムな配置 (GPT スロット順 ≠ ディスク上の順、アライメント外れのパーティション含む) と宛先容量で、重なりなし・使用可能 LBA 内・ディスク上の順序/サイズ/GUID/属性を保持・C とそれより前は不動・後ろは同じ量 (アライメント単位の倍数で最大) だけ移動・同容量なら恒等・収まらない/C 不明/元が重なっている場合はエラーで拒否。GPT への書き込み→解析が計画と一致し他のバイトは不変。hidden sectors の書き換えが 0x1C..0x20 以外を変えない | `cargo test --release` |
 | ミューテーション | gpt/clone: 202 個中 caught 186、無限ループによる timeout 12、ビルド不能 4、**見逃し 0** | `cargo mutants --file src/gpt.rs --file src/clone.rs`、partmove 側は `--file src/engine.rs --file src/guid.rs` |
 | VHDX (partmove) | `tests/vhdx-test.ps1`: 4 GB VHDX に `C | 回復 | D` を再現 → 縮小 → スライド → 拡張 → ハッシュ照合 + chkdsk。`-CrashTest` で途中 kill → resume。`-SectorSize 4096` で 4Kn VHDX 上でも同じテスト (512e と 4Kn の両方で確認済み) | 管理者 pwsh で `pwsh -File tests\vhdx-test.ps1 [-CrashTest] [-SectorSize 4096] [-Dir <作業フォルダ>]` (既定 `X:\disk-manage-testenv`。システムディスク以外に置く) |
 | VHDX (ssdclone) | `tests/clone-vhdx-test.ps1`: partmove のテスト VHDX (マウント中、VSS 経由) を 5 GB の空 VHDX へ複製 → 元を外して複製をオンライン → 全ファイルのハッシュ照合 + chkdsk (512e → 512e と 4Kn → 4Kn で確認済み) | 管理者 pwsh で `pwsh -File tests\clone-vhdx-test.ps1 [-Dir <作業フォルダ>]` (vhdx-test と同じフォルダ) |
 | VHDX (拒否) | `tests/refuse-vhdx-test.ps1`: MBR ディスク、512 ↔ 4Kn の複製、ダイナミックディスクを両ツールが `--apply` でも拒否し、ディスクが無傷 (ジャーナルも残さない) ことを確認 | 管理者 pwsh で `pwsh -File tests\refuse-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
-| VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB 含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` |
+| VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB 含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
 
 `src/win.rs` (Win32 呼び出し) は VHDX / VMware テストでのみ検証している。
 
@@ -155,6 +188,7 @@ VHDX / VMware のテストは管理者権限と仮想ディスクが要るので
 src/
   lib.rs, engine.rs, guid.rs   partmove の中核 (Win32 非依存。インメモリディスクでテスト)
   gpt.rs, clone.rs             GPT の解析/生成、NTFS ビットマップ→範囲、範囲コピー + verify
+  layout.rs                    ssdclone --grow-c の配置計画、NTFS hidden sectors の書き換え
   win.rs                       Win32 (ディスク/ボリューム IOCTL、VSS、特権)
   main.rs                      partmove CLI
   bin/ssdclone.rs              ssdclone CLI
