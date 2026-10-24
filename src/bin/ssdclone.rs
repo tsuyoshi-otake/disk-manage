@@ -3,10 +3,10 @@
 //! - true clone: disk GUID, partition GUIDs, offsets and attributes are kept, so BCD and
 //!   MountedDevices keep pointing at the right partitions; swap the disks and boot.
 //! - the source is opened read-only; a failed or interrupted clone is simply re-run.
-//! - NTFS volumes are read from a VSS snapshot (crash-consistent, like a sudden power-off)
-//!   and only allocated clusters are copied; other partitions (ESP, MSR) are copied raw.
-//!   Files the snapshot does not freeze (VSS store, paging files) are left out, see
-//!   `unstable_files`.
+//! - NTFS volumes are read from one VSS snapshot set (all frozen at the same instant, with the
+//!   VSS writers involved, see src/vss.rs) and only allocated clusters are copied; other
+//!   partitions (ESP, MSR) are copied raw. Files the snapshot does not freeze (VSS store, paging
+//!   files) are left out, see `unstable_files`.
 //! - the target GPT is rebuilt for the target's size (backup header at its end) and written
 //!   last; everything copied is read back and compared unless --no-verify.
 //! - --grow-c writes the partitions after C: at the end of a larger target instead (same
@@ -14,6 +14,8 @@
 
 #[path = "../win.rs"]
 mod win;
+#[path = "../vss.rs"]
+mod vss;
 
 use partmove::bitlocker;
 use partmove::clone::{self, Extent, NtfsGeom};
@@ -38,13 +40,26 @@ fn main() {
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let r = match pos.first().map(|s| s.as_str()) {
         Some("clone") if pos.len() == 3 => match (pos[1].parse(), pos[2].parse()) {
-            (Ok(s), Ok(d)) => cmd_clone(s, d, flag("--apply"), !flag("--no-vss"), !flag("--no-verify"), flag("--grow-c"), flag("--decrypt")),
+            (Ok(s), Ok(d)) => cmd_clone(
+                s,
+                d,
+                Opts {
+                    apply: flag("--apply"),
+                    vss: !flag("--no-vss"),
+                    verify: !flag("--no-verify"),
+                    strict: flag("--strict-writers"),
+                    grow_c: flag("--grow-c"),
+                    decrypt: flag("--decrypt"),
+                },
+            ),
             _ => Err("bad disk number".into()),
         },
         _ => {
             eprintln!(
-                "usage:\n  ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--grow-c] [--decrypt] [--yes] [--log <file>]\n\
+                "usage:\n  ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--strict-writers] \
+                 [--grow-c] [--decrypt] [--yes] [--log <file>]\n\
                  Dry run unless --apply. The target must have no volumes (diskpart: clean).\n\
+                 --strict-writers: abort if a VSS writer fails (default: warn, its data is then crash-consistent).\n\
                  --grow-c: on a larger target, move the partitions after C: to its end, so C: can be extended.\n\
                  --decrypt: copy unlocked BitLocker volumes as plain (unencrypted) NTFS.\n\
                  --apply shows the target disk and asks you to type the last 4 characters of its serial number \
@@ -65,9 +80,20 @@ fn gib(v: u64) -> String {
     format!("{:.2} GiB", v as f64 / (1u64 << 30) as f64)
 }
 
+/// What `ssdclone clone` was asked to do.
+struct Opts {
+    apply: bool,
+    vss: bool,
+    verify: bool,
+    /// a failed VSS writer aborts instead of warning
+    strict: bool,
+    grow_c: bool,
+    decrypt: bool,
+}
+
 /// Run a PowerShell snippet, preferring PowerShell 7. A script that ran and failed is NOT
-/// re-run under the other interpreter: the scripts are not all idempotent (VSS creation
-/// would leave a second snapshot behind). Only a spawn failure falls through.
+/// re-run under the other interpreter: a script need not be idempotent. Only a spawn failure
+/// falls through.
 fn powershell(script: &str) -> Result<String, String> {
     let mut last = String::new();
     for exe in ["pwsh", "powershell"] {
@@ -80,56 +106,14 @@ fn powershell(script: &str) -> Result<String, String> {
     Err(last)
 }
 
-/// A VSS snapshot of one volume; deleted on drop.
-struct Snapshot {
-    id: String,
-    /// \\?\GLOBALROOT\Device\HarddiskVolumeShadowCopyN
-    dev: String,
-    vol: RawVol,
-}
-
-impl Snapshot {
-    fn create(volume: &str) -> Result<Snapshot, String> {
-        let out = powershell(&format!(
-            "$r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create \
-             -Arguments @{{Volume='{volume}\\'; Context='ClientAccessible'}}; \
-             if ($r.ReturnValue -ne 0) {{ throw \"Win32_ShadowCopy.Create returned $($r.ReturnValue)\" }}; \
-             $s = Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq $r.ShadowID; \
-             \"$($s.ID)|$($s.DeviceObject)\""
-        ))
-        .map_err(|e| format!("VSS snapshot of {volume}: {e}"))?;
-        let (id, dev) = out.lines().last().unwrap_or("").split_once('|').ok_or(format!("unexpected VSS output: {out}"))?;
-        // the shadow exists from here on: if opening its device fails, delete it before
-        // propagating, or it would leak until the next reboot
-        match RawVol::open(dev) {
-            Ok(vol) => Ok(Snapshot { id: id.to_string(), dev: dev.to_string(), vol }),
-            Err(e) => {
-                Self::delete(id);
-                Err(e)
-            }
-        }
-    }
-
-    fn delete(id: &str) {
-        let r = powershell(&format!(
-            "Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq '{id}' | Remove-CimInstance"
-        ));
-        if let Err(e) = r {
-            eprintln!("warning: could not delete snapshot {id}: {e}");
-        }
-    }
-}
-
-impl Drop for Snapshot {
-    fn drop(&mut self) {
-        Self::delete(&self.id);
-    }
-}
-
 enum Src {
     Disk,
-    Snap(Snapshot),
+    /// a snapshot device from the `vss::SnapshotSet`
+    Snap(RawVol),
 }
+
+const VIA_VSS: &str = "NTFS via VSS, allocated clusters";
+const VIA_VSS_DECRYPTED: &str = "NTFS via VSS, allocated clusters, BitLocker -> UNENCRYPTED";
 
 struct PartPlan {
     entry: gpt::Entry,
@@ -146,6 +130,8 @@ struct PartPlan {
     tail_fix: Option<(u64, Vec<u8>)>,
     /// what `unstable_files` left out, for the plan output
     left_out: Vec<String>,
+    /// the mounted NTFS volume to read from a snapshot, while it is not in a snapshot set yet
+    volume: Option<String>,
 }
 
 /// Files whose clusters a VSS snapshot does not freeze, so two reads through the snapshot can
@@ -193,7 +179,15 @@ fn write_aligned(d: &Disk, off: u64, data: &[u8]) -> Result<(), String> {
     Dev::write_at(d, off, b.as_mut())
 }
 
-fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool, decrypt: bool) -> Result<PartPlan, String> {
+/// Without a snapshot set, a mounted NTFS volume gets a placeholder plan that names it in
+/// `volume`; with the set, it is planned from its snapshot.
+fn plan_partition(
+    src: &Disk,
+    e: &gpt::Entry,
+    ss: u64,
+    o: &Opts,
+    set: Option<&vss::SnapshotSet>,
+) -> Result<PartPlan, String> {
     let offset = e.first_lba * ss;
     let len = (e.last_lba - e.first_lba + 1) * ss;
     let whole = |at: u64, n: u64| -> Vec<Extent> {
@@ -210,10 +204,11 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool, d
         raw_tail: whole(offset, len),
         tail_fix: None,
         left_out: Vec::new(),
+        volume: None,
     };
     let boot = read_sector(src, offset, ss.max(512))?;
     let encrypted = bitlocker::is_encrypted(&boot);
-    if encrypted && !decrypt {
+    if encrypted && !o.decrypt {
         return Err(format!("partition #{} is BitLocker-encrypted", e.index + 1)); // see encrypted_partitions
     }
     let mounted = win::volume_at(src.number, offset)?;
@@ -235,27 +230,28 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool, d
         }
         return Ok(raw(if mounted.is_some() { "raw (mounted, not NTFS: copied live)" } else { "raw" }));
     };
-    let Some(volume) = mounted.filter(|_| vss) else {
+    let Some(volume) = mounted.filter(|_| o.vss) else {
         if encrypted {
             return Err("--decrypt reads BitLocker volumes through a VSS snapshot; drop --no-vss".into());
         }
         return Ok(raw("raw (NTFS, no snapshot)"));
     };
-    let method = if encrypted { "NTFS via VSS, allocated clusters, BitLocker -> UNENCRYPTED" } else { "NTFS via VSS, allocated clusters" };
-    if !apply {
-        return Ok(PartPlan { method, ..raw("") });
-    }
-    let snap = Snapshot::create(&volume)?;
-    if encrypted && NtfsGeom::parse(&read_head(&snap.vol, ss.max(512))?) != Some(geom) {
+    let method = if encrypted { VIA_VSS_DECRYPTED } else { VIA_VSS };
+    let Some(set) = set else {
+        return Ok(PartPlan { method, volume: Some(volume), ..raw("") });
+    };
+    let dev = set.device(&volume).ok_or(format!("{volume}: not in the VSS snapshot set"))?;
+    let snap = RawVol::open(dev)?;
+    if encrypted && NtfsGeom::parse(&read_head(&snap, ss.max(512))?) != Some(geom) {
         return Err(format!("{volume}: the snapshot does not read as the same plain NTFS volume"));
     }
-    let (mut bitmap, clusters) = snap.vol.bitmap()?;
+    let (mut bitmap, clusters) = snap.bitmap()?;
     if clusters > geom.clusters() || clusters * geom.cluster_size > len {
         return Err(format!("{volume}: bitmap covers {clusters} clusters, boot sector says {}", geom.clusters()));
     }
     let mut zero_map = vec![0u8; bitmap.len()];
     let mut left_out = Vec::new();
-    for (name, runs, zero) in unstable_files(&snap.dev)? {
+    for (name, runs, zero) in unstable_files(dev)? {
         clone::mark_runs(&mut bitmap, clusters, &runs, false);
         if zero {
             clone::mark_runs(&mut zero_map, clusters, &runs, true);
@@ -297,7 +293,33 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool, d
         raw_tail,
         tail_fix,
         left_out,
+        volume: None,
     })
+}
+
+/// Snapshot all `volumes` in one set and report the writers. A failed writer only means its data
+/// is crash-consistent (what the clone would be without writers, and what the application has to
+/// survive after a power cut anyway), so that is a warning unless `strict`.
+fn snapshot_set(volumes: &[String], strict: bool) -> Result<vss::SnapshotSet, String> {
+    let set = vss::SnapshotSet::create(volumes, vss::CONTEXT)?;
+    let failed: Vec<&vss::Writer> = set.writers.iter().filter(|w| !w.ok()).collect();
+    println!(
+        "VSS snapshot set {{{}}}: {} volumes frozen at one instant, {} writers, {} failed",
+        set.id,
+        volumes.len(),
+        set.writers.len(),
+        failed.len()
+    );
+    for w in &failed {
+        eprintln!("{}: VSS writer {w}", if strict { "error" } else { "warning" });
+    }
+    if !failed.is_empty() {
+        if strict {
+            return Err("VSS writers failed (--strict-writers): snapshot set discarded".into());
+        }
+        eprintln!("warning: the data of the failed writers is copied crash-consistent, not application-consistent");
+    }
+    Ok(set)
 }
 
 /// --grow-c: the target layout with the partitions after C: moved to the target's end.
@@ -389,7 +411,8 @@ fn encrypted_partitions(src: &Disk, entries: &[gpt::Entry], ss: u64) -> Result<V
     Ok(out)
 }
 
-fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, grow_c: bool, decrypt: bool) -> Result<(), String> {
+fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
+    let Opts { apply, vss, verify, grow_c, decrypt, .. } = o;
     if src_no == dst_no {
         return Err("source and target are the same disk".into());
     }
@@ -461,9 +484,18 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, gro
         // before the snapshots: aborting at the prompt (even with Ctrl+C) leaves nothing behind
         confirm::gate("ssdclone", &[("source", &src_id), ("target", &dst_id)], &[])?;
     }
-    let mut plans = Vec::new();
-    for e in &entries {
-        let mut p = plan_partition(&src, e, ss, apply, vss, decrypt)?;
+    // Plan without snapshots first: that finds the NTFS volumes before any writer is frozen.
+    // Then they all go into one snapshot set, frozen at the same instant. (`set` is declared
+    // before `plans`, so the snapshot devices are closed before it is released.)
+    let mut set = None;
+    let mut plans = entries.iter().map(|e| plan_partition(&src, e, ss, &o, None)).collect::<Result<Vec<_>, _>>()?;
+    let volumes: Vec<String> = plans.iter().filter_map(|p| p.volume.clone()).collect();
+    if apply && !volumes.is_empty() {
+        let s = set.insert(snapshot_set(&volumes, o.strict)?);
+        plans = entries.iter().map(|e| plan_partition(&src, e, ss, &o, Some(&*s))).collect::<Result<_, _>>()?;
+    }
+    for p in &mut plans {
+        let e = p.entry.clone();
         let bytes: u64 = p.extents.iter().chain(&p.raw_tail).map(|x| x.len).sum();
         println!(
             "  #{:<2} {:<6} {:>10} @ {:>10}  {}{}",
@@ -488,7 +520,6 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, gro
             }
             println!("        goes to {} on the target (--grow-c)", gib(to));
         }
-        plans.push(p);
     }
     if dst.size > used_end + MIB {
         println!("  target has {} unallocated after the last partition (extend a volume after booting)", gib(dst.size - used_end));
@@ -520,7 +551,7 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, gro
         };
         let mut parts: Vec<(&dyn clone::ReadAt, &[Extent])> = Vec::new();
         if let Src::Snap(s) = &p.src {
-            parts.push((&s.vol, &p.extents));
+            parts.push((s, &p.extents));
         }
         parts.push((&clone::Zeros, &p.zero));
         parts.push((&src, &p.raw_tail));
@@ -537,7 +568,15 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, gro
         }
         eprintln!("\r  {label}: done{}                              ", if verify { ", verified" } else { "" });
     }
-    drop(plans); // delete snapshots
+    drop(plans); // close the snapshot devices
+    if let Some(s) = set {
+        // A copy backup, so BackupComplete leaves the writers' backup history and logs alone. The
+        // data is already copied: a failure here is only reported. The release deletes the snapshots.
+        match s.complete() {
+            Ok(writers) => writers.iter().filter(|w| !w.ok()).for_each(|w| eprintln!("warning: VSS writer {w}")),
+            Err(e) => eprintln!("warning: {e}"),
+        }
+    }
     for (e, to) in entries.iter().zip(&placed) {
         if e.first_lba != to.first_lba {
             fix_hidden_sectors(&dst, to, ss)?;

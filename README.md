@@ -75,8 +75,10 @@ partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--yes] [--lo
 # ssdclone
 
 ```
-ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--grow-c] [--decrypt] [--yes] [--log <file>]
+ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--strict-writers] [--grow-c] [--decrypt] [--yes] [--log <file>]
 ```
+
+- `--strict-writers`: VSS ライターが 1 つでも失敗したら中止する (既定は警告して続行。下の「注意」参照)
 
 手順:
 
@@ -123,7 +125,10 @@ NTFS のメタデータ ($Bitmap、ブートセクタ等) を書き換える方�
 |---|---|
 | ディスク GUID・パーティション GUID・位置・属性をそのまま複製 | BCD / MountedDevices / NVRAM のブートエントリがそのまま有効。入れ替えるだけで起動する |
 | 元ディスクは読み取り専用で開く | 失敗・中断しても元は無傷。再実行すればよい |
-| NTFS は VSS スナップショットから、使用中クラスタだけ読む | 稼働中でも一時点で整合した (電源断直後と同等の) 状態をコピー。空き領域は読まない |
+| NTFS は VSS スナップショットから、使用中クラスタだけ読む。複製するすべての NTFS ボリュームを 1 つのスナップショットセットに入れ、VSS ライターを関与させる (`IVssBackupComponents`: GatherWriterMetadata → PrepareForBackup → DoSnapshotSet → ライターの状態を確認) | 稼働中でも全ボリュームが同じ一時点の状態になる。ライターを持つアプリ (レジストリ、WMI、SQL Server など) はスナップショットの直前にデータを書き出して凍結するので、アプリ整合になる。空き領域は読まない |
+| スナップショットは非永続・自動解放 (`VSS_CTX_BACKUP`)。コピーが済んだら BackupComplete、それ以外の終わり方では AbortBackup | スナップショットはコピー中だけ存在し、ssdclone が強制終了されても VSS が削除する (デッドクライアントの検出に数分かかることがある) |
+| 自動回復 (auto-recovery) を無効にする (`VSS_VOLSNAP_ATTR_NO_AUTORECOVERY`) | 自動回復ありだと、レジストリの `FilesNotToSnapshot` に載ったファイル (`%windir%\SoftwareDistribution`、Outlook の `.ost` など) がスナップショットから削除され、複製から抜け落ちる |
+| バックアップの種類はコピー (`VSS_BT_COPY`)、コンポーネントモードなし | ボリューム全体を複製するので全ライターが対象。コピーバックアップなので、BackupComplete を通知してもライターのバックアップ履歴やログの切り詰めは変わらない (普段のバックアップ運用を乱さない) |
 | スナップショットが凍結しないファイルはコピーしない: VSS ストア (`System Volume Information\*{3808876b-c176-4e48-b7ae-04046e6cc752}`)、`pagefile.sys`、`swapfile.sys`、`hiberfil.sys`。VSS ストアと hiberfil は宛先でゼロ埋め | VSS は自分のストアを copy-on-write しないので、スナップショット経由で読んでも中身がコピー中に変わる (VMware テストで verify 失敗として発見)。ゼロ埋めで古いシャドウコピーや古い休止イメージが複製先に残らない |
 | ESP / MSR など NTFS 以外はディスクから生コピー | |
 | 先に宛先の GPT を消し、データ → GPT (バックアップ → プライマリ → 保護 MBR) の順に書く | 途中で止まった宛先は「有効なディスク」に見えない |
@@ -139,13 +144,20 @@ Storage Spaces も拒否。MBR の宛先は消去して使えるため可)、元
 
 注意:
 
-- VSS はライター無し (`ClientAccessible`) なので、コピーされる状態は「その瞬間に電源を切った」
-  のと同じ (NTFS ジャーナルで整合、アプリのデータは各アプリのクラッシュ耐性次第)。重いアプリは閉じておく
+- VSS ライターを持つアプリはアプリ整合の状態で複製される。ライターのないアプリのデータは
+  「その瞬間に電源を切った」のと同じ (NTFS ジャーナルで整合、アプリのデータは各アプリのクラッシュ耐性次第)。
+  重いアプリは閉じておく
+- VSS ライターが失敗したとき (失敗したライター名・状態・エラーコードを表示する) は、既定では警告して続行する。
+  ファイルシステムの整合性はライターと関係なく保たれ、そのライターのデータがクラッシュ整合 (従来の方式・電源断と同じ)
+  になるだけなので。中止すると、残る手段が `--no-vss` (稼働中のボリュームをそのまま読む不整合なコピー) になってしまう。
+  `--strict-writers` を付けると中止する (スナップショットは破棄)。原因は `vssadmin list writers` で調べ、
+  直してから再実行するとよい
+- 自動回復を無効にしているので、スナップショット取得後に自分のデータを修復するライター (Hyper-V、Exchange など) や
+  TxF (トランザクション NTFS) の未完了トランザクションは、修復前のクラッシュ整合の状態で複製される
 - 同じディスク GUID のため、両方つないだままだと Windows は宛先をオフラインにする (正常)。
   入れ替え後に元ディスクを外付けでつなぐ場合も同様
-- ボリュームごとに別のスナップショットなので、ボリューム間は数秒ずれた時点になる
-- 複製先の初回マウント時、各 NTFS ボリュームで volsnap のイベント 29 (「検出時にシャドウ コピーが中止されました」)
-  が 1 回ずつ記録される。ゼロ埋めした VSS ストアを volsnap が破棄した記録で、以後は出ず、VSS は普通に使える
+- 複製先の初回マウント時、NTFS ボリュームで volsnap のイベント 29 (「検出時にシャドウ コピーが中止されました」)
+  が記録されることがある。ゼロ埋めした VSS ストアを volsnap が破棄した記録で、以後は出ず、VSS は普通に使える
 
 ## BitLocker / デバイスの暗号化
 
@@ -213,15 +225,23 @@ ssdclone clone 0 N --decrypt --apply
 | VHDX (partmove) | `tests/vhdx-test.ps1`: 4 GB VHDX に `C | 回復 | D` を再現 → 縮小 → スライド → 拡張 → ハッシュ照合 + chkdsk。`-CrashTest` で途中 kill → resume。`-SectorSize 4096` で 4Kn VHDX 上でも同じテスト (512e と 4Kn の両方で確認済み) | 管理者 pwsh で `pwsh -File tests\vhdx-test.ps1 [-CrashTest] [-SectorSize 4096] [-Dir <作業フォルダ>]` (既定 `X:\disk-manage-testenv`。システムディスク以外に置く) |
 | VHDX (ssdclone) | `tests/clone-vhdx-test.ps1`: partmove のテスト VHDX (マウント中、VSS 経由) を 5 GB の空 VHDX へ複製 → 元を外して複製をオンライン → 全ファイルのハッシュ照合 + chkdsk (512e → 512e と 4Kn → 4Kn で確認済み) | 管理者 pwsh で `pwsh -File tests\clone-vhdx-test.ps1 [-Dir <作業フォルダ>]` (vhdx-test と同じフォルダ) |
 | VHDX (拒否) | `tests/refuse-vhdx-test.ps1`: MBR ディスク、512 ↔ 4Kn の複製、ダイナミックディスクを両ツールが `--apply` でも拒否し、ディスクが無傷 (ジャーナルも残さない) ことを確認 | 管理者 pwsh で `pwsh -File tests\refuse-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
-| VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB 含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
+| VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
+| VSS (ホスト) | `examples/vss_probe.rs`: 指定したボリュームを 1 つのスナップショットセットに入れ、ライターの状態を表示し、スナップショットデバイスからビットマップとブートセクタを読む (ライブのボリュームと比較)。`--file` でそのファイルがスナップショットにあるか、`--autorecovery` で自動回復ありの場合と比べられる。`--hold` 中に強制終了すれば、VSS がスナップショットを消すことを確認できる | 管理者で `cargo run --release --example vss_probe -- X: [<ボリューム>...] [--autorecovery] [--file <パス>] [--hold <秒>]` |
 
-`src/win.rs` (Win32 呼び出し) は VHDX / VMware テストでのみ検証している。
+`src/win.rs` と `src/vss.rs` (Win32 / COM 呼び出し) は VHDX / VMware / ホストの VSS テストでのみ検証している。
 
-VMware テストの結果 (2026-10-24, Windows 11 Enterprise 評価版 26300, VMware 15.5.7): PASS。複製 14.9 GiB を 17 分 (HDD 上の仮想ディスク同士、
-読み戻し照合込み)、複製のみで起動 → ハッシュ 8 件一致・C/Data とも NoErrorsFound・WinRE 有効・ディスク GUID と
-全パーティションの位置/GUID 一致・新規スナップショット作成 OK。予期しないシャットダウン記録 (41/6008) が残るのは
-クラッシュ整合の複製として想定どおり。初回の実行では Data ボリュームの verify が VSS ストアの領域で失敗し、
-VSS ストア等の除外を入れるきっかけになった。
+VMware テストの結果 (2026-10-25, Windows 11 Enterprise 評価版 26300, VMware 15.5.7): PASS。複製 15 GiB を 17 分 (HDD 上の仮想ディスク同士、
+読み戻し照合込み)。複製には 3 つの NTFS ボリュームが 1 つのスナップショットセットに入り、10 のライターは全て Stable / No error で完遂。
+複製のみで起動 → ハッシュ 9 件一致 (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・C/Data とも
+NoErrorsFound・WinRE 有効・ディスク GUID と全パーティションの位置/GUID 一致・複製上で新規スナップショット作成 OK。
+予期しないシャットダウン記録 (41/6008) が残るのはクラッシュ整合の複製として想定どおり。初回の実行では Data ボリュームの
+verify が VSS ストアの領域で失敗し、VSS ストア等の除外を入れるきっかけになった。
+
+ホスト側では `examples/vss_probe.rs` で確認済み: X: (実 HDD) 単独と、VHDX の 2 ボリュームを 1 つのセットに入れた場合のどちらでも
+ライターは全員 no error。スナップショットデバイスから NTFS ビットマップとブートセクタを読め、スナップショット取得後の書き込みは
+スナップショット側に見えない (時点の凍結を確認)。プロセスを強制終了した場合でも、VSS が数分後にスナップショットを削除する。
+なお実ボリュームと VHDX 上のボリューム (入れ子のボリューム) を 1 つのセットに混在させることは Windows 側が
+`VSS_E_NESTED_VOLUME_LIMIT` で拒否する。ssdclone は同一ディスクのボリュームだけをセットに入れるので、この制限には当たらない。
 
 `--decrypt` の結果 (同日、VMware、`-BitLocker data` と `-BitLocker os`): PASS。
 `-BitLocker data` は Data ボリュームを、`-BitLocker os` は Data + OS ボリュームを used-space-only で
@@ -252,9 +272,11 @@ src/
   layout.rs                    ssdclone --grow-c の配置計画、NTFS hidden sectors の書き換え
   bitlocker.rs                 BitLocker ボリュームの判定、拒否時に表示する手順
   confirm.rs, runlog.rs        --apply 前の宛先確認プロンプトと実行ログ
-  win.rs                       Win32 (ディスク/ボリューム IOCTL、VSS、特権)
+  win.rs                       Win32 (ディスク/ボリューム IOCTL、特権)
+  vss.rs                       VSS リクエスター (IVssBackupComponents: スナップショットセット、ライター)
   main.rs                      partmove CLI
   bin/ssdclone.rs              ssdclone CLI
+examples/vss_probe.rs          VSS リクエスターのホスト確認用
 spec/                          TLA+ 仕様と TLC 設定
 tests/                         PBT (Rust) と VHDX / VMware の結合テスト (PowerShell)
 ```

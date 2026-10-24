@@ -193,6 +193,16 @@ function Bde-Off([string]$letter, [int]$min) {
     if (Wait-Bde $mp 'FullyDecrypted' $min) { Say "bde: $mp is FullyDecrypted again" } else { Bde-Status $mp }
 }
 
+function Writers {
+    $t = vssadmin.exe list writers | Out-String
+    [regex]::Matches($t, "Writer name: '([^']*)'[\s\S]*?State: \[\d+\] ([^\r\n]*)\s+Last error: ([^\r\n]*)") | ForEach-Object {
+        [pscustomobject]@{ Writer = $_.Groups[1].Value; State = $_.Groups[2].Value.Trim(); LastError = $_.Groups[3].Value.Trim() }
+    }
+}
+# a test entry in FilesNotToSnapshot: with auto-recovery, a writer-involved snapshot loses these
+# files (as it would %windir%\SoftwareDistribution and Outlook .ost files); ssdclone's must not
+$fns = 'HKLM:\SYSTEM\CurrentControlSet\Control\BackupRestore\FilesNotToSnapshot'
+
 $os = Get-CimInstance Win32_OperatingSystem
 Say "=== ssdtest event=$Event, $($os.Caption) $($os.Version), booted $($os.LastBootUpTime) ==="
 if ($Event -eq 'register') {
@@ -223,7 +233,10 @@ if ($blank.Count -eq 1) {
     # fresh data on C: just before the clone: it must come through the VSS snapshot
     $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
     $buf = New-Object byte[] (64MB); $rng.GetBytes($buf); [IO.File]::WriteAllBytes("$dir\live.bin", $buf)
-    $hashes = @(Hashes "$dir\live.bin")
+    New-Item -ItemType Directory -Force "$dir\nosnap" | Out-Null
+    $buf = New-Object byte[] (1MB); $rng.GetBytes($buf); [IO.File]::WriteAllBytes("$dir\nosnap\nosnap.bin", $buf)
+    New-ItemProperty -Path $fns -Name ssdtest -PropertyType MultiString -Value "$dir\nosnap\*.* /s" -Force | Out-Null
+    $hashes = @(Hashes "$dir\live.bin") + @(Hashes "$dir\nosnap")
     if ($data) { $hashes += Hashes "$($data.DriveLetter):\" }
     $hashes | Export-Csv "$dir\hashes.csv" -NoTypeInformation
     $winre = $re -match 'Windows RE status:\s+Enabled'
@@ -237,6 +250,9 @@ if ($blank.Count -eq 1) {
         Say 'mode: --grow-c. ReAgent.xml on the source:'
         Show (ReAgentXml)
     }
+
+    $w = @(Writers)
+    Say "VSS writers before the clone: $($w.Count), not Stable / No error: $(@($w | Where-Object { $_.State -ne 'Stable' -or $_.LastError -ne 'No error' }).Count)"
 
     $bdeOSok = $false
     if ($bde) {
@@ -267,6 +283,7 @@ if ($blank.Count -eq 1) {
     & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number @opt 2>&1 | ForEach-Object { Say "$_" }
     & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number --apply --yes @opt 2>&1 | ForEach-Object { Say "$_" }
     $rc = $LASTEXITCODE
+    Remove-ItemProperty -Path $fns -Name ssdtest
     Update-HostStorageCache
     Show (Get-Disk -Number $blank[0].Number | Format-Table Number, PartitionStyle, IsOffline, OfflineReason, Guid -AutoSize)
     Show (Get-Partition -DiskNumber $blank[0].Number -ErrorAction SilentlyContinue | Format-Table PartitionNumber, Offset, Size, GptType -AutoSize)
@@ -275,7 +292,14 @@ if ($blank.Count -eq 1) {
         if ($data) { Bde-Off $data.DriveLetter 15 }
         if ($bdeOSok) { Bde-Off 'C' 30 }
     }
-    if ($rc -eq 0) { Say 'PHASE clone OK' } else { Say "PHASE clone FAILED (ssdclone exit $rc)" }
+    # the writers took part in ssdclone's snapshot set: all must be back to Stable with no error
+    $w = @(Writers)
+    Show ($w | Format-Table -AutoSize)
+    $bad = @($w | Where-Object { $_.State -ne 'Stable' -or $_.LastError -ne 'No error' })
+    if ($w.Count -eq 0) { Say 'vssadmin list writers listed no writers'; $bad = @('none') }
+    if ($rc -ne 0) { Say "PHASE clone FAILED (ssdclone exit $rc)" } elseif ($bad) {
+        Say "PHASE clone FAILED ($($bad.Count) VSS writers not Stable / No error)"
+    } else { Say 'PHASE clone OK' }
     Off
 }
 
@@ -307,10 +331,10 @@ $end = ($now | ForEach-Object { $_.Offset + $_.Size } | Measure-Object -Maximum)
 Say ("disk {0:N1} GiB (source {1:N1} GiB), {2:N1} GiB unallocated after the last partition" -f ($sys.Size / 1GB), ($before.Size / 1GB), (($sys.Size - $end) / 1GB))
 
 $want = @(Import-Csv "$dir\hashes.csv")
-$got = @(Hashes "$dir\live.bin")
+$got = @(Hashes "$dir\live.bin") + @(Hashes "$dir\nosnap")
 if ($data) { $got += Hashes "$($data.DriveLetter):\" }
 $diff = Compare-Object $want $got -Property Path, Hash
-if ($diff) { Show $diff; $fail += "file hashes differ" } else { Say "$($got.Count) file hashes identical (incl. 64 MiB written just before the clone)" }
+if ($diff) { Show $diff; $fail += "file hashes differ" } else { Say "$($got.Count) file hashes identical (incl. 64 MiB written just before the clone and a FilesNotToSnapshot file)" }
 
 if ($grow) {
     # moved NTFS volumes must carry their new start in the boot sectors
