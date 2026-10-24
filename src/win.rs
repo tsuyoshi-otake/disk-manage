@@ -470,3 +470,79 @@ pub fn enable_backup_privilege() {
         }
     }
 }
+
+impl Disk {
+    /// Who this disk is and what is on it, for the confirmation before a write and the run log.
+    /// Best effort: what cannot be read stays empty (with no serial, the prompt asks for the
+    /// size instead).
+    pub fn identity(&self) -> partmove::confirm::DiskIdentity {
+        use partmove::confirm::{self, DeviceDescriptor, DiskIdentity, PartSummary};
+        use windows_sys::Win32::System::Ioctl::{
+            PropertyStandardQuery, StorageAdapterProperty, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
+            PARTITION_STYLE_MBR, PARTITION_STYLE_RAW, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY,
+        };
+        let query = |id: STORAGE_PROPERTY_ID| -> Option<Vec<u8>> {
+            let q = STORAGE_PROPERTY_QUERY { PropertyId: id, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
+            let input = unsafe { std::slice::from_raw_parts(&q as *const _ as *const u8, std::mem::size_of_val(&q)) };
+            let mut out = vec![0u8; 4096];
+            let n = self.h.ioctl(IOCTL_STORAGE_QUERY_PROPERTY, input, &mut out).ok()?;
+            out.truncate(n);
+            Some(out)
+        };
+        let dev = query(StorageDeviceProperty).and_then(|b| DeviceDescriptor::parse(&b)).unwrap_or_default();
+        let adapter = query(StorageAdapterProperty).and_then(|b| confirm::adapter_bus_type(&b));
+
+        // not raw_layout(): that refuses MBR, and a clone target may be MBR or blank
+        let mut buf = vec![0u64; LAYOUT_BUF / 8];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, LAYOUT_BUF) };
+        let (style, parts) = match self.h.ioctl(IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], bytes) {
+            Err(e) => (format!("layout unreadable ({e})"), Vec::new()),
+            Ok(_) => {
+                let (li, entries) = Self::entries(&mut buf);
+                let style = li.PartitionStyle as i32;
+                let parts = entries
+                    .iter()
+                    .filter(|e| e.PartitionLength > 0)
+                    .map(|e| {
+                        let kind = if style == PARTITION_STYLE_MBR {
+                            format!("mbr {:#04x}", unsafe { e.Anonymous.Mbr.PartitionType })
+                        } else {
+                            let t = guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionType });
+                            match t.type_name() {
+                                "other" => t.to_string(),
+                                name => name.to_string(),
+                            }
+                        };
+                        let start = e.StartingOffset as u64;
+                        PartSummary {
+                            number: e.PartitionNumber,
+                            start,
+                            length: e.PartitionLength as u64,
+                            kind,
+                            mount: volume_label_for(self.number, start).unwrap_or_default(),
+                        }
+                    })
+                    .collect();
+                let name = match style {
+                    PARTITION_STYLE_MBR => "MBR",
+                    PARTITION_STYLE_RAW => "RAW (no partition table)",
+                    _ => "GPT",
+                };
+                (name.to_string(), parts)
+            }
+        };
+        DiskIdentity {
+            number: self.number,
+            vendor: dev.vendor,
+            product: dev.product,
+            revision: dev.revision,
+            serial: dev.serial,
+            size: self.size,
+            bus: confirm::bus_label(dev.bus_type, adapter),
+            removable: dev.removable,
+            system: system_disk() == Some(self.number),
+            style,
+            parts,
+        }
+    }
+}

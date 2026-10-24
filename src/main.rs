@@ -5,7 +5,8 @@
 //! (diskpart), slide it right with this tool, then extend C: (diskpart).
 //!
 //! Safety design (see src/engine.rs, spec/PartMove.tla):
-//! - dry run unless --apply
+//! - dry run unless --apply; --apply shows the disk's model/serial/size/bus/partitions and
+//!   waits for a typed confirmation (or --yes), and every --apply run is logged (src/confirm.rs)
 //! - refuses the disk holding the running Windows unless --allow-system-disk
 //! - before copying, the partition's GPT type is switched to a private GUID so Windows will not
 //!   mount it (even after a crash / reboot) while its data is half-moved
@@ -15,6 +16,7 @@
 mod win;
 
 use partmove::engine::{self, Dev, Journal, JournalStore};
+use partmove::{confirm, runlog};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use win::Disk;
@@ -49,6 +51,10 @@ struct Opts {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = confirm::init(args).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        exit(2)
+    });
     let r = match args.first().map(String::as_str) {
         Some("list") if args.len() == 2 => args[1].parse().map_err(|_| "bad disk number".into()).and_then(cmd_list),
         Some("move") => cmd_move(&args[1..]),
@@ -56,12 +62,17 @@ fn main() {
         _ => {
             eprintln!(
                 "usage:\n  partmove list <disk#>\n  partmove move <disk#> <partition#> (--to <offset> | --by <+/-size>) \
-                 [--journal <file>] [--apply] [--allow-system-disk]\n  partmove resume [--journal <file>] [--apply] [--allow-system-disk]\n\
-                 sizes: bytes or with K/M/G/T suffix (binary). Dry run unless --apply."
+                 [--journal <file>] [--apply] [--allow-system-disk] [--yes] [--log <file>]\n  \
+                 partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--yes] [--log <file>]\n\
+                 sizes: bytes or with K/M/G/T suffix (binary). Dry run unless --apply.\n\
+                 --apply shows the disk and asks you to type the last 4 characters of its serial number (or its \
+                 size), --yes skips that. Each --apply run is logged to --log <file> \
+                 (default %ProgramData%\\disk-manage\\logs\\partmove.log)."
             );
             exit(2);
         }
     };
+    runlog::finish(&r);
     match r {
         Err(e) if e == engine::SIMULATED_CRASH => {
             eprintln!("\n{e}");
@@ -184,7 +195,7 @@ fn cmd_move(args: &[String]) -> Result<(), String> {
     if new_start % MIB != 0 {
         eprintln!("warning: target {new_start} is not 1 MiB aligned");
     }
-    println!(
+    let plan = format!(
         "plan: disk {disk} partition #{pnum} ({}, {}) {} -> {}  ({} {}), chunk {}",
         p.ptype.type_name(),
         mib(p.length),
@@ -194,10 +205,14 @@ fn cmd_move(args: &[String]) -> Result<(), String> {
         mib(new_start.abs_diff(p.start)),
         mib(j.chunk)
     );
+    println!("{plan}");
+    let id = d.identity();
+    print!("{}", id.render("target"));
     if !o.apply {
         println!("dry run: nothing written (add --apply)");
         return Ok(());
     }
+    confirm::gate("partmove", &[("target", &id)], &[plan])?;
     drop(d);
     run(j, &o)
 }
@@ -207,11 +222,15 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
     let text = std::fs::read_to_string(&o.journal).map_err(|e| format!("{}: {e}", o.journal.display()))?;
     let j = Journal::from_text(&text)?;
     check_system_disk(j.disk, &o)?;
-    println!("resume: disk {} partition {} phase={:?} done={}/{}", j.disk, j.part_id, j.phase, mib(j.done), mib(j.length));
+    let plan = format!("resume: disk {} partition {} phase={:?} done={}/{}", j.disk, j.part_id, j.phase, mib(j.done), mib(j.length));
+    println!("{plan}");
+    let id = Disk::open(j.disk, false)?.identity();
+    print!("{}", id.render("target"));
     if !o.apply {
         println!("dry run: nothing written (add --apply)");
         return Ok(());
     }
+    confirm::gate("partmove", &[("target", &id)], &[plan])?;
     run(j, &o)
 }
 
