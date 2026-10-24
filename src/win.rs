@@ -230,6 +230,21 @@ impl Disk {
         }
     }
 
+    /// The disk's partition style (0=MBR, 1=GPT, 2=RAW) and the (offset, length) of every
+    /// non-empty partition entry, whatever the style. For the "is the target really
+    /// empty" check: a Linux or Storage Spaces disk has no Windows volumes yet is not empty.
+    pub fn partition_map(&self) -> Result<(u32, Vec<(u64, u64)>), String> {
+        let (mut buf, got) = self.layout_raw()?;
+        let (head, entries) = Self::split_layout(&mut buf, got);
+        let Some(h) = head else { return Err("short drive layout".into()) };
+        let parts = entries
+            .iter()
+            .filter(|e| e.PartitionLength > 0)
+            .map(|e| (e.StartingOffset as u64, e.PartitionLength as u64))
+            .collect();
+        Ok((h.style, parts))
+    }
+
     fn seek(&self, off: u64) -> Result<(), String> {
         if unsafe { SetFilePointerEx(self.h.0, off as i64, null_mut(), FILE_BEGIN) } == 0 {
             return Err(last_err("seek"));

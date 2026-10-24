@@ -241,13 +241,26 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
     if win::system_disk()? == dst_no {
         return Err(format!("disk {dst_no} holds the running Windows; it cannot be the target"));
     }
-    let busy: Vec<String> = win::volumes()?.into_iter().filter(|v| v.extents.iter().any(|e| e.0 == dst_no)).map(|v| v.dev).collect();
-    if !busy.is_empty() {
-        return Err(format!("target disk {dst_no} has volumes ({}); wipe it first (diskpart: select disk {dst_no}, clean)", busy.join(", ")));
-    }
     win::enable_backup_privilege(); // to list the snapshots' System Volume Information
     let src = Disk::open(src_no, false)?; // read-only: the source is never written
     let dst = Disk::open(dst_no, apply)?;
+    // the target must be truly empty: a Linux/NAS/Storage Spaces disk shows no Windows
+    // volumes but still has partition entries worth refusing to overwrite
+    let (style, parts) = dst.partition_map().map_err(|e| format!("cannot read the target's partition table: {e}"))?;
+    if !parts.is_empty() {
+        let name = |s: u32| match s {
+            0 => "MBR",
+            1 => "GPT",
+            2 => "RAW",
+            _ => "unknown",
+        };
+        let list: Vec<String> = parts.iter().map(|(o, l)| format!("{}..{}", gib(*o), gib(o + l))).collect();
+        return Err(format!(
+            "target disk {dst_no} has a {} partition table ({}); wipe it first (diskpart: select disk {dst_no}, clean)",
+            name(style),
+            list.join(", ")
+        ));
+    }
     let ss = src.sector_size as u64;
     if dst.sector_size as u64 != ss {
         return Err(format!("sector sizes differ (source {ss}, target {})", dst.sector_size));
