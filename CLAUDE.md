@@ -23,9 +23,11 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
 - `src/win.rs`: every Win32 call (disk/volume IOCTLs, volume bitmap, retrieval pointers,
   SeBackupPrivilege). It is covered only by the VHDX/VMware tests.
-- `src/main.rs` is the partmove CLI. `src/bin/ssdclone.rs` is the ssdclone CLI: it creates and
-  deletes snapshots through `Win32_ShadowCopy` (CIM via powershell), plans each partition,
-  copies, and writes the GPT.
+- `src/vss.rs`: the VSS requester (IVssBackupComponents through raw vtables, vssapi.dll via
+  raw-dylib): one snapshot set for all volumes, writers involved. `examples/vss_probe.rs` drives
+  it on the host.
+- `src/main.rs` is the partmove CLI. `src/bin/ssdclone.rs` is the ssdclone CLI: it plans each
+  partition, snapshots all NTFS volumes in one set (src/vss.rs), copies, and writes the GPT.
 - `spec/PartMove.tla` models engine.rs. `tests/pbt.rs` checks the same invariants (JournalSound,
   SourceIntact, MountableIsWhole, Done, termination).
 
@@ -41,7 +43,9 @@ partmove:
 ssdclone:
 - the source is opened read-only;
 - the target GPT is wiped first, then data, then backup GPT, primary GPT, protective MBR;
-- NTFS is read from a VSS snapshot (allocated clusters only);
+- NTFS is read from a VSS snapshot (allocated clusters only), all volumes in one snapshot set with
+  the writers involved, auto-recovery off (else FilesNotToSnapshot files vanish from the clone),
+  BitLocker refused before anything is frozen;
 - files the snapshot does not freeze (VSS store files, pagefile, swapfile, hiberfil) are left out
   of the bitmap, and the VSS store and hiberfil are zeroed;
 - disk and partition GUIDs are kept as they are;
