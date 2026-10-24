@@ -45,7 +45,7 @@ else {
 $dstDisk = (Get-DiskImage $dst | Get-Disk).Number
 Write-Host "source disk $srcDisk -> target disk $dstDisk ($ss-byte sectors)"
 
-& $exe clone $srcDisk $dstDisk --apply
+& $exe clone $srcDisk $dstDisk --apply --yes --log (Join-Path $env_ 'run.log')
 if ($LASTEXITCODE -ne 0) { throw "ssdclone failed" }
 
 # swap: detach the source, bring the clone online (it was offline: same disk GUID)

@@ -9,6 +9,7 @@ $env_ = $Dir # scratch VHDXs live off the system disk
 $vhd  = Join-Path $env_ 'test.vhdx'
 $exe  = Join-Path $root 'target\release\partmove.exe'
 $jnl  = Join-Path $env_ 'partmove.journal'
+$log  = Join-Path $env_ 'run.log' # --apply run log, kept with the test files
 New-Item -ItemType Directory -Force $env_ | Out-Null
 
 function Invoke-DP([string]$script) {
@@ -72,14 +73,14 @@ $dPart = $parts | Where-Object DriveLetter -eq 'S'
 Invoke-DP "select volume S`nshrink desired=$ShiftMB"
 # 2. slide D, then recovery, right
 if ($CrashTest) {
-    & $exe move $disk $dPart.PartitionNumber --by "${ShiftMB}M" --journal $jnl --apply --crash-after 7
+    & $exe move $disk $dPart.PartitionNumber --by "${ShiftMB}M" --journal $jnl --apply --crash-after 7 --yes --log $log
     if ($LASTEXITCODE -ne 99) { throw "expected simulated crash" }
     Write-Host "--- after simulated crash:"; PM list $disk
-    PM resume --journal $jnl --apply
+    PM resume --journal $jnl --apply --yes --log $log
 } else {
-    PM move $disk $dPart.PartitionNumber --by "${ShiftMB}M" --journal $jnl --apply
+    PM move $disk $dPart.PartitionNumber --by "${ShiftMB}M" --journal $jnl --apply --yes --log $log
 }
-PM move $disk $recov.PartitionNumber --by "${ShiftMB}M" --journal $jnl --apply
+PM move $disk $recov.PartitionNumber --by "${ShiftMB}M" --journal $jnl --apply --yes --log $log
 # 3. extend C into the freed space
 Invoke-DP "select volume R`nextend"
 PM list $disk

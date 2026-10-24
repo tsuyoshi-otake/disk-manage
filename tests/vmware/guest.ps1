@@ -265,7 +265,7 @@ if ($blank.Count -eq 1) {
     }
     if ($bde) { $opt += '--decrypt' }
     & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number @opt 2>&1 | ForEach-Object { Say "$_" }
-    & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number --apply @opt 2>&1 | ForEach-Object { Say "$_" }
+    & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number --apply --yes @opt 2>&1 | ForEach-Object { Say "$_" }
     $rc = $LASTEXITCODE
     Update-HostStorageCache
     Show (Get-Disk -Number $blank[0].Number | Format-Table Number, PartitionStyle, IsOffline, OfflineReason, Guid -AutoSize)

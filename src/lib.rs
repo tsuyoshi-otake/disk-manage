@@ -8,3 +8,6 @@ pub mod gpt;
 pub mod guid;
 pub mod support;
 pub mod layout;
+/// destination identity + typed confirmation before `--apply` writes, and the run log
+pub mod confirm;
+pub mod runlog;

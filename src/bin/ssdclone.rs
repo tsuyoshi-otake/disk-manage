@@ -21,6 +21,7 @@ use partmove::engine::Dev;
 use partmove::gpt;
 use partmove::support;
 use partmove::layout;
+use partmove::{confirm, runlog};
 use std::process::{exit, Command};
 use win::{AlignedBuf, Disk, RawVol};
 
@@ -29,6 +30,10 @@ const RUN: u64 = 4 * MIB;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    let args = confirm::init(args).unwrap_or_else(|e| {
+        eprintln!("error: {e}");
+        exit(2)
+    });
     let flag = |f: &str| args.iter().any(|a| a == f);
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let r = match pos.first().map(|s| s.as_str()) {
@@ -38,14 +43,18 @@ fn main() {
         },
         _ => {
             eprintln!(
-                "usage:\n  ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--grow-c] [--decrypt]\n\
+                "usage:\n  ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--grow-c] [--decrypt] [--yes] [--log <file>]\n\
                  Dry run unless --apply. The target must have no volumes (diskpart: clean).\n\
                  --grow-c: on a larger target, move the partitions after C: to its end, so C: can be extended.\n\
-                 --decrypt: copy unlocked BitLocker volumes as plain (unencrypted) NTFS."
+                 --decrypt: copy unlocked BitLocker volumes as plain (unencrypted) NTFS.\n\
+                 --apply shows the target disk and asks you to type the last 4 characters of its serial number \
+                 (or its size), --yes skips that. Each --apply run is logged to --log <file> \
+                 (default %ProgramData%\\disk-manage\\logs\\ssdclone.log)."
             );
             exit(2);
         }
     };
+    runlog::finish(&r);
     if let Err(e) = r {
         eprintln!("error: {e}");
         exit(1);
@@ -445,6 +454,13 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, gro
         }
         println!("{}", bitlocker::decrypt_warning(&encrypted));
     }
+    let (src_id, dst_id) = (src.identity(), dst.identity());
+    println!("{}", src_id.summary("source"));
+    print!("{}", dst_id.render("target"));
+    if apply {
+        // before the snapshots: aborting at the prompt (even with Ctrl+C) leaves nothing behind
+        confirm::gate("ssdclone", &[("source", &src_id), ("target", &dst_id)], &[])?;
+    }
     let mut plans = Vec::new();
     for e in &entries {
         let mut p = plan_partition(&src, e, ss, apply, vss, decrypt)?;
@@ -481,6 +497,7 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, gro
         println!("dry run: nothing written (add --apply)");
         return Ok(());
     }
+    runlog::note(&plans.iter().map(plan_line).collect::<Vec<_>>());
 
     // 1. invalidate whatever GPT the target had, so a half-done clone is never a valid disk
     let total_lba = dst.size / ss;
@@ -554,4 +571,22 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, gro
         println!("{}", bitlocker::decrypt_warning(&encrypted));
     }
     Ok(())
+}
+
+/// One partition's plan for the run log.
+fn plan_line(p: &PartPlan) -> String {
+    let bytes: u64 = p.extents.iter().chain(&p.raw_tail).map(|x| x.len).sum();
+    let mut s = format!(
+        "plan: #{} {} {} @ {}, {}, {} to copy",
+        p.entry.index + 1,
+        p.entry.ptype.type_name(),
+        gib(p.len),
+        gib(p.offset),
+        p.method,
+        gib(bytes)
+    );
+    if !p.left_out.is_empty() {
+        s += &format!("; not copied: {}", p.left_out.join(", "));
+    }
+    s
 }

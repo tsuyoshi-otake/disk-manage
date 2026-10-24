@@ -11,6 +11,9 @@ Windows 用のディスク操作 CLI 2 本 (Rust)。
 > **実験段階です (v0.1.x)。** 正しさはモデル検査・プロパティベーステスト・ミューテーションテスト・
 > VHDX・VMware で検証していますが、**物理ディスクでの実績はまだありません**。
 > 使う前に必ずバックアップを取ってください。既知の制限は [Issues](../../issues) にあります。
+>
+> **本ソフトウェアは無保証です。データ消失を含め、使用によって生じたいかなる損害についても
+> 作者は責任を負いません。すべて自己責任でご利用ください。**
 
 ## 入手
 
@@ -25,6 +28,16 @@ cargo build --release
 
 どちらのツールも `--apply` を付けない限り計画を表示するだけで、ディスクには書き込みません。
 
+`--apply` を付けると、書き込みの直前に書き込み先ディスクの型番・シリアル番号・容量・バス種別・
+既存パーティションを表示し、**シリアル番号の末尾 4 桁** (シリアルを報告しないディスクでは容量の
+数字) の入力を求めます。一致しなければ何も書かずに終了します。ディスク番号は抜き差しで変わるため、
+この確認で番号の打ち間違いを防ぎます。`--yes` を付けるとこの確認を省略できます (テストスクリプト
+用)。stdin が対話コンソールでない環境では、`--yes` なしの `--apply` は拒否されます。
+
+`--apply` で実行した内容 (日時・コマンドライン・元/宛先ディスクの情報・計画・確認方法・結果) は
+実行ログに残ります。`--log <ファイル>` で指定、既定は
+`%ProgramData%\disk-manage\logs\<ツール名>.log` です。
+
 # partmove
 
 Windows 標準機能はボリュームを「後ろから縮小」「直後の空きへ拡張」しかできない。
@@ -36,8 +49,8 @@ Windows 標準機能はボリュームを「後ろから縮小」「直後の空
 
 ```
 partmove list <disk#>
-partmove move <disk#> <partition#> (--to <offset> | --by <+/-size>) [--journal <file>] [--apply] [--allow-system-disk]
-partmove resume [--journal <file>] [--apply] [--allow-system-disk]
+partmove move <disk#> <partition#> (--to <offset> | --by <+/-size>) [--journal <file>] [--apply] [--allow-system-disk] [--yes] [--log <file>]
+partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--yes] [--log <file>]
 ```
 
 - サイズはバイト数か K/M/G/T 付き (2 進)。`--by 600M` など
@@ -62,7 +75,7 @@ partmove resume [--journal <file>] [--apply] [--allow-system-disk]
 # ssdclone
 
 ```
-ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--grow-c] [--decrypt]
+ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--grow-c] [--decrypt] [--yes] [--log <file>]
 ```
 
 手順:
@@ -195,6 +208,7 @@ ssdclone clone 0 N --decrypt --apply
 | ステートフル PBT | `tests/pbt.rs`: インメモリディスクに操作数ベースのクラッシュ注入 (破れた書き込み、GPT/ジャーナルは原子的に反映 or 未反映)。crash/resume/偽ジャーナル/再計画のランダム列の各ステップで TLA+ と同じ不変条件、最後に完走 (liveness) | `cargo test --release` |
 | PBT | `tests/clone_pbt.rs`: GPT の生成→書き込み→両コピーの解析が元と一致、ヘッダ/エントリ 1 バイト破損の検出、小さすぎる宛先の拒否、ビットマップ→ラン変換が立っているビットを過不足なく覆う、NTFS ブートセクタ解析 (spc 全 256 値)、`copy_extents` が範囲外を書かない・書き込み化けを verify で検出、読むたびに変わるクラスタ (VSS ストアのモデル) を除外すれば verify が通り、除外しなければ失敗する | `cargo test --release` |
 | PBT (`--grow-c`) | `tests/layout_pbt.rs`: ランダムな配置 (GPT スロット順 ≠ ディスク上の順、アライメント外れのパーティション含む) と宛先容量で、重なりなし・使用可能 LBA 内・ディスク上の順序/サイズ/GUID/属性を保持・C とそれより前は不動・後ろは同じ量 (アライメント単位の倍数で最大) だけ移動・同容量なら恒等・収まらない/C 不明/元が重なっている場合はエラーで拒否。GPT への書き込み→解析が計画と一致し他のバイトは不変。hidden sectors の書き換えが 0x1C..0x20 以外を変えない | `cargo test --release` |
+| ユニット+PBT | `tests/confirm.rs`: 確認トークン (シリアル末尾 4 桁、シリアル無しなら容量) の導出と照合、非対話 stdin や不一致での拒否、`--yes`/`--log` の解析、ストレージデスクリプタと識別情報の表示、実行ログのレコードと時刻 | `cargo test --release` |
 | ミューテーション | gpt/clone: 202 個中 caught 186、無限ループによる timeout 12、ビルド不能 4、**見逃し 0** | `cargo mutants --file src/gpt.rs --file src/clone.rs`、partmove 側は `--file src/engine.rs --file src/guid.rs` |
 | VHDX (partmove) | `tests/vhdx-test.ps1`: 4 GB VHDX に `C | 回復 | D` を再現 → 縮小 → スライド → 拡張 → ハッシュ照合 + chkdsk。`-CrashTest` で途中 kill → resume。`-SectorSize 4096` で 4Kn VHDX 上でも同じテスト (512e と 4Kn の両方で確認済み) | 管理者 pwsh で `pwsh -File tests\vhdx-test.ps1 [-CrashTest] [-SectorSize 4096] [-Dir <作業フォルダ>]` (既定 `X:\disk-manage-testenv`。システムディスク以外に置く) |
 | VHDX (ssdclone) | `tests/clone-vhdx-test.ps1`: partmove のテスト VHDX (マウント中、VSS 経由) を 5 GB の空 VHDX へ複製 → 元を外して複製をオンライン → 全ファイルのハッシュ照合 + chkdsk (512e → 512e と 4Kn → 4Kn で確認済み) | 管理者 pwsh で `pwsh -File tests\clone-vhdx-test.ps1 [-Dir <作業フォルダ>]` (vhdx-test と同じフォルダ) |
@@ -237,9 +251,20 @@ src/
   gpt.rs, clone.rs             GPT の解析/生成、NTFS ビットマップ→範囲、範囲コピー + verify
   layout.rs                    ssdclone --grow-c の配置計画、NTFS hidden sectors の書き換え
   bitlocker.rs                 BitLocker ボリュームの判定、拒否時に表示する手順
+  confirm.rs, runlog.rs        --apply 前の宛先確認プロンプトと実行ログ
   win.rs                       Win32 (ディスク/ボリューム IOCTL、VSS、特権)
   main.rs                      partmove CLI
   bin/ssdclone.rs              ssdclone CLI
 spec/                          TLA+ 仕様と TLC 設定
 tests/                         PBT (Rust) と VHDX / VMware の結合テスト (PowerShell)
 ```
+
+# ライセンス
+
+次のいずれかを選んで利用できます。
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) または <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT License ([LICENSE-MIT](LICENSE-MIT) または <https://opensource.org/licenses/MIT>)
+
+明示的に別段の表明をしない限り、あなたが本プロジェクトへの取り込みを意図して提出したコントリビューションは、
+Apache-2.0 ライセンスの定義に従い、追加の条項や条件なしに上記のデュアルライセンスで提供されるものとします。
