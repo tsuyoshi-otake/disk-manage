@@ -41,7 +41,7 @@ jobs:
         shell: bash
         run: |
           rc=0
-          cargo clippy --all-targets --locked --message-format=short 2>&1 | tee "$RUNNER_TEMP/clippy.txt" || rc=$?
+          cargo clippy --all-targets --locked --message-format=short --color never 2>&1 | tee "$RUNNER_TEMP/clippy.txt" || rc=$?
           sed -nE 's#^([^ :]+):([0-9]+):([0-9]+): (warning|error): (.*)$#\1|\2|\3|\5#p' "$RUNNER_TEMP/clippy.txt" \
             | tr '\134' / | sed -E 's#/[^/]+/\.\./#/#' | sort -u > "$RUNNER_TEMP/lints.txt"
           while IFS='|' read -r f l c m; do echo "::warning file=$f,line=$l,col=$c,title=clippy::$m"; done < "$RUNNER_TEMP/lints.txt"

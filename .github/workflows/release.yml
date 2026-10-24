@@ -1,10 +1,15 @@
 name: Release
 
 # Tag push (vX.Y.Z, must match Cargo.toml): build, zip, SHA256SUMS.txt, GitHub pre-release.
-# workflow_dispatch: the same build, uploaded as a workflow artifact only (no release).
+# workflow_dispatch, and branch pushes that change this file: the same build, uploaded as a
+# workflow artifact only (no release). The branch trigger tests edits to this workflow before a
+# tag depends on them, and registers it so `gh workflow run --ref <branch>` works before it is on
+# the default branch. (Path filters do not apply to tag pushes.)
 on:
   push:
     tags: ['v*']
+    branches: ['**']
+    paths: ['.github/workflows/release.yml']
   workflow_dispatch:
 
 permissions:
