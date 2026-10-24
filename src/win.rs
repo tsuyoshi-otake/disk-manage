@@ -540,7 +540,9 @@ impl Disk {
 /// itself reach the disk before returning. A plain rename can be lost to a power failure
 /// (directory metadata is only cached), which would roll a journal back to an older state.
 pub fn rename_durable(from: &Path, to: &Path) -> Result<(), String> {
-    let (f, t) = (wide(&from.to_string_lossy()), wide(&to.to_string_lossy()));
+    use std::os::windows::ffi::OsStrExt;
+    let w = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let (f, t) = (w(from), w(to));
     if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
         return Err(last_err(&format!("rename {}", from.display())));
     }
