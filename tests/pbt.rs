@@ -627,6 +627,25 @@ fn resume_rejects_occupied_destination() {
 }
 
 #[test]
+fn resume_ignores_partition_adjacent_to_destination() {
+    // a partition that ends exactly where the destination begins does NOT overlap it;
+    // the gap needs room, so dist is larger than in simple_geo
+    let g = Geo { ss: 512, len: 8, dist: 10, right: true, max_chunk: 4, ntfs: true, ptype: guid::BASIC_DATA, seed: 42 };
+    let w = World::new(&g);
+    let j = w.plan().unwrap();
+    w.dev.layout.borrow_mut().parts.push(Part {
+        number: 7,
+        start: w.geo().new() - 512,
+        length: 512,
+        ptype: guid::BASIC_DATA,
+        id: id(7),
+    });
+    let mut store = MemStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
+    engine::run(&w.dev, &mut store, j, None, &mut |_, _| {}).unwrap();
+    assert!(w.done());
+}
+
+#[test]
 fn non_ntfs_partition_left_alone() {
     let mut g = simple_geo(true);
     g.ntfs = false;
