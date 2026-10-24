@@ -84,9 +84,15 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NAME: ${{ needs.build.outputs.name }}
-        # Notes come from the annotated tag message (git tag -a vX.Y.Z -F notes.md).
+        # Notes come from the annotated tag message (git tag -a vX.Y.Z --cleanup=verbatim -F notes.md;
+        # without verbatim, git drops the "## " headings as comments), minus its
+        # first line (the tag name). Read through the API: --notes-from-tag needs a local clone.
         run: |
           grep " \*$NAME.zip\$" SHA256SUMS.txt | sha256sum -c -
+          tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq 'select(.object.type == "tag") | .object.sha')
+          [ -n "$tag" ] || { echo "::error::$GITHUB_REF_NAME is not an annotated tag"; exit 1; }
+          gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | sed '1d' | sed '/./,$!d' > notes.md
+          [ -s notes.md ] || { echo "::error::the tag message has no release notes"; exit 1; }
           gh release create "$GITHUB_REF_NAME" "$NAME.zip" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-            --title "$GITHUB_REF_NAME (実験版)" --notes-from-tag
+            --title "$GITHUB_REF_NAME (実験版)" --notes-file notes.md

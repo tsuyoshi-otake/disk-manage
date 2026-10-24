@@ -112,7 +112,8 @@ Tee stdout into `testenv/` (gitignored).
 ## Release
 
 Automated by `.github/workflows/release.yml`. Bump `version` in Cargo.toml and merge to main, then
-push an annotated tag that matches it: `git tag -a vX.Y.Z -F notes.md && git push origin vX.Y.Z`.
+push an annotated tag that matches it: `git tag -a vX.Y.Z --cleanup=verbatim -F notes.md && git push origin vX.Y.Z`
+(the release notes are the tag message after its first line; `--cleanup=verbatim` keeps `## ` headings).
 The workflow fails if the tag and Cargo.toml disagree, runs `cargo test --release`, builds both exes
 with the static CRT (`RUSTFLAGS=-C target-feature=+crt-static`) and rejects them if they import the
 VC++ runtime, zips `partmove.exe`, `ssdclone.exe` and README.md as
