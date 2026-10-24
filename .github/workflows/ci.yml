@@ -1,0 +1,73 @@
+name: CI
+
+on:
+  push:
+    branches: ['**']   # tags are built and tested by release.yml
+    paths-ignore: ['**.md']
+  pull_request:
+    paths-ignore: ['**.md']
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: test + clippy (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Toolchain
+        run: |
+          rustc --version
+          cargo clippy --version
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+      - name: cargo test --release
+        run: cargo test --release --locked
+      # The code base is not clippy-clean yet, so lints are reported (log + annotations) and
+      # mark this step failed without failing the job. Once clean, replace the script with
+      # `cargo clippy --all-targets --locked -- -D warnings` and drop continue-on-error.
+      - name: cargo clippy (non-blocking)
+        continue-on-error: true
+        shell: bash
+        run: |
+          rc=0
+          cargo clippy --all-targets --locked --message-format=short 2>&1 | tee "$RUNNER_TEMP/clippy.txt" || rc=$?
+          sed -nE 's#^([^ :]+):([0-9]+):([0-9]+): (warning|error): (.*)$#\1|\2|\3|\5#p' "$RUNNER_TEMP/clippy.txt" \
+            | tr '\134' / | sed -E 's#/[^/]+/\.\./#/#' | sort -u > "$RUNNER_TEMP/lints.txt"
+          while IFS='|' read -r f l c m; do echo "::warning file=$f,line=$l,col=$c,title=clippy::$m"; done < "$RUNNER_TEMP/lints.txt"
+          n=$(wc -l < "$RUNNER_TEMP/lints.txt")
+          if [ "$rc" -ne 0 ] || [ "$n" -ne 0 ]; then echo "::error title=clippy::$n lint(s), exit $rc"; exit 1; fi
+
+  tlc:
+    name: TLC model check
+    # Plain Java, so it runs on the cheaper Linux runner.
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    env:
+      TLA_VERSION: v1.7.4
+      TLA_SHA256: 936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Download tla2tools.jar ${{ env.TLA_VERSION }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/tla2tools.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/$TLA_VERSION/tla2tools.jar"
+          echo "$TLA_SHA256  $RUNNER_TEMP/tla2tools.jar" | sha256sum -c -
+      - name: Good configs pass, Bug* configs violate their invariant
+        run: pwsh -NoProfile -File spec/tlc.ps1 -Jar "$RUNNER_TEMP/tla2tools.jar"
