@@ -26,7 +26,8 @@ const VSS_WS_STABLE: i32 = 1;
 const VSS_WS_WAITING_FOR_BACKUP_COMPLETE: i32 = 5;
 
 /// Writers involved, non-persistent and auto-release (VSS_CTX_BACKUP): the snapshots exist only
-/// while the backup components object does, and VSS deletes them even if this process dies.
+/// while the backup components object does, and VSS deletes them even if this process dies
+/// (asynchronously — the dead-client sweep can take several minutes).
 /// Auto-recovery is off: with it, writers may change the snapshot after it is taken, and the
 /// shadow copy optimization writer deletes whatever FilesNotToSnapshot lists from it
 /// (%windir%\SoftwareDistribution, Outlook .ost files, ...), which would then be missing from the

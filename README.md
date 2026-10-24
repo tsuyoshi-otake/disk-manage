@@ -80,7 +80,7 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--str
 | ディスク GUID・パーティション GUID・位置・属性をそのまま複製 | BCD / MountedDevices / NVRAM のブートエントリがそのまま有効。入れ替えるだけで起動する |
 | 元ディスクは読み取り専用で開く | 失敗・中断しても元は無傷。再実行すればよい |
 | NTFS は VSS スナップショットから、使用中クラスタだけ読む。複製するすべての NTFS ボリュームを 1 つのスナップショットセットに入れ、VSS ライターを関与させる (`IVssBackupComponents`: GatherWriterMetadata → PrepareForBackup → DoSnapshotSet → ライターの状態を確認) | 稼働中でも全ボリュームが同じ一時点の状態になる。ライターを持つアプリ (レジストリ、WMI、SQL Server など) はスナップショットの直前にデータを書き出して凍結するので、アプリ整合になる。空き領域は読まない |
-| スナップショットは非永続・自動解放 (`VSS_CTX_BACKUP`)。コピーが済んだら BackupComplete、それ以外の終わり方では AbortBackup | スナップショットはコピー中だけ存在し、ssdclone が強制終了されても VSS が削除する |
+| スナップショットは非永続・自動解放 (`VSS_CTX_BACKUP`)。コピーが済んだら BackupComplete、それ以外の終わり方では AbortBackup | スナップショットはコピー中だけ存在し、ssdclone が強制終了されても VSS が削除する (デッドクライアントの検出に数分かかることがある) |
 | 自動回復 (auto-recovery) を無効にする (`VSS_VOLSNAP_ATTR_NO_AUTORECOVERY`) | 自動回復ありだと、レジストリの `FilesNotToSnapshot` に載ったファイル (`%windir%\SoftwareDistribution`、Outlook の `.ost` など) がスナップショットから削除され、複製から抜け落ちる |
 | バックアップの種類はコピー (`VSS_BT_COPY`)、コンポーネントモードなし | ボリューム全体を複製するので全ライターが対象。コピーバックアップなので、BackupComplete を通知してもライターのバックアップ履歴やログの切り詰めは変わらない (普段のバックアップ運用を乱さない) |
 | スナップショットが凍結しないファイルはコピーしない: VSS ストア (`System Volume Information\*{3808876b-c176-4e48-b7ae-04046e6cc752}`)、`pagefile.sys`、`swapfile.sys`、`hiberfil.sys`。VSS ストアと hiberfil は宛先でゼロ埋め | VSS は自分のストアを copy-on-write しないので、スナップショット経由で読んでも中身がコピー中に変わる (VMware テストで verify 失敗として発見)。ゼロ埋めで古いシャドウコピーや古い休止イメージが複製先に残らない |
@@ -108,8 +108,8 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--str
   TxF (トランザクション NTFS) の未完了トランザクションは、修復前のクラッシュ整合の状態で複製される
 - 同じディスク GUID のため、両方つないだままだと Windows は宛先をオフラインにする (正常)。
   入れ替え後に元ディスクを外付けでつなぐ場合も同様
-- 複製先の初回マウント時、各 NTFS ボリュームで volsnap のイベント 29 (「検出時にシャドウ コピーが中止されました」)
-  が 1 回ずつ記録される。ゼロ埋めした VSS ストアを volsnap が破棄した記録で、以後は出ず、VSS は普通に使える
+- 複製先の初回マウント時、NTFS ボリュームで volsnap のイベント 29 (「検出時にシャドウ コピーが中止されました」)
+  が記録されることがある。ゼロ埋めした VSS ストアを volsnap が破棄した記録で、以後は出ず、VSS は普通に使える
 
 # 検証
 
@@ -127,11 +127,18 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--str
 
 `src/win.rs` と `src/vss.rs` (Win32 / COM 呼び出し) は VHDX / VMware / ホストの VSS テストでのみ検証している。
 
-VMware テストの結果 (2026-10-24, Windows 11 Enterprise 評価版 26300, VMware 15.5.7): PASS。複製 14.9 GiB を 17 分 (HDD 上の仮想ディスク同士、
-読み戻し照合込み)、複製のみで起動 → ハッシュ 8 件一致・C/Data とも NoErrorsFound・WinRE 有効・ディスク GUID と
-全パーティションの位置/GUID 一致・新規スナップショット作成 OK。予期しないシャットダウン記録 (41/6008) が残るのは
-クラッシュ整合の複製として想定どおり。初回の実行では Data ボリュームの verify が VSS ストアの領域で失敗し、
-VSS ストア等の除外を入れるきっかけになった。
+VMware テストの結果 (2026-10-25, Windows 11 Enterprise 評価版 26300, VMware 15.5.7): PASS。複製 15 GiB を 17 分 (HDD 上の仮想ディスク同士、
+読み戻し照合込み)。複製には 3 つの NTFS ボリュームが 1 つのスナップショットセットに入り、10 のライターは全て Stable / No error で完遂。
+複製のみで起動 → ハッシュ 9 件一致 (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・C/Data とも
+NoErrorsFound・WinRE 有効・ディスク GUID と全パーティションの位置/GUID 一致・複製上で新規スナップショット作成 OK。
+予期しないシャットダウン記録 (41/6008) が残るのはクラッシュ整合の複製として想定どおり。初回の実行では Data ボリュームの
+verify が VSS ストアの領域で失敗し、VSS ストア等の除外を入れるきっかけになった。
+
+ホスト側では `examples/vss_probe.rs` で確認済み: X: (実 HDD) 単独と、VHDX の 2 ボリュームを 1 つのセットに入れた場合のどちらでも
+ライターは全員 no error。スナップショットデバイスから NTFS ビットマップとブートセクタを読め、スナップショット取得後の書き込みは
+スナップショット側に見えない (時点の凍結を確認)。プロセスを強制終了した場合でも、VSS が数分後にスナップショットを削除する。
+なお実ボリュームと VHDX 上のボリューム (入れ子のボリューム) を 1 つのセットに混在させることは Windows 側が
+`VSS_E_NESTED_VOLUME_LIMIT` で拒否する。ssdclone は同一ディスクのボリュームだけをセットに入れるので、この制限には当たらない。
 
 VMware テストの前提: VMware Workstation 15.5 以降 (Hyper-V 有効のホストでは WHP 経由で動く)、
 Windows 11 評価版 ISO (`-Iso`)、`-Dir` (既定 `X:\Virtual Machines\ssdclone-test`) に約 60 GB。
