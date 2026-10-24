@@ -136,3 +136,13 @@ src/
 spec/                          TLA+ 仕様と TLC 設定
 tests/                         PBT (Rust) と VHDX / VMware の結合テスト (PowerShell)
 ```
+
+# ライセンス
+
+次のいずれかを選んで利用できます。
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) または <https://www.apache.org/licenses/LICENSE-2.0>)
+- MIT License ([LICENSE-MIT](LICENSE-MIT) または <https://opensource.org/licenses/MIT>)
+
+明示的に別段の表明をしない限り、あなたが本プロジェクトへの取り込みを意図して提出したコントリビューションは、
+Apache-2.0 ライセンスの定義に従い、追加の条項や条件なしに上記のデュアルライセンスで提供されるものとします。
