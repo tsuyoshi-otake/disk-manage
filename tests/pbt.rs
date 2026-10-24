@@ -151,7 +151,7 @@ impl Dev for MemDev {
         if crash { Err(CRASH.into()) } else { Ok(()) }
     }
 
-    fn lock_volume(&self, _start: u64) -> Result<(), String> {
+    fn lock_volume(&self, _start: u64, _len: u64) -> Result<(), String> {
         Ok(())
     }
 }

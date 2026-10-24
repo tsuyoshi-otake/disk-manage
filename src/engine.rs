@@ -42,8 +42,9 @@ pub trait Dev {
     fn set_part(&self, id: &Guid, start: u64, ptype: Guid) -> Result<(), String>;
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String>;
     fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String>;
-    /// Keep the volume at `start` (if any) locked + dismounted until the Dev is dropped.
-    fn lock_volume(&self, start: u64) -> Result<(), String>;
+    /// Keep every volume overlapping [start, start+len) locked + dismounted until the
+    /// Dev is dropped.
+    fn lock_volume(&self, start: u64, len: u64) -> Result<(), String>;
 }
 
 /// Where the journal lives; must not be on the disk being modified.
@@ -207,7 +208,7 @@ pub fn run<D: Dev, S: JournalStore>(
     check_state(&j, p)?;
     // Hold the volume locked + dismounted for the whole move: a retyped partition can still be
     // remounted (RAW) by Windows, which then rejects our raw writes into its range.
-    d.lock_volume(p.start)?;
+    d.lock_volume(p.start, p.length)?;
 
     if j.phase == Phase::Hide {
         store.save(&j)?;

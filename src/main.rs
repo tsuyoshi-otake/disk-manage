@@ -129,7 +129,7 @@ fn cmd_list(disk: u32) -> Result<(), String> {
         d.sector_size,
         mib(l.usable_start),
         mib(l.usable_end),
-        if win::system_disk() == Some(disk) { "  [SYSTEM DISK]" } else { "" }
+        if win::system_disk().ok() == Some(disk) { "  [SYSTEM DISK]" } else { "" }
     );
     let mut parts = l.parts.clone();
     parts.sort_by_key(|p| p.start);
@@ -216,7 +216,8 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
 }
 
 fn check_system_disk(disk: u32, o: &Opts) -> Result<(), String> {
-    if win::system_disk() == Some(disk) && !o.allow_system_disk {
+    // fail closed: when we cannot tell which disk the OS is on, do not guess
+    if win::system_disk()? == disk && !o.allow_system_disk {
         return Err(format!("disk {disk} holds the running Windows; refusing without --allow-system-disk"));
     }
     Ok(())

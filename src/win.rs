@@ -13,9 +13,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, DRIVE_LAYOUT_INFORMATION_GPT, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
-    IOCTL_DISK_UPDATE_PROPERTIES, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, VOLUME_DISK_EXTENTS,
+    DISK_EXTENT, DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, DRIVE_LAYOUT_INFORMATION_GPT, FSCTL_DISMOUNT_VOLUME,
+    FSCTL_LOCK_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
+    IOCTL_DISK_UPDATE_PROPERTIES, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -31,6 +31,7 @@ fn last_err(what: &str) -> String {
     format!("{what} failed (Win32 error {e})")
 }
 
+const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_HANDLE_EOF: u32 = 38;
 const ERROR_MORE_DATA: u32 = 234;
 const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
@@ -54,6 +55,18 @@ impl Handle {
         let access = GENERIC_READ | if write { GENERIC_WRITE } else { 0 };
         let h = unsafe {
             CreateFileW(wide(path).as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, flags, null_mut())
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(last_err(&format!("open {path}")));
+        }
+        Ok(Handle(h))
+    }
+
+    /// Metadata-only open (desired access 0): enough for the FILE_ANY_ACCESS IOCTLs on
+    /// volumes we may not be allowed to read.
+    pub fn open_query(path: &str, flags: u32) -> Result<Handle, String> {
+        let h = unsafe {
+            CreateFileW(wide(path).as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, flags, null_mut())
         };
         if h == INVALID_HANDLE_VALUE {
             return Err(last_err(&format!("open {path}")));
@@ -303,61 +316,95 @@ impl Dev for Disk {
         Ok(())
     }
 
-    fn lock_volume(&self, start: u64) -> Result<(), String> {
-        if let Some(h) = lock_volume_at(self.number, start)? {
+    fn lock_volume(&self, start: u64, len: u64) -> Result<(), String> {
+        for h in lock_volumes_overlapping(self.number, start, len)? {
             self.locks.borrow_mut().push(h);
         }
         Ok(())
     }
 }
 
-/// All volume GUID paths (without trailing backslash) with their first extent (disk, offset).
-pub fn volumes() -> Vec<(String, u32, u64)> {
+/// One enumerated volume: GUID device path (no trailing backslash) and every disk extent
+/// it spans, as (disk number, byte offset, byte length).
+pub struct Volume {
+    pub dev: String,
+    pub extents: Vec<(u32, u64, u64)>,
+}
+
+/// Any of the volume's extents overlaps [start, start + len) on `disk`?
+fn covers(v: &Volume, disk: u32, start: u64, len: u64) -> bool {
+    v.extents.iter().any(|&(d, off, n)| d == disk && off < start + len && off + n > start)
+}
+
+/// Every volume Windows knows about. Fails rather than silently skipping a volume it
+/// cannot inspect: the callers make keep-out and system-disk decisions from this list.
+pub fn volumes() -> Result<Vec<Volume>, String> {
     let mut out = Vec::new();
     let mut name = [0u16; 64];
     let fh = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
     if fh == INVALID_HANDLE_VALUE {
-        return out;
+        return Err(last_err("FindFirstVolume"));
     }
+    let r = collect_volumes(fh, &mut name, &mut out);
+    unsafe { FindVolumeClose(fh) };
+    r.map(|_| out)
+}
+
+fn collect_volumes(fh: HANDLE, name: &mut [u16; 64], out: &mut Vec<Volume>) -> Result<(), String> {
     loop {
         let len = name.iter().position(|c| *c == 0).unwrap_or(0);
-        let path = String::from_utf16_lossy(&name[..len]);
-        let dev = path.trim_end_matches('\\').to_string();
-        if let Ok(h) = Handle::open(&dev, false, 0) {
-            if let Some((disk, off)) = first_extent(&h) {
-                out.push((dev, disk, off));
-            }
-        }
+        let dev = String::from_utf16_lossy(&name[..len]).trim_end_matches('\\').to_string();
+        // access 0: the extents IOCTL is FILE_ANY_ACCESS and works on volumes we may not read
+        let h = Handle::open_query(&dev, 0)?;
+        out.push(Volume { dev, extents: disk_extents(&h)? });
         if unsafe { FindNextVolumeW(fh, name.as_mut_ptr(), name.len() as u32) } == 0 {
-            break;
+            let e = unsafe { GetLastError() };
+            return if e == ERROR_NO_MORE_FILES { Ok(()) } else { Err(last_err("FindNextVolume")) };
         }
     }
-    unsafe { FindVolumeClose(fh) };
-    out
 }
 
-fn first_extent(h: &Handle) -> Option<(u32, u64)> {
-    let mut b = vec![0u64; 64];
-    let bytes = unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr() as *mut u8, 512) };
-    h.ioctl(IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], bytes).ok()?;
-    let ext = unsafe { &*(b.as_ptr() as *const VOLUME_DISK_EXTENTS) };
-    (ext.NumberOfDiskExtents >= 1).then(|| (ext.Extents[0].DiskNumber, ext.Extents[0].StartingOffset as u64))
+/// Every extent (disk, offset, length) of an open volume, growing the buffer until it fits.
+fn disk_extents(h: &Handle) -> Result<Vec<(u32, u64, u64)>, String> {
+    let mut b = vec![0u64; 4]; // header + one extent
+    for _ in 0..4 {
+        let bytes = unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr() as *mut u8, b.len() * 8) };
+        match h.ioctl(IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], bytes) {
+            Ok(_) => {
+                let n = (b[0] as u32 as usize).min((b.len() * 8 - 8) / DISK_EXTENT_SIZE);
+                return Ok((0..n)
+                    .map(|i| {
+                        let e = unsafe { std::ptr::read_unaligned(b.as_ptr().add(1 + 3 * i) as *const DISK_EXTENT) };
+                        (e.DiskNumber, e.StartingOffset as u64, e.ExtentLength as u64)
+                    })
+                    .collect());
+            }
+            Err(e) if err_code(&e) == Some(ERROR_MORE_DATA) => {
+                // NumberOfDiskExtents already holds the full count on a truncated reply
+                b = vec![0u64; 1 + 3 * (b[0] as u32 as usize) + 1];
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err("volume extents kept growing".into())
 }
+
+const DISK_EXTENT_SIZE: usize = std::mem::size_of::<DISK_EXTENT>();
 
 /// Disk number that holds the Windows directory.
-pub fn system_disk() -> Option<u32> {
+pub fn system_disk() -> Result<u32, String> {
     let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let letter = windir.get(..2)?;
-    let h = Handle::open(&format!(r"\\.\{letter}"), false, 0).ok()?;
-    first_extent(&h).map(|(d, _)| d)
+    let letter = windir.get(..2).ok_or("cannot tell the system drive letter")?;
+    let h = Handle::open_query(&format!(r"\\.\{letter}"), 0)?;
+    disk_extents(&h)?.first().map(|e| e.0).ok_or_else(|| "system volume has no disk extents".into())
 }
 
-/// Mount points (drive letters) of the volume at disk/offset, for display.
+/// Mount points (drive letters) of the volume covering disk/offset, for display.
 pub fn volume_label_for(disk: u32, start: u64) -> Option<String> {
-    let (dev, ..) = volumes().into_iter().find(|(_, d, s)| *d == disk && *s == start)?;
+    let v = volumes().ok()?.into_iter().find(|v| covers(v, disk, start, 1))?;
     let mut buf = [0u16; 512];
     let mut n = 0u32;
-    let vname = wide(&format!("{dev}\\"));
+    let vname = wide(&format!("{}\\", v.dev));
     if unsafe { GetVolumePathNamesForVolumeNameW(vname.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut n) } == 0 {
         return None;
     }
@@ -369,22 +416,25 @@ pub fn volume_label_for(disk: u32, start: u64) -> Option<String> {
     Some(if s.is_empty() { "(no letter)".into() } else { s.join(" ") })
 }
 
-/// Lock and dismount the volume living at disk/offset, if Windows has one mounted there.
-/// Returns the handle that holds the lock (None if no volume exists there).
-fn lock_volume_at(disk: u32, start: u64) -> Result<Option<Handle>, String> {
-    let Some((dev, ..)) = volumes().into_iter().find(|(_, d, s)| *d == disk && *s == start) else {
-        return Ok(None);
-    };
-    let h = Handle::open(&dev, true, 0)?;
-    h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut [])
-        .map_err(|e| format!("cannot lock {dev} (files open? pagefile?): {e}"))?;
-    h.ioctl(FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
-    Ok(Some(h))
+/// Lock and dismount every volume with an extent overlapping [start, start + len).
+fn lock_volumes_overlapping(disk: u32, start: u64, len: u64) -> Result<Vec<Handle>, String> {
+    let mut out = Vec::new();
+    for v in volumes()? {
+        if !covers(&v, disk, start, len) {
+            continue;
+        }
+        let h = Handle::open(&v.dev, true, 0)?;
+        h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut [])
+            .map_err(|e| format!("cannot lock {} (files open? pagefile?): {e}", v.dev))?;
+        h.ioctl(FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
+        out.push(h);
+    }
+    Ok(out)
 }
 
-/// Volume GUID path (no trailing backslash) of the volume at disk/offset.
-pub fn volume_at(disk: u32, start: u64) -> Option<String> {
-    volumes().into_iter().find(|(_, d, s)| *d == disk && *s == start).map(|(v, ..)| v)
+/// Volume GUID path (no trailing backslash) of the volume covering disk/offset.
+pub fn volume_at(disk: u32, start: u64) -> Result<Option<String>, String> {
+    Ok(volumes()?.into_iter().find(|v| covers(v, disk, start, 1)).map(|v| v.dev))
 }
 
 // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 27, METHOD_NEITHER, FILE_ANY_ACCESS)

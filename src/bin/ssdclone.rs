@@ -188,7 +188,7 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool) -
             e.index + 1
         ));
     }
-    let mounted = win::volume_at(src.number, offset);
+    let mounted = win::volume_at(src.number, offset)?;
     let Some(geom) = NtfsGeom::parse(&boot) else {
         return Ok(raw(if mounted.is_some() { "raw (mounted, not NTFS: copied live)" } else { "raw" }));
     };
@@ -238,10 +238,10 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
     if src_no == dst_no {
         return Err("source and target are the same disk".into());
     }
-    if win::system_disk() == Some(dst_no) {
+    if win::system_disk()? == dst_no {
         return Err(format!("disk {dst_no} holds the running Windows; it cannot be the target"));
     }
-    let busy: Vec<String> = win::volumes().into_iter().filter(|(_, d, _)| *d == dst_no).map(|(v, ..)| v).collect();
+    let busy: Vec<String> = win::volumes()?.into_iter().filter(|v| v.extents.iter().any(|e| e.0 == dst_no)).map(|v| v.dev).collect();
     if !busy.is_empty() {
         return Err(format!("target disk {dst_no} has volumes ({}); wipe it first (diskpart: select disk {dst_no}, clean)", busy.join(", ")));
     }
