@@ -26,13 +26,19 @@ struct FileJournal<'a>(&'a Path);
 impl JournalStore for FileJournal<'_> {
     fn save(&mut self, j: &Journal) -> Result<(), String> {
         use std::io::Write;
-        let tmp = self.0.with_extension("tmp");
+        // append ".tmp" (never with_extension: a journal named *.tmp would be the same
+        // path, and create() would truncate the live journal)
+        let mut tmp = self.0.to_path_buf().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
         {
             let mut f = std::fs::File::create(&tmp).map_err(|e| format!("journal write: {e}"))?;
             f.write_all(j.to_text().as_bytes()).map_err(|e| format!("journal write: {e}"))?;
             f.sync_all().map_err(|e| format!("journal sync: {e}"))?;
         }
-        std::fs::rename(&tmp, self.0).map_err(|e| format!("journal rename: {e}"))
+        // the rename must be durable too: a plain rename can be lost by a power failure,
+        // rolling the on-disk journal back to an older state than the copy reached
+        win::rename_durable(&tmp, self.0)
     }
 
     fn remove(&mut self) -> Result<(), String> {

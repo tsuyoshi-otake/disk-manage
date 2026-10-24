@@ -5,12 +5,14 @@ use partmove::engine::{Dev, Layout, Part};
 use partmove::guid::Guid;
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumePathNamesForVolumeNameW, ReadFile,
-    SetFilePointerEx, WriteFile, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumePathNamesForVolumeNameW,
+    MoveFileExW, ReadFile, SetFilePointerEx, WriteFile, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING,
+    FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
     DISK_EXTENT, DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, DRIVE_LAYOUT_INFORMATION_GPT, FSCTL_DISMOUNT_VOLUME,
@@ -517,6 +519,17 @@ impl Disk {
     pub fn refresh(&self) {
         let _ = self.h.ioctl(IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
     }
+}
+
+/// Rename like `std::fs::rename`, but durable: MOVEFILE_WRITE_THROUGH makes the rename
+/// itself reach the disk before returning. A plain rename can be lost to a power failure
+/// (directory metadata is only cached), which would roll a journal back to an older state.
+pub fn rename_durable(from: &Path, to: &Path) -> Result<(), String> {
+    let (f, t) = (wide(&from.to_string_lossy()), wide(&to.to_string_lossy()));
+    if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(last_err(&format!("rename {}", from.display())));
+    }
+    Ok(())
 }
 
 // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 28, METHOD_NEITHER, FILE_ANY_ACCESS)
