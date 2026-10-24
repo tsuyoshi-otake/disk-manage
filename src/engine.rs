@@ -261,10 +261,12 @@ fn copy<D: Dev, S: JournalStore>(
 }
 
 /// NTFS boot sectors record the partition start ("hidden sectors", u32 at 0x1C). Windows does not
-/// need it for data volumes, but chkdsk/bootloaders do, so keep both copies correct.
+/// read it for data volumes (mount, chkdsk and Repair-Volume all accept a wrong value), but the
+/// boot code of a BIOS-booted volume does. format writes the low 32 bits of the start LBA, so do
+/// the same for both copies.
 fn fix_ntfs_hidden_sectors<D: Dev>(d: &D, j: &Journal) -> Result<(), String> {
     let ss = d.sector_size();
-    let Ok(lba32) = u32::try_from(j.new_start / ss) else { return Ok(()) };
+    let lba32 = (j.new_start / ss) as u32;
     let mut buf = d.buffer(ss as usize);
     for at in [j.new_start, j.new_start + j.length - ss] {
         let b = &mut buf.as_mut()[..ss as usize];

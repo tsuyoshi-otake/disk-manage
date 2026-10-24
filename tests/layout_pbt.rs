@@ -196,21 +196,20 @@ proptest! {
         prop_assert_eq!(gpt::parse_entries(&sector(2 * ss), &p).unwrap(), placed);
     }
 
-    /// set_hidden_sectors changes exactly the u32 at 0x1C of an NTFS boot sector, and only when
-    /// the start fits in it.
+    /// set_hidden_sectors changes exactly the u32 at 0x1C of an NTFS boot sector, to the low 32
+    /// bits of the start LBA as format writes it.
     #[test]
     fn hidden_sectors(mut boot in prop::collection::vec(any::<u8>(), 512..=512), ntfs in any::<bool>(),
                       lba in prop_oneof![0u64..=(u32::MAX as u64), any::<u64>()]) {
         if ntfs { boot[3..11].copy_from_slice(b"NTFS    "); }
         let before = boot.clone();
         let changed = layout::set_hidden_sectors(&mut boot, lba);
-        let fits = lba <= u32::MAX as u64;
-        prop_assert_eq!(changed, ntfs && fits && before[0x1C..0x20] != (lba as u32).to_le_bytes());
+        prop_assert_eq!(changed, ntfs && before[0x1C..0x20] != (lba as u32).to_le_bytes());
         for i in 0..512 {
             if !(0x1C..0x20).contains(&i) { prop_assert_eq!(boot[i], before[i]); }
         }
-        if ntfs && fits {
-            prop_assert_eq!(u32::from_le_bytes(boot[0x1C..0x20].try_into().unwrap()) as u64, lba);
+        if ntfs {
+            prop_assert_eq!(u32::from_le_bytes(boot[0x1C..0x20].try_into().unwrap()), lba as u32);
             prop_assert!(!layout::set_hidden_sectors(&mut boot, lba), "idempotent");
         } else {
             prop_assert_eq!(&boot, &before);

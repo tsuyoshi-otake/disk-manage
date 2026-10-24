@@ -56,11 +56,11 @@ pub fn grow_after(
 }
 
 /// Point an NTFS boot sector's "hidden sectors" field (u32 at 0x1C, the partition's start LBA)
-/// at `start_lba`, as `format` would have written it there. NTFS itself ignores the field, but
-/// the boot code of a BIOS-booted volume uses it. Returns whether the sector changed; non-NTFS
-/// sectors and starts past the field's 32 bits are left alone.
+/// at `start_lba`, as `format` writes it (the low 32 bits when the start is past 2^32 sectors).
+/// Windows does not read it for data volumes, but a BIOS-booted volume's boot code does.
+/// Returns whether the sector changed; non-NTFS sectors are left alone.
 pub fn set_hidden_sectors(boot: &mut [u8], start_lba: u64) -> bool {
-    let Ok(lba) = u32::try_from(start_lba) else { return false };
+    let lba = start_lba as u32;
     if boot.len() < 512 || &boot[3..11] != b"NTFS    " || boot[0x1C..0x20] == lba.to_le_bytes() {
         return false;
     }
