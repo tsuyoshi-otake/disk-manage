@@ -21,6 +21,8 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   - `guid.rs`: GUIDs, including the `MOVING` type GUID.
   - `gpt.rs`: parse and build GPT.
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
+  - `support.rs`: which disks are accepted (basic GPT only; no MBR, LDM, Storage Spaces; same
+    logical sector size on both sides of a clone).
 - `src/win.rs`: every Win32 call (disk/volume IOCTLs, volume bitmap, retrieval pointers,
   SeBackupPrivilege). It is covered only by the VHDX/VMware tests.
 - `src/main.rs` is the partmove CLI. `src/bin/ssdclone.rs` is the ssdclone CLI: it creates and
@@ -53,7 +55,7 @@ the copy or exclusion logic, rerun the VMware test.
 ## Commands
 
 ```bash
-cargo test --release            # 31 tests; proptest is slow in debug
+cargo test --release            # 37 tests; proptest is slow in debug
 cargo mutants --file src/gpt.rs --file src/clone.rs     # expect 0 missed; also engine.rs/guid.rs
 java -cp ~/tools/tla2tools.jar tlc2.TLC -config spec/Right.cfg spec/PartMove.tla
 #   also Left/Big/BigLeft/RightSmallChunk; BugChunkTooBig/BugNoHide must FAIL
@@ -61,8 +63,9 @@ java -cp ~/tools/tla2tools.jar tlc2.TLC -config spec/Right.cfg spec/PartMove.tla
 
 Elevated pwsh 7, from the repo root:
 ```
-pwsh -File tests\vhdx-test.ps1 [-CrashTest]   # partmove on a 4 GB VHDX (-CrashTest: --crash-after 7, exit 99, resume)
-pwsh -File tests\clone-vhdx-test.ps1          # ssdclone test.vhdx -> clone.vhdx (run vhdx-test first)
+pwsh -File tests\vhdx-test.ps1 [-CrashTest] [-SectorSize 4096]   # partmove on a 4 GB VHDX (-CrashTest: --crash-after 7, exit 99, resume)
+pwsh -File tests\clone-vhdx-test.ps1          # ssdclone test.vhdx -> clone.vhdx, same sector size (run vhdx-test first)
+pwsh -File tests\refuse-vhdx-test.ps1         # MBR / 512<->4Kn / dynamic disks refused with --apply, disks unchanged
 pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
 ```
 The VMware test needs the Windows 11 eval ISO at `X:\Download\win11eval\` and VMware Workstation
