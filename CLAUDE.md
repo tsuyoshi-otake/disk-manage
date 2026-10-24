@@ -46,7 +46,9 @@ ssdclone:
 - files the snapshot does not freeze (VSS store files, pagefile, swapfile, hiberfil) are left out
   of the bitmap, and the VSS store and hiberfil are zeroed;
 - disk and partition GUIDs are kept as they are;
-- BitLocker volumes are refused.
+- BitLocker volumes are refused, except with `--decrypt`: then every encrypted volume must be
+  unlocked + fully encrypted per `Win32_EncryptableVolume`, and it is copied through its VSS
+  snapshot (the decrypted NTFS view) to a plaintext NTFS on the target, with a loud warning.
 
 If you change engine.rs semantics, update the TLA+ spec and rerun TLC and the PBTs. If you change
 the copy or exclusion logic, rerun the VMware test.

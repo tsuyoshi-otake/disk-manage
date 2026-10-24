@@ -191,7 +191,12 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool, d
     // The disk holds ciphertext, but an unlocked BitLocker volume reads as plain NTFS through its
     // volume device and its VSS snapshots (fvevol presents the decrypted view, boot sector included).
     let boot = match (&mounted, encrypted) {
-        (Some(v), true) => read_head(&RawVol::open(v)?, ss.max(512))?,
+        (Some(v), true) => {
+            // the state was already checked, but it could have changed since: re-check this volume
+            let enc = bitlocker::Encrypted { partition: e.index + 1, volume: format!("{v}\\") };
+            bitlocker::check_decryptable(&enc, &bde_state(v)?)?;
+            read_head(&RawVol::open(v)?, ss.max(512))?
+        }
         (None, true) => return Err(format!("partition #{} is BitLocker-encrypted and has no volume", e.index + 1)),
         (_, false) => boot,
     };

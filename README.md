@@ -60,7 +60,7 @@ partmove resume [--journal <file>] [--apply] [--allow-system-disk]
 # ssdclone
 
 ```
-ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify]
+ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--decrypt]
 ```
 
 手順:
@@ -114,6 +114,27 @@ Windows 11 の新しい PC では「デバイスの暗号化」(BitLocker) が�
 4. `ssdclone clone 0 N --apply`
 5. 新しいディスクで起動したら `manage-bde -on C: -RecoveryPassword` (または設定でオン) で暗号化し直し、
    新しい回復キーを控える。元のディスクは復号されたままなので、再利用・廃棄の前に消去か再暗号化する
+
+### `--decrypt`: 復号せずに複製する (実験的)
+
+ロック解除済みの BitLocker ボリュームは、ボリュームデバイスとその VSS スナップショット越しには
+平文の NTFS として読める (ディスク上は暗号文)。`--decrypt` を付けると ssdclone はその平文ビューから
+使用中クラスタだけをコピーし、**宛先には暗号化されていない通常の NTFS** を作る:
+
+```
+manage-bde -unlock D: -RecoveryPassword <回復キー>   # ロックされていればまず解除
+ssdclone clone 0 N --decrypt --apply
+```
+
+- 実行前に各ボリュームの変換状態を `Win32_EncryptableVolume` で確認し、**ロック中・暗号化中・
+  復号中のボリュームがひとつでもあれば拒否**する。対象は「完全に暗号化済み + ロック解除済み」だけ
+- `--no-vss` とは併用できない (スナップショット越しにしか平文が読めないため)
+- コピーするのは NTFS が見せる平文ビューなので、FVE メタデータ領域や "used space only" 暗号化の
+  違いは自動的に処理される
+- 宛先は起動すれば暗号化なしの普通のディスク。**新しいディスクは誰でも読める状態になる**ので、
+  起動後すぐ BitLocker を掛け直し、それまでは物理的な保管に注意すること。実行前後に警告を表示する
+- ドライブレターのないボリュームは `manage-bde -unlock \\?\Volume{...}\ -RecoveryPassword ...` の
+  ようにボリューム GUID パスで解除できる
 
 # 検証
 
