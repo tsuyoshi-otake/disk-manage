@@ -23,6 +23,7 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
   - `support.rs`: which disks are accepted (basic GPT only; no MBR, LDM, Storage Spaces; same
     logical sector size on both sides of a clone).
+  - `bitlocker.rs`: the `-FVE-FS-` check and the guidance printed when ssdclone refuses.
 - `src/win.rs`: every Win32 call (disk/volume IOCTLs, volume bitmap, retrieval pointers,
   SeBackupPrivilege). It is covered only by the VHDX/VMware tests.
 - `src/main.rs` is the partmove CLI. `src/bin/ssdclone.rs` is the ssdclone CLI: it creates and
@@ -47,7 +48,12 @@ ssdclone:
 - files the snapshot does not freeze (VSS store files, pagefile, swapfile, hiberfil) are left out
   of the bitmap, and the VSS store and hiberfil are zeroed;
 - disk and partition GUIDs are kept as they are;
-- BitLocker volumes are refused.
+- BitLocker volumes are refused, except with `--decrypt`: then every encrypted volume must be
+  unlocked + fully encrypted per `Win32_EncryptableVolume`, and it is copied through its VSS
+  snapshot (the decrypted NTFS view) to a plaintext NTFS on the target, with a loud warning.
+  The decrypted view ends at the last NTFS cluster; everything past it (FVE metadata area) is
+  zeroed on the target — it cannot be read, and a plain target must not get it — and the
+  backup boot sector is written from the boot-sector copy (NTFS stores it as a duplicate).
 
 If you change engine.rs semantics, update the TLA+ spec and rerun TLC and the PBTs. If you change
 the copy or exclusion logic, rerun the VMware test.

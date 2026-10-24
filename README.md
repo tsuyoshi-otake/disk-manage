@@ -62,7 +62,7 @@ partmove resume [--journal <file>] [--apply] [--allow-system-disk]
 # ssdclone
 
 ```
-ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--grow-c]
+ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--grow-c] [--decrypt]
 ```
 
 手順:
@@ -121,9 +121,8 @@ NTFS のメタデータ ($Bitmap、ブートセクタ等) を書き換える方�
 元がベーシック GPT 以外のディスク (MBR・ダイナミック・Storage Spaces。宛先側のダイナミック・
 Storage Spaces も拒否。MBR の宛先は消去して使えるため可)、元と宛先の論理セクタサイズが違う、
 最後のパーティションが宛先に収まらない、BitLocker で暗号化された
-パーティションがある (先に `manage-bde -off` で解除する。VSS から使用中クラスタだけを読む方式は
-暗号化ボリュームに使えず、生コピーでは稼働中の不整合な状態になるため)、`--grow-c` で元ディスクが
-起動中の Windows のディスクでない。
+パーティションがある (`--decrypt` なしの場合。生コピーでは稼働中の不整合な状態になるため。手順は下の
+「BitLocker / デバイスの暗号化」)、`--grow-c` で元ディスクが起動中の Windows のディスクでない。
 
 注意:
 
@@ -134,6 +133,45 @@ Storage Spaces も拒否。MBR の宛先は消去して使えるため可)、元
 - ボリュームごとに別のスナップショットなので、ボリューム間は数秒ずれた時点になる
 - 複製先の初回マウント時、各 NTFS ボリュームで volsnap のイベント 29 (「検出時にシャドウ コピーが中止されました」)
   が 1 回ずつ記録される。ゼロ埋めした VSS ストアを volsnap が破棄した記録で、以後は出ず、VSS は普通に使える
+
+## BitLocker / デバイスの暗号化
+
+Windows 11 の新しい PC では「デバイスの暗号化」(BitLocker) が最初から有効なことが多い。暗号化された
+パーティション (ブートセクタが `-FVE-FS-`) があると、ssdclone は dry run の時点で拒否し、該当する
+ボリュームを挙げて次の手順を表示する:
+
+1. `manage-bde -status` で各ボリュームの状態を確認する
+2. 回復キーを控える: `manage-bde -protectors -get C:`。このディスク以外の場所に保存する
+   (Microsoft アカウントでデバイスの暗号化を有効にした場合は https://aka.ms/myrecoverykey にもある)
+3. `manage-bde -off C:` (設定 > デバイスの暗号化 > オフ でも同じ) で解除し、`manage-bde -status` の
+   変換状態が「暗号化は完全に解除されています」(Fully Decrypted) になるまで待つ。バックグラウンドで進み、
+   PC はその間も使える
+4. `ssdclone clone 0 N --apply`
+5. 新しいディスクで起動したら `manage-bde -on C: -RecoveryPassword` (または設定でオン) で暗号化し直し、
+   新しい回復キーを控える。元のディスクは復号されたままなので、再利用・廃棄の前に消去か再暗号化する
+
+### `--decrypt`: 復号せずに複製する (実験的)
+
+ロック解除済みの BitLocker ボリュームは、ボリュームデバイスとその VSS スナップショット越しには
+平文の NTFS として読める (ディスク上は暗号文)。`--decrypt` を付けると ssdclone はその平文ビューから
+使用中クラスタだけをコピーし、**宛先には暗号化されていない通常の NTFS** を作る:
+
+```
+manage-bde -unlock D: -RecoveryPassword <回復キー>   # ロックされていればまず解除
+ssdclone clone 0 N --decrypt --apply
+```
+
+- 実行前に各ボリュームの変換状態を `Win32_EncryptableVolume` で確認し、**ロック中・暗号化中・
+  復号中のボリュームがひとつでもあれば拒否**する。対象は「完全に暗号化済み + ロック解除済み」だけ
+- `--no-vss` とは併用できない (スナップショット越しにしか平文が読めないため)
+- "used space only" 暗号化もそのまま扱える (平文ビューは変換状態に関係なく NTFS 全体を見せる)
+- 平文ビューは最後の NTFS クラスタまでしか届かない。その先の FVE メタデータ領域は宛先では
+  ゼロ埋めし (平文の宛先には要らない)、ボリューム末尾のバックアップブートセクタは
+  ブートセクタの複製として書き直す
+- 宛先は起動すれば暗号化なしの普通のディスク。**新しいディスクは誰でも読める状態になる**ので、
+  起動後すぐ BitLocker を掛け直し、それまでは物理的な保管に注意すること。実行前後に警告を表示する
+- ドライブレターのないボリュームは `manage-bde -unlock \\?\Volume{...}\ -RecoveryPassword ...` の
+  ようにボリューム GUID パスで解除できる
 
 # 対応環境
 
@@ -171,6 +209,15 @@ VMware テストの結果 (2026-10-24, Windows 11 Enterprise 評価版 26300, VM
 クラッシュ整合の複製として想定どおり。初回の実行では Data ボリュームの verify が VSS ストアの領域で失敗し、
 VSS ストア等の除外を入れるきっかけになった。
 
+`--decrypt` の結果 (同日、VMware、`-BitLocker data` と `-BitLocker os`): PASS。
+`-BitLocker data` は Data ボリュームを、`-BitLocker os` は Data + OS ボリュームを used-space-only で
+暗号化 (Data は回復パスワード、C: は TPM がないのでパスワード保護 + ポリシー変更、XtsAes256)
+したまま複製 → 複製のみで起動 → ハッシュ 8 件一致・C/Data とも NoErrorsFound・両ボリュームとも
+解除なしでそのままマウントされ FullyDecrypted・複製上で BitLocker の再有効化も成功。
+元ボリュームの末尾 (FVE メタデータ領域) はゼロ埋め、バックアップブートセクタは所定の位置に
+書き戻される。暗号化した OS ボリュームの複製・読み戻し照合は BitLocker の復号が効くぶん遅い
+(この環境では約 40 分)。
+
 VMware テストの前提: VMware Workstation 15.5 以降 (Hyper-V 有効のホストでは WHP 経由で動く)、
 Windows 11 評価版 ISO (`-Iso`)、`-Dir` (既定 `X:\Virtual Machines\ssdclone-test`) に約 60 GB。
 Windows 11 の TPM/セキュアブート要件は DISM 展開なので問われない。
@@ -189,6 +236,7 @@ src/
   lib.rs, engine.rs, guid.rs   partmove の中核 (Win32 非依存。インメモリディスクでテスト)
   gpt.rs, clone.rs             GPT の解析/生成、NTFS ビットマップ→範囲、範囲コピー + verify
   layout.rs                    ssdclone --grow-c の配置計画、NTFS hidden sectors の書き換え
+  bitlocker.rs                 BitLocker ボリュームの判定、拒否時に表示する手順
   win.rs                       Win32 (ディスク/ボリューム IOCTL、VSS、特権)
   main.rs                      partmove CLI
   bin/ssdclone.rs              ssdclone CLI

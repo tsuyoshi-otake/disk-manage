@@ -1,0 +1,114 @@
+//! BitLocker detection and what ssdclone tells the user when it meets an encrypted volume.
+
+/// OEM ID in the boot sector of a BitLocker volume (Windows 7 and later; also Vista's).
+pub const FVE_SIGNATURE: &[u8; 8] = b"-FVE-FS-";
+
+/// True if `boot` (a partition's first sector, read from the disk) is a BitLocker volume header.
+pub fn is_encrypted(boot: &[u8]) -> bool {
+    boot.get(3..11) == Some(FVE_SIGNATURE)
+}
+
+/// A BitLocker-encrypted source partition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Encrypted {
+    /// 1-based GPT entry number, as ssdclone prints it
+    pub partition: u32,
+    /// what manage-bde takes: "C:", a mount folder, or a volume GUID path with a trailing backslash
+    pub volume: String,
+}
+
+/// What Win32_EncryptableVolume reports for a volume.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct VolumeState {
+    /// GetConversionStatus: 0 fully decrypted, 1 fully encrypted (also "used space only"),
+    /// 2 encrypting, 3 decrypting, 4 encryption paused, 5 decryption paused
+    pub conversion: u32,
+    pub percent: u32,
+    /// GetLockStatus
+    pub locked: bool,
+}
+
+impl VolumeState {
+    /// "conversion|percent|lock", as ssdclone's PowerShell query prints it.
+    pub fn parse(s: &str) -> Option<VolumeState> {
+        let mut it = s.trim().split('|').map(|v| v.trim().parse::<u32>().ok());
+        let (conversion, percent, lock) = (it.next()??, it.next()??, it.next()??);
+        if it.next().is_some() || lock > 1 {
+            return None;
+        }
+        Some(VolumeState { conversion, percent, locked: lock == 1 })
+    }
+}
+
+/// Whether --decrypt may copy this volume: only an unlocked, fully encrypted one. A locked
+/// volume has no readable file system; mid-conversion the disk is part ciphertext, part
+/// plaintext and BitLocker keeps rewriting it, which nothing here has been tested against.
+pub fn check_decryptable(e: &Encrypted, s: &VolumeState) -> Result<(), String> {
+    let (v, n, pct) = (&e.volume, e.partition, s.percent);
+    if s.locked {
+        return Err(format!(
+            "partition #{n} ({v}) is locked: unlock it first (manage-bde -unlock {v} -RecoveryPassword <recovery key>)"
+        ));
+    }
+    match s.conversion {
+        1 => Ok(()),
+        2 | 4 => Err(format!(
+            "partition #{n} ({v}) is still being encrypted ({pct}%): wait until manage-bde -status {v} shows \
+             \"Fully Encrypted\" (manage-bde -resume {v} if it is paused)"
+        )),
+        3 | 5 => Err(format!(
+            "partition #{n} ({v}) is being decrypted ({pct}% still encrypted): wait until manage-bde -status {v} \
+             shows \"Fully Decrypted\" (manage-bde -resume {v} if it is paused), then clone without --decrypt"
+        )),
+        c => Err(format!("partition #{n} ({v}) has a BitLocker header but reports conversion status {c}")),
+    }
+}
+
+/// Printed before and after a --decrypt clone.
+pub fn decrypt_warning(parts: &[Encrypted]) -> String {
+    let list = parts.iter().map(|p| format!("#{} ({})", p.partition, p.volume)).collect::<Vec<_>>().join(", ");
+    let mut m = vec![
+        format!("WARNING: --decrypt: BitLocker partition(s) {list} are written to the target UNENCRYPTED."),
+        "  Anyone who gets the new disk can read them until BitLocker is turned back on there.".into(),
+        "  After booting from the new disk, run (or Settings > Device encryption > On):".into(),
+    ];
+    m.extend(parts.iter().map(|p| format!("    manage-bde -on {} -RecoveryPassword", p.volume)));
+    m.push("  Until then keep the new disk safe, and wipe it if you do not use it.".into());
+    m.join("\n")
+}
+
+/// The refusal for a disk with BitLocker volumes: how to decrypt, clone and re-encrypt.
+pub fn refusal(parts: &[Encrypted], src: u32, dst: u32) -> String {
+    let list = parts.iter().map(|p| format!("#{} ({})", p.partition, p.volume)).collect::<Vec<_>>().join(", ");
+    let each = |cmd: &str| parts.iter().map(|p| format!("       manage-bde {cmd} {}", p.volume)).collect::<Vec<_>>();
+    let (s, are) = if parts.len() == 1 { ("", "is") } else { ("s", "are") };
+    let mut m = vec![
+        format!("partition{s} {list} {are} BitLocker-encrypted, and ssdclone does not copy encrypted volumes"),
+        "(it reads NTFS through a VSS snapshot; a raw copy of a running encrypted volume would be torn).".into(),
+        "To clone this disk:".into(),
+        "  1. check the state of every volume:".into(),
+        "       manage-bde -status".into(),
+        "  2. back up the recovery key and keep it somewhere other than this disk".into(),
+        "     (Device encryption with a Microsoft account also keeps it at https://aka.ms/myrecoverykey):".into(),
+    ];
+    m.extend(each("-protectors -get"));
+    m.extend([
+        "  3. turn BitLocker off and wait until manage-bde -status shows \"Fully Decrypted\"".into(),
+        "     (it runs in the background and can take hours; Settings > Device encryption > Off does the same):".into(),
+    ]);
+    m.extend(each("-off"));
+    m.extend([
+        "  4. clone:".into(),
+        format!("       ssdclone clone {src} {dst} --apply"),
+        "  5. boot from the new disk, turn BitLocker back on and back up the new recovery key".into(),
+        "     (Settings > Device encryption > On does the same):".into(),
+    ]);
+    m.extend(each("-on").into_iter().map(|l| l + " -RecoveryPassword"));
+    m.push("     The old disk stays decrypted: wipe it or re-encrypt it before you reuse or dispose of it.".into());
+    m.extend([
+        "Or, without decrypting the old disk: unlock the volumes and add --decrypt. ssdclone then copies".into(),
+        "them from a VSS snapshot as plain NTFS, so the new disk holds them UNENCRYPTED until you turn".into(),
+        "BitLocker on there (step 5).".into(),
+    ]);
+    m.join("\n")
+}

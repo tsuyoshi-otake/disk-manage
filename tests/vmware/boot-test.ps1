@@ -24,7 +24,10 @@ param(
     [int]$TargetGB = 48,
     [ValidateSet('all', 'build', 'provision', 'payload', 'clone', 'boot')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 120,
-    [switch]$GrowC
+    [switch]$GrowC,
+    # '' off; 'data' encrypts the Data volume before the clone; 'os' also tries C: (bounded wait).
+    # Marker file on C:\ssdtest steers guest.ps1; the --decrypt clone is checked in the boot stage.
+    [ValidateSet('', 'data', 'os')] [string]$BitLocker = ''
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path (Split-Path $PSScriptRoot)
@@ -52,6 +55,8 @@ function Test-Running { [bool]((& $vmrun -T ws list) -match [regex]::Escape($vmx
 function Set-GuestMode([string]$ssdtest) {
     $m = Join-Path $ssdtest 'grow-c'
     if ($GrowC) { New-Item -ItemType File -Force $m | Out-Null } else { Remove-Item -ErrorAction SilentlyContinue $m }
+    $b = Join-Path $ssdtest 'bitlocker.flag'
+    if ($BitLocker) { Set-Content -Encoding ascii $b $BitLocker } else { Remove-Item -ErrorAction SilentlyContinue $b }
 }
 
 $unattend = @'
@@ -256,7 +261,7 @@ function Payload {
         }
         Copy-Item -Force $exe, "$PSScriptRoot\guest.ps1" "$($win.DriveLetter):\ssdtest\"
         Set-GuestMode "$($win.DriveLetter):\ssdtest"
-        Write-Host "refreshed $($win.DriveLetter):\ssdtest$(if ($GrowC) { ' (-GrowC)' })"
+        Write-Host "refreshed $($win.DriveLetter):\ssdtest$(if ($GrowC) { ' (-GrowC)' })$(if ($BitLocker) { " (-BitLocker $BitLocker)" })"
     } finally { Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk" }
     New-Target
 }

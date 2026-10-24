@@ -22,6 +22,10 @@ function Show($o) { Say ($o | Out-String -Width 160) }
 function Off {
     Say 'powering off'
     if ($com) { $com.Close() }
+    # fvevol commits conversion metadata lazily: a shutdown right after 'FullyDecrypted'
+    # leaves the volume mid-decrypt on disk (it resumes at the next unlock). Also lets
+    # VMware flush the last serial lines to the log file.
+    Start-Sleep 30
     shutdown.exe /s /f /t 0
     exit
 }
@@ -85,6 +89,110 @@ function HiddenSectors($disk) {
     }
 }
 
+# --- BitLocker investigation helpers (-BitLocker in boot-test.ps1 drops bitlocker.flag here) ---
+$rawsrc = @'
+using System;
+using System.IO;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class RawDev {
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern SafeFileHandle CreateFile(string n, uint acc, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFilePointerEx(SafeFileHandle h, long off, out long np, uint m);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadFile(SafeFileHandle h, byte[] b, uint n, out uint r, IntPtr o);
+    public static byte[] Read(string path, long off, int len) {
+        SafeFileHandle h = CreateFile(path, 0x80000000u, 3u, IntPtr.Zero, 3u, 0u, IntPtr.Zero);
+        if (h.IsInvalid) throw new IOException("open " + path + " (error " + Marshal.GetLastWin32Error() + ")");
+        using (h) {
+            long np;
+            if (!SetFilePointerEx(h, off, out np, 0u)) throw new IOException("seek " + path + " (error " + Marshal.GetLastWin32Error() + ")");
+            byte[] b = new byte[len]; uint r;
+            if (!ReadFile(h, b, (uint)len, out r, IntPtr.Zero)) throw new IOException("read " + path + " (error " + Marshal.GetLastWin32Error() + ")");
+            if (r < (uint)len) Array.Resize(ref b, (int)r);
+            return b;
+        }
+    }
+}
+'@
+Add-Type -TypeDefinition $rawsrc
+
+function Say-Oem([string]$what, [string]$path, [int64]$off) {
+    try {
+        $b = [RawDev]::Read($path, $off, 512)
+        Say ("{0}: OEM='{1}' jmp={2}" -f $what, [Text.Encoding]::ASCII.GetString($b[3..11]), [BitConverter]::ToString($b[0..2]))
+    } catch { Say ("{0}: {1}" -f $what, $_.Exception.Message) }
+}
+
+function Bde-Status([string]$mp) {
+    $v = Get-BitLockerVolume -MountPoint $mp
+    Say ("bde {0}: status={1} encrypted={2}% lock={3} protection={4}" -f $mp, $v.VolumeStatus, $v.EncryptionPercentage, $v.LockStatus, $v.ProtectionStatus)
+    $v.KeyProtector | Where-Object KeyProtectorType -eq 'RecoveryPassword' |
+        ForEach-Object { Say ("bde {0}: recovery password {1}" -f $mp, $_.RecoveryPassword) }
+}
+
+function Wait-Bde([string]$mp, [string]$want, [int]$min) {
+    $t0 = Get-Date
+    while ($true) {
+        $s = "$((Get-BitLockerVolume -MountPoint $mp).VolumeStatus)"
+        if ($s -eq $want) { return $true }
+        if (((Get-Date) - $t0).TotalMinutes -gt $min) { return $false }
+        Start-Sleep 15
+    }
+}
+
+# what ssdclone sees: raw partition (ciphertext) vs volume device vs VSS snapshot (plaintext?)
+function Bde-Investigate([string]$letter) {
+    $mp = "${letter}:"
+    $p = Get-Partition -DriveLetter $letter
+    Say-Oem "raw $mp partition sector 0 (disk $($p.DiskNumber))" "\\.\PhysicalDrive$($p.DiskNumber)" ([int64]$p.Offset)
+    Say-Oem "unlocked volume $mp sector 0" "\\.\$mp" 0
+    $r = Invoke-CimMethod -ClassName Win32_ShadowCopy -MethodName Create -Arguments @{ Volume = "$mp\"; Context = 'ClientAccessible' }
+    if ($r.ReturnValue -ne 0) { Say "bde: snapshot of $mp failed ($($r.ReturnValue))"; return }
+    $sid = $r.ShadowID
+    try {
+        $dev = (Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq $sid).DeviceObject
+        Say "bde: snapshot device is $dev"
+        Say-Oem "snapshot of $mp sector 0" $dev 0
+        $probe = Get-ChildItem "$dev\data", "$dev\ssdtest" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($probe) {
+            $a = (Get-FileHash -Algorithm SHA256 $probe.FullName).Hash
+            $b = (Get-FileHash -Algorithm SHA256 (Join-Path $mp ($probe.FullName -replace [regex]::Escape($dev), ''))).Hash
+            Say "bde: file '$($probe.Name)' through snapshot: $(if ($a -eq $b) { 'same plaintext as the live volume' } else { "DIFFERS ($a vs $b)" })"
+        } else { Say "bde: no files under $dev\data to compare" }
+    } finally { Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq $sid | Remove-CimInstance }
+    # what ssdclone's --decrypt pre-flight check asks Win32_EncryptableVolume
+    Get-CimInstance -Namespace root/cimv2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume |
+        ForEach-Object {
+            $c = $_ | Invoke-CimMethod -MethodName GetConversionStatus
+            $l = $_ | Invoke-CimMethod -MethodName GetLockStatus
+            Say ("bde wmi: {0} -> {1}|{2}|{3}" -f $_.DeviceID, $c.ConversionStatus, $c.EncryptionPercentage, $l.LockStatus)
+        }
+}
+
+# encrypt $letter (used-space-only) with a recovery password; $false if it cannot finish in $min
+function Bde-Enable([string]$letter, [int]$min) {
+    $mp = "${letter}:"
+    if ("$((Get-BitLockerVolume -MountPoint $mp).VolumeStatus)" -eq 'FullyEncrypted') { Bde-Status $mp; return $true }
+    Say "bde: enabling BitLocker on $mp (XtsAes256, used space only, recovery password)"
+    try {
+        Enable-BitLocker -MountPoint $mp -EncryptionMethod XtsAes256 -UsedSpaceOnly -RecoveryPasswordProtector -ErrorAction Stop | Out-Null
+    } catch { Say "bde: Enable-BitLocker ${mp}: $_"; return $false }
+    if (-not (Wait-Bde $mp 'FullyEncrypted' $min)) { Bde-Status $mp; return $false }
+    Bde-Status $mp
+    return $true
+}
+
+function Bde-Off([string]$letter, [int]$min) {
+    $mp = "${letter}:"
+    $s = "$((Get-BitLockerVolume -MountPoint $mp).VolumeStatus)"
+    if ($s -eq 'FullyDecrypted') { return }
+    Say "bde: decrypting $mp again so the source VM stays bootable"
+    Disable-BitLocker -MountPoint $mp | Out-Null
+    if (Wait-Bde $mp 'FullyDecrypted' $min) { Say "bde: $mp is FullyDecrypted again" } else { Bde-Status $mp }
+}
+
 $os = Get-CimInstance Win32_OperatingSystem
 Say "=== ssdtest event=$Event, $($os.Caption) $($os.Version), booted $($os.LastBootUpTime) ==="
 if ($Event -eq 'register') {
@@ -104,6 +212,8 @@ Show ($disks | Format-Table Number, FriendlyName, PartitionStyle, IsBoot, IsOffl
 $sys = $disks | Where-Object IsBoot
 $blank = @($disks | Where-Object { $_.PartitionStyle -eq 'RAW' })
 $data = Get-Volume -FileSystemLabel Data -ErrorAction SilentlyContinue | Select-Object -First 1
+$bde = Test-Path "$dir\bitlocker.flag"
+$bdeOS = $bde -and (Get-Content "$dir\bitlocker.flag" -Raw) -match 'os'
 
 if ($blank.Count -eq 1) {
     Say 'PHASE clone'
@@ -128,12 +238,43 @@ if ($blank.Count -eq 1) {
         Show (ReAgentXml)
     }
 
+    $bdeOSok = $false
+    if ($bde) {
+        if ($data) {
+            if (Bde-Enable $data.DriveLetter 15) { Bde-Investigate $data.DriveLetter }
+            else { Bde-Off $data.DriveLetter 10 } # mid-encryption would make --decrypt refuse the whole disk
+        } else { Say 'bde: no Data volume found' }
+        # the OS volume too, if it works without a TPM: password protector + "no TPM" policy.
+        # Bounded: whatever state it ends in, it is fully encrypted or fully decrypted before cloning.
+        if ($bdeOS) { try {
+            $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\FVE'
+            New-Item $pol -Force | Out-Null
+            Set-ItemProperty $pol UseAdvancedStartup -Value 1
+            Set-ItemProperty $pol EnableBDEWithNoTPM -Value 1
+            Say 'bde: trying C: with a password protector (pre-boot auth only matters at the next boot)'
+            Enable-BitLocker -MountPoint 'C:' -EncryptionMethod XtsAes256 -UsedSpaceOnly -SkipHardwareTest `
+                -PasswordProtector -Password (ConvertTo-SecureString 'ssdclone-bde-test' -AsPlainText -Force) -ErrorAction Stop | Out-Null
+            Enable-BitLocker -MountPoint 'C:' -RecoveryPasswordProtector -ErrorAction Stop | Out-Null
+            if (Wait-Bde 'C:' 'FullyEncrypted' 45) { Bde-Status 'C:'; Bde-Investigate 'C'; $bdeOSok = $true }
+            else {
+                Bde-Status 'C:'
+                Say 'bde: C: did not finish encrypting in 45 min; turning it off again'
+                Bde-Off 'C' 20
+            }
+        } catch { Say "bde: OS volume attempt failed: $_" } }
+    }
+    if ($bde) { $opt += '--decrypt' }
     & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number @opt 2>&1 | ForEach-Object { Say "$_" }
     & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number --apply @opt 2>&1 | ForEach-Object { Say "$_" }
     $rc = $LASTEXITCODE
     Update-HostStorageCache
     Show (Get-Disk -Number $blank[0].Number | Format-Table Number, PartitionStyle, IsOffline, OfflineReason, Guid -AutoSize)
     Show (Get-Partition -DiskNumber $blank[0].Number -ErrorAction SilentlyContinue | Format-Table PartitionNumber, Offset, Size, GptType -AutoSize)
+    if ($bde) {
+        # undo the encryption so the source VM copy still boots for the next run
+        if ($data) { Bde-Off $data.DriveLetter 15 }
+        if ($bdeOSok) { Bde-Off 'C' 30 }
+    }
     if ($rc -eq 0) { Say 'PHASE clone OK' } else { Say "PHASE clone FAILED (ssdclone exit $rc)" }
     Off
 }
@@ -234,6 +375,28 @@ Show (Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'volsn
     Format-Table TimeCreated, Id, LevelDisplayName, Message -Wrap)
 $unexpected = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 41, 6008; StartTime = $os.LastBootUpTime.AddMinutes(-1) } -ErrorAction SilentlyContinue)
 Say "unexpected-shutdown events at this boot: $($unexpected.Count) (expected: the clone is crash-consistent)"
+
+if ($bde) {
+    # --decrypt wrote plain NTFS: the volumes mount on their own and BitLocker sees them decrypted
+    Show (Get-BitLockerVolume | Format-Table MountPoint, VolumeStatus, EncryptionPercentage, LockStatus, ProtectionStatus -AutoSize)
+    foreach ($v in @('C') + @($data.DriveLetter | Where-Object { $_ })) {
+        $bv = Get-BitLockerVolume -MountPoint "${v}:"
+        Bde-Status "${v}:"
+        if ("$($bv.VolumeStatus)" -ne 'FullyDecrypted' -or "$($bv.ProtectionStatus)" -ne 'Off') {
+            $fail += "volume ${v}: BitLocker status $($bv.VolumeStatus)/$($bv.ProtectionStatus), expected FullyDecrypted/Off"
+        }
+    }
+    if (-not $data -or -not $data.DriveLetter) { $fail += 'the Data volume did not mount by itself on the clone' }
+    elseif ($data) {
+        # and the volume must be healthy enough to encrypt again
+        try {
+            Enable-BitLocker -MountPoint "$($data.DriveLetter):" -EncryptionMethod XtsAes256 -UsedSpaceOnly -RecoveryPasswordProtector -ErrorAction Stop | Out-Null
+            if (Wait-Bde "$($data.DriveLetter):" 'FullyEncrypted' 15) { Say 'bde: re-enabling BitLocker on the clone works' }
+            else { Bde-Status "$($data.DriveLetter):"; $fail += 're-enabled BitLocker did not finish in 15 min' }
+            Bde-Off $data.DriveLetter 10
+        } catch { $fail += "re-enabling BitLocker on the clone failed: $_" }
+    }
+}
 
 if ($fail) { $fail | ForEach-Object { Say "  - $_" }; Say 'VERIFY FAILED' } else { Say 'VERIFY OK' }
 Off
