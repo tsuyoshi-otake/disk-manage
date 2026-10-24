@@ -22,6 +22,10 @@ function Show($o) { Say ($o | Out-String -Width 160) }
 function Off {
     Say 'powering off'
     if ($com) { $com.Close() }
+    # fvevol commits conversion metadata lazily: a shutdown right after 'FullyDecrypted'
+    # leaves the volume mid-decrypt on disk (it resumes at the next unlock). Also lets
+    # VMware flush the last serial lines to the log file.
+    Start-Sleep 30
     shutdown.exe /s /f /t 0
     exit
 }
