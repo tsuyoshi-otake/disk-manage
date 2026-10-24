@@ -79,7 +79,7 @@ if ($blank.Count -eq 1) {
     Say "recorded $($hashes.Count) file hashes and the partition layout"
 
     & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number 2>&1 | ForEach-Object { Say "$_" }
-    & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number --apply 2>&1 | ForEach-Object { Say "$_" }
+    & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number --apply --yes 2>&1 | ForEach-Object { Say "$_" }
     $rc = $LASTEXITCODE
     Update-HostStorageCache
     Show (Get-Disk -Number $blank[0].Number | Format-Table Number, PartitionStyle, IsOffline, OfflineReason, Guid -AutoSize)
