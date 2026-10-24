@@ -124,6 +124,13 @@ VMware テストの前提: VMware Workstation 15.5 以降 (Hyper-V 有効のホ�
 Windows 11 評価版 ISO (`-Iso`)、`-Dir` (既定 `X:\Virtual Machines\ssdclone-test`) に約 60 GB。
 Windows 11 の TPM/セキュアブート要件は DISM 展開なので問われない。
 
+CI (GitHub Actions): push / PR ごとに `windows-latest` で `cargo test --release` と `cargo clippy`
+(既存の警告が片付くまでは報告のみで失敗にしない)、Linux で TLC (tla2tools.jar v1.7.4 固定) による
+全設定の検査を回す。Bug* の 2 設定は終了コードではなく、狙った不変条件 (SourceIntact / MountableIsWhole)
+の違反が出ることを確認する。ローカルでは `pwsh -File spec/tlc.ps1 [-Jar <tla2tools.jar>]` で同じ検査になる。
+VHDX / VMware のテストは管理者権限と仮想ディスクが要るので CI では回さない。リリースの zip は
+`v*` タグの push で CI がビルドする (静的 CRT)。
+
 # 構成
 
 ```
