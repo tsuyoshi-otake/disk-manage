@@ -91,6 +91,9 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--gro
   最後のパーティションが収まらなければ拒否。詰めて小さい SSD へ移す方向は未対応)
 - 移動した NTFS ボリュームは、ブートセクタ (と末尾のバックアップ) の hidden sectors
   (パーティション開始 LBA) を新しい位置に書き換える。`format` が書く値と同じにするため
+- 回復パーティションが移動しても WinRE は有効なまま。BCD 側はパーティションを GUID で
+  特定するので変わらず、ReAgent.xml の記録位置 (offset) も初回起動時に新しい位置へ
+  自動更新される (VMware テストで確認)
 - 元ディスクが起動中の Windows のディスクのときだけ使える (C をそこから特定する)
 
 C 自体は ssdclone では広げず、入れ替えて起動した後に Windows 標準の拡張 (`Resize-Partition`
