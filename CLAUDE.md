@@ -57,6 +57,7 @@ cargo test --release            # 31 tests; proptest is slow in debug
 cargo mutants --file src/gpt.rs --file src/clone.rs     # expect 0 missed; also engine.rs/guid.rs
 java -cp ~/tools/tla2tools.jar tlc2.TLC -config spec/Right.cfg spec/PartMove.tla
 #   also Left/Big/BigLeft/RightSmallChunk; BugChunkTooBig/BugNoHide must FAIL
+pwsh -File spec/tlc.ps1 [-Jar <tla2tools.jar>]   # all configs + expected results, as CI runs it
 ```
 
 Elevated pwsh 7, from the repo root:
@@ -85,10 +86,20 @@ Tee stdout into `testenv/` (gitignored).
 
 ## Release
 
-Bump `version` in Cargo.toml, then build with the static CRT
-(`cargo build --release --target-dir target/dist`). Zip `partmove.exe`, `ssdclone.exe` and
-README.md as `disk-manage-vX.Y.Z-windows-x64.zip`, add `SHA256SUMS.txt`, tag `vX.Y.Z`, and run
-`gh release create`. Mark it as a pre-release while there is no real-hardware track record.
+Automated by `.github/workflows/release.yml`. Bump `version` in Cargo.toml and merge to main, then
+push an annotated tag that matches it: `git tag -a vX.Y.Z -F notes.md && git push origin vX.Y.Z`.
+The workflow fails if the tag and Cargo.toml disagree, runs `cargo test --release`, builds both exes
+with the static CRT (`RUSTFLAGS=-C target-feature=+crt-static`) and rejects them if they import the
+VC++ runtime, zips `partmove.exe`, `ssdclone.exe` and README.md as
+`disk-manage-vX.Y.Z-windows-x64.zip` (folder inside named the same), writes `SHA256SUMS.txt` (zip
+and both exes), and creates a GitHub **pre-release** `vX.Y.Z (実験版)` whose notes are the tag
+message. Keep releases pre-releases while there is no real-hardware track record.
+`gh workflow run release.yml --ref <branch>` runs the same build and only uploads the zip and
+`SHA256SUMS.txt` as a workflow artifact (no release); use it to test workflow changes.
+
+CI (`.github/workflows/ci.yml`, push/PR): `cargo test --release` and clippy on windows-latest
+(clippy is non-blocking until the existing warnings are fixed), and `spec/tlc.ps1` on Linux with a
+pinned tla2tools.jar.
 
 ## Style
 
