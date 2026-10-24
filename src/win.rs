@@ -6,17 +6,19 @@ use partmove::guid::Guid;
 use partmove::support::{self, PartType, Style};
 use std::cell::RefCell;
 use std::ffi::c_void;
+use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumePathNamesForVolumeNameW, ReadFile,
-    SetFilePointerEx, WriteFile, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
-    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers, GetVolumePathNamesForVolumeNameW,
+    MoveFileExW, ReadFile, SetFilePointerEx, WriteFile, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING,
+    FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
-    DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
-    IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
-    IOCTL_DISK_UPDATE_PROPERTIES, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, VOLUME_DISK_EXTENTS,
+    DISK_EXTENT, DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, DRIVE_LAYOUT_INFORMATION_GPT, FSCTL_DISMOUNT_VOLUME,
+    FSCTL_LOCK_VOLUME, IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
+    IOCTL_DISK_UPDATE_PROPERTIES, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -32,6 +34,18 @@ fn last_err(what: &str) -> String {
     format!("{what} failed (Win32 error {e})")
 }
 
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_NO_MORE_FILES: u32 = 18;
+const ERROR_HANDLE_EOF: u32 = 38;
+const ERROR_MORE_DATA: u32 = 234;
+const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
+
+/// The Win32 code inside an error from `last_err` ("... failed (Win32 error N)"), so
+/// callers compare numbers: matching "error 234" as text would also match 2340-2349.
+fn err_code(e: &str) -> Option<u32> {
+    e.strip_suffix(')')?.rsplit_once("Win32 error ")?.1.parse().ok()
+}
+
 pub struct Handle(HANDLE);
 
 impl Drop for Handle {
@@ -45,6 +59,18 @@ impl Handle {
         let access = GENERIC_READ | if write { GENERIC_WRITE } else { 0 };
         let h = unsafe {
             CreateFileW(wide(path).as_ptr(), access, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, flags, null_mut())
+        };
+        if h == INVALID_HANDLE_VALUE {
+            return Err(last_err(&format!("open {path}")));
+        }
+        Ok(Handle(h))
+    }
+
+    /// Metadata-only open (desired access 0): enough for the FILE_ANY_ACCESS IOCTLs on
+    /// volumes we may not be allowed to read.
+    pub fn open_query(path: &str, flags: u32) -> Result<Handle, String> {
+        let h = unsafe {
+            CreateFileW(wide(path).as_ptr(), 0, FILE_SHARE_READ | FILE_SHARE_WRITE, null(), OPEN_EXISTING, flags, null_mut())
         };
         if h == INVALID_HANDLE_VALUE {
             return Err(last_err(&format!("open {path}")));
@@ -133,6 +159,41 @@ pub struct Disk {
 }
 
 const LAYOUT_BUF: usize = 64 * 1024;
+const HEAD: usize = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry);
+const ENTRY: usize = std::mem::size_of::<PARTITION_INFORMATION_EX>();
+
+/// The fixed header of a returned DRIVE_LAYOUT_INFORMATION_EX, copied field by field:
+/// the variable-length entry tail overlaps the same buffer and must not be aliased.
+#[derive(Clone, Copy)]
+struct LayoutHead {
+    style: u32,
+    count: usize,
+    disk_guid: Guid,
+    usable_start: u64,
+    usable_end: u64,
+}
+
+/// Read the header of a layout buffer, or None if the ioctl did not even fill it.
+fn read_head(buf: &[u64], nbytes: usize) -> Option<LayoutHead> {
+    if nbytes.min(buf.len() * 8) < HEAD {
+        return None;
+    }
+    let b = buf.as_ptr() as *const u8;
+    let (style, count, gpt) = unsafe {
+        (
+            std::ptr::read_unaligned(b as *const u32),
+            std::ptr::read_unaligned(b.add(4) as *const u32),
+            std::ptr::read_unaligned(b.add(8) as *const DRIVE_LAYOUT_INFORMATION_GPT),
+        )
+    };
+    Some(LayoutHead {
+        style,
+        count: count as usize,
+        disk_guid: guid_from_win(&gpt.DiskId),
+        usable_start: gpt.StartingUsableOffset as u64,
+        usable_end: (gpt.StartingUsableOffset + gpt.UsableLength) as u64,
+    })
+}
 
 impl Disk {
     pub fn open(n: u32, write: bool) -> Result<Disk, String> {
@@ -140,24 +201,54 @@ impl Disk {
         let h = Handle::open(&format!(r"\\.\PhysicalDrive{n}"), write, flags)?;
         let mut g = vec![0u8; std::mem::size_of::<DISK_GEOMETRY_EX>() + 256];
         h.ioctl(IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, &[], &mut g)?;
-        let geo = unsafe { &*(g.as_ptr() as *const DISK_GEOMETRY_EX) };
+        // Vec<u8> is only byte-aligned; copy the struct out rather than reference it
+        let geo = unsafe { std::ptr::read_unaligned(g.as_ptr() as *const DISK_GEOMETRY_EX) };
         Ok(Disk { h, number: n, sector_size: geo.Geometry.BytesPerSector, size: geo.DiskSize as u64, locks: RefCell::new(Vec::new()) })
     }
 
-    /// Raw layout bytes (8-byte aligned via Vec<u64>) of a supported disk: basic GPT, see
-    /// `support::check_source`.
-    fn raw_layout(&self) -> Result<Vec<u64>, String> {
-        let mut buf = self.layout_buf()?;
-        let (style, types) = Self::kinds(&mut buf);
-        support::check_source(self.number, style, &types)?;
-        Ok(buf)
+    /// The bytes of a IOCTL_DISK_GET_DRIVE_LAYOUT_EX response and how many it returned
+    /// (8-byte aligned via Vec<u64>).
+    fn layout_raw(&self) -> Result<(Vec<u64>, usize), String> {
+        let mut buf = vec![0u64; LAYOUT_BUF / 8];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, LAYOUT_BUF) };
+        let got = self.h.ioctl(IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], bytes)?;
+        Ok((buf, got))
     }
 
-    fn entries(buf: &mut [u64]) -> (&mut DRIVE_LAYOUT_INFORMATION_EX, &mut [PARTITION_INFORMATION_EX]) {
-        let li = unsafe { &mut *(buf.as_mut_ptr() as *mut DRIVE_LAYOUT_INFORMATION_EX) };
-        let n = li.PartitionCount as usize;
-        let e = unsafe { std::slice::from_raw_parts_mut(li.PartitionEntry.as_mut_ptr(), n) };
-        (li, e)
+    /// (header, entries) of a layout_raw buffer. Splitting the buffer (rather than
+    /// referencing the whole struct, which embeds PartitionEntry[1]) keeps the two
+    /// from aliasing, and PartitionCount is clamped to what the ioctl actually wrote.
+    fn split_layout(buf: &mut [u64], nbytes: usize) -> (Option<LayoutHead>, &mut [PARTITION_INFORMATION_EX]) {
+        let head = read_head(buf, nbytes);
+        let avail = nbytes.min(buf.len() * 8).saturating_sub(HEAD);
+        let n = head.map(|h| h.count).unwrap_or(0).min(avail / ENTRY);
+        let base = unsafe { (buf.as_mut_ptr() as *mut u8).add(HEAD.min(buf.len() * 8)) };
+        (head, unsafe { std::slice::from_raw_parts_mut(base as *mut PARTITION_INFORMATION_EX, n) })
+    }
+
+    /// The raw table of a supported disk: basic GPT, see `support::check_source`.
+    fn raw_layout(&self) -> Result<(Vec<u64>, usize), String> {
+        let (mut buf, got) = self.layout_raw()?;
+        let (head, entries) = Self::split_layout(&mut buf, got);
+        let h = head.ok_or("short drive layout")?;
+        let (style, types) = Self::kinds(h.style, entries);
+        support::check_source(self.number, style, &types)?;
+        Ok((buf, got))
+    }
+
+    /// The disk's partition style (0=MBR, 1=GPT, 2=RAW) and the (offset, length) of every
+    /// non-empty partition entry, whatever the style. For the "is the target really
+    /// empty" check: a Linux or Storage Spaces disk has no Windows volumes yet is not empty.
+    pub fn partition_map(&self) -> Result<(u32, Vec<(u64, u64)>), String> {
+        let (mut buf, got) = self.layout_raw()?;
+        let (head, entries) = Self::split_layout(&mut buf, got);
+        let Some(h) = head else { return Err("short drive layout".into()) };
+        let parts = entries
+            .iter()
+            .filter(|e| e.PartitionLength > 0)
+            .map(|e| (e.StartingOffset as u64, e.PartitionLength as u64))
+            .collect();
+        Ok((h.style, parts))
     }
 
     fn seek(&self, off: u64) -> Result<(), String> {
@@ -180,9 +271,9 @@ impl Dev for Disk {
     }
 
     fn layout(&self) -> Result<Layout, String> {
-        let mut buf = self.raw_layout()?;
-        let (li, entries) = Self::entries(&mut buf);
-        let gpt = unsafe { li.Anonymous.Gpt };
+        let (mut buf, got) = self.raw_layout()?;
+        let (head, entries) = Self::split_layout(&mut buf, got);
+        let h = head.ok_or("short drive layout")?; // unreachable: raw_layout checked
         let parts = entries
             .iter()
             .filter(|e| e.PartitionLength > 0)
@@ -197,17 +288,18 @@ impl Dev for Disk {
                 }
             })
             .collect();
-        Ok(Layout {
-            usable_start: gpt.StartingUsableOffset as u64,
-            usable_end: (gpt.StartingUsableOffset + gpt.UsableLength) as u64,
-            parts,
-        })
+        Ok(Layout { disk_guid: h.disk_guid, usable_start: h.usable_start, usable_end: h.usable_end, parts })
     }
 
     fn set_part(&self, id: &Guid, start: u64, ptype: Guid) -> Result<(), String> {
-        let mut buf = self.raw_layout()?;
-        let (li, entries) = Self::entries(&mut buf);
-        let count = li.PartitionCount as usize;
+        let (mut buf, got) = self.raw_layout()?;
+        let (head, entries) = Self::split_layout(&mut buf, got);
+        let count = head.map(|h| h.count).unwrap_or(0);
+        if count > entries.len() {
+            // SET_DRIVE_LAYOUT replaces the whole table: a truncated buffer would
+            // silently delete the partitions it does not mention
+            return Err("layout holds more partitions than the buffer".into());
+        }
         let mut found = false;
         for e in entries.iter_mut() {
             e.RewritePartition = 1;
@@ -220,11 +312,23 @@ impl Dev for Disk {
         if !found {
             return Err(format!("partition {id} not in layout"));
         }
-        let size = std::mem::offset_of!(DRIVE_LAYOUT_INFORMATION_EX, PartitionEntry)
-            + count * std::mem::size_of::<PARTITION_INFORMATION_EX>();
+        let size = HEAD + count * ENTRY;
         let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, size) };
         self.h.ioctl(IOCTL_DISK_SET_DRIVE_LAYOUT_EX, bytes, &mut [])?;
+        if unsafe { FlushFileBuffers(self.h.0) } == 0 {
+            return Err(last_err("flush after layout change"));
+        }
         let _ = self.h.ioctl(IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+        // read the table back: the entry on disk must really carry the new start + type
+        let (mut buf, got) = self.raw_layout()?;
+        let (_, entries) = Self::split_layout(&mut buf, got);
+        let e = entries
+            .iter()
+            .find(|e| e.PartitionLength > 0 && guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionId }) == *id)
+            .ok_or("partition vanished from the table after layout update")?;
+        if e.StartingOffset as u64 != start || guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionType }) != ptype {
+            return Err("layout update did not stick".into());
+        }
         Ok(())
     }
 
@@ -246,68 +350,102 @@ impl Dev for Disk {
         Ok(())
     }
 
-    fn lock_volume(&self, start: u64) -> Result<(), String> {
-        if let Some(h) = lock_volume_at(self.number, start)? {
+    fn lock_volume(&self, start: u64, len: u64) -> Result<(), String> {
+        for h in lock_volumes_overlapping(self.number, start, len)? {
             self.locks.borrow_mut().push(h);
         }
         Ok(())
     }
 }
 
-/// All volume GUID paths (without trailing backslash) with their first extent (disk, offset).
-pub fn volumes() -> Vec<(String, u32, u64)> {
+/// One enumerated volume: GUID device path (no trailing backslash) and every disk extent
+/// it spans, as (disk number, byte offset, byte length).
+pub struct Volume {
+    pub dev: String,
+    pub extents: Vec<(u32, u64, u64)>,
+}
+
+/// Any of the volume's extents overlaps [start, start + len) on `disk`?
+fn covers(v: &Volume, disk: u32, start: u64, len: u64) -> bool {
+    v.extents.iter().any(|&(d, off, n)| d == disk && off < start + len && off + n > start)
+}
+
+/// Every volume Windows knows about. Fails rather than silently skipping a volume it
+/// cannot inspect: the callers make keep-out and system-disk decisions from this list.
+pub fn volumes() -> Result<Vec<Volume>, String> {
     let mut out = Vec::new();
     let mut name = [0u16; 64];
     let fh = unsafe { FindFirstVolumeW(name.as_mut_ptr(), name.len() as u32) };
     if fh == INVALID_HANDLE_VALUE {
-        return out;
+        return Err(last_err("FindFirstVolume"));
     }
+    let r = collect_volumes(fh, &mut name, &mut out);
+    unsafe { FindVolumeClose(fh) };
+    r.map(|_| out)
+}
+
+fn collect_volumes(fh: HANDLE, name: &mut [u16; 64], out: &mut Vec<Volume>) -> Result<(), String> {
     loop {
         let len = name.iter().position(|c| *c == 0).unwrap_or(0);
-        let path = String::from_utf16_lossy(&name[..len]);
-        let dev = path.trim_end_matches('\\').to_string();
-        if let Ok(h) = Handle::open(&dev, false, 0) {
-            if let Some((disk, off)) = first_extent(&h) {
-                out.push((dev, disk, off));
-            }
-        }
+        let dev = String::from_utf16_lossy(&name[..len]).trim_end_matches('\\').to_string();
+        // access 0: the extents IOCTL is FILE_ANY_ACCESS and works on volumes we may not read
+        let h = Handle::open_query(&dev, 0)?;
+        out.push(Volume { dev, extents: disk_extents(&h)? });
         if unsafe { FindNextVolumeW(fh, name.as_mut_ptr(), name.len() as u32) } == 0 {
-            break;
+            let e = unsafe { GetLastError() };
+            return if e == ERROR_NO_MORE_FILES { Ok(()) } else { Err(last_err("FindNextVolume")) };
         }
     }
-    unsafe { FindVolumeClose(fh) };
-    out
 }
 
-fn first_extent(h: &Handle) -> Option<(u32, u64)> {
-    let mut b = vec![0u64; 64];
-    let bytes = unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr() as *mut u8, 512) };
-    h.ioctl(IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], bytes).ok()?;
-    let ext = unsafe { &*(b.as_ptr() as *const VOLUME_DISK_EXTENTS) };
-    (ext.NumberOfDiskExtents >= 1).then(|| (ext.Extents[0].DiskNumber, ext.Extents[0].StartingOffset as u64))
+/// Every extent (disk, offset, length) of an open volume, growing the buffer until it fits.
+fn disk_extents(h: &Handle) -> Result<Vec<(u32, u64, u64)>, String> {
+    let mut b = vec![0u64; 4]; // header + one extent
+    for _ in 0..4 {
+        let bytes = unsafe { std::slice::from_raw_parts_mut(b.as_mut_ptr() as *mut u8, b.len() * 8) };
+        match h.ioctl(IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS, &[], bytes) {
+            Ok(_) => {
+                let n = (b[0] as u32 as usize).min((b.len() * 8 - 8) / DISK_EXTENT_SIZE);
+                return Ok((0..n)
+                    .map(|i| {
+                        let e = unsafe { std::ptr::read_unaligned(b.as_ptr().add(1 + 3 * i) as *const DISK_EXTENT) };
+                        (e.DiskNumber, e.StartingOffset as u64, e.ExtentLength as u64)
+                    })
+                    .collect());
+            }
+            Err(e) if err_code(&e) == Some(ERROR_MORE_DATA) => {
+                // NumberOfDiskExtents already holds the full count on a truncated reply
+                b = vec![0u64; 1 + 3 * (b[0] as u32 as usize) + 1];
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err("volume extents kept growing".into())
 }
+
+const DISK_EXTENT_SIZE: usize = std::mem::size_of::<DISK_EXTENT>();
 
 /// Disk number that holds the Windows directory.
-pub fn system_disk() -> Option<u32> {
+pub fn system_disk() -> Result<u32, String> {
     let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let letter = windir.get(..2)?;
-    let h = Handle::open(&format!(r"\\.\{letter}"), false, 0).ok()?;
-    first_extent(&h).map(|(d, _)| d)
+    let letter = windir.get(..2).ok_or("cannot tell the system drive letter")?;
+    let h = Handle::open_query(&format!(r"\\.\{letter}"), 0)?;
+    disk_extents(&h)?.first().map(|e| e.0).ok_or_else(|| "system volume has no disk extents".into())
 }
 
 /// Disk number and byte offset of the partition that holds the Windows directory (C:).
 pub fn system_partition() -> Option<(u32, u64)> {
     let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-    let h = Handle::open(&format!(r"\\.\{}", windir.get(..2)?), false, 0).ok()?;
-    first_extent(&h)
+    let h = Handle::open_query(&format!(r"\\.\{}", windir.get(..2)?), 0).ok()?;
+    disk_extents(&h).ok()?.first().map(|e| (e.0, e.1))
 }
 
-/// Mount points (drive letters) of the volume at disk/offset, for display.
+/// Mount points (drive letters) of the volume covering disk/offset, for display.
 pub fn volume_label_for(disk: u32, start: u64) -> Option<String> {
-    let (dev, ..) = volumes().into_iter().find(|(_, d, s)| *d == disk && *s == start)?;
+    let v = volumes().ok()?.into_iter().find(|v| covers(v, disk, start, 1))?;
     let mut buf = [0u16; 512];
     let mut n = 0u32;
-    let vname = wide(&format!("{dev}\\"));
+    let vname = wide(&format!("{}\\", v.dev));
     if unsafe { GetVolumePathNamesForVolumeNameW(vname.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut n) } == 0 {
         return None;
     }
@@ -319,22 +457,36 @@ pub fn volume_label_for(disk: u32, start: u64) -> Option<String> {
     Some(if s.is_empty() { "(no letter)".into() } else { s.join(" ") })
 }
 
-/// Lock and dismount the volume living at disk/offset, if Windows has one mounted there.
-/// Returns the handle that holds the lock (None if no volume exists there).
-fn lock_volume_at(disk: u32, start: u64) -> Result<Option<Handle>, String> {
-    let Some((dev, ..)) = volumes().into_iter().find(|(_, d, s)| *d == disk && *s == start) else {
-        return Ok(None);
-    };
-    let h = Handle::open(&dev, true, 0)?;
-    h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut [])
-        .map_err(|e| format!("cannot lock {dev} (files open? pagefile?): {e}"))?;
-    h.ioctl(FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
-    Ok(Some(h))
+/// Lock and dismount every volume device with an extent overlapping [start, start + len).
+/// Probes the \Device\HarddiskVolumeN namespace rather than FindFirstVolumeW: a volume
+/// dismounted while its partition was retyped (our crash window) loses its \\?\Volume{guid}
+/// name but keeps a mounted filesystem that still write-protects the extent — invisible to
+/// the MountManager enumeration. Absent numbers fail with ERROR_FILE_NOT_FOUND; anything
+/// else that cannot be opened or queried is a hard error, never a silent skip.
+fn lock_volumes_overlapping(disk: u32, start: u64, len: u64) -> Result<Vec<Handle>, String> {
+    let mut out = Vec::new();
+    for n in 1..=4096 {
+        let dev = format!(r"\\.\HarddiskVolume{n}");
+        let q = match Handle::open_query(&dev, 0) {
+            Ok(h) => h,
+            Err(e) if err_code(&e) == Some(ERROR_FILE_NOT_FOUND) => continue,
+            Err(e) => return Err(e),
+        };
+        if !disk_extents(&q)?.iter().any(|&(d, off, x)| d == disk && off < start + len && off + x > start) {
+            continue;
+        }
+        let h = Handle::open(&dev, true, 0)?;
+        h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut [])
+            .map_err(|e| format!("cannot lock {dev} (files open? pagefile?): {e}"))?;
+        h.ioctl(FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
+        out.push(h);
+    }
+    Ok(out)
 }
 
-/// Volume GUID path (no trailing backslash) of the volume at disk/offset.
-pub fn volume_at(disk: u32, start: u64) -> Option<String> {
-    volumes().into_iter().find(|(_, d, s)| *d == disk && *s == start).map(|(v, ..)| v)
+/// Volume GUID path (no trailing backslash) of the volume covering disk/offset.
+pub fn volume_at(disk: u32, start: u64) -> Result<Option<String>, String> {
+    Ok(volumes()?.into_iter().find(|v| covers(v, disk, start, 1)).map(|v| v.dev))
 }
 
 // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 27, METHOD_NEITHER, FILE_ANY_ACCESS)
@@ -351,20 +503,25 @@ impl RawVol {
     /// NTFS cluster allocation bitmap: (bitmap bytes, cluster count).
     pub fn bitmap(&self) -> Result<(Vec<u8>, u64), String> {
         let mut out = vec![0u64; 2 + 1024]; // header + first guess; grown below
-        loop {
+        for _ in 0..4 {
             let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 8) };
             match self.0.ioctl(FSCTL_GET_VOLUME_BITMAP, &0i64.to_le_bytes(), bytes) {
-                Ok(_) => break,
-                Err(e) if out[1] > 0 && e.contains("error 234") => {
-                    // ERROR_MORE_DATA: header holds the total cluster count
+                Ok(_) => {
+                    let clusters = out[1];
+                    if clusters > (out.len() as u64 - 2) * 64 {
+                        return Err("volume bitmap header inconsistent".into());
+                    }
+                    let b = unsafe { std::slice::from_raw_parts(out.as_ptr().add(2) as *const u8, clusters.div_ceil(8) as usize) };
+                    return Ok((b.to_vec(), clusters));
+                }
+                Err(e) if err_code(&e) == Some(ERROR_MORE_DATA) && out[1] > 0 => {
+                    // the header holds the total cluster count; grow and ask again
                     out = vec![0u64; 2 + (out[1] as usize).div_ceil(64) + 1];
                 }
                 Err(e) => return Err(e),
             }
         }
-        let clusters = out[1];
-        let bytes = unsafe { std::slice::from_raw_parts(out.as_ptr().add(2) as *const u8, clusters.div_ceil(8) as usize) };
-        Ok((bytes.to_vec(), clusters))
+        Err("volume bitmap kept growing".into())
     }
 }
 
@@ -400,17 +557,9 @@ impl Disk {
 }
 
 impl Disk {
-    fn layout_buf(&self) -> Result<Vec<u64>, String> {
-        let mut buf = vec![0u64; LAYOUT_BUF / 8];
-        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, LAYOUT_BUF) };
-        self.h.ioctl(IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], bytes)?;
-        Ok(buf)
-    }
-
     /// Partition style and the types of the (non-empty) partitions, as Windows reports them.
-    fn kinds(buf: &mut [u64]) -> (Style, Vec<PartType>) {
-        let (li, entries) = Self::entries(buf);
-        let style = match li.PartitionStyle as i32 {
+    fn kinds(style: u32, entries: &[PARTITION_INFORMATION_EX]) -> (Style, Vec<PartType>) {
+        let style = match style as i32 {
             PARTITION_STYLE_GPT => Style::Gpt,
             PARTITION_STYLE_MBR => Style::Mbr,
             _ => Style::Raw,
@@ -434,9 +583,24 @@ impl Disk {
 
     /// Refuse a dynamic disk or Storage Spaces pool member as the clone target.
     pub fn check_target(&self) -> Result<(), String> {
-        let (_, types) = Self::kinds(&mut self.layout_buf()?);
-        support::check_target(self.number, &types)
+        let (mut buf, got) = self.layout_raw()?;
+        let (head, entries) = Self::split_layout(&mut buf, got);
+        let h = head.ok_or("short drive layout")?;
+        support::check_target(self.number, &Self::kinds(h.style, entries).1)
     }
+}
+
+/// Rename like `std::fs::rename`, but durable: MOVEFILE_WRITE_THROUGH makes the rename
+/// itself reach the disk before returning. A plain rename can be lost to a power failure
+/// (directory metadata is only cached), which would roll a journal back to an older state.
+pub fn rename_durable(from: &Path, to: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let w = |p: &Path| p.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<u16>>();
+    let (f, t) = (w(from), w(to));
+    if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
+        return Err(last_err(&format!("rename {}", from.display())));
+    }
+    Ok(())
 }
 
 // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 28, METHOD_NEITHER, FILE_ANY_ACCESS)
@@ -472,8 +636,9 @@ pub fn file_runs(path: &str) -> Result<Option<Vec<(u64, u64)>>, String> {
         let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 8) };
         let more = match h.ioctl(FSCTL_GET_RETRIEVAL_POINTERS, &vcn.to_le_bytes(), bytes) {
             Ok(_) => false,
-            Err(e) if e.contains("error 234)") => true, // ERROR_MORE_DATA: continue after the last extent
-            Err(e) if e.contains("error 38)") => false, // ERROR_HANDLE_EOF: no clusters (resident or empty)
+            Err(e) if err_code(&e) == Some(ERROR_MORE_DATA) => true, // continue after the last extent
+            // EOF: nothing was written to the buffer this call; the extents so far are complete
+            Err(e) if err_code(&e) == Some(ERROR_HANDLE_EOF) => return Ok(Some(runs)),
             Err(e) => return Err(format!("{path}: {e}")),
         };
         let n = out[0] as u32 as usize;
@@ -511,7 +676,13 @@ pub fn enable_backup_privilege() {
             Privileges: [LUID_AND_ATTRIBUTES { Luid: std::mem::zeroed(), Attributes: SE_PRIVILEGE_ENABLED }],
         };
         if LookupPrivilegeValueW(null(), wide("SeBackupPrivilege").as_ptr(), &mut tp.Privileges[0].Luid) != 0 {
-            AdjustTokenPrivileges(tok.0, 0, &tp, 0, null_mut(), null_mut());
+            // AdjustTokenPrivileges reports success even when it assigned nothing;
+            // GetLastError distinguishes ERROR_NOT_ALL_ASSIGNED
+            let ok = AdjustTokenPrivileges(tok.0, 0, &tp, 0, null_mut(), null_mut());
+            let e = GetLastError();
+            if ok == 0 || e == ERROR_NOT_ALL_ASSIGNED {
+                eprintln!("warning: could not enable SeBackupPrivilege (Win32 error {e})");
+            }
         }
     }
 }

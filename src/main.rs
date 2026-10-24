@@ -26,13 +26,19 @@ struct FileJournal<'a>(&'a Path);
 impl JournalStore for FileJournal<'_> {
     fn save(&mut self, j: &Journal) -> Result<(), String> {
         use std::io::Write;
-        let tmp = self.0.with_extension("tmp");
+        // append ".tmp" (never with_extension: a journal named *.tmp would be the same
+        // path, and create() would truncate the live journal)
+        let mut tmp = self.0.to_path_buf().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
         {
             let mut f = std::fs::File::create(&tmp).map_err(|e| format!("journal write: {e}"))?;
             f.write_all(j.to_text().as_bytes()).map_err(|e| format!("journal write: {e}"))?;
             f.sync_all().map_err(|e| format!("journal sync: {e}"))?;
         }
-        std::fs::rename(&tmp, self.0).map_err(|e| format!("journal rename: {e}"))
+        // the rename must be durable too: a plain rename can be lost by a power failure,
+        // rolling the on-disk journal back to an older state than the copy reached
+        win::rename_durable(&tmp, self.0)
     }
 
     fn remove(&mut self) -> Result<(), String> {
@@ -129,7 +135,7 @@ fn cmd_list(disk: u32) -> Result<(), String> {
         d.sector_size,
         mib(l.usable_start),
         mib(l.usable_end),
-        if win::system_disk() == Some(disk) { "  [SYSTEM DISK]" } else { "" }
+        if win::system_disk().ok() == Some(disk) { "  [SYSTEM DISK]" } else { "" }
     );
     let mut parts = l.parts.clone();
     parts.sort_by_key(|p| p.start);
@@ -216,7 +222,8 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
 }
 
 fn check_system_disk(disk: u32, o: &Opts) -> Result<(), String> {
-    if win::system_disk() == Some(disk) && !o.allow_system_disk {
+    // fail closed: when we cannot tell which disk the OS is on, do not guess
+    if win::system_disk()? == disk && !o.allow_system_disk {
         return Err(format!("disk {disk} holds the running Windows; refusing without --allow-system-disk"));
     }
     Ok(())

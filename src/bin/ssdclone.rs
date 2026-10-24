@@ -56,13 +56,15 @@ fn gib(v: u64) -> String {
     format!("{:.2} GiB", v as f64 / (1u64 << 30) as f64)
 }
 
-/// Run a PowerShell snippet, preferring PowerShell 7.
+/// Run a PowerShell snippet, preferring PowerShell 7. A script that ran and failed is NOT
+/// re-run under the other interpreter: the scripts are not all idempotent (VSS creation
+/// would leave a second snapshot behind). Only a spawn failure falls through.
 fn powershell(script: &str) -> Result<String, String> {
     let mut last = String::new();
     for exe in ["pwsh", "powershell"] {
         match Command::new(exe).args(["-NoProfile", "-NonInteractive", "-Command", script]).output() {
             Ok(o) if o.status.success() => return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
-            Ok(o) => last = format!("{exe}: {}", String::from_utf8_lossy(&o.stderr).trim()),
+            Ok(o) => return Err(format!("{exe}: {}", String::from_utf8_lossy(&o.stderr).trim())),
             Err(e) => last = format!("{exe}: {e}"),
         }
     }
@@ -88,20 +90,30 @@ impl Snapshot {
         ))
         .map_err(|e| format!("VSS snapshot of {volume}: {e}"))?;
         let (id, dev) = out.lines().last().unwrap_or("").split_once('|').ok_or(format!("unexpected VSS output: {out}"))?;
-        let snap = Snapshot { id: id.to_string(), dev: dev.to_string(), vol: RawVol::open(dev)? };
-        Ok(snap)
+        // the shadow exists from here on: if opening its device fails, delete it before
+        // propagating, or it would leak until the next reboot
+        match RawVol::open(dev) {
+            Ok(vol) => Ok(Snapshot { id: id.to_string(), dev: dev.to_string(), vol }),
+            Err(e) => {
+                Self::delete(id);
+                Err(e)
+            }
+        }
+    }
+
+    fn delete(id: &str) {
+        let r = powershell(&format!(
+            "Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq '{id}' | Remove-CimInstance"
+        ));
+        if let Err(e) = r {
+            eprintln!("warning: could not delete snapshot {id}: {e}");
+        }
     }
 }
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        let r = powershell(&format!(
-            "Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq '{}' | Remove-CimInstance",
-            self.id
-        ));
-        if let Err(e) = r {
-            eprintln!("warning: could not delete snapshot {}: {e}", self.id);
-        }
+        Self::delete(&self.id);
     }
 }
 
@@ -195,7 +207,7 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool, d
     if encrypted && !decrypt {
         return Err(format!("partition #{} is BitLocker-encrypted", e.index + 1)); // see encrypted_partitions
     }
-    let mounted = win::volume_at(src.number, offset);
+    let mounted = win::volume_at(src.number, offset)?;
     // The disk holds ciphertext, but an unlocked BitLocker volume reads as plain NTFS through its
     // volume device and its VSS snapshots (fvevol presents the decrypted view, boot sector included).
     let boot = match (&mounted, encrypted) {
@@ -357,7 +369,7 @@ fn encrypted_partitions(src: &Disk, entries: &[gpt::Entry], ss: u64) -> Result<V
         // a drive root ("C:\"), not a folder mount point on some other volume
         let letter = win::volume_label_for(src.number, offset)
             .and_then(|l| l.split(' ').find(|p| p.len() == 3 && p.ends_with(":\\")).map(|p| p[..2].to_string()));
-        let guid_path = win::volume_at(src.number, offset);
+        let guid_path = win::volume_at(src.number, offset)?;
         let volume = match (letter, &guid_path) {
             (Some(l), _) => l,
             (None, Some(g)) => format!("{g}\\"),
@@ -372,12 +384,8 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, gro
     if src_no == dst_no {
         return Err("source and target are the same disk".into());
     }
-    if win::system_disk() == Some(dst_no) {
+    if win::system_disk()? == dst_no {
         return Err(format!("disk {dst_no} holds the running Windows; it cannot be the target"));
-    }
-    let busy: Vec<String> = win::volumes().into_iter().filter(|(_, d, _)| *d == dst_no).map(|(v, ..)| v).collect();
-    if !busy.is_empty() {
-        return Err(format!("target disk {dst_no} has volumes ({}); wipe it first (diskpart: select disk {dst_no}, clean)", busy.join(", ")));
     }
     win::enable_backup_privilege(); // to list the snapshots' System Volume Information
     let src = Disk::open(src_no, false)?; // read-only: the source is never written
@@ -385,6 +393,23 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, gro
     // basic GPT only (no MBR, dynamic or Storage Spaces), and the same logical sector size
     src.check_source()?;
     dst.check_target()?;
+    // the target must be truly empty: a Linux/NAS/Storage Spaces disk shows no Windows
+    // volumes but still has partition entries worth refusing to overwrite
+    let (style, parts) = dst.partition_map().map_err(|e| format!("cannot read the target's partition table: {e}"))?;
+    if !parts.is_empty() {
+        let name = |s: u32| match s {
+            0 => "MBR",
+            1 => "GPT",
+            2 => "RAW",
+            _ => "unknown",
+        };
+        let list: Vec<String> = parts.iter().map(|(o, l)| format!("{}..{}", gib(*o), gib(o + l))).collect();
+        return Err(format!(
+            "target disk {dst_no} has a {} partition table ({}); wipe it first (diskpart: select disk {dst_no}, clean)",
+            name(style),
+            list.join(", ")
+        ));
+    }
     let ss = src.sector_size as u64;
     support::check_sector_sizes(ss, dst.sector_size as u64)?;
 

@@ -151,7 +151,7 @@ impl Dev for MemDev {
         if crash { Err(CRASH.into()) } else { Ok(()) }
     }
 
-    fn lock_volume(&self, _start: u64) -> Result<(), String> {
+    fn lock_volume(&self, _start: u64, _len: u64) -> Result<(), String> {
         Ok(())
     }
 }
@@ -228,7 +228,7 @@ impl World {
             dev: MemDev {
                 geo: g.clone(),
                 data: RefCell::new(disk.clone()),
-                layout: RefCell::new(Layout { usable_start: 0, usable_end: g.disk_size(), parts: parts.clone() }),
+                layout: RefCell::new(Layout { disk_guid: id(0), usable_start: 0, usable_end: g.disk_size(), parts: parts.clone() }),
                 fault,
             },
             journal: Rc::new(RefCell::new(None)),
@@ -482,11 +482,11 @@ proptest! {
     #![proptest_config(ProptestConfig { cases: 500, failure_persistence: None, ..ProptestConfig::default() })]
 
     #[test]
-    fn journal_text_roundtrip(disk in any::<u32>(), done_frac in 0u64..=100, len in 1u64..1<<40,
+    fn journal_text_roundtrip(disk in any::<u32>(), g in any::<[u8; 16]>(), done_frac in 0u64..=100, len in 1u64..1<<40,
                               old in 0u64..1<<40, dist in 1u64..1<<40, chunk_frac in 1u64..=100,
                               phase in prop_oneof![Just(Phase::Hide), Just(Phase::Copy), Just(Phase::Finish)]) {
         let j = Journal {
-            disk, part_id: id(7), orig_type: guid::RECOVERY, old_start: old, new_start: old + dist,
+            disk, disk_guid: Guid(g), part_id: id(7), orig_type: guid::RECOVERY, old_start: old, new_start: old + dist,
             length: len, chunk: (dist * chunk_frac / 100).max(1), phase, done: len * done_frac / 100,
         };
         prop_assert_eq!(Journal::from_text(&j.to_text()), Ok(j));
@@ -499,9 +499,12 @@ proptest! {
         let g = g.geo;
         prop_assert!(j.chunk > 0);
         prop_assert!(j.chunk <= g.dist * g.ss);
+        if g.dist >= 2 {
+            prop_assert!(2 * j.chunk <= g.dist * g.ss, "margin: chunk {} more than half the distance", j.chunk);
+        }
         prop_assert!(j.chunk <= g.max_chunk * g.ss);
         prop_assert_eq!(j.chunk % g.ss, 0);
-        prop_assert_eq!(j.chunk, g.dist.min(g.max_chunk) * g.ss);
+        prop_assert_eq!(j.chunk, g.dist.min(g.max_chunk).min((g.dist / 2).max(1)) * g.ss);
     }
 }
 
@@ -584,11 +587,61 @@ fn simulated_crash_after_chunks() {
     let mut calls = vec![];
     let r = engine::run(&w.dev, &mut store, j, Some(2), &mut |d, l| calls.push((d, l)));
     assert_eq!(r, Err(engine::SIMULATED_CRASH.into()));
-    assert_eq!(calls, vec![(1024, 4096), (2048, 4096)]);
+    assert_eq!(calls, vec![(512, 4096), (1024, 4096)]);
     let j = Journal::from_text(w.journal.borrow().as_ref().unwrap()).unwrap();
-    assert_eq!((j.phase, j.done), (Phase::Copy, 2048));
+    assert_eq!((j.phase, j.done), (Phase::Copy, 1024));
     w.check();
     w.attempt(None).unwrap();
+    assert!(w.done());
+}
+
+#[test]
+fn resume_rejects_journal_of_another_disk() {
+    let w = World::new(&simple_geo(true));
+    let mut j = w.plan().unwrap();
+    j.disk_guid = id(9); // a journal written for a different disk
+    let before = w.snapshot();
+    let mut store = MemStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
+    let r = engine::run(&w.dev, &mut store, j, None, &mut |_, _| {});
+    assert!(r.unwrap_err().contains("different disk"));
+    assert!(w.snapshot() == before, "rejected resume must not touch anything");
+}
+
+#[test]
+fn resume_rejects_occupied_destination() {
+    let w = World::new(&simple_geo(true));
+    let j = w.plan().unwrap();
+    // a partition created into the destination after the journal was written
+    w.dev.layout.borrow_mut().parts.push(Part {
+        number: 7,
+        start: w.geo().new(),
+        length: 512,
+        ptype: guid::BASIC_DATA,
+        id: id(7),
+    });
+    let before = w.snapshot();
+    let mut store = MemStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
+    let r = engine::run(&w.dev, &mut store, j, None, &mut |_, _| {});
+    assert!(r.unwrap_err().contains("overlaps partition #7"));
+    assert!(w.snapshot() == before, "rejected resume must not touch anything");
+}
+
+#[test]
+fn resume_ignores_partition_adjacent_to_destination() {
+    // a partition that ends exactly where the destination begins does NOT overlap it;
+    // the gap needs room, so dist is larger than in simple_geo
+    let g = Geo { ss: 512, len: 8, dist: 10, right: true, max_chunk: 4, ntfs: true, ptype: guid::BASIC_DATA, seed: 42 };
+    let w = World::new(&g);
+    let j = w.plan().unwrap();
+    w.dev.layout.borrow_mut().parts.push(Part {
+        number: 7,
+        start: w.geo().new() - 512,
+        length: 512,
+        ptype: guid::BASIC_DATA,
+        id: id(7),
+    });
+    let mut store = MemStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
+    engine::run(&w.dev, &mut store, j, None, &mut |_, _| {}).unwrap();
     assert!(w.done());
 }
 
