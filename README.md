@@ -159,12 +159,14 @@ VMware テストの結果 (2026-10-24, Windows 11 Enterprise 評価版 26300, VM
 クラッシュ整合の複製として想定どおり。初回の実行では Data ボリュームの verify が VSS ストアの領域で失敗し、
 VSS ストア等の除外を入れるきっかけになった。
 
-`--decrypt` の結果 (同日、VMware、`-BitLocker data`): Data ボリュームを used-space-only で暗号化
-(回復パスワードのみ、XtsAes256) したまま複製 → PASS。複製のみで起動 → ハッシュ 8 件一致・
-C/Data とも NoErrorsFound・Data は解除なしでそのままマウントされ FullyDecrypted・複製上で
-BitLocker の再有効化も成功。元ボリュームの末尾 (FVE メタデータ領域) はゼロ埋め、バックアップ
-ブートセクタは所定の位置に書き戻される。`-BitLocker os` は OS ボリュームの暗号化も試す
-(TPM のない評価環境ではパスワード保護 + ポリシー変更が要り、時間がかかるので別スイッチ)。
+`--decrypt` の結果 (同日、VMware、`-BitLocker data` と `-BitLocker os`): PASS。
+`-BitLocker data` は Data ボリュームを、`-BitLocker os` は Data + OS ボリュームを used-space-only で
+暗号化 (Data は回復パスワード、C: は TPM がないのでパスワード保護 + ポリシー変更、XtsAes256)
+したまま複製 → 複製のみで起動 → ハッシュ 8 件一致・C/Data とも NoErrorsFound・両ボリュームとも
+解除なしでそのままマウントされ FullyDecrypted・複製上で BitLocker の再有効化も成功。
+元ボリュームの末尾 (FVE メタデータ領域) はゼロ埋め、バックアップブートセクタは所定の位置に
+書き戻される。暗号化した OS ボリュームの複製・読み戻し照合は BitLocker の復号が効くぶん遅い
+(この環境では約 40 分)。
 
 VMware テストの前提: VMware Workstation 15.5 以降 (Hyper-V 有効のホストでは WHP 経由で動く)、
 Windows 11 評価版 ISO (`-Iso`)、`-Dir` (既定 `X:\Virtual Machines\ssdclone-test`) に約 60 GB。
