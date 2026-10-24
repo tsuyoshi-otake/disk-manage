@@ -49,6 +49,9 @@ ssdclone:
 - BitLocker volumes are refused, except with `--decrypt`: then every encrypted volume must be
   unlocked + fully encrypted per `Win32_EncryptableVolume`, and it is copied through its VSS
   snapshot (the decrypted NTFS view) to a plaintext NTFS on the target, with a loud warning.
+  The decrypted view ends at the last NTFS cluster; everything past it (FVE metadata area) is
+  zeroed on the target — it cannot be read, and a plain target must not get it — and the
+  backup boot sector is written from the boot-sector copy (NTFS stores it as a duplicate).
 
 If you change engine.rs semantics, update the TLA+ spec and rerun TLC and the PBTs. If you change
 the copy or exclusion logic, rerun the VMware test.

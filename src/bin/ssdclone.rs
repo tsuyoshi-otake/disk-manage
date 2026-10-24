@@ -116,6 +116,8 @@ struct PartPlan {
     extents: Vec<Extent>,
     zero: Vec<Extent>,
     raw_tail: Vec<Extent>,
+    /// written after everything else: the backup boot sector a --decrypt target cannot copy
+    tail_fix: Option<(u64, Vec<u8>)>,
     /// what `unstable_files` left out, for the plan output
     left_out: Vec<String>,
 }
@@ -180,6 +182,7 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool, d
         extents: Vec::new(),
         zero: Vec::new(),
         raw_tail: whole(offset, len),
+        tail_fix: None,
         left_out: Vec::new(),
     };
     let boot = read_sector(src, offset, ss.max(512))?;
@@ -242,11 +245,20 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool, d
     };
     // past the last cluster: the backup boot sector (static, read from the disk itself)
     let tail = clusters * geom.cluster_size;
-    let mut extents = extents_of(&bitmap);
+    let mut zero = extents_of(&zero_map);
     let mut raw_tail = whole(offset + tail, len - tail);
+    let mut tail_fix = None;
     if encrypted {
-        // on the disk it is ciphertext: take it from the snapshot as well
-        extents.extend(raw_tail.drain(..).map(|x| Extent { src: x.src - offset, ..x }));
+        // On the disk the tail is ciphertext, and the decrypted view stops at the last NTFS
+        // cluster: a read past it fails, and a plain target must not get the FVE metadata that
+        // fills the rest anyway. Zero all of it, and write the backup boot sector (a copy of
+        // the boot sector, kept at the NTFS volume's last sector) ourselves.
+        zero.extend(raw_tail.drain(..));
+        let ntfs_end = (geom.total_sectors + 1) * geom.bytes_per_sector;
+        let back = ntfs_end.checked_sub(geom.bytes_per_sector);
+        if let Some(back) = back.filter(|b| *b <= len && b % ss == 0 && geom.bytes_per_sector as usize <= boot.len()) {
+            tail_fix = Some((offset + back, boot[..geom.bytes_per_sector as usize].to_vec()));
+        }
     }
     Ok(PartPlan {
         entry: e.clone(),
@@ -254,9 +266,10 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool, d
         len,
         method,
         src: Src::Snap(snap),
-        extents,
-        zero: extents_of(&zero_map),
+        extents: extents_of(&bitmap),
+        zero,
         raw_tail,
+        tail_fix,
         left_out,
     })
 }
@@ -408,6 +421,12 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, dec
         for (from, extents) in parts {
             let base = done;
             done += clone::copy_extents(from, &dst, extents, buf.as_mut(), vbuf.as_mut(), verify, &mut |n| prog(base + n))?;
+        }
+        if let Some((off, data)) = &p.tail_fix {
+            write_aligned(&dst, *off, data)?;
+            if verify && read_sector(&dst, *off, data.len() as u64)? != *data {
+                return Err(format!("verify failed: {} bytes at target offset {off}", data.len()));
+            }
         }
         eprintln!("\r  {label}: done{}                              ", if verify { ", verified" } else { "" });
     }
