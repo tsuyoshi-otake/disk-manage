@@ -13,6 +13,7 @@
 #[path = "../win.rs"]
 mod win;
 
+use partmove::bitlocker;
 use partmove::clone::{self, Extent, NtfsGeom};
 use partmove::engine::Dev;
 use partmove::gpt;
@@ -181,12 +182,8 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool) -
         left_out: Vec::new(),
     };
     let boot = read_sector(src, offset, ss.max(512))?;
-    if boot.get(3..11) == Some(b"-FVE-FS-") {
-        // a raw copy of a mounted BitLocker volume would be torn, and a snapshot is plaintext
-        return Err(format!(
-            "partition #{} is BitLocker-encrypted: turn BitLocker off for it first (manage-bde -off)",
-            e.index + 1
-        ));
+    if bitlocker::is_encrypted(&boot) {
+        return Err(format!("partition #{} is BitLocker-encrypted", e.index + 1)); // see encrypted_partitions
     }
     let mounted = win::volume_at(src.number, offset);
     let Some(geom) = NtfsGeom::parse(&boot) else {
@@ -234,6 +231,27 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool) -
     })
 }
 
+/// Source partitions with a BitLocker volume header, named the way manage-bde takes them.
+fn encrypted_partitions(src: &Disk, entries: &[gpt::Entry], ss: u64) -> Result<Vec<bitlocker::Encrypted>, String> {
+    let mut out = Vec::new();
+    for e in entries {
+        let offset = e.first_lba * ss;
+        if !bitlocker::is_encrypted(&read_sector(src, offset, ss.max(512))?) {
+            continue;
+        }
+        // a drive root ("C:\"), not a folder mount point on some other volume
+        let letter = win::volume_label_for(src.number, offset)
+            .and_then(|l| l.split(' ').find(|p| p.len() == 3 && p.ends_with(":\\")).map(|p| p[..2].to_string()));
+        let volume = match (letter, win::volume_at(src.number, offset)) {
+            (Some(l), _) => l,
+            (None, Some(guid_path)) => format!("{guid_path}\\"),
+            (None, None) => "<volume>".into(),
+        };
+        out.push(bitlocker::Encrypted { partition: e.index + 1, volume });
+    }
+    Ok(out)
+}
+
 fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> Result<(), String> {
     if src_no == dst_no {
         return Err("source and target are the same disk".into());
@@ -266,6 +284,11 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
         hdr.disk_guid,
         entries.len()
     );
+    // a raw copy of a mounted BitLocker volume would be torn: refuse before planning anything
+    let encrypted = encrypted_partitions(&src, &entries, ss)?;
+    if !encrypted.is_empty() {
+        return Err(bitlocker::refusal(&encrypted, src_no, dst_no));
+    }
     let mut plans = Vec::new();
     for e in &entries {
         let p = plan_partition(&src, e, ss, apply, vss)?;

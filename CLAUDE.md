@@ -21,6 +21,7 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   - `guid.rs`: GUIDs, including the `MOVING` type GUID.
   - `gpt.rs`: parse and build GPT.
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
+  - `bitlocker.rs`: the `-FVE-FS-` check and the guidance printed when ssdclone refuses.
 - `src/win.rs`: every Win32 call (disk/volume IOCTLs, volume bitmap, retrieval pointers,
   SeBackupPrivilege). It is covered only by the VHDX/VMware tests.
 - `src/main.rs` is the partmove CLI. `src/bin/ssdclone.rs` is the ssdclone CLI: it creates and

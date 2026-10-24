@@ -1,6 +1,7 @@
 //! partmove core: everything that does not touch Win32, so it can be tested against an
 //! in-memory disk (tests/pbt.rs) and mutation-tested.
 
+pub mod bitlocker;
 pub mod clone;
 pub mod engine;
 pub mod gpt;

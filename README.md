@@ -86,8 +86,8 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify]
 
 拒否する条件: 宛先 = 元、宛先が起動中 Windows のディスク、宛先にボリュームがある、
 論理セクタサイズが違う、最後のパーティションが宛先に収まらない、BitLocker で暗号化された
-パーティションがある (先に `manage-bde -off` で解除する。VSS から使用中クラスタだけを読む方式は
-暗号化ボリュームに使えず、生コピーでは稼働中の不整合な状態になるため)。
+パーティションがある (生コピーでは稼働中の不整合な状態になるため。手順は下の「BitLocker /
+デバイスの暗号化」)。
 
 注意:
 
@@ -98,6 +98,22 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify]
 - ボリュームごとに別のスナップショットなので、ボリューム間は数秒ずれた時点になる
 - 複製先の初回マウント時、各 NTFS ボリュームで volsnap のイベント 29 (「検出時にシャドウ コピーが中止されました」)
   が 1 回ずつ記録される。ゼロ埋めした VSS ストアを volsnap が破棄した記録で、以後は出ず、VSS は普通に使える
+
+## BitLocker / デバイスの暗号化
+
+Windows 11 の新しい PC では「デバイスの暗号化」(BitLocker) が最初から有効なことが多い。暗号化された
+パーティション (ブートセクタが `-FVE-FS-`) があると、ssdclone は dry run の時点で拒否し、該当する
+ボリュームを挙げて次の手順を表示する:
+
+1. `manage-bde -status` で各ボリュームの状態を確認する
+2. 回復キーを控える: `manage-bde -protectors -get C:`。このディスク以外の場所に保存する
+   (Microsoft アカウントでデバイスの暗号化を有効にした場合は https://aka.ms/myrecoverykey にもある)
+3. `manage-bde -off C:` (設定 > デバイスの暗号化 > オフ でも同じ) で解除し、`manage-bde -status` の
+   変換状態が「暗号化は完全に解除されています」(Fully Decrypted) になるまで待つ。バックグラウンドで進み、
+   PC はその間も使える
+4. `ssdclone clone 0 N --apply`
+5. 新しいディスクで起動したら `manage-bde -on C: -RecoveryPassword` (または設定でオン) で暗号化し直し、
+   新しい回復キーを控える。元のディスクは復号されたままなので、再利用・廃棄の前に消去か再暗号化する
 
 # 検証
 
@@ -130,6 +146,7 @@ Windows 11 の TPM/セキュアブート要件は DISM 展開なので問われ�
 src/
   lib.rs, engine.rs, guid.rs   partmove の中核 (Win32 非依存。インメモリディスクでテスト)
   gpt.rs, clone.rs             GPT の解析/生成、NTFS ビットマップ→範囲、範囲コピー + verify
+  bitlocker.rs                 BitLocker ボリュームの判定、拒否時に表示する手順
   win.rs                       Win32 (ディスク/ボリューム IOCTL、VSS、特権)
   main.rs                      partmove CLI
   bin/ssdclone.rs              ssdclone CLI
