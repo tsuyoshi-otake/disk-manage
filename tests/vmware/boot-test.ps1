@@ -12,8 +12,11 @@
 #          (re-test after a change: -Stage payload,clone,boot)
 #   clone: boot with both disks; guest (finishes setup,) clones disk -> target, powers off
 #   boot:  boot from the target alone; guest verifies, powers off
+# Other Windows versions: -Iso <ISO> [-ImageIndex <n>] -Dir <own VM dir>, e.g. the Windows 10
+# 22H2 Enterprise evaluation ISO (index 1 = Windows 10 Enterprise Evaluation).
 param(
     [string]$Iso = 'X:\Download\win11eval\win11-26h2-enterprise-eval-en-us.iso',
+    [int]$ImageIndex = 1,
     [string]$Dir = 'X:\Virtual Machines\ssdclone-test',
     [int]$SourceGB = 40,
     [int]$TargetGB = 48,
@@ -155,9 +158,9 @@ assign letter=$($L.Data)
     try {
         $src = ($img | Get-Volume).DriveLetter
         $wim = "${src}:\sources\install.wim", "${src}:\sources\install.esd" | Where-Object { Test-Path $_ } | Select-Object -First 1
-        dism /English /Get-WimInfo "/WimFile:$wim" /Index:1 | Select-String 'Name|Version|Size'
+        dism /English /Get-WimInfo "/WimFile:$wim" "/Index:$ImageIndex" | Select-String 'Name|Version|Size'
         Write-Host "applying the image to $w (10-20 minutes on a HDD)"
-        Exec dism /English /Apply-Image "/ImageFile:$wim" /Index:1 "/ApplyDir:$w\"
+        Exec dism /English /Apply-Image "/ImageFile:$wim" "/Index:$ImageIndex" "/ApplyDir:$w\"
     } finally { Dismount-DiskImage $Iso | Out-Null }
 }
 

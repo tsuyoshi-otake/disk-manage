@@ -35,9 +35,15 @@ $before = Get-ChildItem R:\, S:\ -Recurse -File -Force -ErrorAction SilentlyCont
     Where-Object { $_.FullName -notmatch 'System Volume Information' } |
     ForEach-Object { [pscustomobject]@{ Path = $_.FullName.Substring(3); Hash = (Get-FileHash $_.FullName).Hash } }
 
-Invoke-DP "create vdisk file=`"$dst`" maximum=5120 type=expandable`nattach vdisk"
+# the target gets the source's logical sector size (4Kn after vhdx-test.ps1 -SectorSize 4096)
+$ss = (Get-Disk $srcDisk).LogicalSectorSize
+if ($ss -eq 512) { Invoke-DP "create vdisk file=`"$dst`" maximum=5120 type=expandable`nattach vdisk" }
+else {
+    & "$PSScriptRoot\new-vhdx.ps1" -Path $dst -SizeMB 5120 -SectorSize $ss
+    Invoke-DP "select vdisk file=`"$dst`"`nattach vdisk"
+}
 $dstDisk = (Get-DiskImage $dst | Get-Disk).Number
-Write-Host "source disk $srcDisk -> target disk $dstDisk"
+Write-Host "source disk $srcDisk -> target disk $dstDisk ($ss-byte sectors)"
 
 & $exe clone $srcDisk $dstDisk --apply
 if ($LASTEXITCODE -ne 0) { throw "ssdclone failed" }
