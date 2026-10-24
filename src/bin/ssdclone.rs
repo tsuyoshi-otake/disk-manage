@@ -29,13 +29,14 @@ fn main() {
     let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
     let r = match pos.first().map(|s| s.as_str()) {
         Some("clone") if pos.len() == 3 => match (pos[1].parse(), pos[2].parse()) {
-            (Ok(s), Ok(d)) => cmd_clone(s, d, flag("--apply"), !flag("--no-vss"), !flag("--no-verify")),
+            (Ok(s), Ok(d)) => cmd_clone(s, d, flag("--apply"), !flag("--no-vss"), !flag("--no-verify"), flag("--decrypt")),
             _ => Err("bad disk number".into()),
         },
         _ => {
             eprintln!(
-                "usage:\n  ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify]\n\
-                 Dry run unless --apply. The target must have no volumes (diskpart: clean)."
+                "usage:\n  ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--decrypt]\n\
+                 Dry run unless --apply. The target must have no volumes (diskpart: clean).\n\
+                 --decrypt: copy unlocked BitLocker volumes as plain (unencrypted) NTFS."
             );
             exit(2);
         }
@@ -164,7 +165,7 @@ fn write_aligned(d: &Disk, off: u64, data: &[u8]) -> Result<(), String> {
     Dev::write_at(d, off, b.as_mut())
 }
 
-fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool) -> Result<PartPlan, String> {
+fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool, decrypt: bool) -> Result<PartPlan, String> {
     let offset = e.first_lba * ss;
     let len = (e.last_lba - e.first_lba + 1) * ss;
     let whole = |at: u64, n: u64| -> Vec<Extent> {
@@ -182,20 +183,38 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool) -
         left_out: Vec::new(),
     };
     let boot = read_sector(src, offset, ss.max(512))?;
-    if bitlocker::is_encrypted(&boot) {
+    let encrypted = bitlocker::is_encrypted(&boot);
+    if encrypted && !decrypt {
         return Err(format!("partition #{} is BitLocker-encrypted", e.index + 1)); // see encrypted_partitions
     }
     let mounted = win::volume_at(src.number, offset);
+    // The disk holds ciphertext, but an unlocked BitLocker volume reads as plain NTFS through its
+    // volume device and its VSS snapshots (fvevol presents the decrypted view, boot sector included).
+    let boot = match (&mounted, encrypted) {
+        (Some(v), true) => read_head(&RawVol::open(v)?, ss.max(512))?,
+        (None, true) => return Err(format!("partition #{} is BitLocker-encrypted and has no volume", e.index + 1)),
+        (_, false) => boot,
+    };
     let Some(geom) = NtfsGeom::parse(&boot) else {
+        if encrypted {
+            return Err(format!("partition #{}: the unlocked BitLocker volume is not NTFS", e.index + 1));
+        }
         return Ok(raw(if mounted.is_some() { "raw (mounted, not NTFS: copied live)" } else { "raw" }));
     };
     let Some(volume) = mounted.filter(|_| vss) else {
+        if encrypted {
+            return Err("--decrypt reads BitLocker volumes through a VSS snapshot; drop --no-vss".into());
+        }
         return Ok(raw("raw (NTFS, no snapshot)"));
     };
+    let method = if encrypted { "NTFS via VSS, allocated clusters, BitLocker -> UNENCRYPTED" } else { "NTFS via VSS, allocated clusters" };
     if !apply {
-        return Ok(PartPlan { method: "NTFS via VSS, allocated clusters", ..raw("") });
+        return Ok(PartPlan { method, ..raw("") });
     }
     let snap = Snapshot::create(&volume)?;
+    if encrypted && NtfsGeom::parse(&read_head(&snap.vol, ss.max(512))?) != Some(geom) {
+        return Err(format!("{volume}: the snapshot does not read as the same plain NTFS volume"));
+    }
     let (mut bitmap, clusters) = snap.vol.bitmap()?;
     if clusters > geom.clusters() || clusters * geom.cluster_size > len {
         return Err(format!("{volume}: bitmap covers {clusters} clusters, boot sector says {}", geom.clusters()));
@@ -218,21 +237,49 @@ fn plan_partition(src: &Disk, e: &gpt::Entry, ss: u64, apply: bool, vss: bool) -
     };
     // past the last cluster: the backup boot sector (static, read from the disk itself)
     let tail = clusters * geom.cluster_size;
+    let mut extents = extents_of(&bitmap);
+    let mut raw_tail = whole(offset + tail, len - tail);
+    if encrypted {
+        // on the disk it is ciphertext: take it from the snapshot as well
+        extents.extend(raw_tail.drain(..).map(|x| Extent { src: x.src - offset, ..x }));
+    }
     Ok(PartPlan {
         entry: e.clone(),
         offset,
         len,
-        method: "NTFS via VSS, allocated clusters",
+        method,
         src: Src::Snap(snap),
-        extents: extents_of(&bitmap),
+        extents,
         zero: extents_of(&zero_map),
-        raw_tail: whole(offset + tail, len - tail),
+        raw_tail,
         left_out,
     })
 }
 
-/// Source partitions with a BitLocker volume header, named the way manage-bde takes them.
-fn encrypted_partitions(src: &Disk, entries: &[gpt::Entry], ss: u64) -> Result<Vec<bitlocker::Encrypted>, String> {
+fn read_head(r: &dyn clone::ReadAt, len: u64) -> Result<Vec<u8>, String> {
+    let mut b = AlignedBuf::new(len as usize);
+    r.read_at(0, b.as_mut())?;
+    Ok(b.as_mut().to_vec())
+}
+
+/// Conversion and lock state of the volume at a volume GUID path (Win32_EncryptableVolume).
+fn bde_state(guid_path: &str) -> Result<bitlocker::VolumeState, String> {
+    let out = powershell(&format!(
+        "$v = Get-CimInstance -Namespace root/cimv2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume | \
+         Where-Object {{ $_.DeviceID.TrimEnd('\\') -eq '{guid_path}' }}; \
+         if (-not $v) {{ throw 'no Win32_EncryptableVolume for it' }}; \
+         $c = Invoke-CimMethod -InputObject $v -MethodName GetConversionStatus; \
+         $l = Invoke-CimMethod -InputObject $v -MethodName GetLockStatus; \
+         \"$($c.ConversionStatus)|$($c.EncryptionPercentage)|$($l.LockStatus)\""
+    ))
+    .map_err(|e| format!("BitLocker state of {guid_path}: {e}"))?;
+    bitlocker::VolumeState::parse(out.lines().last().unwrap_or(""))
+        .ok_or_else(|| format!("BitLocker state of {guid_path}: unexpected output {out:?}"))
+}
+
+/// Source partitions with a BitLocker volume header, named the way manage-bde takes them, with
+/// their volume GUID paths.
+fn encrypted_partitions(src: &Disk, entries: &[gpt::Entry], ss: u64) -> Result<Vec<(bitlocker::Encrypted, Option<String>)>, String> {
     let mut out = Vec::new();
     for e in entries {
         let offset = e.first_lba * ss;
@@ -242,17 +289,18 @@ fn encrypted_partitions(src: &Disk, entries: &[gpt::Entry], ss: u64) -> Result<V
         // a drive root ("C:\"), not a folder mount point on some other volume
         let letter = win::volume_label_for(src.number, offset)
             .and_then(|l| l.split(' ').find(|p| p.len() == 3 && p.ends_with(":\\")).map(|p| p[..2].to_string()));
-        let volume = match (letter, win::volume_at(src.number, offset)) {
+        let guid_path = win::volume_at(src.number, offset);
+        let volume = match (letter, &guid_path) {
             (Some(l), _) => l,
-            (None, Some(guid_path)) => format!("{guid_path}\\"),
+            (None, Some(g)) => format!("{g}\\"),
             (None, None) => "<volume>".into(),
         };
-        out.push(bitlocker::Encrypted { partition: e.index + 1, volume });
+        out.push((bitlocker::Encrypted { partition: e.index + 1, volume }, guid_path));
     }
     Ok(out)
 }
 
-fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> Result<(), String> {
+fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool, decrypt: bool) -> Result<(), String> {
     if src_no == dst_no {
         return Err("source and target are the same disk".into());
     }
@@ -284,14 +332,25 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
         hdr.disk_guid,
         entries.len()
     );
-    // a raw copy of a mounted BitLocker volume would be torn: refuse before planning anything
-    let encrypted = encrypted_partitions(&src, &entries, ss)?;
+    // a raw copy of a mounted BitLocker volume would be torn: refuse before planning anything,
+    // unless --decrypt and every encrypted volume is unlocked and fully encrypted
+    let (encrypted, guid_paths): (Vec<_>, Vec<_>) = encrypted_partitions(&src, &entries, ss)?.into_iter().unzip();
     if !encrypted.is_empty() {
-        return Err(bitlocker::refusal(&encrypted, src_no, dst_no));
+        if !decrypt {
+            return Err(bitlocker::refusal(&encrypted, src_no, dst_no));
+        }
+        if !vss {
+            return Err("--decrypt reads BitLocker volumes through a VSS snapshot; drop --no-vss".into());
+        }
+        for (e, g) in encrypted.iter().zip(&guid_paths) {
+            let g = g.as_deref().ok_or(format!("partition #{} is BitLocker-encrypted and has no volume", e.partition))?;
+            bitlocker::check_decryptable(e, &bde_state(g)?)?;
+        }
+        println!("{}", bitlocker::decrypt_warning(&encrypted));
     }
     let mut plans = Vec::new();
     for e in &entries {
-        let p = plan_partition(&src, e, ss, apply, vss)?;
+        let p = plan_partition(&src, e, ss, apply, vss, decrypt)?;
         let bytes: u64 = p.extents.iter().chain(&p.raw_tail).map(|x| x.len).sum();
         println!(
             "  #{:<2} {:<6} {:>10} @ {:>10}  {}{}",
@@ -365,5 +424,8 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
          are attached. Shut down, remove/swap the source disk, and boot from the target.",
         t0.elapsed().as_secs_f64()
     );
+    if !encrypted.is_empty() {
+        println!("{}", bitlocker::decrypt_warning(&encrypted));
+    }
     Ok(())
 }
