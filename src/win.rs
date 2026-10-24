@@ -592,7 +592,13 @@ pub fn enable_backup_privilege() {
             Privileges: [LUID_AND_ATTRIBUTES { Luid: std::mem::zeroed(), Attributes: SE_PRIVILEGE_ENABLED }],
         };
         if LookupPrivilegeValueW(null(), wide("SeBackupPrivilege").as_ptr(), &mut tp.Privileges[0].Luid) != 0 {
-            AdjustTokenPrivileges(tok.0, 0, &tp, 0, null_mut(), null_mut());
+            // AdjustTokenPrivileges reports success even when it assigned nothing;
+            // GetLastError distinguishes ERROR_NOT_ALL_ASSIGNED
+            let ok = AdjustTokenPrivileges(tok.0, 0, &tp, 0, null_mut(), null_mut());
+            let e = GetLastError();
+            if ok == 0 || e == ERROR_NOT_ALL_ASSIGNED {
+                eprintln!("warning: could not enable SeBackupPrivilege (Win32 error {e})");
+            }
         }
     }
 }
