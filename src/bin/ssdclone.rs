@@ -49,13 +49,15 @@ fn gib(v: u64) -> String {
     format!("{:.2} GiB", v as f64 / (1u64 << 30) as f64)
 }
 
-/// Run a PowerShell snippet, preferring PowerShell 7.
+/// Run a PowerShell snippet, preferring PowerShell 7. A script that ran and failed is NOT
+/// re-run under the other interpreter: the scripts are not all idempotent (VSS creation
+/// would leave a second snapshot behind). Only a spawn failure falls through.
 fn powershell(script: &str) -> Result<String, String> {
     let mut last = String::new();
     for exe in ["pwsh", "powershell"] {
         match Command::new(exe).args(["-NoProfile", "-NonInteractive", "-Command", script]).output() {
             Ok(o) if o.status.success() => return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
-            Ok(o) => last = format!("{exe}: {}", String::from_utf8_lossy(&o.stderr).trim()),
+            Ok(o) => return Err(format!("{exe}: {}", String::from_utf8_lossy(&o.stderr).trim())),
             Err(e) => last = format!("{exe}: {e}"),
         }
     }
@@ -81,20 +83,30 @@ impl Snapshot {
         ))
         .map_err(|e| format!("VSS snapshot of {volume}: {e}"))?;
         let (id, dev) = out.lines().last().unwrap_or("").split_once('|').ok_or(format!("unexpected VSS output: {out}"))?;
-        let snap = Snapshot { id: id.to_string(), dev: dev.to_string(), vol: RawVol::open(dev)? };
-        Ok(snap)
+        // the shadow exists from here on: if opening its device fails, delete it before
+        // propagating, or it would leak until the next reboot
+        match RawVol::open(dev) {
+            Ok(vol) => Ok(Snapshot { id: id.to_string(), dev: dev.to_string(), vol }),
+            Err(e) => {
+                Self::delete(id);
+                Err(e)
+            }
+        }
+    }
+
+    fn delete(id: &str) {
+        let r = powershell(&format!(
+            "Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq '{id}' | Remove-CimInstance"
+        ));
+        if let Err(e) = r {
+            eprintln!("warning: could not delete snapshot {id}: {e}");
+        }
     }
 }
 
 impl Drop for Snapshot {
     fn drop(&mut self) {
-        let r = powershell(&format!(
-            "Get-CimInstance Win32_ShadowCopy | Where-Object ID -eq '{}' | Remove-CimInstance",
-            self.id
-        ));
-        if let Err(e) = r {
-            eprintln!("warning: could not delete snapshot {}: {e}", self.id);
-        }
+        Self::delete(&self.id);
     }
 }
 
