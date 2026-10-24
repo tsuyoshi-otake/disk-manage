@@ -499,9 +499,12 @@ proptest! {
         let g = g.geo;
         prop_assert!(j.chunk > 0);
         prop_assert!(j.chunk <= g.dist * g.ss);
+        if g.dist >= 2 {
+            prop_assert!(2 * j.chunk <= g.dist * g.ss, "margin: chunk {} more than half the distance", j.chunk);
+        }
         prop_assert!(j.chunk <= g.max_chunk * g.ss);
         prop_assert_eq!(j.chunk % g.ss, 0);
-        prop_assert_eq!(j.chunk, g.dist.min(g.max_chunk) * g.ss);
+        prop_assert_eq!(j.chunk, g.dist.min(g.max_chunk).min((g.dist / 2).max(1)) * g.ss);
     }
 }
 
@@ -584,9 +587,9 @@ fn simulated_crash_after_chunks() {
     let mut calls = vec![];
     let r = engine::run(&w.dev, &mut store, j, Some(2), &mut |d, l| calls.push((d, l)));
     assert_eq!(r, Err(engine::SIMULATED_CRASH.into()));
-    assert_eq!(calls, vec![(1024, 4096), (2048, 4096)]);
+    assert_eq!(calls, vec![(512, 4096), (1024, 4096)]);
     let j = Journal::from_text(w.journal.borrow().as_ref().unwrap()).unwrap();
-    assert_eq!((j.phase, j.done), (Phase::Copy, 2048));
+    assert_eq!((j.phase, j.done), (Phase::Copy, 1024));
     w.check();
     w.attempt(None).unwrap();
     assert!(w.done());

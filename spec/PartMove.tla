@@ -10,7 +10,7 @@ EXTENDS Naturals, Integers, Sequences
 
 CONSTANTS PLen,       \* partition length in blocks
           Old, New,   \* start block before / after the move
-          Chunk,      \* max chunk size (the tool uses min(16 MiB, distance))
+          Chunk,      \* max chunk size (the tool uses min(16 MiB, distance/2))
           MaxCrashes, \* bound on crashes so the model is finite and terminates
           Hide        \* TRUE: retype the partition to MOVING before copying
 

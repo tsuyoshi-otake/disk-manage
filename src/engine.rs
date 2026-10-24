@@ -158,8 +158,12 @@ pub fn plan(disk: u32, l: &Layout, sector: u64, pnum: u32, new_start: u64, max_c
     }
     let distance = new_start.abs_diff(p.start);
     // Chunks never exceed the distance, so a chunk's destination never overlaps its own (or
-    // any not-yet-copied) source; and they stay sector multiples for unbuffered I/O.
-    let chunk = distance.min(max_chunk) / sector * sector;
+    // any not-yet-copied) source; and they stay sector multiples for unbuffered I/O. Half
+    // the distance is preferred to the full amount: a resume whose on-disk journal trailed
+    // by one save then re-reads only source bytes still intact (the durable journal rename
+    // is the real fix; this is the margin). Under two sectors there is no room for it.
+    let cap = if distance >= 2 * sector { distance / 2 } else { distance };
+    let chunk = distance.min(max_chunk).min(cap) / sector * sector;
     if chunk == 0 {
         return Err("chunk size below one sector".into());
     }
