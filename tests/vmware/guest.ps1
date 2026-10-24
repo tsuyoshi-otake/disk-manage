@@ -41,6 +41,49 @@ function Layout($disk) {
         [pscustomobject]@{ Offset = $_.Offset; Size = $_.Size; Type = $_.GptType; Guid = $_.Guid }
     }
 }
+# --grow-c mode (boot-test.ps1 -GrowC): the clone moves the partitions after C to its end
+$grow = Test-Path "$dir\grow-c"
+$recType = '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}'
+function ReAgentXml { Get-Content -Raw -ErrorAction SilentlyContinue C:\Windows\System32\Recovery\ReAgent.xml }
+# raw reads of a disk: .NET Framework's FileStream refuses \\.\ paths, but takes a handle
+if (-not ('RawDisk' -as [type])) {
+    Add-Type @'
+using System; using System.IO; using System.Runtime.InteropServices; using Microsoft.Win32.SafeHandles;
+public static class RawDisk {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFile(string name, uint access, uint share, IntPtr sec, uint disp, uint flags, IntPtr tmpl);
+    public static byte[] Read(string path, long offset, int len) {
+        using (SafeFileHandle h = CreateFile(path, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero)) {
+            if (h.IsInvalid) throw new System.ComponentModel.Win32Exception();
+            using (FileStream fs = new FileStream(h, FileAccess.Read, 1)) {
+                fs.Seek(offset, SeekOrigin.Begin);
+                byte[] b = new byte[len];
+                int n = 0;
+                while (n < len) { int r = fs.Read(b, n, len - n); if (r <= 0) break; n += r; }
+                return b;
+            }
+        }
+    }
+}
+'@
+}
+# NTFS "hidden sectors" (u32 at 0x1C) of the boot sector and of the backup at the partition's end,
+# against the partition's start LBA
+function HiddenSectors($disk) {
+    $ss = (Get-Disk -Number $disk).LogicalSectorSize
+    Get-Partition -DiskNumber $disk | Sort-Object Offset | ForEach-Object {
+        $p = $_
+        $boot = [RawDisk]::Read("\\.\PhysicalDrive$disk", $p.Offset, $ss)
+        if ([Text.Encoding]::ASCII.GetString($boot, 3, 8) -eq 'NTFS    ') {
+            $bak = [RawDisk]::Read("\\.\PhysicalDrive$disk", $p.Offset + $p.Size - $ss, $ss)
+            [pscustomobject]@{
+                Partition = $p.PartitionNumber; StartLba = $p.Offset / $ss
+                Hidden = [BitConverter]::ToUInt32($boot, 0x1C)
+                BackupHidden = $(if ([Text.Encoding]::ASCII.GetString($bak, 3, 8) -eq 'NTFS    ') { [BitConverter]::ToUInt32($bak, 0x1C) } else { 'none' })
+            }
+        }
+    }
+}
 
 $os = Get-CimInstance Win32_OperatingSystem
 Say "=== ssdtest event=$Event, $($os.Caption) $($os.Version), booted $($os.LastBootUpTime) ==="
@@ -74,12 +117,19 @@ if ($blank.Count -eq 1) {
     if ($data) { $hashes += Hashes "$($data.DriveLetter):\" }
     $hashes | Export-Csv "$dir\hashes.csv" -NoTypeInformation
     $winre = $re -match 'Windows RE status:\s+Enabled'
-    [pscustomobject]@{ DiskGuid = $sys.Guid; Size = $sys.Size; WinRE = $winre; Layout = @(Layout $sys.Number) } |
+    $c = Get-Partition -DriveLetter C
+    [pscustomobject]@{ DiskGuid = $sys.Guid; Size = $sys.Size; WinRE = $winre; Layout = @(Layout $sys.Number); COffset = $c.Offset; CSize = $c.Size } |
         ConvertTo-Json -Depth 4 | Set-Content "$dir\before.json"
     Say "recorded $($hashes.Count) file hashes and the partition layout"
+    $opt = @()
+    if ($grow) {
+        $opt = @('--grow-c')
+        Say 'mode: --grow-c. ReAgent.xml on the source:'
+        Show (ReAgentXml)
+    }
 
-    & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number 2>&1 | ForEach-Object { Say "$_" }
-    & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number --apply 2>&1 | ForEach-Object { Say "$_" }
+    & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number @opt 2>&1 | ForEach-Object { Say "$_" }
+    & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number --apply @opt 2>&1 | ForEach-Object { Say "$_" }
     $rc = $LASTEXITCODE
     Update-HostStorageCache
     Show (Get-Disk -Number $blank[0].Number | Format-Table Number, PartitionStyle, IsOffline, OfflineReason, Guid -AutoSize)
@@ -98,9 +148,18 @@ if ($sys.Guid -ne $before.DiskGuid) { $fail += "boot disk GUID $($sys.Guid), sou
 $now = @(Layout $sys.Number)
 Show ($now | Format-Table -AutoSize)
 if ($now.Count -ne $before.Layout.Count) { $fail += "partition count $($now.Count), source had $($before.Layout.Count)" }
+# --grow-c: the partitions after C move by the added size in whole MiB, everything else stays
+$shift = [int64]0
+if ($grow) {
+    $shift = [int64]([math]::Floor(($sys.Size - $before.Size) / 1MB) * 1MB)
+    Say ("mode: --grow-c, the partitions after C should have moved by {0:N0} MiB" -f ($shift / 1MB))
+    if ($shift -le 0) { $fail += "--grow-c: the clone is not larger than the source" }
+}
 for ($i = 0; $i -lt [math]::Min($now.Count, $before.Layout.Count); $i++) {
     foreach ($k in 'Offset', 'Size', 'Type', 'Guid') {
-        if ("$($now[$i].$k)" -ne "$($before.Layout[$i].$k)") { $fail += "partition $i ${k}: $($now[$i].$k) vs source $($before.Layout[$i].$k)" }
+        $exp = $before.Layout[$i].$k
+        if ($k -eq 'Offset' -and $grow -and $exp -gt $before.COffset) { $exp = [int64]$exp + $shift }
+        if ("$($now[$i].$k)" -ne "$exp") { $fail += "partition $i ${k}: $($now[$i].$k), expected $exp (source $($before.Layout[$i].$k))" }
     }
 }
 $end = ($now | ForEach-Object { $_.Offset + $_.Size } | Measure-Object -Maximum).Maximum
@@ -111,6 +170,48 @@ $got = @(Hashes "$dir\live.bin")
 if ($data) { $got += Hashes "$($data.DriveLetter):\" }
 $diff = Compare-Object $want $got -Property Path, Hash
 if ($diff) { Show $diff; $fail += "file hashes differ" } else { Say "$($got.Count) file hashes identical (incl. 64 MiB written just before the clone)" }
+
+if ($grow) {
+    # moved NTFS volumes must carry their new start in the boot sectors
+    $hs = @(HiddenSectors $sys.Number)
+    Show ($hs | Format-Table -AutoSize)
+    foreach ($h in $hs) {
+        if ("$($h.Hidden)" -ne "$($h.StartLba)" -or ("$($h.BackupHidden)" -ne 'none' -and "$($h.BackupHidden)" -ne "$($h.StartLba)")) {
+            $fail += "partition $($h.Partition): NTFS hidden sectors $($h.Hidden) / backup $($h.BackupHidden), starts at LBA $($h.StartLba)"
+        }
+    }
+    # WinRE as the first boot of the moved layout finds it: reagentc, ReAgent.xml (it records the
+    # recovery partition's offset), and the BCD entries
+    $rec = Get-Partition -DiskNumber $sys.Number | Where-Object GptType -eq $recType | Select-Object -First 1
+    Say 'reagentc /info at the first boot:'
+    Show (reagentc.exe /info | Out-String)
+    Show (ReAgentXml)
+    $loc = ([xml](ReAgentXml)).WindowsRE.WinreLocation
+    Say "ReAgent.xml WinreLocation offset=$($loc.offset); recovery partition #$($rec.PartitionNumber) is now at $($rec.Offset)"
+    Show (bcdedit.exe /enum all | Out-String)
+    if ("$($loc.offset)" -ne "$($rec.Offset)") {
+        Say 'ReAgent.xml points at the old offset: reagentc /disable, reagentc /enable'
+        Show (reagentc.exe /disable 2>&1 | Out-String)
+        Show (reagentc.exe /enable 2>&1 | Out-String)
+        Show (reagentc.exe /info | Out-String)
+        $loc = ([xml](ReAgentXml)).WindowsRE.WinreLocation
+        Say "ReAgent.xml WinreLocation offset=$($loc.offset) after re-enabling"
+        Show (bcdedit.exe /enum all | Out-String)
+    }
+    if ("$($loc.offset)" -ne "$($rec.Offset)") { $fail += "ReAgent.xml WinreLocation offset $($loc.offset), recovery partition at $($rec.Offset)" }
+    $r = $rec | Get-Volume | Repair-Volume -Scan
+    Say "Repair-Volume recovery partition -Scan -> $r"
+    if ("$r" -ne 'NoErrorsFound') { $fail += "recovery volume: $r" }
+
+    # extend C: into the free space right after it, as the README says to after the swap
+    $max = (Get-PartitionSupportedSize -DriveLetter C).SizeMax
+    try { Resize-Partition -DriveLetter C -Size $max -ErrorAction Stop } catch { $fail += "Resize-Partition C: $_" }
+    $c = Get-Partition -DriveLetter C
+    $cv = Get-Volume -DriveLetter C
+    Say ("C: partition {0:N2} -> {1:N2} GiB, file system {2:N2} GiB" -f ($before.CSize / 1GB), ($c.Size / 1GB), ($cv.Size / 1GB))
+    if ($c.Size -lt [int64]$before.CSize + $shift) { $fail += "C: is $($c.Size) bytes after extending, expected at least $([int64]$before.CSize + $shift)" }
+    if ($c.Size - $cv.Size -gt 1MB) { $fail += "C: file system ($($cv.Size)) did not grow with the partition ($($c.Size))" }
+}
 
 foreach ($v in @('C') + @($data.DriveLetter | Where-Object { $_ })) {
     $r = Repair-Volume -DriveLetter $v -Scan

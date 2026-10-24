@@ -12,13 +12,16 @@
 #          (re-test after a change: -Stage payload,clone,boot)
 #   clone: boot with both disks; guest (finishes setup,) clones disk -> target, powers off
 #   boot:  boot from the target alone; guest verifies, powers off
+# -GrowC (with build/provision/payload): the guest clones with --grow-c and checks that the
+#   partitions after C moved to the end of the target, WinRE, and C: extended into the free space
 param(
     [string]$Iso = 'X:\Download\win11eval\win11-26h2-enterprise-eval-en-us.iso',
     [string]$Dir = 'X:\Virtual Machines\ssdclone-test',
     [int]$SourceGB = 40,
     [int]$TargetGB = 48,
     [ValidateSet('all', 'build', 'provision', 'payload', 'clone', 'boot')] [string[]]$Stage = 'all',
-    [int]$TimeoutMin = 120
+    [int]$TimeoutMin = 120,
+    [switch]$GrowC
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path (Split-Path $PSScriptRoot)
@@ -42,6 +45,11 @@ function Exec([string]$exe) {
     if ($LASTEXITCODE -ne 0) { throw "$exe $args failed (exit $LASTEXITCODE)" }
 }
 function Test-Running { [bool]((& $vmrun -T ws list) -match [regex]::Escape($vmx)) }
+# guest.ps1 takes its mode from marker files next to it in C:\ssdtest
+function Set-GuestMode([string]$ssdtest) {
+    $m = Join-Path $ssdtest 'grow-c'
+    if ($GrowC) { New-Item -ItemType File -Force $m | Out-Null } else { Remove-Item -ErrorAction SilentlyContinue $m }
+}
 
 $unattend = @'
 <?xml version="1.0" encoding="utf-8"?>
@@ -185,6 +193,7 @@ function Provision {
 
     New-Item -ItemType Directory "$w\ssdtest" | Out-Null
     Copy-Item $exe, "$PSScriptRoot\guest.ps1" "$w\ssdtest\"
+    Set-GuestMode "$w\ssdtest"
     # runs as SYSTEM at the end of setup: registers the startup and logon tasks
     New-Item -ItemType Directory -Force "$w\Windows\Setup\Scripts" | Out-Null
     Set-Content -Encoding ascii "$w\Windows\Setup\Scripts\SetupComplete.cmd" `
@@ -243,7 +252,8 @@ function Payload {
             $win = Get-Partition -DiskNumber $n -PartitionNumber $win.PartitionNumber
         }
         Copy-Item -Force $exe, "$PSScriptRoot\guest.ps1" "$($win.DriveLetter):\ssdtest\"
-        Write-Host "refreshed $($win.DriveLetter):\ssdtest"
+        Set-GuestMode "$($win.DriveLetter):\ssdtest"
+        Write-Host "refreshed $($win.DriveLetter):\ssdtest$(if ($GrowC) { ' (-GrowC)' })"
     } finally { Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk" }
     New-Target
 }
@@ -298,5 +308,5 @@ if (Has 'all', 'boot') {
     # the new SSD goes into the old one's slot; the source is gone
     Write-Vmx 'target.vmdk' 'serial-boot.log'
     Start-Vm 'serial-boot.log' 'VERIFY OK'
-    Write-Host 'PASS: the VM booted from the clone and verified it'
+    Write-Host "PASS: the VM booted from the clone and verified it$(if ($GrowC) { ' (--grow-c, C: extended)' })"
 }
