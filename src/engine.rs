@@ -20,6 +20,8 @@ pub struct Part {
 
 #[derive(Clone, Debug)]
 pub struct Layout {
+    /// the disk's GPT GUID: a resume must refuse a journal written for another disk
+    pub disk_guid: Guid,
     pub usable_start: u64,
     pub usable_end: u64,
     pub parts: Vec<Part>,
@@ -73,6 +75,8 @@ impl Phase {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Journal {
     pub disk: u32,
+    /// the GPT disk GUID at plan time, so a resume cannot run on the wrong disk
+    pub disk_guid: Guid,
     pub part_id: Guid,
     pub orig_type: Guid,
     pub old_start: u64,
@@ -88,6 +92,7 @@ impl Journal {
     pub fn to_text(&self) -> String {
         let mut s = String::new();
         let _ = writeln!(s, "disk={}", self.disk);
+        let _ = writeln!(s, "disk_guid={}", self.disk_guid);
         let _ = writeln!(s, "part_id={}", self.part_id);
         let _ = writeln!(s, "orig_type={}", self.orig_type);
         let _ = writeln!(s, "old_start={}", self.old_start);
@@ -115,6 +120,7 @@ impl Journal {
         };
         let j = Journal {
             disk: u32::try_from(num("disk")?).map_err(|_| "bad disk")?,
+            disk_guid: guid("disk_guid")?,
             part_id: guid("part_id")?,
             orig_type: guid("orig_type")?,
             old_start: num("old_start")?,
@@ -159,6 +165,7 @@ pub fn plan(disk: u32, l: &Layout, sector: u64, pnum: u32, new_start: u64, max_c
     }
     Ok(Journal {
         disk,
+        disk_guid: l.disk_guid,
         part_id: p.id,
         orig_type: p.ptype,
         old_start: p.start,
@@ -201,11 +208,20 @@ pub fn run<D: Dev, S: JournalStore>(
 ) -> Result<(), String> {
     // The journal must describe this disk as it is now; otherwise we would copy blindly.
     let l = d.layout()?;
+    if l.disk_guid != j.disk_guid {
+        return Err(format!("journal belongs to a different disk ({}), refusing", l.disk_guid));
+    }
     let p = l.find_id(&j.part_id).ok_or(format!(
         "partition {} not on disk {} (journal belongs to another disk or state)",
         j.part_id, j.disk
     ))?;
     check_state(&j, p)?;
+    // The destination must still be free: another partition may have been created or grown
+    // into it since the journal was written.
+    let new_end = j.new_start + j.length;
+    if let Some(q) = l.parts.iter().find(|q| q.id != j.part_id && j.new_start < q.start + q.length && q.start < new_end) {
+        return Err(format!("destination {}..{} now overlaps partition #{}", j.new_start, new_end, q.number));
+    }
     // Hold the volume locked + dismounted for the whole move: a retyped partition can still be
     // remounted (RAW) by Windows, which then rejects our raw writes into its range.
     d.lock_volume(p.start, p.length)?;
@@ -285,6 +301,7 @@ mod tests {
     fn journal(phase: Phase) -> Journal {
         Journal {
             disk: 0,
+            disk_guid: Guid([1; 16]),
             part_id: Guid([2; 16]),
             orig_type: guid::BASIC_DATA,
             old_start: 1024,

@@ -166,6 +166,7 @@ const ENTRY: usize = std::mem::size_of::<PARTITION_INFORMATION_EX>();
 struct LayoutHead {
     style: u32,
     count: usize,
+    disk_guid: Guid,
     usable_start: u64,
     usable_end: u64,
 }
@@ -186,6 +187,7 @@ fn read_head(buf: &[u64], nbytes: usize) -> Option<LayoutHead> {
     Some(LayoutHead {
         style,
         count: count as usize,
+        disk_guid: guid_from_win(&gpt.DiskId),
         usable_start: gpt.StartingUsableOffset as u64,
         usable_end: (gpt.StartingUsableOffset + gpt.UsableLength) as u64,
     })
@@ -284,7 +286,7 @@ impl Dev for Disk {
                 }
             })
             .collect();
-        Ok(Layout { usable_start: h.usable_start, usable_end: h.usable_end, parts })
+        Ok(Layout { disk_guid: h.disk_guid, usable_start: h.usable_start, usable_end: h.usable_end, parts })
     }
 
     fn set_part(&self, id: &Guid, start: u64, ptype: Guid) -> Result<(), String> {
