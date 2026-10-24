@@ -16,6 +16,7 @@ mod win;
 use partmove::clone::{self, Extent, NtfsGeom};
 use partmove::engine::Dev;
 use partmove::gpt;
+use partmove::support;
 use std::process::{exit, Command};
 use win::{AlignedBuf, Disk, RawVol};
 
@@ -248,10 +249,11 @@ fn cmd_clone(src_no: u32, dst_no: u32, apply: bool, vss: bool, verify: bool) -> 
     win::enable_backup_privilege(); // to list the snapshots' System Volume Information
     let src = Disk::open(src_no, false)?; // read-only: the source is never written
     let dst = Disk::open(dst_no, apply)?;
+    // basic GPT only (no MBR, dynamic or Storage Spaces), and the same logical sector size
+    src.check_source()?;
+    dst.check_target()?;
     let ss = src.sector_size as u64;
-    if dst.sector_size as u64 != ss {
-        return Err(format!("sector sizes differ (source {ss}, target {})", dst.sector_size));
-    }
+    support::check_sector_sizes(ss, dst.sector_size as u64)?;
 
     let hdr = gpt::Header::parse(&read_sector(&src, ss, ss)?).map_err(|e| format!("source GPT: {e}"))?;
     let raw_entries = read_sector(&src, hdr.entries_lba * ss, hdr.entries_bytes().div_ceil(ss) * ss)?;

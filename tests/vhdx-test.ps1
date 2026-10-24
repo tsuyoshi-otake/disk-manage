@@ -1,7 +1,8 @@
 # End-to-end test on a throwaway VHDX that mimics the real disk:
 #   [C (R:)] [recovery] [D (S:)]  ->  shrink D, slide D + recovery right, extend C.
 # Run elevated from the repo root:  powershell -File tests\vhdx-test.ps1 [-CrashTest]
-param([switch]$CrashTest, [int]$ShiftMB = 600, [string]$Dir = 'X:\disk-manage-testenv')
+# -SectorSize 4096 builds the VHDX as a 4Kn disk (logical sectors of 4096 bytes).
+param([switch]$CrashTest, [int]$ShiftMB = 600, [string]$Dir = 'X:\disk-manage-testenv', [ValidateSet(512, 4096)] [int]$SectorSize = 512)
 $ErrorActionPreference = 'Stop'
 $root = Split-Path $PSScriptRoot
 $env_ = $Dir # scratch VHDXs live off the system disk
@@ -21,8 +22,16 @@ function PM { & $exe @args; if ($LASTEXITCODE -ne 0) { throw "partmove $args -> 
 # fresh disk
 Remove-Item -ErrorAction SilentlyContinue $jnl
 if (Test-Path $vhd) { Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk noerr"; Remove-Item $vhd }
+# an earlier clone-vhdx-test leaves clone.vhdx attached holding R:/S: — free the letters
+$clone = Join-Path $env_ 'clone.vhdx'
+if (Test-Path $clone) { Invoke-DP "select vdisk file=`"$clone`"`ndetach vdisk noerr"; Remove-Item $clone }
+$create = "create vdisk file=`"$vhd`" maximum=4096 type=expandable"
+if ($SectorSize -ne 512) { # diskpart cannot set the sector size
+    & "$PSScriptRoot\new-vhdx.ps1" -Path $vhd -SizeMB 4096 -SectorSize $SectorSize
+    $create = "select vdisk file=`"$vhd`""
+}
 Invoke-DP @"
-create vdisk file="$vhd" maximum=4096 type=expandable
+$create
 attach vdisk
 convert gpt
 create partition primary size=1500
@@ -37,7 +46,8 @@ format fs=ntfs quick label=TD
 assign letter=S
 "@
 $disk = (Get-DiskImage $vhd | Get-Disk).Number
-Write-Host "test disk = $disk"
+Write-Host "test disk = $disk, $((Get-Disk $disk).LogicalSectorSize)-byte sectors"
+if ((Get-Disk $disk).LogicalSectorSize -ne $SectorSize) { throw "expected $SectorSize-byte sectors" }
 
 # test data: random files on D (S:) and C (R:), hashes recorded
 $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()

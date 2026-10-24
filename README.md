@@ -41,6 +41,8 @@ partmove resume [--journal <file>] [--apply] [--allow-system-disk]
 ```
 
 - サイズはバイト数か K/M/G/T 付き (2 進)。`--by 600M` など
+- ベーシック GPT ディスクのみ。MBR・ダイナミックディスク・Storage Spaces は拒否
+  ([対応環境](#対応環境))
 - Windows の入ったディスクは `--allow-system-disk` なしでは拒否
 - ジャーナルは**移動対象と別のディスク**に置くこと (例 `--journal X:\partmove.journal`)
 - 途中で止まったら同じ `--journal` で `resume --apply`
@@ -85,7 +87,9 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify]
 | コピーした範囲をすべて読み戻して比較 (`--no-verify` で省略) | 宛先の書き込み不良を検出 |
 
 拒否する条件: 宛先 = 元、宛先が起動中 Windows のディスク、宛先にボリュームがある、
-論理セクタサイズが違う、最後のパーティションが宛先に収まらない、BitLocker で暗号化された
+元がベーシック GPT 以外のディスク (MBR・ダイナミック・Storage Spaces。宛先側のダイナミック・
+Storage Spaces も拒否。MBR の宛先は消去して使えるため可)、元と宛先の論理セクタサイズが違う、
+最後のパーティションが宛先に収まらない、BitLocker で暗号化された
 パーティションがある (先に `manage-bde -off` で解除する。VSS から使用中クラスタだけを読む方式は
 暗号化ボリュームに使えず、生コピーでは稼働中の不整合な状態になるため)。
 
@@ -99,6 +103,19 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify]
 - 複製先の初回マウント時、各 NTFS ボリュームで volsnap のイベント 29 (「検出時にシャドウ コピーが中止されました」)
   が 1 回ずつ記録される。ゼロ埋めした VSS ストアを volsnap が破棄した記録で、以後は出ず、VSS は普通に使える
 
+# 対応環境
+
+| 環境 | 状態 |
+|---|---|
+| Windows 11, ベーシック GPT ディスク, 512e (論理セクタ 512 B) | **検証済み**。Windows 11 評価版 (26300) のシステムディスクを VSS 経由で複製し、複製のみで起動することを VMware で確認 (下記)。ホスト上の VHDX テストも通る |
+| 4Kn (論理セクタ 4096 B) | **検証済み (VHDX)**。4Kn VHDX で partmove の移動と 4Kn → 4Kn の複製が通る。物理 4Kn ディスクでは未検証 |
+| MBR ディスク | **拒否**。`disk N is an MBR disk` と分かりやすく失敗する。GPT 前提の設計のため対応しない (MBR のシステムは先に `mbr2gpt` で GPT 化する) |
+| ダイナミックディスク (LDM)・Storage Spaces | **拒否**。GPT タイプ GUID / MBR タイプバイトで検出し `dynamic disks are not supported` / `Storage Spaces are not supported`。ボリュームが他のディスクにまたがりうるメタデータをツールが解釈しないため (単体テストで網羅。実ディスクでの確認はこの Windows では `convert dynamic` が使えず未実施) |
+| 論理セクタサイズが違う複製 (512 ↔ 4Kn) | **拒否**。GPT と NTFS ブートセクタの LBA は論理セクタ単位のため |
+| Windows 10 | **未検証** (拒否はしない)。Microsoft が Windows 10 評価版 ISO の公開を終了しており、検証用イメージを公式に入手できなかった |
+| Intel RST / VMD (RAID モード) 配下の NVMe | **未検証**。ディスク番号の列挙や IOCTL が通るか未確認 |
+| 物理ディスク全般 | **未検証**。VHDX と VMware 仮想ディスクでは検証済み |
+
 # 検証
 
 | 層 | 内容 | 実行 |
@@ -108,8 +125,9 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify]
 | ステートフル PBT | `tests/pbt.rs`: インメモリディスクに操作数ベースのクラッシュ注入 (破れた書き込み、GPT/ジャーナルは原子的に反映 or 未反映)。crash/resume/偽ジャーナル/再計画のランダム列の各ステップで TLA+ と同じ不変条件、最後に完走 (liveness) | `cargo test --release` |
 | PBT | `tests/clone_pbt.rs`: GPT の生成→書き込み→両コピーの解析が元と一致、ヘッダ/エントリ 1 バイト破損の検出、小さすぎる宛先の拒否、ビットマップ→ラン変換が立っているビットを過不足なく覆う、NTFS ブートセクタ解析 (spc 全 256 値)、`copy_extents` が範囲外を書かない・書き込み化けを verify で検出、読むたびに変わるクラスタ (VSS ストアのモデル) を除外すれば verify が通り、除外しなければ失敗する | `cargo test --release` |
 | ミューテーション | gpt/clone: 202 個中 caught 186、無限ループによる timeout 12、ビルド不能 4、**見逃し 0** | `cargo mutants --file src/gpt.rs --file src/clone.rs`、partmove 側は `--file src/engine.rs --file src/guid.rs` |
-| VHDX (partmove) | `tests/vhdx-test.ps1`: 4 GB VHDX に `C | 回復 | D` を再現 → 縮小 → スライド → 拡張 → ハッシュ照合 + chkdsk。`-CrashTest` で途中 kill → resume | 管理者 pwsh で `pwsh -File tests\vhdx-test.ps1 [-CrashTest] [-Dir <作業フォルダ>]` (既定 `X:\disk-manage-testenv`。システムディスク以外に置く) |
-| VHDX (ssdclone) | `tests/clone-vhdx-test.ps1`: partmove のテスト VHDX (マウント中、VSS 経由) を 5 GB の空 VHDX へ複製 → 元を外して複製をオンライン → 全ファイルのハッシュ照合 + chkdsk | 管理者 pwsh で `pwsh -File tests\clone-vhdx-test.ps1 [-Dir <作業フォルダ>]` (vhdx-test と同じフォルダ) |
+| VHDX (partmove) | `tests/vhdx-test.ps1`: 4 GB VHDX に `C | 回復 | D` を再現 → 縮小 → スライド → 拡張 → ハッシュ照合 + chkdsk。`-CrashTest` で途中 kill → resume。`-SectorSize 4096` で 4Kn VHDX 上でも同じテスト (512e と 4Kn の両方で確認済み) | 管理者 pwsh で `pwsh -File tests\vhdx-test.ps1 [-CrashTest] [-SectorSize 4096] [-Dir <作業フォルダ>]` (既定 `X:\disk-manage-testenv`。システムディスク以外に置く) |
+| VHDX (ssdclone) | `tests/clone-vhdx-test.ps1`: partmove のテスト VHDX (マウント中、VSS 経由) を 5 GB の空 VHDX へ複製 → 元を外して複製をオンライン → 全ファイルのハッシュ照合 + chkdsk (512e → 512e と 4Kn → 4Kn で確認済み) | 管理者 pwsh で `pwsh -File tests\clone-vhdx-test.ps1 [-Dir <作業フォルダ>]` (vhdx-test と同じフォルダ) |
+| VHDX (拒否) | `tests/refuse-vhdx-test.ps1`: MBR ディスク、512 ↔ 4Kn の複製、ダイナミックディスクを両ツールが `--apply` でも拒否し、ディスクが無傷 (ジャーナルも残さない) ことを確認 | 管理者 pwsh で `pwsh -File tests\refuse-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB 含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` |
 
 `src/win.rs` (Win32 呼び出し) は VHDX / VMware テストでのみ検証している。

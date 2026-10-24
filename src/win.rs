@@ -3,6 +3,7 @@
 
 use partmove::engine::{Dev, Layout, Part};
 use partmove::guid::Guid;
+use partmove::support::{self, PartType, Style};
 use std::cell::RefCell;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
@@ -15,7 +16,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 use windows_sys::Win32::System::Ioctl::{
     DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, FSCTL_DISMOUNT_VOLUME, FSCTL_LOCK_VOLUME,
     IOCTL_DISK_GET_DRIVE_GEOMETRY_EX, IOCTL_DISK_GET_DRIVE_LAYOUT_EX, IOCTL_DISK_SET_DRIVE_LAYOUT_EX,
-    IOCTL_DISK_UPDATE_PROPERTIES, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, VOLUME_DISK_EXTENTS,
+    IOCTL_DISK_UPDATE_PROPERTIES, PARTITION_INFORMATION_EX, PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, VOLUME_DISK_EXTENTS,
 };
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -143,15 +144,12 @@ impl Disk {
         Ok(Disk { h, number: n, sector_size: geo.Geometry.BytesPerSector, size: geo.DiskSize as u64, locks: RefCell::new(Vec::new()) })
     }
 
-    /// Raw layout bytes (8-byte aligned via Vec<u64>).
+    /// Raw layout bytes (8-byte aligned via Vec<u64>) of a supported disk: basic GPT, see
+    /// `support::check_source`.
     fn raw_layout(&self) -> Result<Vec<u64>, String> {
-        let mut buf = vec![0u64; LAYOUT_BUF / 8];
-        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, LAYOUT_BUF) };
-        self.h.ioctl(IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], bytes)?;
-        let li = unsafe { &*(buf.as_ptr() as *const DRIVE_LAYOUT_INFORMATION_EX) };
-        if li.PartitionStyle != PARTITION_STYLE_GPT as u32 {
-            return Err("only GPT disks are supported".into());
-        }
+        let mut buf = self.layout_buf()?;
+        let (style, types) = Self::kinds(&mut buf);
+        support::check_source(self.number, style, &types)?;
         Ok(buf)
     }
 
@@ -391,6 +389,46 @@ impl partmove::clone::WriteAt for Disk {
 impl Disk {
     pub fn refresh(&self) {
         let _ = self.h.ioctl(IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+    }
+}
+
+impl Disk {
+    fn layout_buf(&self) -> Result<Vec<u64>, String> {
+        let mut buf = vec![0u64; LAYOUT_BUF / 8];
+        let bytes = unsafe { std::slice::from_raw_parts_mut(buf.as_mut_ptr() as *mut u8, LAYOUT_BUF) };
+        self.h.ioctl(IOCTL_DISK_GET_DRIVE_LAYOUT_EX, &[], bytes)?;
+        Ok(buf)
+    }
+
+    /// Partition style and the types of the (non-empty) partitions, as Windows reports them.
+    fn kinds(buf: &mut [u64]) -> (Style, Vec<PartType>) {
+        let (li, entries) = Self::entries(buf);
+        let style = match li.PartitionStyle as i32 {
+            PARTITION_STYLE_GPT => Style::Gpt,
+            PARTITION_STYLE_MBR => Style::Mbr,
+            _ => Style::Raw,
+        };
+        let types = entries
+            .iter()
+            .filter(|e| e.PartitionLength > 0)
+            .filter_map(|e| match style {
+                Style::Gpt => Some(PartType::Gpt(guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionType }))),
+                Style::Mbr => Some(PartType::Mbr(unsafe { e.Anonymous.Mbr.PartitionType })),
+                Style::Raw => None,
+            })
+            .collect();
+        (style, types)
+    }
+
+    /// Refuse a source disk the tools do not support (MBR, dynamic, Storage Spaces).
+    pub fn check_source(&self) -> Result<(), String> {
+        self.raw_layout().map(|_| ())
+    }
+
+    /// Refuse a dynamic disk or Storage Spaces pool member as the clone target.
+    pub fn check_target(&self) -> Result<(), String> {
+        let (_, types) = Self::kinds(&mut self.layout_buf()?);
+        support::check_target(self.number, &types)
     }
 }
 
