@@ -146,7 +146,7 @@ if ($jev.Count -ne 2 -or $jev[1].event -ne 'dry_run') { throw "dry run events wr
 $plan = Assert-AllocPlan $jev[0] $disk $dNum $cNum $size $false
 $stepKinds = @($plan.steps | ForEach-Object kind)
 if (($stepKinds -join ',') -ne 'shrink,move,move,extend') { throw "unexpected steps: $($stepKinds -join ',')" }
-if (@($plan.moves | Sort-Object) -join ',') -ne (@($recNum, $dNum | Sort-Object) -join ',') { throw "moves wrong: $($plan.moves -join ',')" }
+if ((@($plan.moves | Sort-Object) -join ',') -ne (@($recNum, $dNum | Sort-Object) -join ',')) { throw "moves wrong: $($plan.moves -join ',')" }
 if ($plan.max_size -lt $size) { throw "max_size $([int64]$plan.max_size) < size" }
 $fails = @($plan.checks | Where-Object status -eq 'fail')
 if ($fails) { throw "unexpected failed checks on a healthy VHDX: $($fails | ConvertTo-Json -Compress)" }
@@ -186,7 +186,7 @@ if (-not $SkipCrashRounds) {
     $nSteps = 4
     foreach ($n in 1..$nSteps) {
         $jev = & $exe allocate $disk --from $dNum --to $cNum --size $size --journal $jnl --apply --yes --log $log --crash-after $n --json | Parse-JsonLines
-        if ($LASTEXITCODE -ne 99) { throw "crash-after $n: exit $LASTEXITCODE, want 99 ($($jev.event -join ','))" }
+        if ($LASTEXITCODE -ne 99) { throw "crash-after ${n}: exit $LASTEXITCODE, want 99 ($($jev.event -join ','))" }
         # crashed before step n: only n-1 done-pairs were emitted
         $steps = @($jev | Where-Object event -eq 'step')
         if ($steps.Count -ne 2 * ($n - 1) -or ($jev | Where-Object { $_.event -in 'done', 'error' })) {
