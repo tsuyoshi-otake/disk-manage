@@ -1,0 +1,438 @@
+# Dual-boot VMware test VM mirroring the user's disk 0 (issue #22 / ALLOC-SPEC):
+#   SATA (sata0:0), UEFI, GPT, one ~110 GB fixed VHD on X:, same partition order as the user:
+#     MSR 128 MiB | EFI 100 MiB | C: Win11 eval 40 GiB | Recovery 1.2 GiB (Win11 WinRE)
+#     | D: Win10 22H2 eval ~58 GiB (stands in for the user's Win7) | Recovery 0.85 GiB
+# Win11's pagefile is placed on D:\pagefile.sys, like the user's machine. Both Windows are in
+# the ESP's BCD (Win11 default, Win10 second).
+#
+# Stages (elevated pwsh 7, from the repo root):
+#   all: build, provision, oobe11, oobe10, bcdexp
+#   build: fixed VHD + partitions + DISM apply of both images (holds the heavy lock ~1 h)
+#   provision: bcdboot both OSes into the ESP, BCD defaults, WinRE into both recovery
+#          partitions, test data, guest payloads, unattends, Win11 pagefile -> D:
+#   payload: refresh partmove.exe + guest*.ps1 inside the built VHD (after code changes)
+#   oobe11: first Win11 boot (OOBE + autologon); guest records layout/BCD/WinRE/hashes
+#   oobe10: first Win10 boot (BCD default flipped while the VHD is attached); guest records
+#   bcdexp: the BCD experiment. In one VM run the Win11 guest moves the pagefile to C:,
+#          reboots, shrinks D: by -ExpGB, slides it right with partmove, then boots Win10
+#          once via bcdedit /bootsequence; the Win10 guest verifies it runs from the moved
+#          partition (GUID + new offset, hashes) and powers off
+#   bcdfin: one more Win11 boot; guest dumps the post-move state (needs nothing prepared)
+#
+# Every stage that attaches the VHD or runs the VM takes the heavy lock
+# (X:\disk-manage-locks\heavy) and waits for it like AGENTS-BRIEF.md says.
+param(
+    [string]$Iso11 = 'X:\Download\win11eval\win11-26h2-enterprise-eval-en-us.iso',
+    [string]$Iso10 = 'X:\Download\win10eval\19045.2006.220908-0225.22h2_release_svc_refresh_CLIENTENTERPRISEEVAL_OEMRET_x64FRE_en-us.iso',
+    [int]$Index11 = 1,
+    [int]$Index10 = 1,
+    [string]$Dir = 'X:\Virtual Machines\dualboot-test',
+    [int]$DiskGB = 110,
+    [int]$ExpGB = 8,
+    [ValidateSet('all', 'build', 'provision', 'payload', 'oobe11', 'oobe10', 'bcdexp', 'bcdfin')] [string[]]$Stage = 'all',
+    [int]$TimeoutMin = 150,
+    [int]$LockWaitMin = 300
+)
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path (Split-Path $PSScriptRoot)
+$vmw = 'C:\Program Files (x86)\VMware\VMware Workstation'
+$vmrun = Join-Path $vmw 'vmrun.exe'
+$vhd = Join-Path $Dir 'source.vhd'
+$vmx = Join-Path $Dir 'dualboot-test.vmx'
+$tag = Join-Path $Dir '.dualboot-test'
+$exe = "$repo\target\guest\release\partmove.exe"
+$lock = 'X:\disk-manage-locks\heavy'
+# host drive letters used while the VHD is attached
+$L = @{ Esp = 'V'; Win = 'W'; Rec11 = 'Y'; Win10 = 'U'; Rec10 = 'T' }
+$idsFile = Join-Path $Dir 'ids.json'
+$recGpt = '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}'
+
+# layout in MiB, same order as the user's disk 0
+$Sz = @{ Msr = 128; Efi = 100; Win = 40 * 1024; Rec11 = 1228; Win10 = 58 * 1024; Rec10 = 870 }
+
+function Invoke-DP([string]$script) {
+    $f = Join-Path $env:TEMP 'dbt-dp.txt'
+    Set-Content -Encoding ascii $f $script
+    $out = diskpart /s $f
+    if ($LASTEXITCODE -ne 0) { $out; throw "diskpart failed" }
+}
+function Exec([string]$exe) {
+    & $exe @args
+    if ($LASTEXITCODE -ne 0) { throw "$exe $args failed (exit $LASTEXITCODE)" }
+}
+function Test-Running { [bool]((& $vmrun -T ws list) -match [regex]::Escape($vmx)) }
+
+# --- the heavy lock: one host-side disk/VM user at a time, see AGENTS-BRIEF.md ---
+function Enter-Lock {
+    $t0 = Get-Date
+    while ($true) {
+        if (mkdir $lock -ErrorAction SilentlyContinue) {
+            Set-Content "$lock\owner.txt" "dualboot - dualboot-test.ps1 -Stage $($Stage -join ',') - started $(Get-Date -Format o)"
+            return
+        }
+        if (((Get-Date) - $t0).TotalMinutes -gt $LockWaitMin) { throw "the heavy lock is still held after $LockWaitMin min: $(Get-Content "$lock\owner.txt" -ErrorAction SilentlyContinue)" }
+        Write-Host "heavy lock held by: $(Get-Content "$lock\owner.txt" -ErrorAction SilentlyContinue) - waiting"
+        Start-Sleep 120
+    }
+}
+function Exit-Lock { Remove-Item -Recurse -Force $lock -ErrorAction SilentlyContinue }
+
+function Mount-Vhd {
+    Invoke-DP "select vdisk file=`"$vhd`"`nattach vdisk"
+    Start-Sleep 3 # let mountmgr finish auto-mounting the volumes
+    $n = (Get-DiskImage $vhd | Get-Disk).Number
+    # give the ESP a letter; the NTFS volumes mount by themselves
+    $esp = Get-Partition -DiskNumber $n | Where-Object GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+    if ($esp.DriveLetter -ne $L.Esp) { $esp | Set-Partition -NewDriveLetter $L.Esp }
+    $n
+}
+function Dismount-Vhd {
+    for ($i = 0; $i -lt 5; $i++) {
+        Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk"
+        if (-not (Get-DiskImage $vhd).Attached) { return }
+        Start-Sleep 5
+    }
+    throw "cannot detach $vhd"
+}
+function Ids { Get-Content $idsFile -Raw | ConvertFrom-Json }
+# letter of the Win11 (resp. Win10) volume while attached; mounts them if Windows did not
+function Vol-Letter([int]$n, [string]$guid, [string]$letter) {
+    $p = Get-Partition -DiskNumber $n | Where-Object { "$($_.Guid)" -eq $guid }
+    if (-not $p.DriveLetter) { $p | Set-Partition -NewDriveLetter $letter; $p = Get-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber }
+    $p.DriveLetter
+}
+function Set-BcdDefault([string]$which) {
+    $ids = Ids
+    $bcd = "$($L.Esp):\EFI\Microsoft\Boot\BCD"
+    $id = $ids.$which
+    Exec bcdedit.exe /store $bcd /set '{bootmgr}' default $id | Out-Null
+    Write-Host "BCD default -> $which ($id)"
+}
+
+$unattend11 = @'
+<?xml version="1.0" encoding="utf-8"?>
+<unattend xmlns="urn:schemas-microsoft-com:unattend" xmlns:wcm="http://schemas.microsoft.com/WMIConfig/2002/State">
+  <settings pass="specialize">
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <ComputerName>DBT-WIN11</ComputerName>
+      <TimeZone>Tokyo Standard Time</TimeZone>
+    </component>
+  </settings>
+  <settings pass="oobeSystem">
+    <component name="Microsoft-Windows-International-Core" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <InputLocale>en-US</InputLocale>
+      <SystemLocale>en-US</SystemLocale>
+      <UILanguage>en-US</UILanguage>
+      <UserLocale>en-US</UserLocale>
+    </component>
+    <component name="Microsoft-Windows-Shell-Setup" processorArchitecture="amd64" publicKeyToken="31bf3856ad364e35" language="neutral" versionScope="nonSxS">
+      <OOBE>
+        <HideEULAPage>true</HideEULAPage>
+        <HideOEMRegistrationScreen>true</HideOEMRegistrationScreen>
+        <HideOnlineAccountScreens>true</HideOnlineAccountScreens>
+        <HideLocalAccountScreen>true</HideLocalAccountScreen>
+        <HideWirelessSetupInOOBE>true</HideWirelessSetupInOOBE>
+        <ProtectYourPC>3</ProtectYourPC>
+      </OOBE>
+      <UserAccounts>
+        <LocalAccounts>
+          <LocalAccount wcm:action="add">
+            <Name>tester</Name>
+            <Group>Administrators</Group>
+            <Password><Value>dualboot-test</Value><PlainText>true</PlainText></Password>
+          </LocalAccount>
+        </LocalAccounts>
+      </UserAccounts>
+      <AutoLogon>
+        <Enabled>true</Enabled>
+        <Username>tester</Username>
+        <Password><Value>dualboot-test</Value><PlainText>true</PlainText></Password>
+        <LogonCount>99</LogonCount>
+      </AutoLogon>
+      <FirstLogonCommands>
+        <SynchronousCommand wcm:action="add">
+          <Order>1</Order>
+          <CommandLine>powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\guest11.ps1 -Event register</CommandLine>
+        </SynchronousCommand>
+        <SynchronousCommand wcm:action="add">
+          <Order>2</Order>
+          <CommandLine>schtasks.exe /run /tn dbtest-onlogon</CommandLine>
+        </SynchronousCommand>
+      </FirstLogonCommands>
+    </component>
+  </settings>
+</unattend>
+'@
+$unattend10 = $unattend11 -replace 'DBT-WIN11', 'DBT-WIN10' -replace 'guest11\.ps1', 'guest10.ps1'
+
+function Build-Guest {
+    # static CRT: a fresh Windows has no VC++ runtime
+    $env:RUSTFLAGS = '-C target-feature=+crt-static'
+    try { Exec cargo build --release --bin partmove --manifest-path "$repo\Cargo.toml" --target-dir "$repo\target\guest" }
+    finally { Remove-Item Env:RUSTFLAGS }
+}
+
+function Build {
+    if ((Test-Path $Dir) -and -not (Test-Path $tag) -and (Get-ChildItem -Force $Dir)) {
+        throw "$Dir exists and is not a dualboot-test directory; refusing to touch it"
+    }
+    if (Test-Running) { throw "the test VM is running" }
+    foreach ($letter in $L.Values) { if (Test-Path "${letter}:\") { throw "drive ${letter}: is in use (change `$L in this script)" } }
+    if (-not (Test-Path $Iso11)) { throw "no ISO at $Iso11" }
+    if (-not (Test-Path $Iso10)) { throw "no ISO at $Iso10" }
+    Build-Guest
+
+    if (Test-Path $vhd) { Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk noerr" }
+    if (Test-Path $Dir) { Remove-Item -Recurse -Force $Dir }
+    New-Item -ItemType Directory $Dir | Out-Null
+    New-Item -ItemType File $tag | Out-Null
+
+    Write-Host "creating a $DiskGB GB fixed VHD (zero-filled: takes a while on a HDD)"
+    Invoke-DP "create vdisk file=`"$vhd`" maximum=$($DiskGB * 1024) type=fixed`nattach vdisk`nconvert gpt"
+    $n = (Get-DiskImage $vhd | Get-Disk).Number
+    # diskpart creates an MSR on `convert gpt`; delete it so the layout matches the user's
+    # order exactly (MSR first, then EFI)
+    $msr = Get-Partition -DiskNumber $n -ErrorAction SilentlyContinue | Where-Object GptType -eq '{e3c9e316-0b5c-4db8-817d-f92df00215ae}'
+    Invoke-DP @"
+select disk $n
+$(if ($msr) { "select partition $($msr.PartitionNumber)`ndelete partition override" })
+create partition msr size=$($Sz.Msr)
+create partition efi size=$($Sz.Efi)
+format fs=fat32 quick label=System
+assign letter=$($L.Esp)
+create partition primary size=$($Sz.Win)
+format fs=ntfs quick label=Windows
+assign letter=$($L.Win)
+create partition primary size=$($Sz.Rec11)
+format fs=ntfs quick label=Recovery11
+assign letter=$($L.Rec11)
+create partition primary size=$($Sz.Win10)
+format fs=ntfs quick label=Win10
+assign letter=$($L.Win10)
+create partition primary size=$($Sz.Rec10)
+format fs=ntfs quick label=Recovery10
+assign letter=$($L.Rec10)
+"@
+    Get-Partition -DiskNumber $n | Format-Table PartitionNumber, DriveLetter, Offset, Size, GptType, Guid -AutoSize
+
+    $img = Mount-DiskImage $Iso11 -PassThru
+    try {
+        $src = ($img | Get-Volume).DriveLetter
+        $wim = "${src}:\sources\install.wim", "${src}:\sources\install.esd" | Where-Object { Test-Path $_ } | Select-Object -First 1
+        dism /English /Get-WimInfo "/WimFile:$wim" "/Index:$Index11" | Select-String 'Name|Version|Size'
+        Write-Host "applying the Windows 11 image to $($L.Win): (10-20 minutes on a HDD)"
+        Exec dism /English /Apply-Image "/ImageFile:$wim" "/Index:$Index11" "/ApplyDir:$($L.Win):\"
+    } finally { Dismount-DiskImage $Iso11 | Out-Null }
+    $img = Mount-DiskImage $Iso10 -PassThru
+    try {
+        $src = ($img | Get-Volume).DriveLetter
+        $wim = "${src}:\sources\install.wim", "${src}:\sources\install.esd" | Where-Object { Test-Path $_ } | Select-Object -First 1
+        dism /English /Get-WimInfo "/WimFile:$wim" "/Index:$Index10" | Select-String 'Name|Version|Size'
+        Write-Host "applying the Windows 10 image to $($L.Win10): (10-20 minutes on a HDD)"
+        Exec dism /English /Apply-Image "/ImageFile:$wim" "/Index:$Index10" "/ApplyDir:$($L.Win10):\"
+    } finally { Dismount-DiskImage $Iso10 | Out-Null }
+}
+
+function Provision {
+    if (-not (Get-DiskImage $vhd).Attached) { $n = Mount-Vhd } else { $n = (Get-DiskImage $vhd | Get-Disk).Number }
+    $w = "$($L.Win):"; $u = "$($L.Win10):"; $v = "$($L.Esp):"
+    # the host's bcdboot/reagentc: the image's own fail on this host (boot-test.ps1).
+    # They write only the VHD's ESP / target registry.
+    Exec bcdboot.exe "$w\Windows" /s "$v" /f UEFI
+    Exec bcdboot.exe "$u\Windows" /s "$v" /f UEFI /addlast
+    # find the two loader GUIDs in the store on the VHD's ESP (bcdedit /store edits only
+    # that file; the host's own boot data is never touched)
+    $bcd = "$v\EFI\Microsoft\Boot\BCD"
+    $enum = bcdedit.exe /store $bcd /enum osloader /v | Out-String
+    $ids = @{ }
+    foreach ($m in [regex]::Matches($enum, "identifier\s+(\{[0-9a-f-]+\})[\s\S]*?description\s+([^\r\n]+)")) {
+        $ids[$m.Groups[2].Value.Trim()] = $m.Groups[1].Value
+    }
+    $id11 = $ids.Keys | Where-Object { $_ -match 'Windows 11' } | ForEach-Object { $ids[$_] } | Select-Object -First 1
+    $id10 = $ids.Keys | Where-Object { $_ -match 'Windows 10' } | ForEach-Object { $ids[$_] } | Select-Object -First 1
+    if (-not $id11 -or -not $id10) { $enum; throw 'did not find both Windows loader entries in the ESP BCD' }
+    Exec bcdedit.exe /store $bcd /set '{bootmgr}' default $id11 | Out-Null
+    Exec bcdedit.exe /store $bcd /set '{bootmgr}' timeout 3 | Out-Null
+    Exec bcdedit.exe /store $bcd /set '{bootmgr}' displayorder $id11 $id10 | Out-Null
+    $p11 = Get-Partition -DiskNumber $n | Where-Object DriveLetter -eq $L.Win
+    $p10 = Get-Partition -DiskNumber $n | Where-Object DriveLetter -eq $L.Win10
+    @{ win11 = $id11; win10 = $id10; win10part = "$($p10.Guid)"; win11part = "$($p11.Guid)"; expGB = $ExpGB } |
+        ConvertTo-Json | Set-Content $idsFile
+    Write-Host "BCD: win11=$id11 win10=$id10 (default win11, timeout 3)"
+
+    # WinRE into each recovery partition, registered against its own install
+    foreach ($r in @(@($w, $L.Rec11), @($u, $L.Rec10))) {
+        $re = "$($r[0])\Windows\System32\Recovery\Winre.wim"
+        if (Test-Path $re) {
+            New-Item -ItemType Directory -Force "$($r[1]):\Recovery\WindowsRE" | Out-Null
+            Copy-Item -Force $re "$($r[1]):\Recovery\WindowsRE\Winre.wim"
+            Exec reagentc.exe /setreimage /path "$($r[1]):\Recovery\WindowsRE" /target "$($r[0])\Windows"
+        } else { Write-Warning "no Winre.wim under $($r[0])\Windows; that recovery partition stays empty" }
+    }
+
+    # test data on the Win10 volume: random files + a readme, hashed later inside the VM
+    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
+    New-Item -ItemType Directory "$u\data" | Out-Null
+    foreach ($i in 1..6) {
+        $b = New-Object byte[] ((1 -shl $i) * 1MB); $rng.GetBytes($b)
+        [IO.File]::WriteAllBytes("$u\data\f$i.bin", $b)
+    }
+    Set-Content "$u\data\readme.txt" 'dualboot VMware test data'
+
+    # payloads
+    New-Item -ItemType Directory "$w\ssdtest" | Out-Null
+    Copy-Item $exe, "$PSScriptRoot\guest11.ps1", $idsFile "$w\ssdtest\"
+    New-Item -ItemType Directory "$u\ssdtest" | Out-Null
+    Copy-Item "$PSScriptRoot\guest10.ps1", $idsFile "$u\ssdtest\"
+    # runs as SYSTEM at the end of setup: registers the startup and logon tasks
+    New-Item -ItemType Directory -Force "$w\Windows\Setup\Scripts" | Out-Null
+    Set-Content -Encoding ascii "$w\Windows\Setup\Scripts\SetupComplete.cmd" `
+        'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\guest11.ps1 -Event register'
+    New-Item -ItemType Directory -Force "$w\Windows\Panther" | Out-Null
+    Set-Content -Encoding utf8 "$w\Windows\Panther\unattend.xml" $unattend11
+    New-Item -ItemType Directory -Force "$u\Windows\Setup\Scripts" | Out-Null
+    Set-Content -Encoding ascii "$u\Windows\Setup\Scripts\SetupComplete.cmd" `
+        'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\guest10.ps1 -Event register'
+    New-Item -ItemType Directory -Force "$u\Windows\Panther" | Out-Null
+    Set-Content -Encoding utf8 "$u\Windows\Panther\unattend.xml" $unattend10
+
+    # Win11's pagefile on D: like the user's machine (D: = the Win10 volume in Win11's view)
+    reg.exe load HKLM\dbtoff "$w\Windows\System32\config\SYSTEM" | Out-Null
+    try {
+        reg.exe add 'HKLM\dbtoff\ControlSet001\Control\Session Manager\Memory Management' /v PagingFiles /t REG_MULTI_SZ /d 'D:\pagefile.sys 4096 4096' /f | Out-Null
+    } finally { reg.exe unload HKLM\dbtoff | Out-Null }
+
+    # first boot mode
+    Set-Content "$w\ssdtest\mode.txt" 'oobe'
+    Set-Content "$u\ssdtest\mode.txt" 'oobe'
+
+    # recovery partitions: proper type GUID + hidden/no-letter attributes, letters removed
+    foreach ($letter in $L.Rec11, $L.Rec10) {
+        $rec = (Get-Partition -DiskNumber $n | Where-Object DriveLetter -eq $letter).PartitionNumber
+        Invoke-DP @"
+select disk $n
+select partition $rec
+remove letter=$letter
+set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac
+gpt attributes=0x8000000000000001
+"@
+    }
+    Get-Partition -DiskNumber $n | Format-Table PartitionNumber, DriveLetter, Offset, Size, GptType -AutoSize
+    Dismount-Vhd
+
+    # a fixed VHD is the raw disk followed by a 512-byte footer: VMware reads it as a flat extent
+    $bytes = [int64]$DiskGB * 1GB
+    if ((Get-Item $vhd).Length -ne $bytes + 512) { throw "unexpected VHD size $((Get-Item $vhd).Length)" }
+    $sectors = $bytes / 512
+    Set-Content -Encoding ascii (Join-Path $Dir 'source.vmdk') @"
+# Disk DescriptorFile
+version=1
+CID=fffffffe
+parentCID=ffffffff
+createType="monolithicFlat"
+
+RW $sectors FLAT "source.vhd" 0
+
+ddb.virtualHWVersion = "16"
+ddb.adapterType = "lsilogic"
+ddb.geometry.cylinders = "$([math]::Min(16383, [math]::Floor($sectors / (255 * 63))))"
+ddb.geometry.heads = "255"
+ddb.geometry.sectors = "63"
+"@
+    Write-Host "built $Dir"
+}
+
+# refresh partmove.exe and the guest scripts inside the built VHD after code changes
+function Payload {
+    if (-not (Test-Path $tag)) { throw "no test VM in $Dir (run -Stage build first)" }
+    if (Test-Running) { throw "the test VM is running" }
+    Build-Guest
+    $n = Mount-Vhd
+    try {
+        $ids = Ids
+        $w = Vol-Letter $n $ids.win11part $L.Win
+        $u = Vol-Letter $n $ids.win10part $L.Win10
+        Copy-Item -Force $exe, "$PSScriptRoot\guest11.ps1", $idsFile "${w}:\ssdtest\"
+        Copy-Item -Force "$PSScriptRoot\guest10.ps1", $idsFile "${u}:\ssdtest\"
+        Write-Host "refreshed ${w}:\ssdtest and ${u}:\ssdtest"
+    } finally { Dismount-Vhd }
+}
+
+function Write-Vmx([string]$serial) {
+    $lines = @(
+        '.encoding = "UTF-8"', 'config.version = "8"', 'virtualHW.version = "16"',
+        'displayName = "dualboot-test"', 'guestOS = "windows9-64"', 'firmware = "efi"',
+        'memsize = "4096"', 'numvcpus = "2"', 'msg.autoAnswer = "TRUE"', 'uuid.action = "keep"',
+        'ethernet0.present = "FALSE"', 'usb.present = "FALSE"', 'sound.present = "FALSE"', 'floppy0.present = "FALSE"',
+        'serial0.present = "TRUE"', 'serial0.fileType = "file"', "serial0.fileName = `"$serial`"",
+        'sata0.present = "TRUE"', 'sata0:0.present = "TRUE"', 'sata0:0.fileName = "source.vmdk"'
+    )
+    Set-Content -Encoding utf8 $vmx $lines
+}
+
+function Start-Vm([string]$serial, [string]$expect) {
+    $log = Join-Path $Dir $serial
+    Remove-Item -ErrorAction SilentlyContinue $log
+    $t0 = Get-Date
+    Exec $vmrun -T ws start $vmx nogui
+    $seen = 0
+    do {
+        Start-Sleep 15
+        if (Test-Path $log) {
+            $lines = @(Get-Content $log)
+            $lines | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" }
+            $seen = $lines.Count
+        }
+        if ((Get-Date) - $t0 -gt [timespan]::FromMinutes($TimeoutMin)) {
+            & $vmrun -T ws stop $vmx hard
+            throw "VM still running after $TimeoutMin minutes"
+        }
+    } while (Test-Running)
+    if (Test-Path $log) { Get-Content $log | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" } }
+    Write-Host ("VM powered off after {0:N0} min" -f ((Get-Date) - $t0).TotalMinutes)
+    if (-not ((Test-Path $log) -and (Select-String -Quiet -SimpleMatch $expect $log))) { throw "the guest did not report '$expect' (see $log)" }
+}
+
+function Has([string[]]$names) { [bool]($names | Where-Object { $Stage -contains $_ }) }
+# every stage attaches the VHD or runs the VM: hold the heavy lock for the whole script run
+Enter-Lock
+try {
+    if (Has 'all', 'build') { Build }
+    if (Has 'all', 'build', 'provision') { Provision }
+    if (Has 'payload') { Payload }
+    if (Has 'all', 'oobe11') {
+        $n = Mount-Vhd; try {
+            $ids = Ids
+            Set-Content "$(Vol-Letter $n $ids.win11part $L.Win):\ssdtest\mode.txt" 'oobe'
+            Set-BcdDefault 'win11'
+        } finally { Dismount-Vhd }
+        Write-Vmx 'serial-oobe11.log'
+        Start-Vm 'serial-oobe11.log' 'OOBE11 OK'
+    }
+    if (Has 'all', 'oobe10') {
+        $n = Mount-Vhd; try {
+            $ids = Ids
+            Set-Content "$(Vol-Letter $n $ids.win10part $L.Win10):\ssdtest\mode.txt" 'oobe'
+            Set-BcdDefault 'win10'
+        } finally { Dismount-Vhd }
+        Write-Vmx 'serial-oobe10.log'
+        Start-Vm 'serial-oobe10.log' 'OOBE10 OK'
+    }
+    if (Has 'all', 'bcdexp') {
+        $n = Mount-Vhd; try {
+            $ids = Ids
+            $w = Vol-Letter $n $ids.win11part $L.Win
+            Set-Content "${w}:\ssdtest\mode.txt" 'bcdexp'
+            Remove-Item -ErrorAction SilentlyContinue "${w}:\ssdtest\step.txt", "${w}:\ssdtest\pm-d.journal"
+            Set-Content "$(Vol-Letter $n $ids.win10part $L.Win10):\ssdtest\mode.txt" 'expverify'
+            Set-BcdDefault 'win11'
+        } finally { Dismount-Vhd }
+        Write-Vmx 'serial-bcdexp.log'
+        Start-Vm 'serial-bcdexp.log' 'WIN10 VERIFY OK'
+    }
+    if (Has 'bcdfin') {
+        # nothing to prepare: default is win11, mode=bcdexp, step=after10 from the last run
+        Write-Vmx 'serial-bcdfin.log'
+        Start-Vm 'serial-bcdfin.log' 'BCDEXP DONE'
+    }
+} finally { Exit-Lock }
