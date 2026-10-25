@@ -1,0 +1,601 @@
+// Clone / move wizards, the shared run screen and the done screen.
+import { S } from './strings.js';
+import { icon, iconHtml } from './icons.js';
+import { fmtBytes, fmtMiB, fmtRate, fmtDuration, eta, pct } from './fmt.js';
+import * as guide from './guide.js';
+import { h, chip, btn, callout, diskBar, partTable, stepper, toggleCard, radioDiskCard, confirmDialog, pageHeader, diskMeta, segmentsOf } from './components.js';
+import { invoke, isMock } from './backend.js';
+
+const CLONE_STEPS = [S.step.cloneSource, S.step.cloneTarget, S.step.cloneOptions, S.step.clonePlan, S.step.cloneRun, S.step.cloneDone];
+const MOVE_STEPS = [S.step.moveDisk, S.step.movePart, S.step.moveTo, S.step.movePlan, S.step.moveRun, S.step.moveDone];
+const RESUME_STEPS = [S.nav.resume, S.step.moveRun, S.step.moveDone];
+
+function stepsFor(kind) {
+  return kind === 'clone' ? CLONE_STEPS : kind === 'resume' ? RESUME_STEPS : MOVE_STEPS;
+}
+function runStepIdx(kind) {
+  return kind === 'resume' ? 1 : 4;
+}
+function doneStepIdx(kind) {
+  return kind === 'resume' ? 2 : 5;
+}
+
+export function wizFrame(ctx, steps, current, { title, why, safe, content, foot }) {
+  return h('div', { class: 'wiz' },
+    stepper(steps, current),
+    h('div', { class: 'wiz-card' },
+      pageHeader(title, why, safe),
+      content),
+    foot ? h('div', { class: 'wiz-foot' }, foot) : null);
+}
+
+export function wizNav(ctx, { back, next, nextLabel, nextDisabled, nextTitle }) {
+  return [
+    back ? btn(S.common.back, { ic: 'arrowL', onclick: back }) : h('span'),
+    btn(nextLabel ?? S.common.next, { kind: 'primary', ic: 'arrowR', onclick: next, disabled: nextDisabled, title: nextTitle }),
+  ];
+}
+
+// ============================ CLONE =======================================
+
+export function cloneScreen(ctx) {
+  const st = ctx.state.clone;
+  // the BitLocker callout on the options step turns --decrypt on by default;
+  // keep the same default when entering at a later step directly
+  const src = disk(ctx, st.source ?? ctx.state.systemDisk);
+  if (src?.partitions.some((p) => p.bitlocker) && st.opts.decrypt === undefined) st.opts.decrypt = true;
+  const sub = ctx.route.split('/')[1] ?? 'source';
+  const stepIdx = { source: 0, target: 1, options: 2, plan: 3, run: 4, done: 5 }[sub] ?? 0;
+  const body = {
+    source: cloneSource, target: cloneTarget, options: cloneOptions,
+    plan: clonePlan, run: runScreen, done: doneScreen,
+  }[sub]?.(ctx, st);
+  return body ?? cloneSource(ctx, st);
+}
+
+function srcGuide(ctx) {
+  guide.stick(
+    guide.section('OS の移行とは', 'システムディスクの内容を、別のディスクへ丸ごと複製します。新しい SSD へ移すときに使います。', 'migrate') +
+    guide.section('このステップで', guide.list([
+      '移行元は読み取り専用で開きます。内容は変わりません。',
+      '起動中の Windows があるディスクが最初から選ばれています。',
+      '選べないディスクには、理由がカードに書かれています。',
+    ]), 'check')
+  );
+}
+
+function cloneSource(ctx, st) {
+  srcGuide(ctx);
+  const disks = ctx.state.disks ?? [];
+  if (st.source == null) st.source = ctx.state.systemDisk;
+  const cards = disks.map((d) =>
+    radioDiskCard(d, {
+      checked: st.source === d.number,
+      disabled: !d.source_ok,
+      reason: !d.source_ok ? d.source_error : null,
+      onclick: () => { st.source = d.number; ctx.rerender(); },
+      extra: diskBar(d, {}),
+    }));
+  return wizFrame(ctx, CLONE_STEPS, 0, {
+    title: S.clone.srcTitle, why: S.clone.srcWhy, safe: S.clone.srcSafe,
+    content: h('div', { class: 'dcard-list' }, cards),
+    foot: wizNav(ctx, {
+      next: () => ctx.go('clone/target'),
+      nextDisabled: st.source == null || !disk(ctx, st.source)?.source_ok,
+      nextTitle: st.source == null ? '移行元を選んでください' : '',
+    }),
+  });
+}
+
+function cloneTarget(ctx, st) {
+  guide.stick(
+    guide.section('移行先の条件', guide.list([
+      'パーティション構成が空のディスクだけ選べます。',
+      '中身はすべて消えます。必要なデータは先に退避してください。',
+      '元と同じセクタサイズのディスクが必要です。',
+    ]), 'info') +
+    guide.warn('USB メモリ・データの入ったディスクは選べません。空にするには diskpart の clean を使います。')
+  );
+  const disks = ctx.state.disks ?? [];
+  const cards = disks.map((d) =>
+    radioDiskCard(d, {
+      checked: st.target === d.number,
+      disabled: !d.target_ok,
+      reason: !d.target_ok ? d.target_error : null,
+      onclick: () => { st.target = d.number; ctx.rerender(); },
+      extra: (d.partitions ?? []).length ? diskBar(d, {}) : h('div', { class: 'dc-empty' }, '空のディスク — 全容量が使えます'),
+    }));
+  return wizFrame(ctx, CLONE_STEPS, 1, {
+    title: S.clone.dstTitle, why: S.clone.dstWhy,
+    content: h('div', {},
+      callout('danger', 'warn', S.clone.dstWarn),
+      h('div', { class: 'dcard-list' }, cards)),
+    foot: wizNav(ctx, {
+      back: () => ctx.go('clone/source'),
+      next: () => ctx.go('clone/options'),
+      nextDisabled: st.target == null || !disk(ctx, st.target)?.target_ok,
+      nextTitle: '移行先を選んでください',
+    }),
+  });
+}
+
+function cloneOptions(ctx, st) {
+  const src = disk(ctx, st.source) ?? disk(ctx, ctx.state.systemDisk);
+  const dst = disk(ctx, st.target);
+  const hasBl = src?.partitions.some((p) => p.bitlocker);
+  const bigger = dst && src && dst.size > src.size;
+  guide.stick(
+    guide.section('オプションについて', 'どれも実行中のコマンドライン・フラグに対応します。迷ったら既定のまま (おすすめの表示があるものだけオン) で大丈夫です。', 'info')
+  );
+  const content = h('div', {},
+    hasBl ? callout('warn', 'lock', S.clone.blWarnTitle, S.clone.blWarnBody) : null,
+    h('div', { class: 'tgl-list' },
+      toggleCard({
+        title: S.clone.growC, desc: S.clone.growCDesc, flag: 'grow-c',
+        badge: bigger ? S.badge.recommended : null, badgeCls: 'rec',
+        checked: !!st.opts.grow_c,
+        onchange: (v) => { st.opts.grow_c = v; ctx.rerender(); },
+      }),
+      toggleCard({
+        title: S.clone.decrypt, desc: S.clone.decryptDesc, flag: 'decrypt',
+        badge: hasBl ? S.badge.required : null, badgeCls: 'warn',
+        checked: !!st.opts.decrypt,
+        onchange: (v) => { st.opts.decrypt = v; ctx.rerender(); },
+      }),
+      toggleCard({
+        title: S.clone.noVerify, desc: S.clone.noVerifyDesc, flag: 'no-verify',
+        badge: S.badge.notRecommended, badgeCls: 'warn',
+        checked: !!st.opts.no_verify,
+        onchange: (v) => { st.opts.no_verify = v; ctx.rerender(); },
+      }),
+      toggleCard({
+        title: S.clone.strictWriters, desc: S.clone.strictWritersDesc, flag: 'strict-writers',
+        checked: !!st.opts.strict_writers,
+        onchange: (v) => { st.opts.strict_writers = v; ctx.rerender(); },
+      }),
+      toggleCard({
+        title: S.clone.noVss, desc: S.clone.noVssDesc, flag: 'no-vss',
+        badge: S.badge.notRecommended, badgeCls: 'warn',
+        checked: !!st.opts.no_vss,
+        disabled: !!st.opts.decrypt,
+        reason: st.opts.decrypt ? S.clone.optConflict : null,
+        onchange: (v) => { st.opts.no_vss = v; ctx.rerender(); },
+      })),
+    st.opts.no_vss && st.opts.decrypt ? callout('warn', 'warn', S.clone.optConflict) : null);
+  return wizFrame(ctx, CLONE_STEPS, 2, {
+    title: S.clone.optTitle, why: S.clone.optWhy,
+    content,
+    foot: wizNav(ctx, {
+      back: () => ctx.go('clone/target'),
+      next: () => ctx.go('clone/plan'),
+      nextDisabled: st.opts.decrypt && st.opts.no_vss,
+      nextTitle: st.opts.decrypt && st.opts.no_vss ? S.clone.optConflict : '',
+    }),
+  });
+}
+
+function pseudoDisk(identity, usableStart, usableEnd, partitions) {
+  return {
+    number: identity.number, model: identity.model, serial: identity.serial, size: identity.size,
+    bus: identity.bus, style: 'gpt', usable_start: usableStart, usable_end: usableEnd, partitions,
+  };
+}
+
+function clonePlan(ctx, st) {
+  const src = disk(ctx, st.source);
+  const dst = disk(ctx, st.target);
+  guide.stick(
+    guide.section('計画の見方', guide.list([
+      '上の図が移行元、下が移行後の移行先です。',
+      '番号リストが実行する処理の順番です。',
+      '「実行する」を押すと、最後にもう一度だけ確認があります。',
+    ]), 'info') +
+    guide.note('計画は実際にコマンドを試行 (dry run) して作ったものです。まだ何も書き込んでいません。')
+  );
+  const body = h('div', { class: 'plan' }, h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.common.loading));
+
+  const renderPlan = (plan) => {
+    const srcParts = src.partitions;
+    const dstParts = plan.partitions.map((p) => {
+      const orig = srcParts.find((q) => q.number === p.index) ?? {};
+      return { ...orig, ...p, start: p.target_offset, moved: p.moved };
+    });
+    const before = pseudoDisk(src, src.usable_start, src.usable_end, srcParts);
+    const after = pseudoDisk(dst, dst.usable_start, dst.usable_end, dstParts);
+    const items = [];
+    items.push(`ディスク ${plan.target.number} (${plan.target.model}) のパーティション構成をすべて消去します。`);
+    for (const p of plan.partitions) {
+      const orig = srcParts.find((q) => q.number === p.index);
+      const name = orig?.volume?.letters?.[0] || orig?.volume?.label || `#${p.index} ${p.type_name}`;
+      const how = p.method_kind === 'raw' ? '内容をそのままコピー'
+        : p.method_kind === 'vss_decrypted' ? 'スナップショット経由・BitLocker を復号して使用中の領域のみコピー'
+        : 'スナップショット経由で使用中の領域のみコピー';
+      items.push(`#${p.index} ${name} (${fmtBytes(p.length)}) を ${how}します` +
+        (p.moved ? ` — ${S.clone.movedNote ? '末尾へずらして配置します' : ''}` : '') +
+        (p.left_out?.length ? ` (${p.left_out.join(', ')} は除く)` : ''));
+    }
+    if (plan.verify !== false) items.push('書き込んだ内容をすべて読み戻して照合します。');
+    items.push('パーティション構成 (GPT) を移行先に書き込みます。');
+    if (plan.unallocated_after > 0 && plan.grow_c) items.push(`増えた ${fmtBytes(plan.unallocated_after)} は C: の直後に空きます。`);
+    else if (plan.unallocated_after > 0) items.push(`末尾に ${fmtBytes(plan.unallocated_after)} が未割り当てとして残ります。`);
+
+    const list = h('ol', { class: 'plan-list' }, items.map((t) => h('li', {}, t)));
+    const facts = h('div', { class: 'plan-facts' },
+      callout('safe', 'shield', S.clone.srcSafe),
+      plan.decrypt ? callout('warn', 'lock', '移行先は暗号化なしの状態になります。起動後に BitLocker を掛け直してください。') : null);
+    const el = h('div', {},
+      h('div', { class: 'plan-lbl' }, `${S.clone.planSrc} — ${S.common.diskN(src.number)}`),
+      diskBar(before, {}),
+      h('div', { class: 'plan-arrow' }, icon('arrowR', 16, 'rot')),
+      h('div', { class: 'plan-lbl' }, `${S.clone.planDst} — ${S.common.diskN(dst.number)}`),
+      diskBar(after, {}),
+      h('div', { class: 'plan-cols' },
+        h('div', {}, h('h3', { class: 'plan-h' }, '実行されること'), list),
+        h('div', {}, facts)));
+    body.replaceChildren(el);
+    foot.append(...wizNav(ctx, {
+      back: () => ctx.go('clone/options'),
+      next: () => askConfirm(ctx, dst, S.confirm.cloneWarn, () => startCloneRun(ctx, st)),
+      nextLabel: '確認へ進む',
+    }));
+  };
+
+  const foot = h('div', { class: 'wiz-foot' });
+  if (st.plan) renderPlan(st.plan);
+  else {
+    invoke('plan_clone', { source: st.source, target: st.target, opts: st.opts })
+      .then((plan) => { st.plan = plan; st.planErr = null; renderPlan(plan); })
+      .catch((e) => {
+        st.planErr = String(e);
+        body.replaceChildren(
+          callout('danger', 'error', S.errors.loadFailed, st.planErr),
+          btn('オプションに戻る', { ic: 'arrowL', onclick: () => ctx.go('clone/options'), cls: 'mt' }));
+      });
+  }
+  return wizFrame(ctx, CLONE_STEPS, 3, {
+    title: S.clone.planTitle, why: S.clone.planWhy,
+    content: body,
+    foot,
+  });
+}
+
+export function askConfirm(ctx, diskObj, warnText, onOk) {
+  confirmDialog({ disk: diskObj, warnText, onOk });
+}
+
+function startCloneRun(ctx, st) {
+  ctx.beginRun('clone', `ssdclone clone ${st.source} ${st.target}`);
+  ctx.go('clone/run');
+  invoke('run_clone', { source: st.source, target: st.target, opts: st.opts })
+    .catch((e) => ctx.runError(String(e)));
+}
+
+// ============================ MOVE ========================================
+
+// GUI-side movability mirror of partmove's checks: a volume the tool can
+// lock+dismount (rules out EFI/MSR), not mid-move, not the running system disk.
+const MOVABLE_KINDS = new Set(['basic', 'recovery']);
+export function movable(d, p) {
+  if (d.system) return 'sys';
+  if (p.kind === 'moving') return 'moving';
+  if (!MOVABLE_KINDS.has(p.kind)) return 'kind';
+  if (!p.volume) return 'novol';
+  return true;
+}
+
+export function moveScreen(ctx) {
+  const st = ctx.state.move;
+  const sub = ctx.route.split('/')[1] ?? 'disk';
+  const body = {
+    disk: moveDisk, part: movePart, position: movePosition,
+    plan: movePlan, run: runScreen, done: doneScreen,
+  }[sub]?.(ctx, st);
+  return body ?? moveDisk(ctx, st);
+}
+
+function moveDisk(ctx, st) {
+  guide.stick(
+    guide.section('パーティションの移動とは', 'パーティションをデータごと同じディスク上の別の位置へずらします。C: を広げたいのに直後に回復パーティションがあって Windows 標準では拡張できない、という場面で使います。', 'move') +
+    guide.section('このステップで', guide.list([
+      'GPT 形式のディスクが対象です。',
+      '起動中の Windows があるディスクは GUI では選べません。',
+    ]), 'check')
+  );
+  const disks = ctx.state.disks ?? [];
+  const cards = disks.map((d) => {
+    const usable = !d.system && d.style === 'gpt' && (d.partitions ?? []).some((p) => movable(d, p) === true) && !d.error;
+    const reason = d.system ? S.move.systemDisk
+      : d.error ? d.error
+      : d.style !== 'gpt' ? `${d.style.toUpperCase()} ディスクには対応していません (ベーシック GPT のみ)`
+      : !(d.partitions ?? []).length ? '移動できるパーティションがありません'
+      : '移動できるパーティションがありません';
+    return radioDiskCard(d, {
+      checked: st.disk === d.number,
+      disabled: !usable, reason: usable ? null : reason,
+      onclick: () => { st.disk = d.number; st.part = null; st.to = null; st.plan = null; ctx.rerender(); },
+      extra: (d.partitions ?? []).length ? diskBar(d, {}) : null,
+    });
+  });
+  return wizFrame(ctx, MOVE_STEPS, 0, {
+    title: S.move.diskTitle, why: S.move.diskWhy,
+    content: h('div', { class: 'dcard-list' }, cards),
+    foot: wizNav(ctx, {
+      next: () => ctx.go('move/part'),
+      nextDisabled: st.disk == null, nextTitle: 'ディスクを選んでください',
+    }),
+  });
+}
+
+function movePart(ctx, st) {
+  const d = disk(ctx, st.disk);
+  if (!d) return moveDisk(ctx, st);
+  guide.stick(
+    guide.section('どれを動かせるか', guide.list([
+      'ボリュームがあるパーティション (データ・回復など) を動かせます。',
+      '移動中は Windows から見えなくなります (専用タイプに変わるため)。',
+      'システムの入ったパーティション・MSR などは動かせません。',
+    ]), 'info')
+  );
+  const why = { sys: S.move.systemDisk, novol: S.move.noVolume, moving: S.move.moving, kind: S.move.noKind };
+  const tbl = partTable(d, {
+    selected: st.part,
+    movable: (p) => movable(d, p) === true,
+    onPick: (p) => {
+      if (movable(d, p) !== true) return;
+      st.part = p.number; st.to = null; st.plan = null; ctx.rerender();
+    },
+  });
+  // reason under each non-movable row is explained in the guide on hover; mark rows
+  const bar = diskBar(d, {
+    selected: st.part,
+    onPick: (p) => {
+      if (!p || p === 'free') return;
+      if (movable(d, p) !== true) return;
+      st.part = p.number; st.to = null; st.plan = null; ctx.rerender();
+    },
+  });
+  return wizFrame(ctx, MOVE_STEPS, 1, {
+    title: S.move.partTitle, why: S.move.partWhy,
+    content: h('div', {},
+      h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, `ディスク ${d.number} — ${d.model}`), bar),
+      tbl),
+    foot: wizNav(ctx, {
+      back: () => ctx.go('move/disk'),
+      next: () => ctx.go('move/position'),
+      nextDisabled: st.part == null, nextTitle: 'パーティションを選んでください',
+    }),
+  });
+}
+
+// free intervals that can host a partition of `len` (its own slot counts as free)
+export function placementIntervals(d, moving, len) {
+  const others = (d.partitions ?? []).filter((p) => p.number !== moving.number).sort((a, b) => a.start - b.start);
+  const iv = [];
+  let cur = d.usable_start;
+  for (const p of others) {
+    if (p.start - cur >= len) iv.push({ start: cur, end: p.start });
+    cur = Math.max(cur, p.start + p.length);
+  }
+  if (d.usable_end - cur >= len) iv.push({ start: cur, end: d.usable_end });
+  return iv;
+}
+
+const MiB = 1 << 20;
+
+function movePosition(ctx, st) {
+  const d = disk(ctx, st.disk);
+  const p = d?.partitions.find((x) => x.number === st.part);
+  if (!d || !p) return moveDisk(ctx, st);
+  const iv = placementIntervals(d, p, p.length);
+  const lo = Math.min(...iv.map((i) => i.start));
+  const hi = Math.max(...iv.map((i) => i.end)) - p.length;
+  if (st.to == null) st.to = p.start;
+  const clampValid = (v) => {
+    if (v == null) return p.start;
+    v = Math.max(lo, Math.min(hi, Math.round(v / MiB) * MiB));
+    const inside = iv.find((i) => v >= i.start && v + p.length <= i.end);
+    if (inside) return v;
+    // snap into the nearest interval that fits
+    let best = null, bd = Infinity;
+    for (const i of iv) {
+      for (const cand of [i.start, i.end - p.length]) {
+        const dist = Math.abs(cand - v);
+        if (dist < bd) { bd = dist; best = cand; }
+      }
+    }
+    return best ?? p.start;
+  };
+  st.to = clampValid(st.to);
+  const num = h('input', { class: 'pos-input', type: 'number', min: lo / MiB, max: hi / MiB, step: 1, value: st.to / MiB });
+  const slider = h('input', { class: 'pos-slider', type: 'range', min: lo, max: hi, step: MiB, value: st.to });
+  const sum = h('div', { class: 'pos-sum' });
+  const preview = h('div', { class: 'pos-preview' });
+  const refresh = () => {
+    num.value = st.to / MiB; slider.value = st.to;
+    const diff = st.to - p.start;
+    sum.innerHTML = diff === 0
+      ? `<b>${fmtMiB(st.to)}</b> から開始 — 現在と同じ位置です`
+      : `<b>${fmtMiB(st.to)}</b> から開始 — ${diff > 0 ? '右へ' : '左へ'} <b>${fmtMiB(Math.abs(diff))}</b> 移動します`;
+    const after = { ...d, partitions: d.partitions.map((q) => q.number === p.number ? { ...q, start: st.to, moved: true } : q) };
+    preview.replaceChildren(diskBar(after, {}));
+    nextBtn.disabled = diff === 0;
+  };
+  slider.addEventListener('input', () => { st.to = clampValid(Number(slider.value)); st.plan = null; refresh(); });
+  num.addEventListener('change', () => { st.to = clampValid(Number(num.value) * MiB); st.plan = null; refresh(); });
+  const nextBtn = btn(S.common.next, { kind: 'primary', ic: 'arrowR', onclick: () => ctx.go('move/plan') });
+  guide.stick(
+    guide.section('移動先の決め方', guide.list([
+      '他のパーティションと重ならない範囲にだけ置けます (緑の許容範囲)。',
+      '位置は 1 MiB 単位にそろえます。',
+      'C: を広げるには、直後のパーティションを空きの後ろへずらします。',
+    ]), 'info')
+  );
+  const el = h('div', {},
+    h('div', { class: 'pos-now' }, `#${p.number} ${p.volume?.letters?.[0] ?? p.type_name} はいま ${fmtMiB(p.start)} から ${fmtMiB(p.length)}`),
+    h('div', { class: 'pos-row' },
+      h('span', { class: 'pos-lab' }, S.move.posHint),
+      num,
+      h('span', { class: 'pos-unit' }, 'MiB')),
+    slider,
+    h('div', { class: 'pos-ranges' }, iv.map((i) => h('span', { class: 'pos-range' },
+      i.end - i.start === p.length && i.start === p.start
+        ? `現在の位置 (${fmtMiB(p.start)})`
+        : `${fmtMiB(i.start)} – ${fmtMiB(i.end - p.length)} に置けます`))),
+    sum,
+    h('div', { class: 'plan-lbl' }, 'このようになります'),
+    preview);
+  refresh();
+  return wizFrame(ctx, MOVE_STEPS, 2, {
+    title: S.move.posTitle, why: S.move.posWhy,
+    content: el,
+    foot: [btn(S.common.back, { ic: 'arrowL', onclick: () => ctx.go('move/part') }), nextBtn],
+  });
+}
+
+function movePlan(ctx, st) {
+  const d = disk(ctx, st.disk);
+  const p = d?.partitions.find((x) => x.number === st.part);
+  if (!d || !p || st.to == null) return moveDisk(ctx, st);
+  guide.stick(
+    guide.section('計画の見方', '上が現在の配置、下が移動後です。移動はデータをコピーしながら行い、途中で止まっても再開できます。', 'info') +
+    guide.note(S.move.planSafe1)
+  );
+  const before = pseudoDisk(d, d.usable_start, d.usable_end, d.partitions);
+  const after = pseudoDisk(d, d.usable_start, d.usable_end,
+    d.partitions.map((q) => q.number === p.number ? { ...q, start: st.to, moved: true } : q));
+  const diff = st.to - p.start;
+  const items = [
+    `パーティション #${p.number} (${p.volume?.letters?.[0] ?? p.type_name}, ${fmtBytes(p.length)}) のタイプを「移動中」に変えます。`,
+    `データを ${diff > 0 ? '右' : '左'} へ ${fmtMiB(Math.abs(diff))} 分、チャンク単位でコピーします (1 チャンクごとにジャーナルへ記録)。`,
+    'パーティションの開始位置とタイプを一度に元へ戻します。',
+  ];
+  const content = h('div', {},
+    h('div', { class: 'plan-lbl' }, `変更前 — ${S.common.diskN(d.number)}`),
+    diskBar(before, {}),
+    h('div', { class: 'plan-arrow' }, icon('arrowR', 16, 'rot')),
+    h('div', { class: 'plan-lbl' }, `変更後 — ${S.common.diskN(d.number)}`),
+    diskBar(after, {}),
+    h('div', { class: 'plan-cols' },
+      h('div', {}, h('h3', { class: 'plan-h' }, '実行されること'), h('ol', { class: 'plan-list' }, items.map((t) => h('li', {}, t)))),
+      h('div', {}, callout('safe', 'shield', S.move.planSafe1), callout('safe', 'shield', S.move.planSafe2))),
+  );
+  const startRun = () => {
+    ctx.beginRun('move', `partmove move ${st.disk} ${st.part} --to ${st.to}`);
+    ctx.go('move/run');
+    invoke('run_move', { disk: st.disk, partition: st.part, to: st.to }).catch((e) => ctx.runError(String(e)));
+  };
+  return wizFrame(ctx, MOVE_STEPS, 3, {
+    title: S.move.planTitle, why: S.move.planWhy,
+    content,
+    foot: wizNav(ctx, {
+      back: () => ctx.go('move/position'),
+      next: () => askConfirm(ctx, d, S.confirm.moveWarn, startRun),
+      nextLabel: '確認へ進む',
+    }),
+  });
+}
+
+// ============================ RUN / DONE ==================================
+
+export function runScreen(ctx, st) {
+  const run = ctx.state.run;
+  if (!run) return h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.run.waiting);
+  const kindSteps = stepsFor(run.kind);
+  const ov = pct(run.overall.done, run.overall.total);
+  const remaining = run.rate ? (run.overall.total - run.overall.done) / run.rate : null;
+  const isClone = run.kind === 'clone';
+  guide.stick(
+    guide.section('実行中の状態', guide.list([
+      isClone ? S.clone.powerBody : S.move.powerBody,
+      '進捗は CLI が出すイベントをそのまま表示しています。',
+    ]), 'info') +
+    guide.warn(isClone ? S.clone.cancelBody : S.move.cancelBody)
+  );
+  const rows = h('div', { class: 'run-parts' },
+    run.parts.map((pt) => h('div', { class: `rp ${pt.state}` },
+      h('div', { class: 'rp-t' },
+        h('span', { class: 'rp-name' }, pt.label),
+        h('span', { class: 'rp-st', html:
+          pt.state === 'done' ? `${iconHtml('check', 13)} ${pt.verified === false ? '' : '照合済み'}` : pt.state === 'active' ? `${Math.round(pct(pt.done, pt.total))}%` : '待機中' })),
+      h('div', { class: 'meter tall' }, h('div', { class: 'meter-f', style: `width:${pct(pt.done, pt.total)}%` })),
+      h('div', { class: 'rp-by' }, `${fmtBytes(pt.done)} / ${fmtBytes(pt.total)}`))));
+
+  const failed = run.error || (run.exit != null && run.exit !== 0 && !run.cancelled);
+  return wizFrame(ctx, kindSteps, runStepIdx(run.kind), {
+    title: failed ? S.run.failedTitle : run.cancelled ? S.run.cancelled : run.done ? '仕上げをしています' : (isClone ? S.clone.runTitle : S.move.runTitle),
+    why: failed || run.cancelled ? '' : (isClone ? S.clone.runWhy : S.move.planSafe1),
+    content: h('div', { class: 'run' },
+      failed ? callout('danger', 'error', S.run.failedTitle, run.error ?? `終了コード ${run.exit}${run.stderr ? ` — ${run.stderr}` : ''}`) : null,
+      run.cancelled ? callout('warn', 'warn', S.run.cancelled, isClone ? S.clone.cancelBody : S.move.cancelBody) : null,
+      h('div', { class: 'run-ov' },
+        h('div', { class: 'ro-top' },
+          h('span', { class: 'ro-l' }, S.run.overall),
+          h('span', { class: 'ro-pct' }, `${Math.floor(ov)}%`)),
+        h('div', { class: 'meter big' }, h('div', { class: 'meter-f', style: `width:${ov}%` })),
+        h('div', { class: 'ro-stats' },
+          stat(S.run.elapsed, fmtDuration((Date.now() - run.start) / 1000)),
+          stat(S.run.speed, fmtRate(run.rate)),
+          stat(S.run.remain, run.done ? 'まもなく' : eta(run.rate, run.overall.total - run.overall.done) ?? '—'),
+          stat('', run.cmd ?? '')),
+        h('div', { class: 'ro-step' }, icon('info', 14), h('span', {}, `${S.run.stepNow}: ${run.stepText}`))),
+      h('h3', { class: 'run-h' }, S.run.perPart),
+      rows,
+      isClone ? callout('info', 'power', S.clone.powerTitle, S.clone.powerBody) : callout('info', 'power', S.clone.powerTitle, S.move.powerBody)),
+    foot: failed || run.cancelled
+      ? [btn('計画へ戻る', { ic: 'arrowL', onclick: () => ctx.go(run.kind === 'clone' ? 'clone/plan' : 'move/plan') }), btn('ディスク一覧へ', { kind: 'primary', onclick: () => ctx.go('home') })]
+      : [h('span', { class: 'run-note' }, isClone ? S.clone.cancelBody : S.move.cancelBody),
+         btn(S.run.cancelRun, { kind: 'danger-ghost', ic: 'cancel', onclick: () => { ctx.cancelRun(); } })],
+  });
+}
+
+function stat(k, v) {
+  return h('div', { class: 'ro-stat' }, h('div', { class: 'ro-k' }, k), h('div', { class: 'ro-v' }, v));
+}
+
+export function doneScreen(ctx, st) {
+  const run = ctx.state.run;
+  const done = run?.done ?? (isMock ? ctx.mockDone?.() : null);
+  const isClone = (run?.kind ?? 'clone') === 'clone';
+  guide.stick(
+    guide.section('完了', 'すべての処理が終わりました。下のチェックリストに沿って進めてください。', 'check')
+  );
+  const items = isClone ? [S.clone.next1, S.clone.next2] : [];
+  const extend = isClone && done?.extend_c;
+  const movedNote = isClone && done?.moved;
+  const isMove = !isClone;
+  const isResume = run?.kind === 'resume';
+  return wizFrame(ctx, stepsFor(run?.kind ?? 'clone'), doneStepIdx(run?.kind ?? 'clone'), {
+    title: isMove ? S.move.doneTitle : S.clone.doneTitle,
+    why: isMove ? S.move.doneWhy : S.clone.doneWhy,
+    content: h('div', {},
+      callout('ok', 'check', isResume ? S.resume.doneTitle : isMove ? S.move.doneTitle : S.clone.doneTitle,
+        done?.seconds ? `所要時間: ${fmtDuration(done.seconds)}` : null),
+      h('h3', { class: 'run-h' }, S.clone.nextTitle),
+      h('ol', { class: 'next-list' },
+        items.map((t) => h('li', {}, t)),
+        extend ? h('li', {}, S.clone.next3, h('div', { class: 'cmdline' },
+          h('code', {}, done.extend_c),
+          btn(S.common.copy, { ic: 'copy', kind: 'ghost sm', onclick: (e) => copyBtn(e.currentTarget, done.extend_c) }))) : null,
+        isClone && !extend ? h('li', {}, S.clone.next3b) : null,
+        isClone && done?.bitlocker_reenable ? h('li', { class: 'li-warn' }, S.clone.next4) : null,
+        isMove ? h('li', {}, S.move.next1, h('div', { class: 'cmdline' },
+          h('code', {}, S.clone.extendCmd),
+          btn(S.common.copy, { ic: 'copy', kind: 'ghost sm', onclick: (e) => copyBtn(e.currentTarget, S.clone.extendCmd) }))) : null,
+        movedNote ? h('li', { class: 'li-note' }, S.clone.movedNote) : null),
+      h('div', { class: 'done-btns' },
+        btn('ディスク一覧へ戻る', { kind: 'primary', onclick: () => ctx.refresh().then(() => ctx.go('home')) }),
+        btn('ログを開く', { ic: 'folder', onclick: () => invoke('open_logs') }))),
+    foot: null,
+  });
+}
+
+function copyBtn(el, text) {
+  navigator.clipboard?.writeText(text).then(() => {
+    const s = el.querySelector('span');
+    if (s) { const old = s.textContent; s.textContent = S.common.copied; setTimeout(() => (s.textContent = old), 1500); }
+  });
+}
+
+function disk(ctx, n) {
+  return (ctx.state.disks ?? []).find((d) => d.number === n);
+}

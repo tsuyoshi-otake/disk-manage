@@ -1,0 +1,287 @@
+// Mock backend used when window.__TAURI__ is absent (plain browser preview).
+// Data: 1 TB NVMe system disk (EFI, MSR, C: BitLocker, recovery, D:),
+// 2 TB empty NVMe target, a USB stick (has partitions), a 512 GB SATA SSD
+// (non-empty), and an MBR disk. Runs simulate progress in time-lapse.
+
+const MiB = 1 << 20, GiB = 1 << 30;
+
+export const DISKS = {
+  version: 1,
+  system_disk: 0,
+  disks: [
+    {
+      number: 0, model: 'KIOXIA EXCERIA PLUS G3 SSD 1TB', serial: '51KB3F0A9PKT', bus: 'NVMe',
+      size: 1000204886016, sector_size: 512, physical_sector_size: 4096,
+      style: 'gpt', system: true, virtual: false, removable: false,
+      source_ok: true, source_error: null,
+      target_ok: false, target_error: 'disk 0 holds the running Windows; it cannot be the target',
+      usable_start: 1048576, usable_end: 1000204869632,
+      partitions: [
+        { number: 1, kind: 'efi', type_guid: 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B', type_name: 'EFI', name: 'EFI system partition', id: 'B3A5E001-1001-4001-8001-000000000001', start: 1048576, length: 104857600, bitlocker: false, volume: { path: '\\\\?\\Volume{a1}\\', letters: [], label: '', fs: 'FAT32', capacity: 104853504, free: 71434240 } },
+        { number: 2, kind: 'msr', type_guid: 'E3C9E316-0B5C-4DB8-817D-F92DF00215AE', type_name: 'MSR', name: '', id: 'B3A5E001-1002-4002-8002-000000000002', start: 105906176, length: 16777216, bitlocker: false, volume: null },
+        { number: 3, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'B3A5E001-1003-4003-8003-000000000003', start: 122683392, length: 499000000000, bitlocker: true, volume: { path: '\\\\?\\Volume{c}\\', letters: ['C:'], label: 'Windows', fs: 'NTFS', capacity: 498999300000, free: 402000000000 } },
+        { number: 4, kind: 'recovery', type_guid: 'DE94BBA4-06D1-4D40-A16A-BFD50179D6AC', type_name: 'Windows RE', name: '', id: 'B3A5E001-1004-4004-8004-000000000004', start: 499122683392, length: 817889280, bitlocker: false, volume: { path: '\\\\?\\Volume{re}\\', letters: [], label: '', fs: 'NTFS', capacity: 817884160, free: 300000000 } },
+        { number: 5, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'B3A5E001-1005-4005-8005-000000000005', start: 499940572672, length: 500264296960, bitlocker: false, volume: { path: '\\\\?\\Volume{d}\\', letters: ['D:'], label: 'データ', fs: 'NTFS', capacity: 500264296960, free: 300000000000 } },
+      ],
+      error: null,
+    },
+    {
+      number: 1, model: 'Samsung SSD 990 PRO 2TB', serial: 'S7DCNJ0XA12345B', bus: 'NVMe',
+      size: 2000398934016, sector_size: 512, physical_sector_size: 4096,
+      style: 'gpt', system: false, virtual: false, removable: false,
+      source_ok: false, source_error: 'disk 1 has no partitions',
+      target_ok: true, target_error: null,
+      usable_start: 1048576, usable_end: 2000398917632,
+      partitions: [],
+      error: null,
+    },
+    {
+      number: 2, model: 'Lexar USB Flash Drive', serial: 'AA00000000001234', bus: 'USB',
+      size: 62109253632, sector_size: 512, physical_sector_size: 512,
+      style: 'gpt', system: false, virtual: false, removable: true,
+      source_ok: true, source_error: null,
+      target_ok: false, target_error: 'disk 2 is not empty: it has a partition table (use diskpart clean)',
+      usable_start: 1048576, usable_end: 62109237248,
+      partitions: [
+        { number: 1, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'C7E20000-0001-4000-8000-0000000000AA', start: 1048576, length: 62108131328, bitlocker: false, volume: { path: '\\\\?\\Volume{e}\\', letters: ['E:'], label: 'USBメモリ', fs: 'exFAT', capacity: 62108131328, free: 50000000000 } },
+      ],
+      error: null,
+    },
+    {
+      number: 3, model: 'CT500MX500SSD1', serial: '2028E4AB91C7', bus: 'SATA',
+      size: 500107862016, sector_size: 512, physical_sector_size: 4096,
+      style: 'gpt', system: false, virtual: false, removable: false,
+      source_ok: true, source_error: null,
+      target_ok: false, target_error: 'disk 3 is not empty: it has a partition table (use diskpart clean)',
+      usable_start: 1048576, usable_end: 500107845632,
+      partitions: [
+        { number: 1, kind: 'efi', type_guid: 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B', type_name: 'EFI', name: 'EFI system partition', id: 'D11A0000-0001-4000-8000-0000000000BB', start: 1048576, length: 104857600, bitlocker: false, volume: { path: '\\\\?\\Volume{e1}\\', letters: [], label: '', fs: 'FAT32', capacity: 104853504, free: 90000000 } },
+        { number: 2, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'D11A0000-0002-4000-8000-0000000000BB', start: 105906176, length: 107374182400, bitlocker: false, volume: { path: '\\\\?\\Volume{f}\\', letters: ['F:'], label: 'バックアップ', fs: 'NTFS', capacity: 107374182400, free: 60000000000 } },
+        { number: 3, kind: 'recovery', type_guid: 'DE94BBA4-06D1-4D40-A16A-BFD50179D6AC', type_name: 'Windows RE', name: '', id: 'D11A0000-0003-4000-8000-0000000000BB', start: 107480088576, length: 817889280, bitlocker: false, volume: { path: '\\\\?\\Volume{re2}\\', letters: [], label: '', fs: 'NTFS', capacity: 817884160, free: 300000000 } },
+      ],
+      error: null,
+    },
+    {
+      number: 4, model: 'WDC WD2500JS-75NCB3', serial: 'WD-WMANKE712345', bus: 'SATA',
+      size: 250059350016, sector_size: 512, physical_sector_size: 512,
+      style: 'mbr', system: false, virtual: false, removable: false,
+      source_ok: false, source_error: 'disk 4 is an MBR disk',
+      target_ok: false, target_error: 'disk 4 is an MBR disk (clean it with diskpart first)',
+      usable_start: 1048576, usable_end: 250059333632,
+      partitions: [],
+      error: null,
+    },
+  ],
+};
+
+let journalState = { version: 1, exists: false };
+export function setJournal(j) { journalState = j; }
+
+const listeners = { 'run-event': new Set(), 'run-exit': new Set(), 'confirm-close': new Set() };
+export function listen(name, cb) {
+  (listeners[name] ??= new Set()).add(cb);
+  return Promise.resolve(() => listeners[name].delete(cb));
+}
+function emit(name, payload) {
+  for (const cb of listeners[name] ?? []) cb({ payload });
+}
+
+const P = (v) => Promise.resolve(v);
+const disk = (n) => DISKS.disks.find((d) => d.number === n);
+const err = (msg) => Promise.reject(msg);
+
+function clonePlan({ source, target, opts = {} }) {
+  const s = disk(source), t = disk(target);
+  if (!s) return err(`disk ${source} not found`);
+  if (!t) return err(`disk ${target} not found`);
+  if (!s.source_ok) return err(s.source_error || 'cannot be a source');
+  if (!t.target_ok) return err(t.target_error || 'cannot be a target');
+  const encrypted = s.partitions.filter((p) => p.bitlocker);
+  if (encrypted.length && !opts.decrypt) {
+    return err('disk 0 has BitLocker-encrypted partitions; add --decrypt or decrypt them first');
+  }
+  if (opts.decrypt && opts.no_vss) {
+    return err('--decrypt reads BitLocker volumes through a VSS snapshot; drop --no-vss');
+  }
+  const lastEnd = Math.max(...s.partitions.map((p) => p.start + p.length));
+  const cEnd = s.partitions.find((p) => p.volume?.letters?.includes('C:'))?.start + 0 || 0;
+  const shift = opts.grow_c ? Math.max(0, t.usable_end - lastEnd) : 0;
+  const parts = s.partitions.map((p) => {
+    const ntfs = p.volume && p.volume.fs === 'NTFS';
+    const method_kind = ntfs ? (p.bitlocker ? 'vss_decrypted' : 'vss') : 'raw';
+    const moved = opts.grow_c && p.start > cEnd;
+    return {
+      index: p.number, type_name: p.type_name, kind: p.kind, length: p.length,
+      offset: p.start,
+      target_offset: moved ? p.start + shift : p.start,
+      method: method_kind === 'raw' ? 'raw copy' : method_kind === 'vss_decrypted' ? 'VSS snapshot, decrypted to plain NTFS' : 'VSS snapshot',
+      method_kind,
+      copy_bytes: ntfs ? p.volume.capacity - p.volume.free : p.length,
+      left_out: ntfs && p.volume?.letters?.includes('C:') ? ['pagefile.sys', 'hiberfil.sys'] : [],
+      moved,
+    };
+  });
+  return P({
+    event: 'plan',
+    source: { number: s.number, model: s.model, serial: s.serial, size: s.size, bus: s.bus },
+    target: { number: t.number, model: t.model, serial: t.serial, size: t.size, bus: t.bus },
+    disk_guid: 'A1B2C3D4-E5F6-7890-ABCD-EF0123456789',
+    grow_c: !!opts.grow_c, decrypt: !!opts.decrypt, vss: !opts.no_vss, verify: !opts.no_verify,
+    encrypted: encrypted.map((p) => ({ partition: p.number, letters: p.volume?.letters ?? [] })),
+    partitions: parts,
+    unallocated_after: Math.max(0, t.usable_end - (lastEnd + shift)),
+    apply: false,
+  });
+}
+
+function movePlan({ disk: dnum, partition, to }) {
+  const d = disk(dnum);
+  if (!d) return err(`disk ${dnum} not found`);
+  const p = d.partitions.find((x) => x.number === partition);
+  if (!p) return err(`partition ${partition} not found`);
+  if (d.system) return err(`disk ${dnum} holds the running Windows; refusing without --allow-system-disk`);
+  const distance = Math.abs(to - p.start);
+  return P({
+    event: 'plan', disk: dnum, partition, part_id: p.id, type_name: p.kind,
+    length: p.length, from: p.start, to, direction: to > p.start ? 'right' : 'left',
+    distance, chunk: Math.min(distance, 256 * MiB), aligned: to % MiB === 0,
+    target: { number: d.number, model: d.model, serial: d.serial, size: d.size, bus: d.bus },
+  });
+}
+
+// --- simulated runs -------------------------------------------------------
+
+let timers = [];
+
+export function cancelTimers() { timers.forEach(clearTimeout); timers = []; }
+function at(ms, fn) { timers.push(setTimeout(fn, ms)); }
+const FROZEN = () => window.__MOCK_FROZEN__;
+
+function simulate(kind, events, spanMs = 9000) {
+  if (FROZEN()) { return; } // frozen previews inject their own state
+  let t = 300;
+  const step = spanMs / events.length;
+  for (const ev of events) { at(t, () => emit('run-event', ev)); t += step; }
+  at(t, () => emit('run-exit', { code: 0, stderr: '' }));
+}
+
+function cloneEvents(plan) {
+  const evs = [
+    { event: 'plan', ...plan, apply: true },
+    { event: 'vss', set_id: '{12345678-1234-1234-1234-1234567890AB}', volumes: 3, writers: 10, failed: 0, failed_writers: [] },
+  ];
+  const total = plan.partitions.reduce((a, p) => a + (p.copy_bytes ?? p.length), 0);
+  let overall = 0;
+  for (const p of plan.partitions) {
+    const pt = p.copy_bytes ?? p.length;
+    for (let i = 0; i <= 4; i++) {
+      const done = Math.round((pt * i) / 4);
+      evs.push({ event: 'progress', partition: p.index, done, total: pt, overall_done: overall + done, overall_total: total, rate: 900 * MiB });
+    }
+    overall += pt;
+    evs.push({ event: 'partition_done', partition: p.index, verified: true });
+  }
+  evs.push({
+    event: 'done', seconds: 9.4, moved: plan.grow_c,
+    extend_c: plan.grow_c ? 'Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax' : null,
+    bitlocker_reenable: !!plan.decrypt,
+  });
+  return evs;
+}
+
+function moveEvents(plan, resume = false) {
+  const evs = [{ event: 'plan', ...plan, resume, phase: resume ? 'copy' : undefined, done: resume ? Math.round(plan.length * 0.35) : undefined }];
+  const from = resume ? Math.round(plan.length * 0.35) : 0;
+  for (let i = 0; i <= 5; i++) {
+    const done = Math.round(from + ((plan.length - from) * i) / 5);
+    evs.push({ event: 'progress', phase: 'copy', done, total: plan.length, rate: 650 * MiB });
+  }
+  evs.push({ event: 'done', start: plan.to, seconds: 6.2 });
+  return evs;
+}
+
+export function invoke(cmd, a = {}) {
+  switch (cmd) {
+    case 'app_info':
+      return P({
+        version: '0.1.0', elevated: true, mock: true,
+        journal: 'C:\\ProgramData\\disk-manage\\partmove.journal',
+        logs: 'C:\\ProgramData\\disk-manage\\logs',
+        cli: { partmove: '(mock)', ssdclone: '(mock)' },
+      });
+    case 'list_disks': return P(structuredClone(DISKS));
+    case 'journal_status': return P(structuredClone(journalState));
+    case 'plan_clone': return clonePlan(a);
+    case 'plan_move': return movePlan(a);
+    case 'run_clone':
+      return clonePlan({ source: a.source, target: a.target, opts: a.opts }).then((plan) => {
+        simulate('clone', cloneEvents(plan), 9500);
+      });
+    case 'run_move':
+      return movePlan({ disk: a.disk, partition: a.partition, to: a.to }).then((plan) => {
+        setJournal({ version: 1, exists: true, disk: a.disk, part_id: plan.part_id, phase: 'copy', done: Math.round(plan.length * 0.35), length: plan.length, from: plan.from, to: plan.to });
+        simulate('move', moveEvents(plan), 7000);
+        at(7600, () => setJournal({ version: 1, exists: false }));
+      });
+    case 'resume_move': {
+      const j = journalState;
+      if (!j.exists) return err('no journal found');
+      const plan = { event: 'plan', disk: j.disk, partition: 2, part_id: j.part_id, type_name: 'basic', length: j.length, from: j.from, to: j.to, direction: j.to > j.from ? 'right' : 'left', distance: Math.abs(j.to - j.from), chunk: 256 * MiB, aligned: true, target: disk(j.disk) };
+      simulate('move', moveEvents(plan, true), 7000);
+      at(7600, () => setJournal({ version: 1, exists: false }));
+      return P(null);
+    }
+    case 'cancel_run': cancelTimers(); emit('run-exit', { code: 1, stderr: '' }); return P(true);
+    case 'open_logs': return P(null);
+    case 'force_exit': return P(null);
+    default: return err(`unknown command ${cmd}`);
+  }
+}
+
+// A deterministic mid-run event list for frozen screenshots.
+export function frozenEvents(kind) {
+  const plan = {
+    event: 'plan', apply: true,
+    source: { number: 0, model: 'KIOXIA EXCERIA PLUS G3 SSD 1TB', serial: '51KB3F0A9PKT', size: 1000204886016, bus: 'NVMe' },
+    target: { number: 1, model: 'Samsung SSD 990 PRO 2TB', serial: 'S7DCNJ0XA12345B', size: 2000398934016, bus: 'NVMe' },
+    disk_guid: 'A1B2C3D4-E5F6-7890-ABCD-EF0123456789',
+    grow_c: true, decrypt: true, vss: true, verify: true,
+    encrypted: [{ partition: 3, letters: ['C:'] }],
+    partitions: [
+      { index: 1, type_name: 'EFI', kind: 'efi', length: 104857600, offset: 1048576, target_offset: 1048576, method: 'raw copy', method_kind: 'raw', copy_bytes: 104857600 },
+      { index: 2, type_name: 'MSR', kind: 'msr', length: 16777216, offset: 105906176, target_offset: 105906176, method: 'raw copy', method_kind: 'raw', copy_bytes: 16777216 },
+      { index: 3, type_name: 'Basic', kind: 'basic', length: 499000000000, offset: 122683392, target_offset: 122683392, method: 'VSS snapshot, decrypted to plain NTFS', method_kind: 'vss_decrypted', copy_bytes: 97000000000 },
+      { index: 4, type_name: 'Windows RE', kind: 'recovery', length: 817889280, offset: 499122683392, target_offset: 1500323000000, method: 'VSS snapshot', method_kind: 'vss', copy_bytes: 517889280 },
+      { index: 5, type_name: 'Basic', kind: 'basic', length: 500264296960, offset: 499940572672, target_offset: 1501141000000, method: 'VSS snapshot', method_kind: 'vss', copy_bytes: 200264296960 },
+    ],
+    unallocated_after: 400000000000,
+  };
+  if (kind === 'clone') {
+    const total = plan.partitions.reduce((a, p) => a + p.copy_bytes, 0);
+    const d3 = 97000000000, d4 = 517889280;
+    return [
+      { event: 'plan', ...plan },
+      { event: 'vss', set_id: '{12345678-1234-1234-1234-1234567890AB}', volumes: 3, writers: 10, failed: 0, failed_writers: [] },
+      { event: 'progress', partition: 1, done: 104857600, total: 104857600, overall_done: 104857600, overall_total: total, rate: 900 * MiB },
+      { event: 'partition_done', partition: 1, verified: true },
+      { event: 'progress', partition: 2, done: 16777216, total: 16777216, overall_done: 121634816, overall_total: total, rate: 900 * MiB },
+      { event: 'partition_done', partition: 2, verified: true },
+      { event: 'progress', partition: 3, done: Math.round(d3 * 0.42), total: d3, overall_done: 121634816 + Math.round(d3 * 0.42), overall_total: total, rate: 870 * MiB },
+    ];
+  }
+  const j = { length: 107374182400, from: 105906176, to: 358615252992 };
+  return [
+    { event: 'plan', disk: 3, partition: 2, part_id: 'D11A0000-0002-4000-8000-0000000000BB', type_name: 'basic', length: j.length, from: j.from, to: j.to, direction: 'right', distance: j.to - j.from, chunk: 256 * MiB, aligned: true, resume: kind === 'resume', target: { number: 3, model: 'CT500MX500SSD1', serial: '2028E4AB91C7', size: 500107862016, bus: 'SATA' } },
+    { event: 'progress', phase: 'copy', done: Math.round(j.length * 0.55), total: j.length, rate: 650 * MiB },
+  ];
+}
+
+export function frozenDone(kind) {
+  if (kind === 'clone') {
+    return [
+      { event: 'done', seconds: 1140, moved: true, extend_c: 'Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax', bitlocker_reenable: true },
+      { __exit: true, code: 0 },
+    ];
+  }
+  return [{ event: 'done', start: 358615252992, seconds: 380 }, { __exit: true, code: 0 }];
+}

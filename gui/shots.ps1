@@ -1,0 +1,29 @@
+# Headless screenshots of every screen/route of the mock UI, light + dark.
+# Usage: pwsh -File gui\shots.ps1 [-Out <dir>]
+param(
+  [string]$Out = 'X:\disk-manage-wt\reports\gui-shots',
+  [string]$Edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
+)
+$ErrorActionPreference = 'Stop'
+$base = (Resolve-Path "$PSScriptRoot\ui\index.html").Path -replace '\\', '/'
+New-Item -ItemType Directory -Force -Path $Out | Out-Null
+
+$routes = @(
+  'home', 'home:sel', 'home:loadfail',
+  'clone/source', 'clone/target', 'clone/options', 'clone/plan', 'clone/plan:confirm',
+  'clone/run:frozen', 'clone/done',
+  'move/disk', 'move/part', 'move/position', 'move/plan', 'move/run:frozen', 'move/done',
+  'resume', 'resume:journal', 'resume/run:frozen',
+  'logs'
+)
+foreach ($theme in 'light', 'dark') {
+  foreach ($r in $routes) {
+    $mod = if ($r -match ':') { "$r,$theme" } else { "$r`:$theme" }
+    $name = "$theme-" + ($r -replace '[:/]', '_') + '.png'
+    & $Edge --headless=new --disable-gpu --allow-file-access-from-files --hide-scrollbars `
+      --virtual-time-budget=9000 --window-size=1280,800 `
+      --screenshot="$Out\$name" "file:///$base#$mod" 2>$null | Out-Null
+    Write-Host "$name"
+  }
+}
+Write-Host "done -> $Out"

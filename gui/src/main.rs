@@ -1,0 +1,37 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod backend;
+mod cli;
+
+use backend::AppState;
+use tauri::{Emitter, Manager, WindowEvent};
+
+fn main() {
+    tauri::Builder::default()
+        .manage(AppState::default())
+        .invoke_handler(tauri::generate_handler![
+            backend::app_info,
+            backend::list_disks,
+            backend::journal_status,
+            backend::plan_clone,
+            backend::run_clone,
+            backend::plan_move,
+            backend::run_move,
+            backend::resume_move,
+            backend::cancel_run,
+            backend::open_logs,
+            backend::force_exit,
+        ])
+        // closing the window during a run asks first; the frontend calls force_exit
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                let running = backend::run_in_progress(&window.state::<AppState>());
+                if running {
+                    api.prevent_close();
+                    let _ = window.emit("confirm-close", ());
+                }
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

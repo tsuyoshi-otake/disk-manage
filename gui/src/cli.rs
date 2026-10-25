@@ -1,0 +1,327 @@
+//! Pure helpers for talking to the partmove / ssdclone CLIs: argument lists and
+//! parsing of their `--json` output. No I/O here so everything is unit-testable.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::path::Path;
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloneOpts {
+    #[serde(default)]
+    pub grow_c: bool,
+    #[serde(default)]
+    pub decrypt: bool,
+    #[serde(default)]
+    pub no_verify: bool,
+    #[serde(default)]
+    pub strict_writers: bool,
+    #[serde(default)]
+    pub no_vss: bool,
+}
+
+fn path_arg(p: &Path) -> String {
+    p.as_os_str().to_string_lossy().into_owned()
+}
+
+/// `partmove disks --json`
+pub fn disks_args() -> Vec<String> {
+    vec!["disks".into(), "--json".into()]
+}
+
+/// `partmove list <disk#> --json` (kept for per-disk refresh; part of the spec'd surface)
+#[allow(dead_code)]
+pub fn list_args(disk: u32) -> Vec<String> {
+    vec!["list".into(), disk.to_string(), "--json".into()]
+}
+
+/// `partmove journal --journal <file> --json`
+pub fn journal_args(journal: &Path) -> Vec<String> {
+    vec![
+        "journal".into(),
+        "--journal".into(),
+        path_arg(journal),
+        "--json".into(),
+    ]
+}
+
+/// `partmove move <disk#> <partition#> --to <offset> --journal <file> [--apply --yes] --json`
+pub fn move_args(disk: u32, partition: u32, to: u64, journal: &Path, apply: bool) -> Vec<String> {
+    let mut a = vec![
+        "move".into(),
+        disk.to_string(),
+        partition.to_string(),
+        "--to".into(),
+        to.to_string(),
+        "--journal".into(),
+        path_arg(journal),
+    ];
+    if apply {
+        a.extend(["--apply".into(), "--yes".into()]);
+    }
+    a.push("--json".into());
+    a
+}
+
+/// `partmove resume --journal <file> [--apply --yes] --json`
+pub fn resume_args(journal: &Path, apply: bool) -> Vec<String> {
+    let mut a = vec!["resume".into(), "--journal".into(), path_arg(journal)];
+    if apply {
+        a.extend(["--apply".into(), "--yes".into()]);
+    }
+    a.push("--json".into());
+    a
+}
+
+/// `ssdclone clone <src#> <dst#> [flags] [--apply --yes] --json`
+pub fn clone_args(source: u32, target: u32, opts: &CloneOpts, apply: bool) -> Result<Vec<String>, String> {
+    if opts.decrypt && opts.no_vss {
+        // the CLI refuses this too, but failing here keeps the message next to the toggles
+        return Err("--decrypt reads BitLocker volumes through a VSS snapshot; drop --no-vss".into());
+    }
+    let mut a = vec!["clone".into(), source.to_string(), target.to_string()];
+    if opts.grow_c {
+        a.push("--grow-c".into());
+    }
+    if opts.decrypt {
+        a.push("--decrypt".into());
+    }
+    if opts.no_verify {
+        a.push("--no-verify".into());
+    }
+    if opts.strict_writers {
+        a.push("--strict-writers".into());
+    }
+    if opts.no_vss {
+        a.push("--no-vss".into());
+    }
+    if apply {
+        a.extend(["--apply".into(), "--yes".into()]);
+    }
+    a.push("--json".into());
+    Ok(a)
+}
+
+/// One line of child stdout.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Line {
+    /// `{"event": "..."}` — a streamed event from a running command
+    Event(Value),
+    /// `{"version": 1, ...}` — a one-shot document
+    Doc(Value),
+    /// anything else that somehow landed on stdout
+    Noise(String),
+}
+
+pub fn parse_line(line: &str) -> Line {
+    let s = line.trim();
+    match serde_json::from_str::<Value>(s) {
+        Ok(v) if v.get("event").is_some() => Line::Event(v),
+        Ok(v) if v.get("version").is_some() => Line::Doc(v),
+        _ => Line::Noise(s.to_string()),
+    }
+}
+
+/// What a one-shot command (listing, plan/dry run) produced on stdout.
+pub fn plan_or_doc<I: IntoIterator<Item = Line>>(lines: I) -> Result<Value, String> {
+    let mut doc = None;
+    let mut plan = None;
+    for l in lines {
+        match l {
+            Line::Doc(v) => doc = Some(v),
+            Line::Event(v) => match v.get("event").and_then(Value::as_str) {
+                Some("plan") => plan = Some(v),
+                Some("error") => {
+                    return Err(v
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("unknown error")
+                        .to_string())
+                }
+                _ => {}
+            },
+            Line::Noise(_) => {}
+        }
+    }
+    if let Some(v) = plan {
+        return Ok(v);
+    }
+    if let Some(v) = doc {
+        if let Some(e) = v.get("error").and_then(Value::as_str) {
+            return Err(e.to_string());
+        }
+        return Ok(v);
+    }
+    Err("the CLI produced no JSON output".into())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::path::PathBuf;
+
+    fn jpath() -> PathBuf {
+        PathBuf::from(r"C:\ProgramData\disk-manage\partmove.journal")
+    }
+
+    #[test]
+    fn disks_is_json_listing() {
+        assert_eq!(disks_args(), ["disks", "--json"]);
+    }
+
+    #[test]
+    fn list_takes_disk_number() {
+        assert_eq!(list_args(3), ["list", "3", "--json"]);
+    }
+
+    #[test]
+    fn journal_query() {
+        assert_eq!(
+            journal_args(&jpath()),
+            [
+                "journal",
+                "--journal",
+                r"C:\ProgramData\disk-manage\partmove.journal",
+                "--json"
+            ]
+        );
+    }
+
+    #[test]
+    fn move_plan_is_dry_run() {
+        let a = move_args(2, 4, 1_000_000_000, &jpath(), false);
+        assert_eq!(
+            a,
+            [
+                "move", "2", "4", "--to", "1000000000", "--journal",
+                r"C:\ProgramData\disk-manage\partmove.journal", "--json"
+            ]
+        );
+        assert!(!a.contains(&"--apply".to_string()));
+    }
+
+    #[test]
+    fn move_apply_adds_yes_before_json() {
+        let a = move_args(2, 4, 42, &jpath(), true);
+        assert_eq!(&a[a.len() - 3..], ["--apply", "--yes", "--json"]);
+    }
+
+    #[test]
+    fn resume_apply() {
+        let a = resume_args(&jpath(), true);
+        assert_eq!(
+            a,
+            [
+                "resume",
+                "--journal",
+                r"C:\ProgramData\disk-manage\partmove.journal",
+                "--apply",
+                "--yes",
+                "--json"
+            ]
+        );
+    }
+
+    #[test]
+    fn clone_minimal_plan() {
+        let a = clone_args(0, 5, &CloneOpts::default(), false).unwrap();
+        assert_eq!(a, ["clone", "0", "5", "--json"]);
+    }
+
+    #[test]
+    fn clone_all_flags_apply() {
+        let o = CloneOpts {
+            grow_c: true,
+            no_verify: true,
+            strict_writers: true,
+            ..Default::default()
+        };
+        let a = clone_args(0, 5, &o, true).unwrap();
+        assert_eq!(
+            a,
+            [
+                "clone", "0", "5", "--grow-c", "--no-verify", "--strict-writers", "--apply",
+                "--yes", "--json"
+            ]
+        );
+    }
+
+    #[test]
+    fn clone_decrypt_conflicts_no_vss() {
+        let o = CloneOpts {
+            decrypt: true,
+            no_vss: true,
+            ..Default::default()
+        };
+        assert!(clone_args(0, 5, &o, true).is_err());
+        let o2 = CloneOpts {
+            decrypt: true,
+            ..Default::default()
+        };
+        let a = clone_args(0, 5, &o2, false).unwrap();
+        assert_eq!(a, ["clone", "0", "5", "--decrypt", "--json"]);
+    }
+
+    #[test]
+    fn parse_event_line() {
+        let l = parse_line(r#"{"event":"progress","done":5,"total":10}"#);
+        match l {
+            Line::Event(v) => assert_eq!(v["event"], "progress"),
+            other => panic!("expected event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_doc_line() {
+        let l = parse_line(r#"{"version":1,"exists":false}"#);
+        match l {
+            Line::Doc(v) => assert_eq!(v["version"], 1),
+            other => panic!("expected doc, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn parse_noise() {
+        assert_eq!(
+            parse_line("plan: disk 0 partition #3"),
+            Line::Noise("plan: disk 0 partition #3".into())
+        );
+        assert_eq!(parse_line(""), Line::Noise("".into()));
+    }
+
+    #[test]
+    fn plan_or_doc_returns_plan_event() {
+        let lines = vec![
+            Line::Event(json!({"event":"plan","disk":1})),
+            Line::Event(json!({"event":"dry_run"})),
+        ];
+        assert_eq!(plan_or_doc(lines).unwrap()["disk"], 1);
+    }
+
+    #[test]
+    fn plan_or_doc_returns_doc() {
+        let lines = vec![Line::Doc(json!({"version":1,"exists":false}))];
+        assert_eq!(plan_or_doc(lines).unwrap()["exists"], false);
+    }
+
+    #[test]
+    fn plan_or_doc_surfaces_error_event() {
+        let lines = vec![
+            Line::Event(json!({"event":"plan"})),
+            Line::Event(json!({"event":"error","message":"disk 0 is an MBR disk"})),
+        ];
+        assert_eq!(plan_or_doc(lines).unwrap_err(), "disk 0 is an MBR disk");
+    }
+
+    #[test]
+    fn plan_or_doc_surfaces_doc_error() {
+        let lines = vec![Line::Doc(json!({"version":1,"error":"no such disk"}))];
+        assert_eq!(plan_or_doc(lines).unwrap_err(), "no such disk");
+    }
+
+    #[test]
+    fn plan_or_doc_empty() {
+        assert!(plan_or_doc(vec![]).is_err());
+        assert!(plan_or_doc(vec![Line::Noise("x".into())]).is_err());
+    }
+}

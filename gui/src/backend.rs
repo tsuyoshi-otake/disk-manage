@@ -1,0 +1,284 @@
+//! Tauri commands: locate the CLIs, run one-shot queries, and stream the JSON
+//! events of long runs (`--apply --yes`) to the frontend as `run-event` /
+//! `run-exit`. The GUI never touches a disk itself.
+
+use serde_json::{json, Value};
+use std::io::{BufRead, BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use tauri::{AppHandle, Emitter, Manager, State};
+
+use crate::cli::{self, CloneOpts, Line};
+
+// console-subsystem children must not pop a console window over the GUI
+#[cfg(windows)]
+const NO_WINDOW: u32 = 0x0800_0000; // CREATE_NO_WINDOW
+
+#[derive(Default)]
+pub struct AppState {
+    /// the child process of the run in flight, if any (one at a time)
+    child: Mutex<Option<Arc<Mutex<Child>>>>,
+}
+
+fn running(state: &State<'_, AppState>) -> bool {
+    state.child.lock().unwrap().is_some()
+}
+
+/// Where the GUI keeps its journal and where the CLIs write run logs.
+fn program_data_dir() -> PathBuf {
+    let base = std::env::var_os("ProgramData")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    base.join("disk-manage")
+}
+
+fn journal_path() -> PathBuf {
+    program_data_dir().join("partmove.journal")
+}
+
+fn logs_dir() -> PathBuf {
+    program_data_dir().join("logs")
+}
+
+/// Collapse `.` / `..` components without hitting the filesystem.
+fn normalize(p: PathBuf) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// The CLIs ship next to the GUI exe in the release zip; in development they
+/// are in the root crate's `target/release`.
+fn find_cli(name: &str) -> Option<PathBuf> {
+    let mut candidates = Vec::new();
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join(name));
+        }
+    }
+    candidates.push(normalize(
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("..")
+            .join("target")
+            .join("release")
+            .join(name),
+    ));
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn spawn(exe: &str, args: &[String]) -> Result<Child, String> {
+    let path = find_cli(exe).ok_or_else(|| {
+        format!("{exe} が見つかりません (disk-manage-gui.exe と同じフォルダに置いてください)")
+    })?;
+    let mut cmd = Command::new(path);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(NO_WINDOW);
+    }
+    cmd.spawn().map_err(|e| format!("{exe} の起動に失敗しました: {e}"))
+}
+
+/// Run a command to completion and return its plan event or document.
+fn run_oneshot(exe: &str, args: Vec<String>) -> Result<Value, String> {
+    let out = spawn(exe, &args)?
+        .wait_with_output()
+        .map_err(|e| format!("{exe} の出力の読み取りに失敗しました: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let lines = text.lines().map(cli::parse_line);
+    match cli::plan_or_doc(lines) {
+        Ok(v) => Ok(v),
+        Err(e) => {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            let stderr = stderr.trim();
+            if e == "the CLI produced no JSON output" && !stderr.is_empty() {
+                Err(format!("{stderr} (exit {:?})", out.status.code()))
+            } else {
+                Err(e)
+            }
+        }
+    }
+}
+
+/// Spawn a long run and forward every stdout JSON line as `run-event`.
+/// Ends with `run-exit` carrying the exit code and collected stderr.
+fn start_run(app: &AppHandle, state: &State<'_, AppState>, exe: &str, args: Vec<String>) -> Result<(), String> {
+    let mut guard = state.child.lock().unwrap();
+    if guard.is_some() {
+        return Err("ほかの操作を実行中です".into());
+    }
+    // the journal's parent dir: a mid-run journal write must not fail because
+    // %ProgramData%\disk-manage does not exist yet
+    let _ = std::fs::create_dir_all(program_data_dir());
+    let mut child = spawn(exe, &args)?;
+    let stdout = child.stdout.take();
+    let stderr = child.stderr.take();
+    let shared = Arc::new(Mutex::new(child));
+    *guard = Some(shared.clone());
+    drop(guard);
+
+    let app = app.clone();
+    std::thread::spawn(move || {
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(e) = stderr {
+                let _ = BufReader::new(e).read_to_string(&mut s);
+            }
+            let _ = tx.send(s);
+        });
+        if let Some(out) = stdout {
+            for line in BufReader::new(out).lines() {
+                let Ok(line) = line else { break };
+                let payload = match cli::parse_line(&line) {
+                    Line::Event(v) | Line::Doc(v) => v,
+                    Line::Noise(s) if !s.is_empty() => {
+                        json!({"event": "warning", "message": format!("non-json output: {s}")})
+                    }
+                    Line::Noise(_) => continue,
+                };
+                let _ = app.emit("run-event", payload);
+            }
+        }
+        let stderr_text = rx.recv().unwrap_or_default();
+        let code = shared.lock().unwrap().wait().ok().and_then(|s| s.code());
+        let _ = app.emit(
+            "run-exit",
+            json!({"code": code, "stderr": stderr_text.trim()}),
+        );
+        app.state::<AppState>().child.lock().unwrap().take();
+    });
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn app_info() -> Result<Value, String> {
+    Ok(json!({
+        "version": env!("CARGO_PKG_VERSION"),
+        // the manifest requires administrator, so the app only runs elevated
+        "elevated": true,
+        "journal": journal_path().display().to_string(),
+        "logs": logs_dir().display().to_string(),
+        "cli": {
+            "partmove": find_cli("partmove.exe").map(|p| p.display().to_string()),
+            "ssdclone": find_cli("ssdclone.exe").map(|p| p.display().to_string()),
+        }
+    }))
+}
+
+#[tauri::command]
+pub async fn list_disks() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| run_oneshot("partmove.exe", cli::disks_args()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn journal_status() -> Result<Value, String> {
+    let journal = journal_path();
+    tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", cli::journal_args(&journal)))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn plan_clone(source: u32, target: u32, opts: CloneOpts) -> Result<Value, String> {
+    let args = cli::clone_args(source, target, &opts, false)?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot("ssdclone.exe", args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn plan_move(disk: u32, partition: u32, to: u64) -> Result<Value, String> {
+    let journal = journal_path();
+    tauri::async_runtime::spawn_blocking(move || {
+        run_oneshot("partmove.exe", cli::move_args(disk, partition, to, &journal, false))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn run_clone(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    source: u32,
+    target: u32,
+    opts: CloneOpts,
+) -> Result<(), String> {
+    let args = cli::clone_args(source, target, &opts, true)?;
+    start_run(&app, &state, "ssdclone.exe", args)
+}
+
+#[tauri::command]
+pub async fn run_move(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    disk: u32,
+    partition: u32,
+    to: u64,
+) -> Result<(), String> {
+    let args = cli::move_args(disk, partition, to, &journal_path(), true);
+    start_run(&app, &state, "partmove.exe", args)
+}
+
+#[tauri::command]
+pub async fn resume_move(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    let args = cli::resume_args(&journal_path(), true);
+    start_run(&app, &state, "partmove.exe", args)
+}
+
+#[tauri::command]
+pub async fn cancel_run(state: State<'_, AppState>) -> Result<bool, String> {
+    let child = state.child.lock().unwrap().clone();
+    match child {
+        Some(c) => {
+            let _ = c.lock().unwrap().kill();
+            Ok(true)
+        }
+        None => Ok(false),
+    }
+}
+
+/// Ask the frontend for confirmation when the window is closed mid-run;
+/// the frontend calls this after the user agrees.
+#[tauri::command]
+pub async fn force_exit(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
+    if let Some(c) = state.child.lock().unwrap().take() {
+        let _ = c.lock().unwrap().kill();
+    }
+    app.exit(0);
+    #[allow(unreachable_code)]
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn open_logs() -> Result<(), String> {
+    let dir = logs_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| format!("ログフォルダを作れません: {e}"))?;
+    let mut cmd = Command::new("explorer.exe");
+    cmd.arg(&dir);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(NO_WINDOW);
+    }
+    cmd.spawn().map_err(|e| format!("ログフォルダを開けません: {e}"))?;
+    Ok(())
+}
+
+/// Whether a run is in flight — used by the window close handler.
+pub fn run_in_progress(state: &State<'_, AppState>) -> bool {
+    running(state)
+}
