@@ -123,8 +123,13 @@ fn the_typed_answer_decides() {
 fn split_takes_out_yes_and_log() {
     let args = strings(&["move", "2", "3", "--yes", "--by", "600M", "--log", r"X:\t\pm.log", "--apply"]);
     let (a, rest) = ApplyArgs::split(args).unwrap();
-    assert_eq!(a, ApplyArgs { yes: true, log: Some(PathBuf::from(r"X:\t\pm.log")) });
+    assert_eq!(a, ApplyArgs { yes: true, log: Some(PathBuf::from(r"X:\t\pm.log")), json: false });
     assert_eq!(rest, strings(&["move", "2", "3", "--by", "600M", "--apply"]));
+
+    // --json is taken out the same way
+    let (a, rest) = ApplyArgs::split(strings(&["disks", "--json", "--yes"])).unwrap();
+    assert_eq!(a, ApplyArgs { yes: true, log: None, json: true });
+    assert_eq!(rest, strings(&["disks"]));
 
     let (a, rest) = ApplyArgs::split(strings(&["clone", "0", "1", "--apply"])).unwrap();
     assert_eq!(a, ApplyArgs::default());
@@ -269,16 +274,20 @@ proptest! {
         prop_assert_eq!(t.matches(&typed.to_string()), typed == n);
     }
 
-    // --yes / --log are taken out wherever they are; everything else stays, in order
+    // --yes / --log / --json are taken out wherever they are; everything else stays, in order
     #[test]
     fn split_keeps_the_rest_in_order(
         rest in prop::collection::vec(prop::sample::select(vec!["clone", "move", "0", "2", "--apply", "--by", "600M", "--journal", r"X:\j", "--no-vss"]), 0..8),
         yes_at in prop::option::of(any::<prop::sample::Index>()),
         log_at in prop::option::of(any::<prop::sample::Index>()),
+        json_at in prop::option::of(any::<prop::sample::Index>()),
     ) {
         let mut args: Vec<String> = rest.iter().map(|s| s.to_string()).collect();
         if let Some(i) = yes_at {
             args.insert(i.index(args.len() + 1), "--yes".into());
+        }
+        if let Some(i) = json_at {
+            args.insert(i.index(args.len() + 1), "--json".into());
         }
         if let Some(i) = log_at {
             let i = i.index(args.len() + 1);
@@ -286,6 +295,7 @@ proptest! {
         }
         let (a, left) = ApplyArgs::split(args).unwrap();
         prop_assert_eq!(a.yes, yes_at.is_some());
+        prop_assert_eq!(a.json, json_at.is_some());
         prop_assert_eq!(a.log, log_at.map(|_| PathBuf::from(r"X:\logs\a b.log")));
         prop_assert_eq!(left, rest.iter().map(|s| s.to_string()).collect::<Vec<_>>());
     }

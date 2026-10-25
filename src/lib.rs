@@ -11,3 +11,5 @@ pub mod layout;
 /// destination identity + typed confirmation before `--apply` writes, and the run log
 pub mod confirm;
 pub mod runlog;
+/// the `--json` machine interface used by the GUI (docs/json-protocol.md)
+pub mod json;
