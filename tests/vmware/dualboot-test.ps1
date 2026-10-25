@@ -77,13 +77,25 @@ function Enter-Lock {
 }
 function Exit-Lock { Remove-Item -Recurse -Force $lock -ErrorAction SilentlyContinue }
 
+# give the partition any free letter (its current one if it has one); returns the letter
+function Give-Letter($p, [int]$n, [string]$preferred) {
+    if ($p.DriveLetter) { return $p.DriveLetter }
+    foreach ($x in @($preferred) + ('S', 'R', 'Q', 'P', 'O', 'N', 'M', 'K', 'J', 'I', 'H')) {
+        if (Test-Path "${x}:\") { continue }
+        $p | Set-Partition -NewDriveLetter $x -ErrorAction SilentlyContinue
+        $q = Get-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber
+        if ($q.DriveLetter) { return $q.DriveLetter }
+    }
+    throw "no free drive letter for partition $($p.PartitionNumber) on disk $n"
+}
 function Mount-Vhd {
     Invoke-DP "select vdisk file=`"$vhd`"`nattach vdisk"
     Start-Sleep 3 # let mountmgr finish auto-mounting the volumes
     $n = (Get-DiskImage $vhd | Get-Disk).Number
-    # give the ESP a letter; the NTFS volumes mount by themselves
+    # the ESP needs some letter for bcdboot/bcdedit (mountmgr remembers letters, so V:
+    # may be taken by an unrelated volume)
     $esp = Get-Partition -DiskNumber $n | Where-Object GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
-    if ($esp.DriveLetter -ne $L.Esp) { $esp | Set-Partition -NewDriveLetter $L.Esp }
+    $script:EspLetter = Give-Letter $esp $n $L.Esp
     $n
 }
 function Dismount-Vhd {
@@ -98,12 +110,12 @@ function Ids { Get-Content $idsFile -Raw | ConvertFrom-Json }
 # letter of the Win11 (resp. Win10) volume while attached; mounts them if Windows did not
 function Vol-Letter([int]$n, [string]$guid, [string]$letter) {
     $p = Get-Partition -DiskNumber $n | Where-Object { "$($_.Guid)" -eq $guid }
-    if (-not $p.DriveLetter) { $p | Set-Partition -NewDriveLetter $letter; $p = Get-Partition -DiskNumber $n -PartitionNumber $p.PartitionNumber }
-    $p.DriveLetter
+    if (-not $p) { throw "partition $guid not on disk $n" }
+    Give-Letter $p $n $letter
 }
 function Set-BcdDefault([string]$which) {
     $ids = Ids
-    $bcd = "$($L.Esp):\EFI\Microsoft\Boot\BCD"
+    $bcd = "$($script:EspLetter):\EFI\Microsoft\Boot\BCD"
     $id = $ids.$which
     Exec bcdedit.exe /store $bcd /set '{bootmgr}' default $id | Out-Null
     Write-Host "BCD default -> $which ($id)"
@@ -235,7 +247,14 @@ assign letter=$($L.Rec10)
 
 function Provision {
     if (-not (Get-DiskImage $vhd).Attached) { $n = Mount-Vhd } else { $n = (Get-DiskImage $vhd | Get-Disk).Number }
-    $w = "$($L.Win):"; $u = "$($L.Win10):"; $v = "$($L.Esp):"
+    # resolve the four data partitions by disk order: Win11, rec11, Win10, rec10
+    $np = @(Get-Partition -DiskNumber $n | Where-Object { $_.GptType -in '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}', '{de94bba4-06d1-4d40-a16a-bfd50179d6ac}' } | Sort-Object Offset)
+    $esp = Get-Partition -DiskNumber $n | Where-Object GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+    $w = "$(Give-Letter $np[0] $n $L.Win):"
+    $y = Give-Letter $np[1] $n $L.Rec11
+    $u = "$(Give-Letter $np[2] $n $L.Win10):"
+    $t = Give-Letter $np[3] $n $L.Rec10
+    $v = "$(Give-Letter $esp $n $L.Esp):"
     # the host's bcdboot/reagentc: the image's own fail on this host (boot-test.ps1).
     # They write only the VHD's ESP / target registry.
     Exec bcdboot.exe "$w\Windows" /s "$v" /f UEFI
@@ -244,24 +263,33 @@ function Provision {
     # that file; the host's own boot data is never touched)
     $bcd = "$v\EFI\Microsoft\Boot\BCD"
     $enum = bcdedit.exe /store $bcd /enum osloader /v | Out-String
-    $ids = @{ }
-    foreach ($m in [regex]::Matches($enum, "identifier\s+(\{[0-9a-f-]+\})[\s\S]*?description\s+([^\r\n]+)")) {
-        $ids[$m.Groups[2].Value.Trim()] = $m.Groups[1].Value
+    # per entry: its {guid}, its device letter (partition=X:), its description. Either signal
+    # identifies the install; the field names stay English on a ja-JP host.
+    $id11 = $null; $id10 = $null
+    foreach ($block in ($enum -split "`r?`n\s*`r?`n")) {
+        $g = [regex]::Match($block, '\{[0-9a-fA-F-]{36}\}').Value
+        if (-not $g) { continue }
+        $dl = [regex]::Match($block, 'partition=([A-Z]):').Groups[1].Value
+        if ($dl -eq $L.Win -or $block -match 'description\s+[^\r\n]*Windows 11') { $id11 = $g }
+        if ($dl -eq $L.Win10 -or $block -match 'description\s+[^\r\n]*Windows 10') { $id10 = $g }
     }
-    $id11 = $ids.Keys | Where-Object { $_ -match 'Windows 11' } | ForEach-Object { $ids[$_] } | Select-Object -First 1
-    $id10 = $ids.Keys | Where-Object { $_ -match 'Windows 10' } | ForEach-Object { $ids[$_] } | Select-Object -First 1
-    if (-not $id11 -or -not $id10) { $enum; throw 'did not find both Windows loader entries in the ESP BCD' }
+    if (-not $id11 -or -not $id10 -or $id11 -eq $id10) { $enum; throw 'did not find both Windows loader entries in the ESP BCD' }
     Exec bcdedit.exe /store $bcd /set '{bootmgr}' default $id11 | Out-Null
     Exec bcdedit.exe /store $bcd /set '{bootmgr}' timeout 3 | Out-Null
     Exec bcdedit.exe /store $bcd /set '{bootmgr}' displayorder $id11 $id10 | Out-Null
-    $p11 = Get-Partition -DiskNumber $n | Where-Object DriveLetter -eq $L.Win
-    $p10 = Get-Partition -DiskNumber $n | Where-Object DriveLetter -eq $L.Win10
+    # Win10 22H2 bugchecks 0x7E/c0000094 in early kernel bring-up under this
+    # hypervisor (a starved synthetic timer makes the clock calibration divide
+    # by zero). Keep it on the platform clock so boot never takes that path.
+    foreach ($opt in 'useplatformclock', 'useplatformtick', 'disabledynamictick') {
+        Exec bcdedit.exe /store $bcd /set $id10 $opt true | Out-Null
+    }
+    $p11 = $np[0]; $p10 = $np[2]
     @{ win11 = $id11; win10 = $id10; win10part = "$($p10.Guid)"; win11part = "$($p11.Guid)"; expGB = $ExpGB } |
         ConvertTo-Json | Set-Content $idsFile
     Write-Host "BCD: win11=$id11 win10=$id10 (default win11, timeout 3)"
 
     # WinRE into each recovery partition, registered against its own install
-    foreach ($r in @(@($w, $L.Rec11), @($u, $L.Rec10))) {
+    foreach ($r in @(@($w, $y), @($u, $t))) {
         $re = "$($r[0])\Windows\System32\Recovery\Winre.wim"
         if (Test-Path $re) {
             New-Item -ItemType Directory -Force "$($r[1]):\Recovery\WindowsRE" | Out-Null
@@ -307,7 +335,7 @@ function Provision {
     Set-Content "$u\ssdtest\mode.txt" 'oobe'
 
     # recovery partitions: proper type GUID + hidden/no-letter attributes, letters removed
-    foreach ($letter in $L.Rec11, $L.Rec10) {
+    foreach ($letter in $y, $t) {
         $rec = (Get-Partition -DiskNumber $n | Where-Object DriveLetter -eq $letter).PartitionNumber
         Invoke-DP @"
 select disk $n
@@ -365,30 +393,46 @@ function Write-Vmx([string]$serial) {
         'memsize = "4096"', 'numvcpus = "2"', 'msg.autoAnswer = "TRUE"', 'uuid.action = "keep"',
         'ethernet0.present = "FALSE"', 'usb.present = "FALSE"', 'sound.present = "FALSE"', 'floppy0.present = "FALSE"',
         'serial0.present = "TRUE"', 'serial0.fileType = "file"', "serial0.fileName = `"$serial`"",
-        'sata0.present = "TRUE"', 'sata0:0.present = "TRUE"', 'sata0:0.fileName = "source.vmdk"'
+        'sata0.present = "TRUE"', 'sata0:0.present = "TRUE"', 'sata0:0.fileName = "source.vmdk"',
+        # record virtual-timer delivery rates in vmware.log (the Win10 bring-up
+        # crash is a starved synthetic timer; this shows whether it recurs)
+        'timeTracker.periodicStats = "TRUE"', 'timeTracker.statInterval = "1"'
     )
     Set-Content -Encoding utf8 $vmx $lines
 }
 
-function Start-Vm([string]$serial, [string]$expect) {
+function Start-Vm([string]$serial, [string]$expect, [int]$BsodRetries = 0) {
     $log = Join-Path $Dir $serial
+    $vmlog = Join-Path $Dir 'vmware.log'
     Remove-Item -ErrorAction SilentlyContinue $log
-    $t0 = Get-Date
-    Exec $vmrun -T ws start $vmx nogui
-    $seen = 0
-    do {
-        Start-Sleep 15
-        if (Test-Path $log) {
-            $lines = @(Get-Content $log)
-            $lines | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" }
-            $seen = $lines.Count
-        }
-        if ((Get-Date) - $t0 -gt [timespan]::FromMinutes($TimeoutMin)) {
-            & $vmrun -T ws stop $vmx hard
-            throw "VM still running after $TimeoutMin minutes"
-        }
-    } while (Test-Running)
-    if (Test-Path $log) { Get-Content $log | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" } }
+    for ($attempt = 1; $attempt -le 1 + $BsodRetries; $attempt++) {
+        # vmware.log rotates on every power-on, so a WinBSOD line always
+        # belongs to the attempt that just started
+        Exec $vmrun -T ws start $vmx nogui
+        $t0 = Get-Date; $seen = 0; $bsod = $false
+        do {
+            Start-Sleep 15
+            if (Test-Path $log) {
+                $lines = @(Get-Content $log)
+                $lines | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" }
+                $seen = $lines.Count
+            }
+            if ((Test-Path $vmlog) -and (Select-String -Quiet -Path $vmlog -SimpleMatch 'WinBSOD')) {
+                $bsod = $true; break
+            }
+            if ((Get-Date) - $t0 -gt [timespan]::FromMinutes($TimeoutMin)) {
+                & $vmrun -T ws stop $vmx hard
+                throw "VM still running after $TimeoutMin minutes"
+            }
+        } while (Test-Running)
+        if (Test-Path $log) { Get-Content $log | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" } }
+        if (-not $bsod) { break }          # powered off on its own: the guest finished
+        # a fresh OOBE image freezes on the BSOD instead of rebooting; setup
+        # tolerates the power cut, so just roll the dice again
+        & $vmrun -T ws stop $vmx hard | Out-Null
+        Write-Host "guest bugchecked (attempt $attempt); hard-restarting"
+        Start-Sleep 5
+    }
     Write-Host ("VM powered off after {0:N0} min" -f ((Get-Date) - $t0).TotalMinutes)
     if (-not ((Test-Path $log) -and (Select-String -Quiet -SimpleMatch $expect $log))) { throw "the guest did not report '$expect' (see $log)" }
 }
@@ -416,7 +460,9 @@ try {
             Set-BcdDefault 'win10'
         } finally { Dismount-Vhd }
         Write-Vmx 'serial-oobe10.log'
-        Start-Vm 'serial-oobe10.log' 'OOBE10 OK'
+        # Win10 bring-up under this hypervisor dice-rolls on the timer
+        # calibration bugcheck; keep restarting until a boot survives
+        Start-Vm 'serial-oobe10.log' 'OOBE10 OK' 8
     }
     if (Has 'all', 'bcdexp') {
         $n = Mount-Vhd; try {
@@ -428,7 +474,7 @@ try {
             Set-BcdDefault 'win11'
         } finally { Dismount-Vhd }
         Write-Vmx 'serial-bcdexp.log'
-        Start-Vm 'serial-bcdexp.log' 'WIN10 VERIFY OK'
+        Start-Vm 'serial-bcdexp.log' 'WIN10 VERIFY OK' 8
     }
     if (Has 'bcdfin') {
         # nothing to prepare: default is win11, mode=bcdexp, step=after10 from the last run

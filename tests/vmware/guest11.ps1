@@ -138,37 +138,62 @@ if ($mode -eq 'bcdexp') {
         Say "pagefiles: $($pf -join '; ')"
         if ($pf | Where-Object { $_ -like 'D:\*' }) { Fail 'the pagefile is still on D:' }
         $p = Win10Part $ids
-        if (-not $p.DriveLetter) { Fail 'the Win10 volume has no letter' }
-        $letter = $p.DriveLetter
+        if (-not $p) { Fail 'the Win10 partition (by GUID) is not there' }
+        $orig = Get-Content "$dir\d-part.json" -Raw | ConvertFrom-Json
         $shift = [int64]$ids.expGB * 1GB
-        $newSize = $p.Size - $shift
-        $sup = Get-PartitionSupportedSize -DriveLetter $letter
-        Say ("shrinking ${letter}: {0:N2} -> {1:N2} GiB (supported {2:N2}..{3:N2})" -f ($p.Size / 1GB), ($newSize / 1GB), ($sup.SizeMin / 1GB), ($sup.SizeMax / 1GB))
-        if ($newSize -lt $sup.SizeMin) { Fail "cannot shrink ${letter}: by $([math]::Round($shift/1GB)) GiB (min $($sup.SizeMin))" }
-        Resize-Partition -DriveLetter $letter -Size $newSize
-        $p = Get-Partition -DiskNumber 0 -PartitionNumber $p.PartitionNumber
-        Say "after shrink: offset $($p.Offset) size $($p.Size)"
-        Dump-State 'bcdexp-shrunk'
-        # what Win10 will check: same partition GUID, offset moved by exactly $shift
-        $hashes = @(Import-Csv "$dir\hashes-d.csv" -ErrorAction SilentlyContinue)
-        if (-not $hashes) { $hashes = @(HashList "${letter}:") }
-        @{ Guid = $ids.win10part; OldOffset = [int64]$p.Offset; Shift = $shift; Hashes = $hashes } |
-            ConvertTo-Json -Depth 4 -Compress | Set-Content "${letter}:\ssdtest\expect.json"
-        $by = '+{0}G' -f ($shift / 1GB)
-        Say "partmove move 0 $($p.PartitionNumber) --by $by --apply --yes --allow-system-disk"
-        & "$dir\partmove.exe" move 0 $p.PartitionNumber --by $by --journal "$dir\pm-d.journal" --apply --yes --allow-system-disk 2>&1 | ForEach-Object { Say "$_" }
-        if ($LASTEXITCODE -ne 0) { Fail "partmove exited $LASTEXITCODE" }
-        Say 'BCDEXP MOVE OK'
-        Dump-State 'bcdexp-moved'
+        $newSize = $orig.Size - $shift
+        $moved = ([int64]$p.Offset -eq ($orig.Offset + $shift))
+        if ($moved) {
+            Say 'already moved (a rerun); skipping shrink + move'
+        } else {
+            if (-not $p.DriveLetter) { Fail 'the Win10 volume has no letter' }
+            $letter = $p.DriveLetter
+            if ([int64]$p.Size -ne $newSize) {
+                $sup = Get-PartitionSupportedSize -DriveLetter $letter
+                Say ("shrinking ${letter}: {0:N2} -> {1:N2} GiB (supported {2:N2}..{3:N2})" -f ($p.Size / 1GB), ($newSize / 1GB), ($sup.SizeMin / 1GB), ($sup.SizeMax / 1GB))
+                if ($newSize -lt $sup.SizeMin) { Fail "cannot shrink ${letter}: by $([math]::Round($shift/1GB)) GiB (min $($sup.SizeMin))" }
+                Resize-Partition -DriveLetter $letter -Size $newSize
+                $p = Get-Partition -DiskNumber 0 -PartitionNumber $p.PartitionNumber
+                Say "after shrink: offset $($p.Offset) size $($p.Size)"
+            } else { Say 'already shrunk (a rerun)' }
+            Dump-State 'bcdexp-shrunk'
+            # what Win10 will check: same partition GUID, offset moved by exactly $shift
+            $hashes = @(Import-Csv "$dir\hashes-d.csv" -ErrorAction SilentlyContinue)
+            if (-not $hashes) { $hashes = @(HashList "${letter}:") }
+            @{ Guid = $ids.win10part; OldOffset = [int64]$p.Offset; Shift = $shift; Hashes = $hashes } |
+                ConvertTo-Json -Depth 4 -Compress | Set-Content "${letter}:\ssdtest\expect.json"
+            $by = '+{0}G' -f ($shift / 1GB)
+            if (Test-Path "$dir\pm-d.journal") {
+                Say "partmove resume --journal pm-d.journal (an earlier move was cut short)"
+                & "$dir\partmove.exe" resume --journal "$dir\pm-d.journal" --apply --yes --allow-system-disk 2>&1 | ForEach-Object { Say "$_" }
+            } else {
+                Say "partmove move 0 $($p.PartitionNumber) --by $by --apply --yes --allow-system-disk"
+                & "$dir\partmove.exe" move 0 $p.PartitionNumber --by $by --journal "$dir\pm-d.journal" --apply --yes --allow-system-disk 2>&1 | ForEach-Object { Say "$_" }
+            }
+            if ($LASTEXITCODE -ne 0) { Fail "partmove exited $LASTEXITCODE" }
+            Say 'BCDEXP MOVE OK'
+            Dump-State 'bcdexp-moved'
+        }
         Set-Content "$dir\step.txt" 'after10'
         Say "bootsequence -> win10 ($($ids.win10))"
         Show (bcdedit.exe /bootsequence $ids.win10 | Out-String)
         Reboot
     }
     if ($step -eq 'after10') {
-        Dump-State 'bcdexp-final'
-        Say 'BCDEXP DONE'
-        Off
+        # Win10 reports onto its own volume (C:\ssdtest in its view). No report means
+        # its boot died first — /bootsequence is one-shot, so issue it again.
+        $p = Win10Part $ids
+        $ran = if ($p -and $p.DriveLetter) { "$(($p.DriveLetter)):\ssdtest\win10-ran.txt" } else { $null }
+        if ($ran -and (Test-Path $ran)) {
+            $result = (Get-Content $ran -Raw).Trim()
+            Dump-State 'bcdexp-final'
+            Say "win10 reported: $result"
+            Say 'BCDEXP DONE'
+            Off
+        }
+        Say 'win10 never ran (its bring-up bugcheck is a dice roll); re-issuing bootsequence'
+        Show (bcdedit.exe /bootsequence $ids.win10 | Out-String)
+        Reboot
     }
     Say "unknown step '$step'"
     Off

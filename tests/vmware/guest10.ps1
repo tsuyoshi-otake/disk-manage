@@ -94,7 +94,9 @@ if ($mode -eq 'expverify') {
         Say "Repair-Volume ${v}: -Scan -> $r"
         if ("$r" -ne 'NoErrorsFound') { $fail += "volume ${v}: $r" }
     }
-    if ($fail) { $fail | ForEach-Object { Say "  - $_" }; Say 'WIN10 VERIFY FAILED' } else { Say 'WIN10 VERIFY OK' }
+    # the Win11 side reads this marker to know the boot worked; it reboots us until it exists
+    if ($fail) { $fail | ForEach-Object { Say "  - $_" }; Set-Content "$dir\win10-ran.txt" ('FAILED: ' + ($fail -join '; ')); Say 'WIN10 VERIFY FAILED' }
+    else { Set-Content "$dir\win10-ran.txt" 'OK'; Say 'WIN10 VERIFY OK' }
     Off
 }
 
