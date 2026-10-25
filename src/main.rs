@@ -15,9 +15,10 @@
 
 mod win;
 
+use partmove::alloc::{self, AllocJournal, AllocStore};
 use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::support::{self, PartType, Style};
-use partmove::{bitlocker, confirm, json, runlog};
+use partmove::{bitlocker, confirm, guid, json, runlog};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use win::Disk;
@@ -25,24 +26,41 @@ use windows_sys::Win32::System::Ioctl::{PARTITION_STYLE_GPT, PARTITION_STYLE_MBR
 
 const MIB: u64 = 1 << 20;
 
+/// Temp-write + fsync + durable-rename of a journal text (both journal kinds use it).
+fn write_journal(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    // append ".tmp" (never with_extension: a journal named *.tmp would be the same
+    // path, and create() would truncate the live journal)
+    let mut tmp = path.to_path_buf().into_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    {
+        let mut f = std::fs::File::create(&tmp).map_err(|e| format!("journal write: {e}"))?;
+        f.write_all(text.as_bytes()).map_err(|e| format!("journal write: {e}"))?;
+        f.sync_all().map_err(|e| format!("journal sync: {e}"))?;
+    }
+    // the rename must be durable too: a plain rename can be lost by a power failure,
+    // rolling the on-disk journal back to an older state than the copy reached
+    win::rename_durable(&tmp, path)
+}
+
 struct FileJournal<'a>(&'a Path);
 
 impl JournalStore for FileJournal<'_> {
     fn save(&mut self, j: &Journal) -> Result<(), String> {
-        use std::io::Write;
-        // append ".tmp" (never with_extension: a journal named *.tmp would be the same
-        // path, and create() would truncate the live journal)
-        let mut tmp = self.0.to_path_buf().into_os_string();
-        tmp.push(".tmp");
-        let tmp = PathBuf::from(tmp);
-        {
-            let mut f = std::fs::File::create(&tmp).map_err(|e| format!("journal write: {e}"))?;
-            f.write_all(j.to_text().as_bytes()).map_err(|e| format!("journal write: {e}"))?;
-            f.sync_all().map_err(|e| format!("journal sync: {e}"))?;
-        }
-        // the rename must be durable too: a plain rename can be lost by a power failure,
-        // rolling the on-disk journal back to an older state than the copy reached
-        win::rename_durable(&tmp, self.0)
+        write_journal(self.0, &j.to_text())
+    }
+
+    fn remove(&mut self) -> Result<(), String> {
+        std::fs::remove_file(self.0).map_err(|e| format!("remove journal: {e}"))
+    }
+}
+
+struct FileAllocJournal<'a>(&'a Path);
+
+impl AllocStore for FileAllocJournal<'_> {
+    fn save(&mut self, j: &AllocJournal) -> Result<(), String> {
+        write_journal(self.0, &j.to_text())
     }
 
     fn remove(&mut self) -> Result<(), String> {
@@ -55,6 +73,7 @@ struct Opts {
     allow_system_disk: bool,
     journal: PathBuf,
     crash_after: Option<u64>,
+    crash_chunks: Option<u64>,
 }
 
 fn main() {
@@ -69,6 +88,7 @@ fn main() {
         Some("list") if args.len() == 2 => args[1].parse().map_err(|_| "bad disk number".into()).and_then(cmd_list),
         Some("journal") => cmd_journal(&args[1..]),
         Some("move") => cmd_move(&args[1..]),
+        Some("allocate") => cmd_allocate(&args[1..]),
         Some("resume") => cmd_resume(&args[1..]),
         _ => {
             eprintln!(
@@ -76,8 +96,12 @@ fn main() {
                  partmove journal [--journal <file>] [--json]\n  \
                  partmove move <disk#> <partition#> (--to <offset> | --by <+/-size>) \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove allocate <disk#> --from <part#> --to <part#> --size <n> \
+                 [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n\
                  sizes: bytes or with K/M/G/T suffix (binary). Dry run unless --apply.\n\
+                 allocate takes --size bytes of free space off --from and gives them to --to \
+                 (Windows shrinks and extends, partmove slides the partitions in between).\n\
                  --json gives machine output (docs/json-protocol.md); with --apply it requires --yes.\n\
                  --apply shows the disk and asks you to type the last 4 characters of its serial number (or its \
                  size), --yes skips that. Each --apply run is logged to --log <file> \
@@ -128,18 +152,25 @@ fn parse_size(s: &str) -> Option<i64> {
 }
 
 fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> {
-    let mut o = Opts { apply: false, allow_system_disk: false, journal: PathBuf::from("partmove.journal"), crash_after: None };
+    let mut o = Opts {
+        apply: false,
+        allow_system_disk: false,
+        journal: PathBuf::from("partmove.journal"),
+        crash_after: None,
+        crash_chunks: None,
+    };
     let mut kv = Vec::new();
     let mut i = 0;
     while i < args.len() {
         match args[i].as_str() {
             "--apply" => o.apply = true,
             "--allow-system-disk" => o.allow_system_disk = true,
-            k @ ("--journal" | "--to" | "--by" | "--crash-after") => {
+            k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--crash-after" | "--crash-chunks") => {
                 let v = args.get(i + 1).ok_or(format!("{k} needs a value"))?.clone();
                 match k {
                     "--journal" => o.journal = PathBuf::from(v),
                     "--crash-after" => o.crash_after = Some(v.parse().map_err(|_| "bad --crash-after")?),
+                    "--crash-chunks" => o.crash_chunks = Some(v.parse().map_err(|_| "bad --crash-chunks")?),
                     _ => kv.push((k.to_string(), v)),
                 }
                 i += 1;
@@ -277,8 +308,9 @@ fn describe_disk(d: &Disk, vols: &[win::Volume], sys: Option<u32>) -> json::Disk
     if style == Style::Gpt {
         info.usable_start = Some(l.usable_start);
         info.usable_end = Some(l.usable_end);
-        info.parts = l.parts.iter().map(|p| describe_part(d, p, vols)).collect();
     }
+    // list partitions whatever the style: the home screen shows MBR disks' contents too
+    info.parts = l.parts.iter().map(|p| describe_part(d, p, vols)).collect();
     info
 }
 
@@ -306,7 +338,7 @@ fn describe_part(d: &Disk, p: &win::RawPart, vols: &[win::Volume]) -> json::Part
     }
 }
 
-/// `journal`: is there an interrupted move in the journal file?
+/// `journal`: is there an interrupted move or allocate in the journal file?
 fn cmd_journal(args: &[String]) -> Result<(), String> {
     let (o, kv) = parse_opts(args)?;
     if !kv.is_empty() {
@@ -317,28 +349,60 @@ fn cmd_journal(args: &[String]) -> Result<(), String> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
         Err(e) => return Err(format!("{}: {e}", o.journal.display())),
     };
-    let (j, perr) = match &text {
-        Some(t) => match Journal::from_text(t) {
-            Ok(j) => (Some(j), None),
-            Err(e) => (None, Some(e)),
+    match &text {
+        Some(t) if t.starts_with("kind=alloc") => match AllocJournal::from_text(t) {
+            Ok(j) => {
+                if json::enabled() {
+                    json::emit(&json::alloc_journal_doc(&j));
+                } else {
+                    let num = |want: &str| j.steps.iter().find_map(|s| if s.kind() == want { Some(s.num()) } else { None }).unwrap_or(0);
+                    println!(
+                        "journal {}: allocate disk {}, {} #{} -> #{}, step {}/{} done",
+                        o.journal.display(),
+                        j.disk,
+                        gib(j.size),
+                        num("shrink"),
+                        num("extend"),
+                        j.done,
+                        j.steps.len()
+                    );
+                }
+            }
+            Err(e) => {
+                if json::enabled() {
+                    let mut o = json::doc();
+                    o.bool("exists", true).str("error", &e);
+                    json::emit(&o);
+                } else {
+                    println!("journal {} does not parse: {e}", o.journal.display());
+                }
+            }
         },
-        None => (None, None),
-    };
-    if json::enabled() {
-        json::emit(&json::journal_doc(j.as_ref(), perr.as_deref()));
-    } else {
-        match (&j, &perr) {
-            (Some(j), _) => println!(
-                "journal {}: disk {} partition {} phase={:?} done={}/{}",
-                o.journal.display(),
-                j.disk,
-                j.part_id,
-                j.phase,
-                mib(j.done),
-                mib(j.length)
-            ),
-            (None, Some(e)) => println!("journal {} does not parse: {e}", o.journal.display()),
-            (None, None) => println!("no journal at {}", o.journal.display()),
+        _ => {
+            let (j, perr) = match &text {
+                Some(t) => match Journal::from_text(t) {
+                    Ok(j) => (Some(j), None),
+                    Err(e) => (None, Some(e)),
+                },
+                None => (None, None),
+            };
+            if json::enabled() {
+                json::emit(&json::journal_doc(j.as_ref(), perr.as_deref()));
+            } else {
+                match (&j, &perr) {
+                    (Some(j), _) => println!(
+                        "journal {}: disk {} partition {} phase={:?} done={}/{}",
+                        o.journal.display(),
+                        j.disk,
+                        j.part_id,
+                        j.phase,
+                        mib(j.done),
+                        mib(j.length)
+                    ),
+                    (None, Some(e)) => println!("journal {} does not parse: {e}", o.journal.display()),
+                    (None, None) => println!("no journal at {}", o.journal.display()),
+                }
+            }
         }
     }
     Ok(())
@@ -466,12 +530,479 @@ fn cmd_move(args: &[String]) -> Result<(), String> {
     run(j, &o)
 }
 
+/// `allocate`: take --size bytes off --from, slide every partition in between right
+/// by that much, and give the space to --to. The pure step list + journal live in
+/// src/alloc.rs; this command adds the host-only checks and the Win32 work.
+fn cmd_allocate(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    if pos.len() != 1 {
+        return Err("need <disk#> --from <part#> --to <part#> --size <n>".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let donor: u32 = get("--from").ok_or("need --from <part#>")?.parse().map_err(|_| "bad --from")?;
+    let target: u32 = get("--to").ok_or("need --to <part#>")?.parse().map_err(|_| "bad --to")?;
+    let size = {
+        let v = get("--size").ok_or("need --size <n>")?;
+        let s = parse_size(v).ok_or("bad --size")?;
+        if s <= 0 {
+            return Err("bad --size".into());
+        }
+        s as u64
+    };
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    if o.journal.exists() {
+        return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+    }
+    check_system_disk(disk, &o)?;
+
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let vols = win::volumes()?;
+    let (winre, winre_err) = winre_for(disk, &l, donor, target);
+    let mut p = alloc::plan(&l, donor, target, size, winre);
+    if let Some(e) = winre_err {
+        p.checks.push(
+            alloc::Check::new("winre", alloc::Status::Fail, "WinRE", e)
+                .fix("reagentc が使えないため、移動する回復パーティションが実行中の WinRE か判定できません"),
+        );
+    }
+    if p.steps.iter().any(|s| matches!(s, alloc::Step::WinreDisable { .. })) {
+        p.checks.push(alloc::Check::new(
+            "winre",
+            alloc::Status::Ok,
+            "WinRE",
+            "the live WinRE partition moves; it is disabled first, re-enabled and verified after",
+        ));
+    }
+    let max_size = host_checks(&d, &l, &vols, &mut p);
+    let id = d.identity();
+    if json::enabled() {
+        json::emit(&json::alloc_plan(disk, &p, max_size, &id, o.apply, None));
+    } else {
+        print_alloc_plan(&p, max_size);
+        print!("{}", id.render("target"));
+    }
+    if !p.ok() {
+        let c = p.checks.iter().find(|c| c.status == alloc::Status::Fail).unwrap();
+        return Err(format!("pre-check failed: {} — {}", c.name, c.detail));
+    }
+    if !o.apply {
+        if json::enabled() {
+            json::emit(&json::dry_run());
+        } else {
+            println!("dry run: nothing written (add --apply)");
+        }
+        return Ok(());
+    }
+    let plan_line = format!("allocate disk {disk}: take {} from #{donor}, give to #{target}", gib(size));
+    confirm::gate("partmove", &[("target", &id)], &[plan_line])?;
+    drop(d);
+    run_alloc(p.journal(disk), &o)
+}
+
+/// The partition number of the running Windows' WinRE when it is inside the move
+/// span on the system disk (for plan()'s disable/enable bracket). Second value is
+/// a refusal reason when a moving recovery partition's WinRE status is unknown.
+fn winre_for(disk: u32, l: &engine::Layout, donor: u32, target: u32) -> (Option<u32>, Option<String>) {
+    let (a, b) = match (l.find_num(target), l.find_num(donor)) {
+        (Some(a), Some(b)) if a.start < b.start => (a, b),
+        _ => return (None, None),
+    };
+    let recovery_moves = l.parts.iter().any(|p| p.start > a.start && p.start <= b.start && p.ptype == guid::RECOVERY);
+    if !recovery_moves {
+        return (None, None);
+    }
+    match win::system_disk() {
+        Ok(n) if n == disk => match win::winre_location() {
+            Ok(loc) => (loc.filter(|(wd, _)| *wd == disk).map(|(_, pn)| pn), None),
+            Err(e) => (
+                None,
+                Some(format!("cannot query WinRE state ({e}); refusing to move a recovery partition on the system disk")),
+            ),
+        },
+        // another Windows' recovery partition is plain data as far as reagentc is concerned
+        _ => (None, None),
+    }
+}
+
+/// The checks only the host can answer (volumes, pagefiles, BitLocker, shrinkable
+/// space); appends them to the plan and returns the donor's shrinkable bytes.
+fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc::Plan) -> Option<u64> {
+    use alloc::{Check, Status};
+    if p.steps.is_empty() {
+        return None; // nonsense geometry: nothing host-side is worth querying
+    }
+    let part = |num: u32| l.find_num(num).unwrap();
+    let vol = |num: u32| win::find_volume(vols, d.number, part(num).start);
+    let letters = |num: u32| vol(num).map(|v| win::volume_letters(&v.dev)).unwrap_or_default();
+    let fs = |num: u32| vol(num).and_then(|v| win::volume_info(&v.dev)).map(|(_, fs)| fs);
+
+    // donor must shrink and target must extend: both need a mounted NTFS volume
+    for (num, id, name) in [(p.donor, "donor_fs", "縮小側"), (p.target, "target_fs", "拡張側")] {
+        let f = fs(num);
+        if f.as_deref() == Some("NTFS") {
+            p.checks.push(Check::new(id, Status::Ok, format!("{name}のファイルシステム"), format!("#{num}: NTFS")));
+        } else {
+            p.checks.push(
+                Check::new(
+                    id,
+                    Status::Fail,
+                    format!("{name}のファイルシステム"),
+                    format!("#{num} is {}; only NTFS volumes can be resized", f.as_deref().unwrap_or("not mounted (no volume)")),
+                )
+                .fix("NTFS ボリュームを持つパーティションを指定してください"),
+            );
+        }
+    }
+
+    // BitLocker on anything that moves: the FVE header tells it from the first sector
+    let locked: Vec<String> = p
+        .moves
+        .iter()
+        .filter(|&&num| {
+            let mut b = [0u8; 512];
+            Dev::read_at(d, part(num).start, &mut b).map(|_| bitlocker::is_encrypted(&b)).unwrap_or(false)
+        })
+        .map(|n| format!("#{n}"))
+        .collect();
+    if locked.is_empty() {
+        p.checks.push(Check::new("bitlocker", Status::Ok, "BitLocker", "not present on moved partitions"));
+    } else {
+        p.checks.push(
+            Check::new("bitlocker", Status::Fail, "BitLocker", format!("BitLocker is enabled on {}", locked.join(", ")))
+                .fix("先に BitLocker を解除してください"),
+        );
+    }
+
+    // the running Windows' own partition can never be locked long enough to move
+    let sys = win::system_partition();
+    let sys_hit: Vec<String> = p
+        .moves
+        .iter()
+        .filter(|&&num| sys == Some((d.number, part(num).start)))
+        .map(|n| format!("#{n}"))
+        .collect();
+    if sys_hit.is_empty() {
+        p.checks.push(Check::new("system", Status::Ok, "実行中の Windows", "not moved"));
+    } else {
+        p.checks.push(
+            Check::new(
+                "system",
+                Status::Fail,
+                "実行中の Windows",
+                format!("{} holds the running Windows and cannot move", sys_hit.join(", ")),
+            )
+            .fix("Windows が使用中のため、起動中は動かせません。起動時実行 (#14) で対応予定"),
+        );
+    }
+
+    // every drive letter on a moved partition: pagefiles block the lock, a live
+    // hibernation image would corrupt a resumed other-Windows
+    let moved_letters: Vec<(u32, String)> =
+        p.moves.iter().flat_map(|&n| letters(n).into_iter().map(move |l| (n, l))).collect();
+    match win::pagefiles() {
+        Ok(pfs) => {
+            let hits: Vec<String> = moved_letters
+                .iter()
+                .filter(|(_, letter)| pfs.iter().any(|(pl, _)| pl == letter))
+                .map(|(n, l)| format!("#{n} ({l})"))
+                .collect();
+            if hits.is_empty() {
+                p.checks.push(Check::new("pagefile", Status::Ok, "ページファイル", "not on moved volumes"));
+            } else {
+                p.checks.push(
+                    Check::new(
+                        "pagefile",
+                        Status::Fail,
+                        "ページファイル",
+                        format!("a pagefile is in use or configured on {}", hits.join(", ")),
+                    )
+                    .fix("ページファイルを C: へ移して再起動してください (設定 → システム → 詳細情報 → 詳細設定 → パフォーマンス → 詳細 → 仮想メモリ)"),
+                );
+            }
+        }
+        Err(e) => p.checks.push(Check::new(
+            "pagefile",
+            Status::Warn,
+            "ページファイル",
+            format!("cannot query pagefiles ({e}) — a move may fail to lock the volume"),
+        )),
+    }
+    for (n, letter) in &moved_letters {
+        let n = *n;
+        if win::root_file_exists(letter, "pagefile.sys")
+            && !p.checks.iter().any(|c| c.id == "pagefile" && c.status == Status::Fail)
+        {
+            p.checks.push(Check::new(
+                "pagefile_sys",
+                Status::Warn,
+                "pagefile.sys",
+                format!("{letter}\\pagefile.sys exists but is not configured (leftover? it moves with the volume)"),
+            ));
+        }
+        match win::hibernation_active(letter) {
+            Ok(Some(true)) => {
+                let _ = n;
+                p.checks.push(
+                    Check::new(
+                        "hibernation",
+                        Status::Fail,
+                        "休止状態",
+                        format!("{letter}:\\hiberfil.sys holds a real hibernation image — another Windows is asleep on this volume"),
+                    )
+                    .fix("その Windows を起動して完全にシャットダウンするか、休止状態を無効にしてください"),
+                );
+            }
+            Ok(Some(false)) => p.checks.push(Check::new(
+                "hibernation",
+                Status::Warn,
+                "休止状態",
+                format!("{letter}:\\hiberfil.sys exists (stale image — it moves with the volume)"),
+            )),
+            Ok(None) => {}
+            Err(e) => p.checks.push(Check::new(
+                "hibernation",
+                Status::Fail,
+                "休止状態",
+                format!("{letter}:\\hiberfil.sys cannot be read ({e}); cannot tell whether another Windows is hibernated"),
+            )),
+        }
+        if win::root_file_exists(letter, "swapfile.sys") {
+            p.checks.push(Check::new(
+                "swapfile",
+                Status::Warn,
+                "swapfile.sys",
+                format!("{letter}\\swapfile.sys exists (in use only while its Windows runs)"),
+            ));
+        }
+    }
+
+    // how far Windows will shrink the donor (immovable files included)
+    match win::partition_supported_size(d.number, p.donor) {
+        Ok((min, _max)) => {
+            let room = part(p.donor).length.saturating_sub(min);
+            if p.size <= room {
+                p.checks.push(Check::new(
+                    "shrink",
+                    Status::Ok,
+                    "縮小可能な量",
+                    format!("{} bytes available, {} requested", room, p.size),
+                ));
+            } else {
+                p.checks.push(
+                    Check::new(
+                        "shrink",
+                        Status::Fail,
+                        "縮小可能な量",
+                        format!("only {} bytes shrinkable ({} requested); the filesystem will not go smaller", room, p.size),
+                    )
+                    .fix("空き容量を増やすか、サイズを小さくしてください"),
+                );
+            }
+            Some(room)
+        }
+        Err(e) => {
+            p.checks.push(Check::new(
+                "shrink",
+                Status::Fail,
+                "縮小可能な量",
+                format!("cannot query shrinkable space on the donor ({e})"),
+            ));
+            None
+        }
+    }
+}
+
+/// Host operations for the composite: NTFS resizes go to Windows itself
+/// (Resize-Partition), WinRE to reagentc.
+struct HostOps<'a> {
+    d: &'a Disk,
+}
+
+impl alloc::Ops for HostOps<'_> {
+    fn resize(&mut self, part: &guid::Guid, new_len: u64) -> Result<(), String> {
+        // the journal stores GUIDs; resolve the number fresh from the current layout
+        let l = Dev::layout(self.d)?;
+        let p = l.find_id(part).ok_or("resize: partition gone")?;
+        win::resize_partition(self.d.number, p.number, new_len)
+    }
+    fn winre(&mut self, enable: bool) -> Result<(), String> {
+        win::winre_set(enable)
+    }
+}
+
+/// What a step does, for the text plan and the step log lines.
+fn step_desc(s: &alloc::Step) -> String {
+    match s {
+        alloc::Step::WinreDisable { num, .. } => {
+            format!("reagentc /disable   (recovery partition #{num} is the live WinRE)")
+        }
+        alloc::Step::Shrink { num, from_len, new_len, .. } => {
+            format!("shrink #{num}: {} -> {}   (Resize-Partition)", gib(*from_len), gib(*new_len))
+        }
+        alloc::Step::Move { num, from, to, .. } => {
+            format!("move #{num} right {}   (journaled copy)", gib(to - from))
+        }
+        alloc::Step::WinreEnable { num, .. } => {
+            format!("reagentc /enable    (recovery partition #{num} at its new home)")
+        }
+        alloc::Step::Extend { num, from_len, new_len, .. } => {
+            format!("extend #{num}: {} -> {}   (Resize-Partition)", gib(*from_len), gib(*new_len))
+        }
+    }
+}
+
+fn print_alloc_plan(p: &alloc::Plan, max_size: Option<u64>) {
+    println!("plan: take {} off #{}, give to #{}", gib(p.size), p.donor, p.target);
+    for c in &p.checks {
+        let mark = match c.status {
+            alloc::Status::Ok => "ok",
+            alloc::Status::Warn => "!!",
+            alloc::Status::Fail => "XX",
+        };
+        println!("  [{mark}] {}: {}{}{}", c.name, c.detail, if c.fix.is_empty() { "" } else { " — " }, c.fix);
+    }
+    if let Some(m) = max_size {
+        println!("  the donor can release at most {}", gib(m));
+    }
+    for (i, s) in p.steps.iter().enumerate() {
+        println!("  {:>2}. {}", i + 1, step_desc(s));
+    }
+}
+
+/// Run (or resume) an allocate composite to completion.
+fn run_alloc(j: AllocJournal, o: &Opts) -> Result<(), String> {
+    let d = Disk::open(j.disk, true)?;
+    let total_steps = j.steps.len() as u64;
+    let total_copy: u64 = j
+        .steps
+        .iter()
+        .filter_map(|s| match s {
+            alloc::Step::Move { length, .. } => Some(*length),
+            _ => None,
+        })
+        .sum();
+    // moves before the resume point already copied their bytes
+    let copied = std::cell::Cell::new(
+        j.steps[..j.done.min(j.steps.len())]
+            .iter()
+            .filter_map(|s| match s {
+                alloc::Step::Move { length, .. } => Some(*length),
+                _ => None,
+            })
+            .sum::<u64>(),
+    );
+    let t0 = std::time::Instant::now();
+    let last_emit = std::cell::Cell::new(std::time::Instant::now());
+    let last_pct = std::cell::Cell::new(u64::MAX);
+    let mut on_step = |n: u32, s: &alloc::Step, done: bool| {
+        if json::enabled() {
+            json::emit(&json::alloc_step(n as u64, total_steps, s, done));
+        } else {
+            eprintln!("step {n}/{total_steps}: {} {}", step_desc(s), if done { "done" } else { "running" });
+        }
+        if done {
+            if let alloc::Step::Move { length, .. } = s {
+                copied.set(copied.get() + length);
+            }
+        }
+    };
+    let mut on_progress = |n: u64, done: u64, total: u64| {
+        if json::enabled() {
+            if done == total || last_emit.get().elapsed().as_millis() >= 250 {
+                last_emit.set(std::time::Instant::now());
+                let rate = (done as f64 / t0.elapsed().as_secs_f64().max(0.001)) as u64;
+                json::emit(&json::alloc_progress(n, done, total, copied.get() + done, total_copy, rate));
+            }
+        } else {
+            let pct = done * 100 / total;
+            if pct != last_pct.get() {
+                last_pct.set(pct);
+                let rate = done as f64 / MIB as f64 / t0.elapsed().as_secs_f64().max(0.001);
+                eprint!("\rcopy {pct:>3}%  {}  {rate:.0} MiB/s   ", mib(done));
+            }
+        }
+    };
+    let r = {
+        let mut ops = HostOps { d: &d };
+        alloc::run(&d, &mut FileAllocJournal(&o.journal), &mut ops, j, alloc::Crash { step: o.crash_after, chunks: o.crash_chunks }, &mut on_step, &mut on_progress)
+    };
+    if !json::enabled() {
+        eprintln!();
+    }
+    r?;
+    if json::enabled() {
+        json::emit(&json::alloc_done(t0.elapsed().as_secs()));
+    } else {
+        println!("done in {}s", t0.elapsed().as_secs());
+    }
+    Ok(())
+}
+
+/// `resume` on an allocate journal: re-emit the plan (with done_steps) then run.
+fn resume_alloc(j: AllocJournal, o: &Opts) -> Result<(), String> {
+    check_system_disk(j.disk, o)?;
+    let d = Disk::open(j.disk, false)?;
+    let id = d.identity();
+    let find = |want: &str| {
+        j.steps
+            .iter()
+            .find_map(|s| if s.kind() == want { Some(s.num()) } else { None })
+            .unwrap_or(0)
+    };
+    let plan = alloc::Plan {
+        disk_guid: j.disk_guid,
+        size: j.size,
+        target: find("extend"),
+        donor: find("shrink"),
+        target_id: j.target,
+        donor_id: j.donor,
+        steps: j.steps.clone(),
+        moves: j
+            .steps
+            .iter()
+            .filter_map(|s| match s {
+                alloc::Step::Move { num, .. } => Some(*num),
+                _ => None,
+            })
+            .collect(),
+        between: vec![],
+        checks: vec![],
+    };
+    let text = format!("resume allocate disk {}: step {}/{}", j.disk, j.done, j.steps.len());
+    if json::enabled() {
+        json::emit(&json::alloc_plan(j.disk, &plan, None, &id, o.apply, Some(j.done)));
+    } else {
+        println!("{text}");
+        print_alloc_plan(&plan, None);
+        print!("{}", id.render("target"));
+    }
+    if !o.apply {
+        if json::enabled() {
+            json::emit(&json::dry_run());
+        } else {
+            println!("dry run: nothing written (add --apply)");
+        }
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], &[text])?;
+    drop(d);
+    run_alloc(j, o)
+}
+
 fn cmd_resume(args: &[String]) -> Result<(), String> {
     let (o, _) = parse_opts(args)?;
     if json::enabled() && o.apply && !confirm::yes() {
         return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
     }
     let text = std::fs::read_to_string(&o.journal).map_err(|e| format!("{}: {e}", o.journal.display()))?;
+    if text.starts_with("kind=alloc") {
+        return resume_alloc(AllocJournal::from_text(&text)?, &o);
+    }
     let j = Journal::from_text(&text)?;
     check_system_disk(j.disk, &o)?;
     let plan = format!("resume: disk {} partition {} phase={:?} done={}/{}", j.disk, j.part_id, j.phase, mib(j.done), mib(j.length));

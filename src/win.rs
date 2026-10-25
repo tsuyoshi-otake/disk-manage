@@ -919,3 +919,166 @@ impl Disk {
         }
     }
 }
+
+/// Run a PowerShell one-liner (pwsh first, Windows PowerShell fallback) and return
+/// trimmed stdout; stderr on failure. How the tools delegate NTFS-aware work
+/// (Resize-Partition, supported-size queries) to Windows itself.
+pub fn powershell(script: &str) -> Result<String, String> {
+    use std::process::Command;
+    let mut last = String::new();
+    for exe in ["pwsh", "powershell"] {
+        match Command::new(exe).args(["-NoProfile", "-NonInteractive", "-Command", script]).output() {
+            Ok(o) if o.status.success() => return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
+            Ok(o) => return Err(format!("{exe}: {}", String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) => last = format!("{exe}: {e}"),
+        }
+    }
+    Err(last)
+}
+
+/// Pagefile paths the running Windows uses or will use after a reboot: the active
+/// ones from Win32_PageFileUsage plus the configured set in the PagingFiles
+/// registry value (which is what a "pagefile moved, reboot pending" state looks
+/// like). Returns (letter, path) pairs; "X:" letters only.
+pub fn pagefiles() -> Result<Vec<(String, String)>, String> {
+    let out = powershell(
+        "$u = @(Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }); \
+         $r = @((Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' \
+            -ErrorAction SilentlyContinue).PagingFiles); \
+         $u + $r | ForEach-Object { ($_ -split '\\s')[0] } | Where-Object { $_ -match '^[A-Za-z]:' } | Sort-Object -Unique",
+    )?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let p = l.trim();
+            (p.len() >= 2 && p.as_bytes()[1] == b':').then(|| (p[..2].to_uppercase(), p.to_string()))
+        })
+        .collect())
+}
+
+/// Does `<letter>\<name>` exist? For pagefile.sys / hiberfil.sys / swapfile.sys at
+/// a volume root — evidence even where the WMI and registry queries cannot see it
+/// (another Windows' files on a data volume).
+pub fn root_file_exists(letter: &str, name: &str) -> bool {
+    Path::new(&format!("{letter}\\{name}")).exists()
+}
+
+/// Is `<letter>:\hiberfil.sys` a real hibernation image? The first 4 bytes carry
+/// the PO_MEMORY_IMAGE signature ('hibr' hibernated, 'wake' resuming). Ok(None)
+/// when the file is absent; Err when it exists but cannot be read — a moved
+/// partition with an unreadable hiberfil cannot be called safe.
+pub fn hibernation_active(letter: &str) -> Result<Option<bool>, String> {
+    let path = format!("{letter}\\hiberfil.sys");
+    if !Path::new(&path).exists() {
+        return Ok(None);
+    }
+    let h = unsafe {
+        CreateFileW(
+            wide(&path).as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(last_err(&format!("open {path}")));
+    }
+    let h = Handle(h);
+    let mut b = [0u8; 4];
+    let mut n = 0u32;
+    if unsafe { ReadFile(h.0, b.as_mut_ptr(), 4, &mut n, null_mut()) } == 0 {
+        return Err(last_err(&format!("read {path}")));
+    }
+    Ok(Some(matches!(&b, b"hibr" | b"wake" | b"watr" | b"WAKE")))
+}
+
+/// (SizeMin, SizeMax) of Get-PartitionSupportedSize: how far Windows can shrink
+/// this partition's filesystem (immovable files included). Err when the volume
+/// cannot be shrunk at all (no NTFS, or no volume).
+pub fn partition_supported_size(disk: u32, part: u32) -> Result<(u64, u64), String> {
+    let out = powershell(&format!(
+        "$p = Get-PartitionSupportedSize -DiskNumber {disk} -PartitionNumber {part} -ErrorAction Stop; \
+         \"{{0}} {{1}}\" -f [uint64]$p.SizeMin,[uint64]$p.SizeMax"
+    ))?;
+    let mut it = out.split_whitespace();
+    let min = it.next().and_then(|v| v.parse::<u64>().ok());
+    let max = it.next().and_then(|v| v.parse::<u64>().ok());
+    match (min, max) {
+        (Some(min), Some(max)) => Ok((min, max)),
+        _ => Err(format!("Get-PartitionSupportedSize returned {out:?}")),
+    }
+}
+
+/// Resize-Partition `part` to exactly `new_len` bytes (NTFS included).
+pub fn resize_partition(disk: u32, part: u32, new_len: u64) -> Result<(), String> {
+    powershell(&format!(
+        "Resize-Partition -DiskNumber {disk} -PartitionNumber {part} -Size {new_len} -ErrorAction Stop | Out-Null"
+    ))
+    .map(|_| ())
+}
+
+/// Where reagentc says the running Windows' WinRE lives, as (disk, partition
+/// number). `reagentc /info` is localized, but the WinRE location line carries a
+/// locale-independent \\?\GLOBALROOT\device\harddiskN\partitionM path — absent
+/// when WinRE is disabled or unconfigured.
+pub fn winre_location() -> Result<Option<(u32, u32)>, String> {
+    let out = reagentc(&["/info"])?;
+    Ok(find_winre_path(&out))
+}
+
+/// `reagentc.exe` with args; stdout on success, the localized output as the error
+/// text otherwise.
+fn reagentc(args: &[&str]) -> Result<String, String> {
+    use std::process::Command;
+    match Command::new("reagentc").args(args).output() {
+        Ok(o) if o.status.success() => Ok(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+        Ok(o) => Err(format!("reagentc {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => Err(format!("reagentc: {e}")),
+    }
+}
+
+/// The `harddiskN\partitionM` inside reagentc /info output (any locale, any case).
+fn find_winre_path(out: &str) -> Option<(u32, u32)> {
+    let l = out.to_ascii_lowercase();
+    let mut i = 0;
+    while let Some(pos) = l[i..].find("harddisk") {
+        let at = i + pos + "harddisk".len();
+        let (disk, nd) = take_num(&l[at..]);
+        if nd == 0 {
+            i = at;
+            continue;
+        }
+        if !l[at + nd..].starts_with("\\partition") {
+            i = at;
+            continue;
+        }
+        let pat = at + nd + "\\partition".len();
+        let (part, np) = take_num(&l[pat..]);
+        if np > 0 {
+            return Some((disk, part));
+        }
+        i = at;
+    }
+    None
+}
+
+fn take_num(s: &str) -> (u32, usize) {
+    let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
+    match s[..n].parse::<u32>() {
+        Ok(v) if n > 0 => (v, n),
+        _ => (0, 0),
+    }
+}
+
+/// reagentc /disable or /enable. Enabling also verifies `/info` reports a
+/// location again — anything else and the recovery partition is stranded.
+pub fn winre_set(enable: bool) -> Result<(), String> {
+    reagentc(&[if enable { "/enable" } else { "/disable" }])?;
+    if enable && winre_location()?.is_none() {
+        return Err("reagentc /enable ran but /info still reports no WinRE location".into());
+    }
+    Ok(())
+}

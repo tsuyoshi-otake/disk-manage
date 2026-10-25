@@ -7,6 +7,7 @@
 //! command that runs (every event has `"event":"<name>"`). Sizes and offsets are integers
 //! in bytes. Human text that cannot be avoided goes to stderr (`info`, `warn`).
 
+use crate::alloc::{self, AllocJournal};
 use crate::confirm::DiskIdentity;
 use crate::engine::{Journal, Phase};
 use crate::guid::{self, Guid};
@@ -483,6 +484,7 @@ pub fn journal_doc(j: Option<&Journal>, parse_error: Option<&str>) -> Obj {
     match (j, parse_error) {
         (Some(j), _) => {
             o.bool("exists", true)
+                .str("kind", "move")
                 .num("disk", j.disk as u64)
                 .str("disk_guid", &j.disk_guid.to_string())
                 .str("part_id", &j.part_id.to_string())
@@ -500,6 +502,130 @@ pub fn journal_doc(j: Option<&Journal>, parse_error: Option<&str>) -> Obj {
             o.bool("exists", false);
         }
     }
+    o
+}
+
+/// A `checks[]` entry inside the allocate plan event: one pre-check result.
+fn check_json(c: &alloc::Check) -> Val {
+    let mut o = Obj::new();
+    o.str("id", c.id)
+        .str(
+            "status",
+            match c.status {
+                alloc::Status::Ok => "ok",
+                alloc::Status::Warn => "warn",
+                alloc::Status::Fail => "fail",
+            },
+        )
+        .str("name", &c.name)
+        .str("detail", &c.detail)
+        .str("fix", &c.fix);
+    Val::Obj(o.0)
+}
+
+/// One step of an allocate plan/journal as a JSON value.
+pub fn alloc_step_json(n: u64, s: &alloc::Step) -> Val {
+    let mut o = Obj::new();
+    o.num("n", n).str("kind", s.kind()).num("partition", s.num() as u64);
+    match s {
+        alloc::Step::Shrink { from_len, new_len, .. } | alloc::Step::Extend { from_len, new_len, .. } => {
+            o.num("from_length", *from_len).num("new_length", *new_len);
+        }
+        alloc::Step::Move { orig_type, from, to, length, .. } => {
+            o.str("type", &orig_type.to_string())
+                .str("kind_name", kind(orig_type))
+                .num("from", *from)
+                .num("to", *to)
+                .num("length", *length);
+        }
+        alloc::Step::WinreDisable { .. } | alloc::Step::WinreEnable { .. } => {}
+    }
+    Val::Obj(o.0)
+}
+
+/// The `plan` event of `partmove allocate`: the ordered step list, the pre-check
+/// checklist, and the disk identity. `resume` adds the already-done step count.
+pub fn alloc_plan(disk: u32, p: &alloc::Plan, max_size: Option<u64>, target: &DiskIdentity, apply: bool, resume: Option<usize>) -> Obj {
+    let mut o = event("plan");
+    o.num("disk", disk as u64)
+        .num("from", p.donor as u64)
+        .num("to", p.target as u64)
+        .num("size", p.size)
+        .arr(
+            "steps",
+            p.steps.iter().enumerate().map(|(i, s)| alloc_step_json(i as u64 + 1, s)).collect(),
+        )
+        .arr("checks", p.checks.iter().map(check_json).collect())
+        .arr("moves", p.moves.iter().map(|&n| Val::Num(n as u64)).collect())
+        .opt_num("max_size", max_size)
+        .set("target", identity(target))
+        .bool("apply", apply);
+    if let Some(done) = resume {
+        o.bool("resume", true).num("done_steps", done as u64);
+    }
+    o
+}
+
+/// `{"event":"step","n":N,"of":M,"kind":…,"partition":P,"state":"start|done"}`
+/// at each composite-step boundary.
+pub fn alloc_step(n: u64, total: u64, s: &alloc::Step, done: bool) -> Obj {
+    let mut o = event("step");
+    o.num("n", n)
+        .num("of", total)
+        .str("kind", s.kind())
+        .num("partition", s.num() as u64)
+        .str("state", if done { "done" } else { "start" });
+    o
+}
+
+/// `{"event":"progress",…}` inside an allocate move step: this move's copy plus
+/// the overall bytes copied across all move steps so far.
+#[allow(clippy::too_many_arguments)]
+pub fn alloc_progress(step: u64, done: u64, total: u64, overall_done: u64, overall_total: u64, rate: u64) -> Obj {
+    let mut o = event("progress");
+    o.num("step", step)
+        .num("done", done)
+        .num("total", total)
+        .num("overall_done", overall_done)
+        .num("overall_total", overall_total)
+        .num("rate", rate);
+    o
+}
+
+/// `{"event":"done","seconds":…}` for allocate runs.
+pub fn alloc_done(seconds: u64) -> Obj {
+    let mut o = event("done");
+    o.num("seconds", seconds);
+    o
+}
+
+/// The `journal` document when the file holds an interrupted `allocate`.
+pub fn alloc_journal_doc(j: &AllocJournal) -> Obj {
+    let mut o = doc();
+    o.bool("exists", true)
+        .str("kind", "alloc")
+        .num("disk", j.disk as u64)
+        .str("disk_guid", &j.disk_guid.to_string())
+        .num("size", j.size)
+        .str("target_part", &j.target.to_string())
+        .str("donor_part", &j.donor.to_string())
+        .num("done_steps", j.done as u64)
+        .num("total_steps", j.steps.len() as u64)
+        .arr(
+            "steps",
+            j.steps.iter().enumerate().map(|(i, s)| alloc_step_json(i as u64 + 1, s)).collect(),
+        )
+        .set(
+            "inner",
+            j.inner.as_ref().map_or(Val::Null, |inner| {
+                let mut o = Obj::new();
+                o.str("phase", phase_name(inner.phase))
+                    .num("done", inner.done)
+                    .num("length", inner.length)
+                    .num("chunk", inner.chunk);
+                Val::Obj(o.0)
+            }),
+        );
     o
 }
 
@@ -858,8 +984,55 @@ mod tests {
         let s = journal_doc(Some(&j), None).render();
         assert_eq!(
             s,
-            r#"{"version":1,"exists":true,"disk":2,"disk_guid":"01010101-0101-0101-0101-010101010101","part_id":"02020202-0202-0202-0202-020202020202","phase":"copy","done":150,"length":300,"from":100,"to":200,"chunk":50}"#
+            r#"{"version":1,"exists":true,"kind":"move","disk":2,"disk_guid":"01010101-0101-0101-0101-010101010101","part_id":"02020202-0202-0202-0202-020202020202","phase":"copy","done":150,"length":300,"from":100,"to":200,"chunk":50}"#
         );
+    }
+
+    #[test]
+    fn alloc_events() {
+        let l = crate::engine::Layout {
+            disk_guid: Guid([1; 16]),
+            usable_start: 0,
+            usable_end: 110 << 20,
+            parts: vec![
+                crate::engine::Part { number: 1, start: 0, length: 10 << 20, ptype: guid::EFI, id: Guid([1; 16]) },
+                crate::engine::Part { number: 2, start: 10 << 20, length: 30 << 20, ptype: guid::BASIC_DATA, id: Guid([2; 16]) },
+                crate::engine::Part { number: 3, start: 40 << 20, length: 10 << 20, ptype: guid::RECOVERY, id: Guid([3; 16]) },
+                crate::engine::Part { number: 4, start: 50 << 20, length: 40 << 20, ptype: guid::BASIC_DATA, id: Guid([4; 16]) },
+            ],
+        };
+        let p = alloc::plan(&l, 4, 2, 20 << 20, Some(3));
+        let s = alloc_plan(7, &p, Some(25 << 20), &disk_id(), false, None).render();
+        for want in [
+            r#"{"event":"plan","disk":7,"from":4,"to":2,"size":20971520,"#,
+            r#""steps":[{"n":1,"kind":"winre_disable","partition":3}"#,
+            r#"{"n":2,"kind":"shrink","partition":4,"from_length":41943040,"new_length":20971520}"#,
+            r#"{"n":3,"kind":"move","partition":4,"#,
+            r#""from":52428800,"to":73400320,"length":20971520}"#,
+            r#"{"n":6,"kind":"extend","partition":2,"from_length":31457280,"new_length":52428800}"#,
+            r#""checks":[{"id":"size","status":"ok","name":"サイズ","detail":"20 MiB","fix":""}"#,
+            r#""moves":[4,3],"max_size":26214400,"target":{"number":3,"#,
+            r#""apply":false}"#,
+        ] {
+            assert!(s.contains(want), "missing {want:?} in {s}");
+        }
+        // step boundary events + progress + done
+        let st = alloc_step(3, 6, &p.steps[2], false);
+        assert_eq!(st.render(), r#"{"event":"step","n":3,"of":6,"kind":"move","partition":4,"state":"start"}"#);
+        let st = alloc_step(3, 6, &p.steps[2], true);
+        assert!(st.render().contains(r#""state":"done""#));
+        assert_eq!(
+            alloc_progress(3, 5, 20, 25, 60, 999).render(),
+            r#"{"event":"progress","step":3,"done":5,"total":20,"overall_done":25,"overall_total":60,"rate":999}"#
+        );
+        assert_eq!(alloc_done(42).render(), r#"{"event":"done","seconds":42}"#);
+        // the alloc journal document
+        let mut j = p.journal(7);
+        j.done = 2;
+        let jd = alloc_journal_doc(&j).render();
+        assert!(jd.contains(r#""kind":"alloc","disk":7"#), "{jd}");
+        assert!(jd.contains(r#""done_steps":2,"total_steps":6"#), "{jd}");
+        assert!(jd.contains(r#""inner":null"#), "{jd}");
     }
 
     #[test]

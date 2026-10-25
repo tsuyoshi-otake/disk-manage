@@ -104,19 +104,36 @@ The command refuses disks partmove cannot work on (not basic GPT) with an error 
 
 ## `partmove journal [--journal <file>] --json`
 
-Whether a journal file holds an interrupted move. Always a document, exit 0:
+Whether a journal file holds an interrupted operation. Always a document, exit 0:
 
 ```json
 {"version":1,"exists":false}
-{"version":1,"exists":true,"disk":4,"disk_guid":"…","part_id":"…",
+{"version":1,"exists":true,"kind":"move","disk":4,"disk_guid":"…","part_id":"…",
  "phase":"copy","done":150,"length":300,"from":100,"to":200,"chunk":50}
 ```
 
-- `phase`: `hide` | `copy` | `finish`.
+- `kind`: `move` | `alloc` — which operation left the journal (a pre-allocate-era move
+  journal has no `kind`; readers may treat its absence as `move`).
+- `phase` (move only): `hide` | `copy` | `finish`.
 - `disk_guid`, `chunk` (**additions** to GUI-SPEC): the disk GUID the journal is bound to
   (resume refuses another disk) and the copy chunk size.
+- An `alloc` journal instead reports the composite state:
+
+```json
+{"version":1,"exists":true,"kind":"alloc","disk":4,"disk_guid":"…","size":32212254720,
+ "target_part":"…guid…","donor_part":"…guid…","done_steps":3,"total_steps":6,
+ "steps":[{"n":1,"kind":"winre_disable","partition":3},…],
+ "inner":{"phase":"copy","done":12345678,"length":1099511627776,"chunk":16777216}}
+```
+
+  - `size`: the bytes being reallocated. `target_part`/`donor_part` are partition GUIDs.
+  - `steps`: the same objects as the `plan` event's `steps[]` below.
+  - `inner`: when a crash happened inside a `move` step, the embedded engine journal —
+    `phase`, `done`/`length` bytes of the partition copied, `chunk`. Null otherwise.
 - A journal file that exists but does not parse reports `{"version":1,"exists":true,
   "error":"…"}` (exit 0 — it is a status query, not a failure).
+
+`resume` reads `kind` itself: a plain `partmove resume` works for either journal kind.
 
 ## `partmove move … --json` / `partmove resume … --json`
 
@@ -159,6 +176,66 @@ With `--apply --yes`:
 - `done`: `start` is the partition's new byte offset.
 - On failure, an `error` event is the last line and the exit code is nonzero (a simulated
   crash with `--crash-after` exits 99 with no `done`; the journal stays for `resume`).
+
+## `partmove allocate … --json`
+
+`partmove allocate <disk#> --from <part#> --to <part#> --size <n>` takes `size` bytes of
+free space off partition `--from`, slides every partition between `--to` and `--from`
+right by `size` (each move is the same journaled engine as `partmove move`), and extends
+partition `--to` into the freed space. Shrink/extend are `Resize-Partition` calls; a
+moving live-WinRE recovery partition gets `reagentc /disable` … `/enable` brackets.
+
+JSON Lines. A dry run:
+
+```json
+{"event":"plan","disk":4,"from":4,"to":2,"size":32212254720,
+ "steps":[
+   {"n":1,"kind":"winre_disable","partition":3},
+   {"n":2,"kind":"shrink","partition":4,"from_length":171798691840,"new_length":139586437120},
+   {"n":3,"kind":"move","partition":4,"type":"ebd0a0a2-…","kind_name":"basic",
+    "from":172…,"to":204…,"length":139586437120},
+   {"n":4,"kind":"move","partition":3,"type":"de94bba4-…","kind_name":"recovery","from":…,"to":…,"length":…},
+   {"n":5,"kind":"winre_enable","partition":3},
+   {"n":6,"kind":"extend","partition":2,"from_length":…,"new_length":…}],
+ "checks":[
+   {"id":"size","status":"ok","name":"サイズ","detail":"32212254720 bytes","fix":""},
+   {"id":"pagefile","status":"warn","name":"ページファイル",
+    "detail":"#4 (D:) has pagefile.sys …","fix":"ページファイルを C: へ移して…"}],
+ "moves":[4,3],"max_size":104857600000,
+ "target":{"number":4,"model":"Msft Virtual Disk","…":"…"},
+ "apply":false}
+{"event":"dry_run"}
+```
+
+- `plan` event:
+  - `from`/`to` are partition **numbers** (`--from`/`--to`), `size` bytes.
+  - `steps[]`: the ordered composite steps. `kind` is `winre_disable`, `shrink`, `move`,
+    `winre_enable` or `extend`; `partition` the partition number the step acts on
+    (numbers are display labels — execution re-resolves by GUID, stored in the journal).
+    `shrink`/`extend` steps carry `from_length`/`new_length`; `move` steps carry `type`
+    (the partition's real type GUID), `kind_name`, `from`/`to` byte offsets and `length`.
+  - `checks[]`: every pre-check, worst-first ordering is **not** guaranteed — read them
+    all. `status` is `ok` | `warn` | `fail`; `name`/`fix` are Japanese UI strings, `detail`
+    English. A `fail` check means the command refuses after `plan` (exit 1, error event);
+    `warn` lets it continue. `id` values: `size`, `parts`, `donor_fs`, `target_fs`,
+    `bitlocker`, `system`, `pagefile`, `pagefile_sys`, `swapfile`, `hibernation`,
+    `shrink`, `winre`, `type`, `donor_room`.
+  - `moves`: partition numbers that physically move (donor + anything between).
+  - `max_size`: how many bytes `Get-PartitionSupportedSize` says the donor can release;
+    null when it could not be queried (which also means a `fail` check exists).
+  - `target`/`apply`/`resume`: as in `move`'s plan event. `resume` adds
+    `"resume":true,"done_steps":N`.
+  - When no `--apply`, `dry_run` follows as usual.
+- `step` events at each step boundary: `{"event":"step","n":N,"of":M,"kind":…,
+  "partition":P,"state":"start|done"}`.
+- `progress` events inside a `move` step: `{"event":"progress","step":N,"done":…,
+  "total":…,"overall_done":…,"overall_total":…,"rate":…}` — `done`/`total` are the
+  current move's bytes; `overall_done`/`overall_total` aggregate all move steps'
+  `length` (Windows resize/WinRE steps copy nothing and contribute 0).
+- `done`: `{"event":"done","seconds":…}`.
+- A simulated crash exits 99 with the alloc journal on disk (`kind=alloc` in `journal`);
+  `resume` picks it up from the same `--journal` file. A crash with the durable record
+  already pointing at the failed step is still resumable.
 
 ## `ssdclone clone … --json`
 
@@ -240,3 +317,6 @@ an existing warning/error would:
    is null when the device does not report it; partition `bitlocker` is null when the first
    sector cannot be read.
 7. Usage errors (bad flags/arguments, exit 2) print the human usage on stderr, not JSON.
+8. `kind` on the `journal` document (`move` | `alloc`) and the whole `allocate` section.
+9. `partitions`/`free` are populated on MBR disks too (GUI home screen lists them);
+   `usable_start`/`usable_end` stay null there.
