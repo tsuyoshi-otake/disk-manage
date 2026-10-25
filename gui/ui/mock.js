@@ -160,7 +160,9 @@ function allocPlan({ disk: dnum, from, to, size }) {
   for (const p of moved) add('move', p.number, { kind_name: p.kind, type: p.type_guid, from: p.start, to: p.start + size, length: p.number === dnr.number ? dnr.length - size : p.length });
   if (winre) add('winre_enable', winre.number);
   add('extend', tgt.number, { from_length: tgt.length, new_length: tgt.length + size });
-  const max = Math.floor(((dnr.volume?.free ?? 0) - GiB) / MiB) * MiB;
+  // deliberately not MiB-aligned: Get-PartitionSupportedSize returns raw bytes and the
+  // size screen must cope (the real value on a VHDX was 1495003136).
+  const max = Math.floor(((dnr.volume?.free ?? 0) - GiB) / MiB) * MiB + 12345;
   const over = size > max;
   const locked = moved.filter((p) => p.bitlocker).map((p) => `#${p.number}`);
   const checks = [

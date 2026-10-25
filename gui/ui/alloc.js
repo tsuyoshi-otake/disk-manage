@@ -187,9 +187,13 @@ function allocSize(ctx, st) {
     const maxGiB = Math.max(1, Math.floor(max / GiB));
     num.max = maxGiB;
     slider.max = maxGiB * GiB;
-    if (st.size == null || st.size > max) st.size = max;
-    if (st.size < GiB) st.size = Math.min(max, GiB);
-    num.value = Math.round(st.size / GiB);
+    // max_size is the raw Get-PartitionSupportedSize figure and rarely MiB-aligned;
+    // the journal/cli require alignment, so default to a sane aligned value (30 GiB
+    // for the C: scenario, else the MiB-floored maximum).
+    const aligned = Math.floor(max / MiB) * MiB;
+    const def = Math.min(aligned, Math.max(GiB, Math.floor(Math.min(max, 30 * GiB) / GiB) * GiB));
+    if (st.size == null || st.size > max || st.size % MiB !== 0) st.size = def;
+    num.value = Math.max(1, Math.round(st.size / GiB));
     slider.value = st.size;
     sum.innerHTML = `<b>${fmtBytes(st.size)}</b> を #${dnr.number} ${dnr.volume?.letters?.[0] ?? ''} から #${tgt.number} ${tgt.volume?.letters?.[0] ?? ''} へ移します`;
     probeLine.replaceChildren(h('span', { class: 'pos-range' }, `${S.alloc.sizeMax}: ${fmtBytes(max)} — ${S.alloc.sizeWhyMax}`));

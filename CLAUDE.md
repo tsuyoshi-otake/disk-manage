@@ -18,6 +18,11 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
 
 - `src/lib.rs` re-exports the Win32-free core, so it can be tested on an in-memory disk:
   - `engine.rs`: the move algorithm (plan, journal, chunked copy, resume).
+  - `alloc.rs`: `partmove allocate`, a composite journal driving engine moves: shrink the
+    donor (Resize-Partition), slide it and the in-between partitions right, extend the
+    target. One journal text file covers every step plus the in-flight inner move journal,
+    so resume after a crash mid-move works. All step GUIDs are validated against the
+    current disk before any real op runs.
   - `guid.rs`: GUIDs, including the `MOVING` type GUID.
   - `gpt.rs`: parse and build GPT.
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.

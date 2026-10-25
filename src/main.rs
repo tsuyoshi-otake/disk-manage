@@ -790,7 +790,7 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                     "shrink",
                     Status::Ok,
                     "縮小可能な量",
-                    format!("{} bytes available, {} requested", room, p.size),
+                    format!("{} available, {} requested", mib(room), mib(p.size)),
                 ));
             } else {
                 p.checks.push(
@@ -798,7 +798,7 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                         "shrink",
                         Status::Fail,
                         "縮小可能な量",
-                        format!("only {} bytes shrinkable ({} requested); the filesystem will not go smaller", room, p.size),
+                        format!("only {} shrinkable ({} requested); the filesystem will not go smaller", mib(room), mib(p.size)),
                     )
                     .fix("空き容量を増やすか、サイズを小さくしてください"),
                 );
