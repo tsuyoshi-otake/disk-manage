@@ -69,6 +69,33 @@ pub fn move_args(disk: u32, partition: u32, to: u64, journal: &Path, apply: bool
     a
 }
 
+/// `partmove allocate <disk#> --from <part#> --to <part#> --size <n> --journal <file> [--allow-system-disk] [--apply --yes] --json`
+///
+/// `from` is the donor partition (takes `size` bytes off it), `to` the target
+/// (extends into the freed space); both are partition NUMBERS on `disk`.
+pub fn alloc_args(disk: u32, from: u32, to: u32, size: u64, journal: &Path, apply: bool, allow_system: bool) -> Vec<String> {
+    let mut a = vec![
+        "allocate".into(),
+        disk.to_string(),
+        "--from".into(),
+        from.to_string(),
+        "--to".into(),
+        to.to_string(),
+        "--size".into(),
+        size.to_string(),
+        "--journal".into(),
+        path_arg(journal),
+    ];
+    if allow_system {
+        a.push("--allow-system-disk".into());
+    }
+    if apply {
+        a.extend(["--apply".into(), "--yes".into()]);
+    }
+    a.push("--json".into());
+    a
+}
+
 /// `partmove resume --journal <file> [--allow-system-disk] [--apply --yes] --json`
 pub fn resume_args(journal: &Path, apply: bool, allow_system: bool) -> Vec<String> {
     let mut a = vec!["resume".into(), "--journal".into(), path_arg(journal)];
@@ -226,6 +253,21 @@ mod tests {
         assert!(i < j);
         let b = move_args(0, 4, 42, &jpath(), true, false);
         assert!(!b.contains(&"--allow-system-disk".to_string()));
+    }
+
+    #[test]
+    fn alloc_plan_is_dry_run() {
+        let a = alloc_args(0, 5, 3, 30u64 << 30, &jpath(), false, true);
+        assert_eq!(
+            a,
+            [
+                "allocate", "0", "--from", "5", "--to", "3", "--size", "32212254720", "--journal",
+                r"C:\ProgramData\disk-manage\partmove.journal", "--allow-system-disk", "--json"
+            ]
+        );
+        let b = alloc_args(0, 5, 3, 30u64 << 30, &jpath(), true, true);
+        assert_eq!(&b[b.len() - 3..], ["--apply", "--yes", "--json"]);
+        assert!(!alloc_args(4, 4, 2, 1 << 20, &jpath(), false, false).contains(&"--allow-system-disk".to_string()));
     }
 
     #[test]

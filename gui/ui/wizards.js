@@ -9,15 +9,19 @@ import { invoke, isMock } from './backend.js';
 const CLONE_STEPS = [S.step.cloneSource, S.step.cloneTarget, S.step.cloneOptions, S.step.clonePlan, S.step.cloneRun, S.step.cloneDone];
 const MOVE_STEPS = [S.step.moveDisk, S.step.movePart, S.step.moveTo, S.step.movePlan, S.step.moveRun, S.step.moveDone];
 const RESUME_STEPS = [S.nav.resume, S.step.moveRun, S.step.moveDone];
+export const ALLOC_STEPS = [
+  S.step.allocTarget, S.step.allocDonor, S.step.allocSize, S.step.allocChecks,
+  S.step.allocPlan, S.step.allocRun, S.step.allocDone,
+];
 
 function stepsFor(kind) {
-  return kind === 'clone' ? CLONE_STEPS : kind === 'resume' ? RESUME_STEPS : MOVE_STEPS;
+  return kind === 'clone' ? CLONE_STEPS : kind === 'resume' ? RESUME_STEPS : kind === 'alloc' ? ALLOC_STEPS : MOVE_STEPS;
 }
 function runStepIdx(kind) {
-  return kind === 'resume' ? 1 : 4;
+  return kind === 'resume' ? 1 : kind === 'alloc' ? 5 : 4;
 }
 function doneStepIdx(kind) {
-  return kind === 'resume' ? 2 : 5;
+  return kind === 'resume' ? 2 : kind === 'alloc' ? 6 : 5;
 }
 
 export function wizFrame(ctx, steps, current, { title, why, safe, content, foot }) {
@@ -29,10 +33,10 @@ export function wizFrame(ctx, steps, current, { title, why, safe, content, foot 
     foot ? h('div', { class: 'wiz-foot' }, foot) : null);
 }
 
-export function wizNav(ctx, { back, next, nextLabel, nextDisabled, nextTitle }) {
+export function wizNav(ctx, { back, next, nextLabel, nextDisabled, nextTitle, nextTest, backTest }) {
   return [
-    back ? btn(S.common.back, { ic: 'arrowL', onclick: back }) : h('span'),
-    btn(nextLabel ?? S.common.next, { kind: 'primary', ic: 'arrowR', onclick: next, disabled: nextDisabled, title: nextTitle }),
+    back ? btn(S.common.back, { ic: 'arrowL', onclick: back, test: backTest ?? 'wiz-back' }) : h('span'),
+    btn(nextLabel ?? S.common.next, { kind: 'primary', ic: 'arrowR', onclick: next, disabled: nextDisabled, title: nextTitle, test: nextTest ?? 'wiz-next' }),
   ];
 }
 
@@ -174,7 +178,7 @@ function cloneOptions(ctx, st) {
   });
 }
 
-function pseudoDisk(identity, usableStart, usableEnd, partitions) {
+export function pseudoDisk(identity, usableStart, usableEnd, partitions) {
   return {
     number: identity.number, model: identity.model, serial: identity.serial, size: identity.size,
     bus: identity.bus, style: 'gpt', usable_start: usableStart, usable_end: usableEnd, partitions,
@@ -526,29 +530,32 @@ export function runScreen(ctx, st) {
   const ov = pct(run.overall.done, run.overall.total);
   const remaining = run.rate ? (run.overall.total - run.overall.done) / run.rate : null;
   const isClone = run.kind === 'clone';
+  const powerBody = isClone ? S.clone.powerBody : run.kind === 'alloc' ? S.alloc.powerBody : S.move.powerBody;
+  const cancelBody = isClone ? S.clone.cancelBody : run.kind === 'alloc' ? S.alloc.cancelBody : S.move.cancelBody;
   guide.stick(
     guide.section('実行中の状態', guide.list([
-      isClone ? S.clone.powerBody : S.move.powerBody,
+      powerBody,
       '進捗は CLI が出すイベントをそのまま表示しています。',
     ]), 'info') +
-    guide.warn(isClone ? S.clone.cancelBody : S.move.cancelBody)
+    guide.warn(cancelBody)
   );
   const rows = h('div', { class: 'run-parts' },
     run.parts.map((pt) => h('div', { class: `rp ${pt.state}` },
       h('div', { class: 'rp-t' },
         h('span', { class: 'rp-name' }, pt.label),
         h('span', { class: 'rp-st', html:
-          pt.state === 'done' ? `${iconHtml('check', 13)} ${pt.verified === false ? '' : '照合済み'}` : pt.state === 'active' ? `${Math.round(pct(pt.done, pt.total))}%` : '待機中' })),
-      h('div', { class: 'meter tall' }, h('div', { class: 'meter-f', style: `width:${pct(pt.done, pt.total)}%` })),
-      h('div', { class: 'rp-by' }, `${fmtBytes(pt.done)} / ${fmtBytes(pt.total)}`))));
+          pt.state === 'done' ? `${iconHtml('check', 13)} ${pt.step ? '完了' : pt.verified === false ? '' : '照合済み'}` : pt.state === 'active' ? (pt.step && !pt.total ? '実行中' : `${Math.round(pct(pt.done, pt.total))}%`) : '待機中' })),
+      h('div', { class: 'meter tall' }, h('div', { class: 'meter-f', style: `width:${pt.step && !pt.total ? (pt.state === 'done' ? 100 : pt.state === 'active' ? 50 : 0) : pct(pt.done, pt.total)}%` })),
+      pt.total ? h('div', { class: 'rp-by' }, `${fmtBytes(pt.done)} / ${fmtBytes(pt.total)}`) : null)));
 
   const failed = run.error || (run.exit != null && run.exit !== 0 && !run.cancelled);
+  const runTitle = isClone ? S.clone.runTitle : run.kind === 'alloc' ? S.alloc.runTitle : S.move.runTitle;
   return wizFrame(ctx, kindSteps, runStepIdx(run.kind), {
-    title: failed ? S.run.failedTitle : run.cancelled ? S.run.cancelled : run.done ? '仕上げをしています' : (isClone ? S.clone.runTitle : S.move.runTitle),
-    why: failed || run.cancelled ? '' : (isClone ? S.clone.runWhy : S.move.planSafe1),
+    title: failed ? S.run.failedTitle : run.cancelled ? S.run.cancelled : run.done ? '仕上げをしています' : runTitle,
+    why: failed || run.cancelled ? '' : (isClone ? S.clone.runWhy : run.kind === 'alloc' ? S.alloc.planSafe : S.move.planSafe1),
     content: h('div', { class: 'run' },
       failed ? callout('danger', 'error', S.run.failedTitle, run.error ?? `終了コード ${run.exit}${run.stderr ? ` — ${run.stderr}` : ''}`) : null,
-      run.cancelled ? callout('warn', 'warn', S.run.cancelled, isClone ? S.clone.cancelBody : S.move.cancelBody) : null,
+      run.cancelled ? callout('warn', 'warn', S.run.cancelled, cancelBody) : null,
       h('div', { class: 'run-ov' },
         h('div', { class: 'ro-top' },
           h('span', { class: 'ro-l' }, S.run.overall),
@@ -560,13 +567,13 @@ export function runScreen(ctx, st) {
           stat(S.run.remain, run.done ? 'まもなく' : eta(run.rate, run.overall.total - run.overall.done) ?? '—'),
           stat('', run.cmd ?? '')),
         h('div', { class: 'ro-step' }, icon('info', 14), h('span', {}, `${S.run.stepNow}: ${run.stepText}`))),
-      h('h3', { class: 'run-h' }, S.run.perPart),
+      h('h3', { class: 'run-h' }, run.kind === 'alloc' ? 'ステップごと' : S.run.perPart),
       rows,
-      isClone ? callout('info', 'power', S.clone.powerTitle, S.clone.powerBody) : callout('info', 'power', S.clone.powerTitle, S.move.powerBody)),
+      callout('info', 'power', S.clone.powerTitle, powerBody)),
     foot: failed || run.cancelled
-      ? [btn('計画へ戻る', { ic: 'arrowL', onclick: () => ctx.go(run.kind === 'clone' ? 'clone/plan' : 'move/plan') }), btn('ディスク一覧へ', { kind: 'primary', onclick: () => ctx.go('home') })]
-      : [h('span', { class: 'run-note' }, isClone ? S.clone.cancelBody : S.move.cancelBody),
-         btn(S.run.cancelRun, { kind: 'danger-ghost', ic: 'cancel', onclick: () => { ctx.cancelRun(); } })],
+      ? [btn('計画へ戻る', { ic: 'arrowL', onclick: () => ctx.go(run.kind === 'clone' ? 'clone/plan' : run.kind === 'alloc' ? 'alloc/plan' : 'move/plan') }), btn('ディスク一覧へ', { kind: 'primary', onclick: () => ctx.go('home') })]
+      : [h('span', { class: 'run-note' }, cancelBody),
+         btn(S.run.cancelRun, { kind: 'danger-ghost', ic: 'cancel', test: 'run-cancel', onclick: () => { ctx.cancelRun(); } })],
   });
 }
 
@@ -581,16 +588,19 @@ export function doneScreen(ctx, st) {
   guide.stick(
     guide.section('完了', 'すべての処理が終わりました。下のチェックリストに沿って進めてください。', 'check')
   );
-  const items = isClone ? [S.clone.next1, S.clone.next2] : [];
+  const isAlloc = run?.kind === 'alloc';
+  const items = isClone ? [S.clone.next1, S.clone.next2] : isAlloc ? [S.alloc.next1, S.alloc.next2] : [];
   const extend = isClone && done?.extend_c;
   const movedNote = isClone && done?.moved;
-  const isMove = !isClone;
+  const isMove = !isClone && !isAlloc;
   const isResume = run?.kind === 'resume';
+  const doneTitle = isAlloc ? S.alloc.doneTitle : isMove ? S.move.doneTitle : S.clone.doneTitle;
+  const doneWhy = isAlloc ? S.alloc.doneWhy : isMove ? S.move.doneWhy : S.clone.doneWhy;
   return wizFrame(ctx, stepsFor(run?.kind ?? 'clone'), doneStepIdx(run?.kind ?? 'clone'), {
-    title: isMove ? S.move.doneTitle : S.clone.doneTitle,
-    why: isMove ? S.move.doneWhy : S.clone.doneWhy,
+    title: doneTitle,
+    why: doneWhy,
     content: h('div', {},
-      callout('ok', 'check', isResume ? S.resume.doneTitle : isMove ? S.move.doneTitle : S.clone.doneTitle,
+      callout('ok', 'check', isResume ? S.resume.doneTitle : doneTitle,
         done?.seconds ? `所要時間: ${fmtDuration(done.seconds)}` : null),
       h('h3', { class: 'run-h' }, S.clone.nextTitle),
       h('ol', { class: 'next-list' },

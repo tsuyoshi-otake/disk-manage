@@ -6,6 +6,14 @@ import * as guide from './guide.js';
 import { h, chip, btn, callout, diskBar, partTable, confirmDialog, pageHeader } from './components.js';
 import { invoke } from './backend.js';
 import { askConfirm, movable } from './wizards.js';
+import { stepLabel } from './alloc.js';
+
+// mirror of alloc.js's growable(): an NTFS volume with a later NTFS sibling it
+// can take space from. Kept small — the wizard re-checks everything anyway.
+function growable(d, p) {
+  const ntfs = (q) => q.kind === 'basic' && q.volume?.fs === 'NTFS';
+  return ntfs(p) && (d.partitions ?? []).some((q) => q.start >= p.start + p.length && ntfs(q));
+}
 
 export function homeScreen(ctx) {
   const st = ctx.state;
@@ -100,13 +108,18 @@ function actionBar(ctx) {
   return h('div', { class: 'actbar' },
     h('div', { class: 'act-sel' }, '選択中: ', h('b', {}, `ディスク ${d.number} ${label}`)),
     h('div', { class: 'act-btns' },
+      btn(S.home.actionAlloc, {
+        ic: 'resize', kind: 'primary', test: 'act-alloc',
+        disabled: !growable(d, p), title: growable(d, p) ? '' : '後ろに縮小できる NTFS ボリュームがありません',
+        onclick: () => { ctx.state.alloc = { disk: d.number, target: p.number, donor: null, size: null, plan: null, probe: null }; ctx.go('alloc/donor'); },
+      }),
       btn(S.home.actionMove, {
-        ic: 'move', kind: 'primary',
+        ic: 'move', test: 'act-move',
         disabled: mv !== true, title: moveReason ?? '',
         onclick: () => { ctx.state.move = { disk: d.number, part: p.number, to: null, opts: {}, plan: null }; ctx.go('move/position'); },
       }),
       btn(S.home.actionClone, {
-        ic: 'migrate',
+        ic: 'migrate', test: 'act-clone',
         disabled: !d.source_ok, title: d.source_error ?? '',
         onclick: () => { ctx.state.clone = { source: d.number, target: null, opts: {}, plan: null }; ctx.go('clone/target'); },
       })));
@@ -118,7 +131,7 @@ export function resumeScreen(ctx) {
   const st = ctx.state;
   const j = st.journal;
   guide.stick(
-    guide.section('中断した移動の再開', '移動の途中で PC が止まると、ジャーナルに進捗が残り、ここから安全に続きを実行できます。', 'resume') +
+    guide.section('中断した作業の再開', '移動・容量移動の途中で PC が止まると、ジャーナルに進捗が残り、ここから安全に続きを実行できます。', 'resume') +
     guide.section('仕組み', guide.list([
       'コピーは 1 チャンクごとにジャーナルへ記録されています。',
       '途中のパーティションは専用タイプのままで、Windows からは見えません。',
@@ -138,22 +151,38 @@ export function resumeScreen(ctx) {
     return wrap;
   }
   const d = st.disks?.find((x) => x.number === j.disk);
-  wrap.append(
-    h('div', { class: 'dcard-home journal' },
-      j.error ? callout('danger', 'error', S.resume.broken, j.error) : callout('warn', 'warn', S.resume.found),
-      h('div', { class: 'j-grid' },
+  const isAlloc = j.kind === 'alloc';
+  const grid = isAlloc
+    ? h('div', { class: 'j-grid' },
+        jrow(S.common.diskN(0).replace(' 0', ''), `${S.common.diskN(j.disk)}${d ? ` — ${d.model}` : ''}`),
+        jrow(S.resume.size, fmtMiB(j.size)),
+        jrow(S.resume.stepsDone, `${j.done_steps} / ${j.total_steps}`),
+        jrow(S.resume.phase,
+          j.inner ? `${S.resume.phase}: ${j.inner.phase} — ${fmtMiB(j.inner.done)} / ${fmtMiB(j.inner.length)}` : '—'))
+    : h('div', { class: 'j-grid' },
         jrow(S.common.diskN(0).replace(' 0', ''), `${S.common.diskN(j.disk)}${d ? ` — ${d.model}` : ''}`),
         jrow(S.resume.phase, j.phase ?? '—'),
         jrow(S.resume.progress, `${fmtMiB(j.done)} / ${fmtMiB(j.length)} (${Math.round(pct(j.done, j.length))}%)`),
         jrow(S.resume.from, fmtMiB(j.from)),
-        jrow(S.resume.to, fmtMiB(j.to))),
-      h('div', { class: 'meter tall' }, h('div', { class: 'meter-f', style: `width:${pct(j.done, j.length)}%` })),
+        jrow(S.resume.to, fmtMiB(j.to)));
+  const stepsList = isAlloc
+    ? h('ol', { class: 'plan-list j-steps' },
+        (j.steps ?? []).map((s) => h('li', { class: s.n <= (j.done_steps ?? 0) ? 'done' : '' },
+          `${s.n <= (j.done_steps ?? 0) ? '✓ ' : ''}${stepLabel(s, d)}`)))
+    : null;
+  const bar = isAlloc
+    ? h('div', { class: 'meter tall' }, h('div', { class: 'meter-f', style: `width:${pct(j.done_steps, j.total_steps)}%` }))
+    : h('div', { class: 'meter tall' }, h('div', { class: 'meter-f', style: `width:${pct(j.done, j.length)}%` }));
+  wrap.append(
+    h('div', { class: 'dcard-home journal' },
+      j.error ? callout('danger', 'error', S.resume.broken, j.error) : callout('warn', 'warn', isAlloc ? S.resume.foundAlloc : S.resume.found),
+      grid, stepsList, bar,
       h('div', { class: 'j-btns' },
         btn(S.resume.resumeBtn, {
-          kind: 'primary', ic: 'resume',
+          kind: 'primary', ic: 'resume', test: 'resume-run',
           onclick: () => {
             const target = d ?? { number: j.disk, model: '?', serial: '', size: 0, bus: '?' };
-            askConfirm(ctx, target, S.confirm.moveWarn, () => {
+            askConfirm(ctx, target, isAlloc ? S.alloc.confirm : S.confirm.moveWarn, () => {
               ctx.beginRun('resume', `partmove resume`);
               ctx.go('resume/run');
               invoke('resume_move', { allowSystem: d?.system === true }).catch((e) => ctx.runError(String(e)));

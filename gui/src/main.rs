@@ -17,6 +17,8 @@ fn main() {
             backend::run_clone,
             backend::plan_move,
             backend::run_move,
+            backend::plan_alloc,
+            backend::run_alloc,
             backend::resume_move,
             backend::cancel_run,
             backend::open_logs,
