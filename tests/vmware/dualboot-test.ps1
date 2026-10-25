@@ -23,6 +23,8 @@
 #   mkcopy: clone the (pre-alloc) VHD+VMDK into $GuiDir for the GUI run
 #   allocgui: boot the copy; the guest launches the real GUI in tester's session and the
 #          CDP driver clicks through the wizard, screenshots each step, then verify+Win10
+#   pfgui: on the GUI copy (after allocgui): pagefile -> D:, the GUI must show the refusal
+#          with its remedy; cdp-pf.ps1 clicks 「ページファイルを移す」 and 「今すぐ再起動」 (issue #24)
 #
 # Every stage that attaches the VHD or runs the VM takes the heavy lock
 # (X:\disk-manage-locks\heavy) and waits for it like AGENTS-BRIEF.md says.
@@ -36,7 +38,7 @@ param(
     [int]$DiskGB = 110,
     [int]$ExpGB = 8,
     [int]$AllocGB = 30,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'oobe11', 'oobe10', 'bcdexp', 'bcdfin', 'alloccli', 'mkcopy', 'allocgui')] [string[]]$Stage = 'all',
+    [ValidateSet('all', 'build', 'provision', 'payload', 'oobe11', 'oobe10', 'bcdexp', 'bcdfin', 'alloccli', 'mkcopy', 'allocgui', 'pfgui')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 150,
     [int]$LockWaitMin = 300
 )
@@ -597,5 +599,41 @@ try {
             Copy-Item "${w}:\ssdtest\shots\vm-*.png" $shotsOut -Force -ErrorAction SilentlyContinue
             Get-ChildItem $shotsOut | Select-Object Name, Length | Format-Table -AutoSize
         } finally { Dismount-Vhd $gvhd }
+    }
+    if (Has 'pfgui') {
+        $gvhd = Join-Path $GuiDir 'gui.vhd'
+        $gvmx = Join-Path $GuiDir 'gui.vmx'
+        if (-not (Test-Path $gvhd)) { throw "no GUI copy at $gvhd (run -Stage mkcopy,allocgui first)" }
+        if (Test-Running $gvmx) { throw "the GUI VM is running" }
+        Build-Guest
+        $n = Mount-Vhd $gvhd; try {
+            $ids = Ids
+            $w = Vol-Letter $n $ids.win11part $L.Win
+            Set-Content "${w}:\ssdtest\mode.txt" 'pfgui'
+            Remove-Item -ErrorAction SilentlyContinue "${w}:\ssdtest\step.txt", "${w}:\ssdtest\pf-phase.txt",
+                "${w}:\ssdtest\pf-fix.txt", "${w}:\ssdtest\pf-verify.txt", "${w}:\ssdtest\cdp-pf.log"
+            Remove-Item -ErrorAction SilentlyContinue "${w}:\ssdtest\shots\vm-pf-*.png"
+            Copy-Item -Force $exe, "$PSScriptRoot\cdp-pf.ps1", "$PSScriptRoot\gui-launch.ps1", "$PSScriptRoot\guest11.ps1", $idsFile "${w}:\ssdtest\"
+            Copy-Item -Force "$repo\gui\target\debug\disk-manage-gui.exe" "${w}:\ssdtest\"
+            Set-BcdDefault 'win11'
+        } finally { Dismount-Vhd $gvhd }
+        Write-Vmx 'serial-pf.log' $gvmx 'gui.vmdk' 'dualboot-gui'
+        # the GUI restart is a guest reboot, not a power-off: one VM session covers it
+        $done = $false
+        for ($i = 0; $i -lt 3 -and -not $done; $i++) {
+            try { Start-Vm 'serial-pf.log' 'PFGUI DONE' 0 $gvmx $GuiDir; $done = $true }
+            catch {
+                Write-Host "pf session $i ended without PFGUI DONE ($_)"
+                Copy-Item -Force -ErrorAction SilentlyContinue "$GuiDir\serial-pf.log" "$GuiDir\serial-pf.$i.log"
+            }
+        }
+        $shotsOut = "$repo\..\reports\gui-shots\pf-vm"
+        $n = Mount-Vhd $gvhd; try {
+            $w = Vol-Letter $n $ids.win11part $L.Win
+            New-Item -ItemType Directory -Force $shotsOut | Out-Null
+            Copy-Item "${w}:\ssdtest\shots\vm-pf-*.png", "${w}:\ssdtest\cdp-pf.log", "${w}:\ssdtest\guest.log" $shotsOut -Force -ErrorAction SilentlyContinue
+            Get-ChildItem $shotsOut | Select-Object Name, Length | Format-Table -AutoSize
+        } finally { Dismount-Vhd $gvhd }
+        if (-not $done) { throw "the guest never reported PFGUI DONE" }
     }
 } finally { Exit-Lock }

@@ -23,6 +23,10 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     target. One journal text file covers every step plus the in-flight inner move journal,
     so resume after a crash mid-move works. All step GUIDs are validated against the
     current disk before any real op runs.
+  - `pagefile.rs`: PagingFiles entries: which moved drives hold a pagefile (configured vs
+    reboot pending) and what `partmove pagefile --off` writes. Allocate's pagefile check
+    carries an `action` (pagefile_off / reboot) that the GUI offers as a button. Never run
+    `partmove pagefile --apply` on the dev host: it changes the host's virtual memory setting.
   - `guid.rs`: GUIDs, including the `MOVING` type GUID.
   - `gpt.rs`: parse and build GPT.
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.

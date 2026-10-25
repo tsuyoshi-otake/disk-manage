@@ -96,8 +96,19 @@ partmove allocate <disk#> --from <part#> --to <part#> --size <n> [--journal <fil
   (`Get-PartitionSupportedSize`)、ページファイル/休止/スワップファイルがドナーに載っていない
   こと、ターゲットがシステムボリュームでも良いが移動対象ではないことなど。NG なら理由を
   出して何も触らずに拒否する
-- ページファイルが D: にある場合は先に C: へ移す (GUI 側は案内つき)。移して再起動すれば
-  チェックが通る
+- ページファイルが D: にある場合は先に C: へ移して再起動する。GUI は止まった理由と対処を
+  表示し、「ページファイルを移す」→「今すぐ再起動」のボタンでそのまま実行できる。C: には今の
+  ページファイルと同じくらいの容量 (+ 余裕 2 GiB) が要り、足りなければボタンを出さず変更も
+  拒否する。再起動は 1 分後で、それまでは「再起動を取り消す」で止められる。コマンドでは:
+
+  ```
+  partmove pagefile                          # 使用中・設定中のページファイルを表示
+  partmove pagefile --off D: [--apply]       # D: の設定を外す (残らなければ C: にシステム管理サイズで作る)
+  ```
+
+  変更するのはレジストリの PagingFiles (仮想メモリ設定) だけで、ディスクには書き込まない。
+  `--apply` は確認 (`yes` 入力か `--yes`) が必要で、実行ログに残る。反映は再起動後
+  (再起動前は事前チェックが「再起動待ち」として止める)
 - `--json` で計画・各ステップ・進捗を機械可読で出力する (GUI が使う。[docs/json-protocol.md](docs/json-protocol.md))
 
 ## 安全設計
@@ -324,6 +335,7 @@ src/
   vss.rs                       VSS リクエスター (IVssBackupComponents: スナップショットセット、ライター)
   alloc.rs                     partmove allocate の複合ステップ計画・ジャーナル・再開
   json.rs                      --json のイベント出力 (docs/json-protocol.md)
+  pagefile.rs                  ページファイル設定 (PagingFiles) の判定と partmove pagefile --off の変更内容
   main.rs                      partmove CLI
   bin/ssdclone.rs              ssdclone CLI
 gui/                           disk-manage-gui (Tauri v2。gui/ui/ は素の HTML/CSS/JS、CLI を --json で呼ぶ)

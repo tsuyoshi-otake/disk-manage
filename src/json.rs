@@ -520,6 +520,15 @@ fn check_json(c: &alloc::Check) -> Val {
         .str("name", &c.name)
         .str("detail", &c.detail)
         .str("fix", &c.fix);
+    match &c.action {
+        None => o.set("action", Val::Null),
+        Some(alloc::Action::PagefileOff(letters)) => o.obj("action", |a| {
+            a.str("kind", "pagefile_off").arr("letters", letters.iter().map(|l| Val::Str(l.clone())).collect());
+        }),
+        Some(alloc::Action::Reboot) => o.obj("action", |a| {
+            a.str("kind", "reboot");
+        }),
+    };
     Val::Obj(o.0)
 }
 
@@ -1003,6 +1012,16 @@ mod tests {
         };
         let p = alloc::plan(&l, 4, 2, 20 << 20, Some(3));
         let s = alloc_plan(7, &p, Some(25 << 20), &disk_id(), false, None).render();
+        // a remedy the GUI can run is carried as `action`
+        let mut q = p.clone();
+        q.checks.push(
+            alloc::Check::new("pagefile", alloc::Status::Fail, "ページファイル", "D: にあります")
+                .action(alloc::Action::PagefileOff(vec!["D:".into()])),
+        );
+        q.checks.push(alloc::Check::new("pagefile", alloc::Status::Fail, "ページファイル", "再起動待ち").action(alloc::Action::Reboot));
+        let qs = alloc_plan(7, &q, None, &disk_id(), false, None).render();
+        assert!(qs.contains(r#""action":{"kind":"pagefile_off","letters":["D:"]}}"#), "{qs}");
+        assert!(qs.contains(r#""action":{"kind":"reboot"}}"#), "{qs}");
         for want in [
             r#"{"event":"plan","disk":7,"from":4,"to":2,"size":20971520,"#,
             r#""steps":[{"n":1,"kind":"winre_disable","partition":3}"#,
@@ -1010,7 +1029,7 @@ mod tests {
             r#"{"n":3,"kind":"move","partition":4,"#,
             r#""from":52428800,"to":73400320,"length":20971520}"#,
             r#"{"n":6,"kind":"extend","partition":2,"from_length":31457280,"new_length":52428800}"#,
-            r#""checks":[{"id":"size","status":"ok","name":"サイズ","detail":"20 MiB","fix":""}"#,
+            r#""checks":[{"id":"size","status":"ok","name":"サイズ","detail":"20 MiB","fix":"","action":null}"#,
             r#""moves":[4,3],"max_size":26214400,"target":{"number":3,"#,
             r#""apply":false}"#,
         ] {

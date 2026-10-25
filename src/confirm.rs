@@ -267,6 +267,43 @@ pub fn gate(tool: &str, disks: &[(&str, &DiskIdentity)], plan: &[String]) -> Res
     Ok(())
 }
 
+/// The decision for a run that changes a Windows setting instead of a disk: there is no
+/// identity to read a token from, so the prompt asks for `yes`.
+pub fn confirm_setting(
+    yes: bool,
+    interactive: bool,
+    read_line: impl FnOnce(&str) -> std::io::Result<String>,
+) -> Result<&'static str, String> {
+    if yes {
+        return Ok("--yes");
+    }
+    if !interactive {
+        return Err("stdin is not an interactive console: refusing to change the setting without --yes; nothing was changed".into());
+    }
+    let input = read_line("type yes to apply: ").map_err(|e| format!("reading the confirmation: {e}; nothing was changed"))?;
+    if input.trim().eq_ignore_ascii_case("yes") {
+        Ok("typed at the prompt")
+    } else {
+        Err(format!("{:?} is not yes: aborted, nothing was changed", input.trim()))
+    }
+}
+
+/// `gate` for a setting change (`partmove pagefile --apply`): the same run log and `--json`
+/// rule, then `confirm_setting`.
+pub fn gate_setting(tool: &str, plan: &[String]) -> Result<(), String> {
+    let args = ARGS.get().cloned().unwrap_or_default();
+    if crate::json::enabled() && !args.yes {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was changed".into());
+    }
+    let path = args.log.clone().unwrap_or_else(|| runlog::default_path(tool));
+    let argv: Vec<String> = std::env::args().collect();
+    runlog::begin(&path, &runlog::start_record(tool, env!("CARGO_PKG_VERSION"), &argv, &[], plan))?;
+    crate::json::info(&format!("run log: {}", path.display()));
+    let how = confirm_setting(args.yes, std::io::stdin().is_terminal(), read_console_line)?;
+    runlog::note(&[format!("confirmed: {how}")]);
+    Ok(())
+}
+
 /// STORAGE_BUS_TYPE as a name.
 pub fn bus_type_name(t: u32) -> &'static str {
     match t {

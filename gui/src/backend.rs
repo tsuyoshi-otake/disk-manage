@@ -294,6 +294,57 @@ pub async fn force_exit(app: AppHandle, state: State<'_, AppState>) -> Result<()
     Ok(())
 }
 
+/// Remedy for the allocate pagefile check: take the pagefile off these drives
+/// (`partmove pagefile --off … --apply`); Windows applies it at the next boot.
+#[tauri::command]
+pub async fn fix_pagefile(state: State<'_, AppState>, letters: Vec<String>) -> Result<Value, String> {
+    if running(&state) {
+        return Err("ほかの操作を実行中です".into());
+    }
+    let args = cli::pagefile_off_args(&letters)?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Seconds between 「今すぐ再起動」 and the restart: time to save work elsewhere or
+/// to take it back with `cancel_reboot`.
+pub const REBOOT_DELAY_S: u32 = 60;
+
+fn shutdown_exe(args: &[&str], what: &str) -> Result<(), String> {
+    let mut cmd = Command::new("shutdown.exe");
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(NO_WINDOW);
+    }
+    let out = cmd.output().map_err(|e| format!("shutdown.exe を起動できません: {e}"))?;
+    if !out.status.success() {
+        let why = String::from_utf8_lossy(&out.stderr);
+        return Err(format!("{what}できませんでした: {}", why.trim()));
+    }
+    Ok(())
+}
+
+/// Restart Windows (after a pagefile change) in [`REBOOT_DELAY_S`]. Refused while a
+/// run is in flight.
+#[tauri::command]
+pub async fn reboot(state: State<'_, AppState>) -> Result<u32, String> {
+    if running(&state) {
+        return Err("実行中の操作があるため再起動できません".into());
+    }
+    let t = REBOOT_DELAY_S.to_string();
+    shutdown_exe(&["/r", "/t", &t, "/d", "p:2:4", "/c", "disk-manage: ページファイルの設定を反映するため再起動します"], "再起動")?;
+    Ok(REBOOT_DELAY_S)
+}
+
+/// Take back a restart `reboot` scheduled (`shutdown /a`).
+#[tauri::command]
+pub async fn cancel_reboot() -> Result<(), String> {
+    shutdown_exe(&["/a"], "再起動の取り消し")
+}
+
 #[tauri::command]
 pub async fn open_logs() -> Result<(), String> {
     let dir = logs_dir();

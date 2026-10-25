@@ -18,7 +18,7 @@ mod win;
 use partmove::alloc::{self, AllocJournal, AllocStore};
 use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::support::{self, PartType, Style};
-use partmove::{bitlocker, confirm, guid, json, runlog};
+use partmove::{bitlocker, confirm, guid, json, pagefile, runlog};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use win::Disk;
@@ -82,7 +82,7 @@ fn main() {
         eprintln!("error: {e}");
         exit(2)
     });
-    let doc = matches!(args.first().map(String::as_str), Some("disks" | "list" | "journal"));
+    let doc = matches!(args.first().map(String::as_str), Some("disks" | "list" | "journal" | "pagefile"));
     let r = match args.first().map(String::as_str) {
         Some("disks") if args.len() == 1 => cmd_disks(),
         Some("list") if args.len() == 2 => args[1].parse().map_err(|_| "bad disk number".into()).and_then(cmd_list),
@@ -90,6 +90,7 @@ fn main() {
         Some("move") => cmd_move(&args[1..]),
         Some("allocate") => cmd_allocate(&args[1..]),
         Some("resume") => cmd_resume(&args[1..]),
+        Some("pagefile") => cmd_pagefile(&args[1..]),
         _ => {
             eprintln!(
                 "usage:\n  partmove disks [--json]\n  partmove list <disk#> [--json]\n  \
@@ -98,10 +99,13 @@ fn main() {
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove allocate <disk#> --from <part#> --to <part#> --size <n> \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
-                 partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n\
+                 partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove pagefile [--off <drive>]... [--apply] [--json] [--yes] [--log <file>]\n\
                  sizes: bytes or with K/M/G/T suffix (binary). Dry run unless --apply.\n\
                  allocate takes --size bytes of free space off --from and gives them to --to \
                  (Windows shrinks and extends, partmove slides the partitions in between).\n\
+                 pagefile lists the pagefiles; --off takes them off a drive (a system-managed one goes on the \
+                 system drive if none is left), effective after a restart.\n\
                  --json gives machine output (docs/json-protocol.md); with --apply it requires --yes.\n\
                  --apply shows the disk and asks you to type the last 4 characters of its serial number (or its \
                  size), --yes skips that. Each --apply run is logged to --log <file> \
@@ -188,6 +192,23 @@ fn mib(v: u64) -> String {
 
 fn gib(v: u64) -> String {
     format!("{:.2} GiB", v as f64 / (1u64 << 30) as f64)
+}
+
+/// (bytes the system drive takes on, its free bytes) when PagingFiles goes from
+/// `configured` to `after`.
+fn system_room(configured: &[String], after: &[String], off: &[String], system: &str) -> Result<(u64, u64), String> {
+    let need = pagefile::system_need(&win::pagefile_usage()?, configured, after, off, system);
+    let (_, free) = win::volume_space(system).ok_or_else(|| format!("cannot read the free space of {system}"))?;
+    Ok((need, free))
+}
+
+fn room_short(system: &str, need: u64, free: u64) -> String {
+    format!(
+        "{system} の空きが足りません (新しいページファイルに約 {} と余裕 {} が要りますが、空きは {} です)",
+        gib(need),
+        gib(pagefile::ROOM_MARGIN),
+        gib(free)
+    )
 }
 
 /// Every PhysicalDrive number that answers, for `disks`. Human mode renders the identity
@@ -621,7 +642,7 @@ fn winre_for(disk: u32, l: &engine::Layout, donor: u32, target: u32) -> (Option<
             Ok(loc) => (loc.filter(|(wd, _)| *wd == disk).map(|(_, pn)| pn), None),
             Err(e) => (
                 None,
-                Some(format!("cannot query WinRE state ({e}); refusing to move a recovery partition on the system disk")),
+                Some(format!("Windows 回復環境 (WinRE) の状態を取得できませんでした ({e})。システム ディスクの回復パーティションは、状態が分からないまま動かせません")),
             ),
         },
         // another Windows' recovery partition is plain data as far as reagentc is concerned
@@ -652,7 +673,10 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                     id,
                     Status::Fail,
                     format!("{name}のファイルシステム"),
-                    format!("#{num} is {}; only NTFS volumes can be resized", f.as_deref().unwrap_or("not mounted (no volume)")),
+                    format!(
+                        "#{num} は {} です。Windows が縮小・拡張できるのは NTFS ボリュームだけです",
+                        f.as_deref().unwrap_or("マウントされていないボリューム")
+                    ),
                 )
                 .fix("NTFS ボリュームを持つパーティションを指定してください"),
             );
@@ -673,8 +697,13 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
         p.checks.push(Check::new("bitlocker", Status::Ok, "BitLocker", "not present on moved partitions"));
     } else {
         p.checks.push(
-            Check::new("bitlocker", Status::Fail, "BitLocker", format!("BitLocker is enabled on {}", locked.join(", ")))
-                .fix("先に BitLocker を解除してください"),
+            Check::new(
+                "bitlocker",
+                Status::Fail,
+                "BitLocker",
+                format!("{} で BitLocker が有効です。暗号化されたボリュームは移動できません", locked.join(", ")),
+            )
+            .fix("先に BitLocker を解除してください"),
         );
     }
 
@@ -694,7 +723,7 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 "system",
                 Status::Fail,
                 "実行中の Windows",
-                format!("{} holds the running Windows and cannot move", sys_hit.join(", ")),
+                format!("{} は起動中の Windows 自身のパーティションのため、動かせません", sys_hit.join(", ")),
             )
             .fix("Windows が使用中のため、起動中は動かせません。起動時実行 (#14) で対応予定"),
         );
@@ -704,32 +733,69 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
     // hibernation image would corrupt a resumed other-Windows
     let moved_letters: Vec<(u32, String)> =
         p.moves.iter().flat_map(|&n| letters(n).into_iter().map(move |l| (n, l))).collect();
-    match win::pagefiles() {
-        Ok(pfs) => {
-            let hits: Vec<String> = moved_letters
-                .iter()
-                .filter(|(_, letter)| pfs.iter().any(|(pl, _)| pl == letter))
-                .map(|(n, l)| format!("#{n} ({l})"))
-                .collect();
-            if hits.is_empty() {
-                p.checks.push(Check::new("pagefile", Status::Ok, "ページファイル", "not on moved volumes"));
-            } else {
-                p.checks.push(
-                    Check::new(
-                        "pagefile",
-                        Status::Fail,
-                        "ページファイル",
-                        format!("a pagefile is in use or configured on {}", hits.join(", ")),
-                    )
-                    .fix("ページファイルを C: へ移して再起動してください (設定 → システム → 詳細情報 → 詳細設定 → パフォーマンス → 詳細 → 仮想メモリ)"),
-                );
+    let letters_only: Vec<String> = moved_letters.iter().map(|(_, l)| l.to_ascii_uppercase()).collect();
+    let label = |ls: &[String]| {
+        ls.iter()
+            .map(|l| match moved_letters.iter().find(|(_, ml)| ml.eq_ignore_ascii_case(l)) {
+                Some((n, _)) => format!("#{n} ({l})"),
+                None => l.clone(),
+            })
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let sysdrive = win::system_drive().unwrap_or_else(|_| "C:".into());
+    match win::pagefile_state() {
+        Ok((active, configured)) => match pagefile::classify(&active, &configured, &letters_only) {
+            pagefile::State::Clear => {
+                p.checks.push(Check::new("pagefile", Status::Ok, "ページファイル", "not on moved volumes"))
             }
-        }
+            pagefile::State::Configured(ls) => {
+                let c = Check::new(
+                    "pagefile",
+                    Status::Fail,
+                    "ページファイル",
+                    format!(
+                        "{} に Windows のページファイル (pagefile.sys) が設定されています。使用中のページファイルはボリュームをロックできないため、このパーティションは動かせません",
+                        label(&ls)
+                    ),
+                );
+                let after = pagefile::without(&configured, &ls, &sysdrive);
+                let fix = format!(
+                    "ページファイルを {sysdrive} へ移して Windows を再起動してください (GUI では下のボタン、コマンドでは partmove pagefile --off {} --apply)",
+                    ls.join(" --off ")
+                );
+                // the button only where the move fits; an unreadable size is left to
+                // `partmove pagefile --apply`, which fails closed on it
+                p.checks.push(match system_room(&configured, &after, &ls, &sysdrive) {
+                    Ok((need, free)) if !pagefile::room_ok(need, free) => c.fix(format!(
+                        "{}。{sysdrive} の空きを増やしてから、ページファイルを移して Windows を再起動してください",
+                        room_short(&sysdrive, need, free)
+                    )),
+                    Ok((need, free)) if need > 0 => c
+                        .fix(format!("{fix}。{sysdrive} の空き {} のうち約 {} を使います", gib(free), gib(need)))
+                        .action(alloc::Action::PagefileOff(ls)),
+                    _ => c.fix(fix).action(alloc::Action::PagefileOff(ls)),
+                });
+            }
+            pagefile::State::RebootPending(ls) => p.checks.push(
+                Check::new(
+                    "pagefile",
+                    Status::Fail,
+                    "ページファイル",
+                    format!(
+                        "{} から外す設定は済んでいますが、再起動するまでは使用中のままです",
+                        label(&ls)
+                    ),
+                )
+                .fix("Windows を再起動してから、もう一度チェックしてください")
+                .action(alloc::Action::Reboot),
+            ),
+        },
         Err(e) => p.checks.push(Check::new(
             "pagefile",
             Status::Warn,
             "ページファイル",
-            format!("cannot query pagefiles ({e}) — a move may fail to lock the volume"),
+            format!("ページファイルの設定を読めませんでした ({e})。移動時にボリュームをロックできず失敗することがあります"),
         )),
     }
     for (n, letter) in &moved_letters {
@@ -741,7 +807,7 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 "pagefile_sys",
                 Status::Warn,
                 "pagefile.sys",
-                format!("{letter}\\pagefile.sys exists but is not configured (leftover? it moves with the volume)"),
+                format!("{letter}\\pagefile.sys がありますが、ページファイルとしては設定されていません (古い残りです。ボリュームといっしょに移動します)"),
             ));
         }
         match win::hibernation_active(letter) {
@@ -752,7 +818,7 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                         "hibernation",
                         Status::Fail,
                         "休止状態",
-                        format!("{letter}:\\hiberfil.sys holds a real hibernation image — another Windows is asleep on this volume"),
+                        format!("{letter}\\hiberfil.sys に休止状態のイメージがあります。このボリュームの別の Windows が休止中で、動かすと再開時に壊れます"),
                     )
                     .fix("その Windows を起動して完全にシャットダウンするか、休止状態を無効にしてください"),
                 );
@@ -761,14 +827,14 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 "hibernation",
                 Status::Warn,
                 "休止状態",
-                format!("{letter}:\\hiberfil.sys exists (stale image — it moves with the volume)"),
+                format!("{letter}\\hiberfil.sys がありますが、休止中のイメージではありません (ボリュームといっしょに移動します)"),
             )),
             Ok(None) => {}
             Err(e) => p.checks.push(Check::new(
                 "hibernation",
                 Status::Fail,
                 "休止状態",
-                format!("{letter}:\\hiberfil.sys cannot be read ({e}); cannot tell whether another Windows is hibernated"),
+                format!("{letter}\\hiberfil.sys を読めません ({e})。別の Windows が休止中かどうか判定できません"),
             )),
         }
         if win::root_file_exists(letter, "swapfile.sys") {
@@ -776,7 +842,7 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 "swapfile",
                 Status::Warn,
                 "swapfile.sys",
-                format!("{letter}\\swapfile.sys exists (in use only while its Windows runs)"),
+                format!("{letter}\\swapfile.sys があります (その Windows の起動中だけ使われます)"),
             ));
         }
     }
@@ -793,14 +859,31 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                     format!("{} available, {} requested", mib(room), mib(p.size)),
                 ));
             } else {
+                // the pagefile is one of the immovable files that cap the shrink
+                let pagefile_blocks = p.checks.iter().any(|c| c.id == "pagefile" && c.status == Status::Fail);
                 p.checks.push(
                     Check::new(
                         "shrink",
                         Status::Fail,
                         "縮小可能な量",
-                        format!("only {} shrinkable ({} requested); the filesystem will not go smaller", mib(room), mib(p.size)),
+                        format!(
+                            "#{} を Windows が縮められるのは {} までです ({} を指定)。ボリュームの後ろのほうに移動できないファイルがあるためです",
+                            p.donor,
+                            gib(room),
+                            gib(p.size)
+                        ),
                     )
-                    .fix("空き容量を増やすか、サイズを小さくしてください"),
+                    .fix(if pagefile_blocks {
+                        format!(
+                            "サイズを {} 以下にしてください。ページファイルは移動できないファイルの代表なので、先にページファイルを移して再起動すると、縮められる量が増えることがあります",
+                            gib(room)
+                        )
+                    } else {
+                        format!(
+                            "サイズを {} 以下にしてください。休止状態 (powercfg /h off)・システムの復元ポイントなど、移動できないファイルを減らすと増えることがあります",
+                            gib(room)
+                        )
+                    }),
                 );
             }
             Some(room)
@@ -810,7 +893,7 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 "shrink",
                 Status::Fail,
                 "縮小可能な量",
-                format!("cannot query shrinkable space on the donor ({e})"),
+                format!("#{} を縮められる量を Windows から取得できませんでした ({e})", p.donor),
             ));
             None
         }
@@ -990,6 +1073,99 @@ fn resume_alloc(j: AllocJournal, o: &Opts) -> Result<(), String> {
     confirm::gate("partmove", &[("target", &id)], &[text])?;
     drop(d);
     run_alloc(j, o)
+}
+
+/// `pagefile`: where Windows keeps its pagefiles, and with `--off <X:>` take them off those
+/// drives (the PagingFiles registry value; a system-managed one on the system drive when
+/// none is left). Windows applies the change at the next boot: allocate refuses to move a
+/// volume whose pagefile is in use until then.
+fn cmd_pagefile(args: &[String]) -> Result<(), String> {
+    let mut off: Vec<String> = Vec::new();
+    let mut apply = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--apply" => apply = true,
+            "--off" => {
+                let v = args.get(i + 1).ok_or("--off needs a drive letter")?;
+                let l = pagefile::parse_letter(v).ok_or_else(|| format!("bad drive letter {v:?}"))?;
+                if !off.contains(&l) {
+                    off.push(l);
+                }
+                i += 1;
+            }
+            other => return Err(format!("pagefile: unexpected argument {other:?}")),
+        }
+        i += 1;
+    }
+    if apply && off.is_empty() {
+        return Err("--apply needs --off <drive>".into());
+    }
+    let system = win::system_drive()?;
+    if off.contains(&system) {
+        return Err(format!("{system} is the system drive: the pagefile moves to it, not off it"));
+    }
+    let (active, configured) = win::pagefile_state()?;
+    let after = if off.is_empty() { configured.clone() } else { pagefile::without(&configured, &off, &system) };
+    if !off.is_empty() && after == configured {
+        return Err(format!(
+            "no pagefile is configured on {}: nothing to change{}",
+            off.join(", "),
+            if pagefile::reboot_pending(&active, &configured, &system) { " (restart Windows to release the one in use)" } else { "" }
+        ));
+    }
+    let (need, free) = if off.is_empty() { (0, None) } else {
+        let (n, f) = system_room(&configured, &after, &off, &system)?;
+        (n, Some(f))
+    };
+    if let Some(f) = free.filter(|f| apply && !pagefile::room_ok(need, *f)) {
+        return Err(format!("{}。{system} の空きを増やしてからやり直してください (設定は変えていません)", room_short(&system, need, f)));
+    }
+    let applied = if apply {
+        let line = format!("PagingFiles: [{}] -> [{}]", configured.join("; "), after.join("; "));
+        confirm::gate_setting("partmove", std::slice::from_ref(&line))?;
+        win::set_paging_files(&after)?;
+        let (_, now) = win::pagefile_state()?;
+        if now != after {
+            return Err(format!("PagingFiles reads back as [{}], expected [{}]", now.join("; "), after.join("; ")));
+        }
+        runlog::note(&["PagingFiles written; takes effect at the next boot".into()]);
+        true
+    } else {
+        false
+    };
+    let now = if applied { &after } else { &configured };
+    let pending = pagefile::reboot_pending(&active, now, &system);
+    let strs = |v: &[String]| v.iter().map(|s| json::Val::Str(s.clone())).collect();
+    if json::enabled() {
+        let mut o = json::doc();
+        o.str("system", &system)
+            .arr("active", strs(&active))
+            .arr("configured", strs(&configured))
+            .arr("after", strs(&after))
+            .num("system_need", need)
+            .opt_num("system_free", free)
+            .bool("applied", applied)
+            .bool("reboot_required", pending);
+        json::emit(&o);
+    } else {
+        println!("in use:     {}", if active.is_empty() { "(none)".into() } else { active.join(", ") });
+        println!("configured: {}", if configured.is_empty() { "(none)".into() } else { configured.join(", ") });
+        if !off.is_empty() {
+            println!("after --off {}: {}", off.join(" "), after.join(", "));
+            if let Some(f) = free {
+                println!("{system} free:   {} (a new pagefile takes about {})", gib(f), gib(need));
+            }
+        }
+        if applied {
+            println!("written. Restart Windows for it to take effect.");
+        } else if !off.is_empty() {
+            println!("dry run: nothing changed (add --apply)");
+        } else if pending {
+            println!("a pagefile in use is no longer configured: restart Windows to release it");
+        }
+    }
+    Ok(())
 }
 
 fn cmd_resume(args: &[String]) -> Result<(), String> {

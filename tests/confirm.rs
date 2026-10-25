@@ -120,6 +120,21 @@ fn the_typed_answer_decides() {
 }
 
 #[test]
+fn a_setting_change_needs_yes_or_typed_yes() {
+    assert_eq!(confirm::confirm_setting(true, false, |_| panic!("prompted")), Ok("--yes"));
+    let e = confirm::confirm_setting(false, false, |_| panic!("prompted")).unwrap_err();
+    assert!(e.contains("--yes") && e.contains("nothing was changed"), "{e}");
+    for ok in ["yes\r\n", " YES ", "Yes"] {
+        assert_eq!(confirm::confirm_setting(false, true, |_| Ok(ok.into())), Ok("typed at the prompt"), "{ok:?}");
+    }
+    for bad in ["", "y", "no", "yess"] {
+        let e = confirm::confirm_setting(false, true, |_| Ok(format!("{bad}\r\n"))).unwrap_err();
+        assert!(e.contains("nothing was changed"), "{e}");
+    }
+    assert!(confirm::confirm_setting(false, true, |_| Err(std::io::Error::other("closed"))).is_err());
+}
+
+#[test]
 fn split_takes_out_yes_and_log() {
     let args = strings(&["move", "2", "3", "--yes", "--by", "600M", "--log", r"X:\t\pm.log", "--apply"]);
     let (a, rest) = ApplyArgs::split(args).unwrap();

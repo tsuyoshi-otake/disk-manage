@@ -4,8 +4,8 @@ import { S } from './strings.js';
 import { icon } from './icons.js';
 import { fmtBytes, fmtMiB } from './fmt.js';
 import * as guide from './guide.js';
-import { h, btn, callout, diskBar, partTable } from './components.js';
-import { invoke } from './backend.js';
+import { h, btn, callout, diskBar, partTable, simpleDialog } from './components.js';
+import { invoke, isMock } from './backend.js';
 import { wizFrame, wizNav, runScreen, doneScreen, askConfirm, pseudoDisk, ALLOC_STEPS } from './wizards.js';
 
 const GiB = 1 << 30, MiB = 1 << 20;
@@ -173,14 +173,20 @@ function allocSize(ctx, st) {
   const slider = h('input', { class: 'pos-slider', type: 'range', min: GiB, step: GiB, 'data-test': 'alloc-size-slider' });
   const sum = h('div', { class: 'pos-sum' });
   const probeLine = h('div', { class: 'pos-ranges' });
+  const blocked = h('div', {});
   const nextBtn = btn(S.common.next, { kind: 'primary', ic: 'arrowR', test: 'alloc-next', onclick: () => ctx.go('alloc/checks') });
   const refresh = () => {
     const max = st.probe?.max_size ?? null;
-    if (max == null) {
+    // a pre-check failed even for the 1 MiB probe: say why and offer the remedies
+    blocked.replaceChildren(...(st.probe?.blocked ? [blockedPanel(ctx, st.probe, () => recheckAlloc(ctx, st))] : []));
+    if (max == null || st.probe?.blocked) {
       nextBtn.disabled = true;
       num.disabled = slider.disabled = true;
       sum.innerHTML = '';
-      probeLine.replaceChildren(h('span', { class: 'pos-range' }, st.probeErr ? `調べられませんでした: ${st.probeErr}` : S.alloc.sizeProbe));
+      probeLine.replaceChildren(h('span', { class: 'pos-range' },
+        st.probeErr ? `調べられませんでした: ${st.probeErr}`
+          : st.probe?.blocked ? (max != null ? `${S.alloc.sizeMax}: ${fmtBytes(max)} — ${S.alloc.sizeWhyMax}` : '')
+            : S.alloc.sizeProbe));
       return;
     }
     num.disabled = slider.disabled = false;
@@ -209,7 +215,7 @@ function allocSize(ctx, st) {
       ` / #${tgt.number} ${tgt.volume?.letters?.[0] ?? ''} は ${fmtBytes(tgt.length)}`),
     h('div', { class: 'pos-row' },
       h('span', { class: 'pos-lab' }, S.alloc.sizeHint), num, h('span', { class: 'pos-unit' }, 'GiB')),
-    slider, probeLine, sum);
+    slider, probeLine, sum, blocked);
   return wizFrame(ctx, ALLOC_STEPS, 2, {
     title: S.alloc.sizeTitle, why: S.alloc.sizeWhy,
     content: el,
@@ -228,10 +234,83 @@ function allocPlanFetch(ctx, st, onDone) {
     .catch((e) => { st.plan = null; st.planErr = String(e); ctx.rerender(); });
 }
 
-const FIX_FOR = {
-  pagefile: S.alloc.chkPagefileFix,
-  hibernation: S.alloc.chkHiberFix,
-};
+// drop both cached answers so the size probe and the checks run again
+function recheckAlloc(ctx, st) {
+  st.probeKey = null; st.probe = null; st.probeErr = null;
+  st.planKey = null; st.plan = null; st.planErr = null;
+  ctx.rerender();
+}
+
+// One row per check: reason (detail), what to do (fix), and for a failed check
+// with a remedy the CLI names (`action`), a button that runs it.
+export function checkRows(ctx, checks, onFixed) {
+  return checks.map((c) => h('div', { class: `ck ${c.status}`, 'data-test': `check-${c.id}` },
+    icon(c.status === 'ok' ? 'check' : c.status === 'warn' ? 'warn' : 'error', 16),
+    h('div', { class: 'ck-b' },
+      h('div', { class: 'ck-t' }, c.name, h('span', { class: 'ck-d' }, c.detail)),
+      c.fix && c.status !== 'ok' ? h('div', { class: 'ck-f' }, c.fix) : null,
+      c.status === 'fail' && c.action ? remedy(ctx, c.action, onFixed) : null)));
+}
+
+function remedy(ctx, action, onFixed) {
+  const msg = h('span', { class: 'ck-msg' });
+  const fail = (e) => { msg.className = 'ck-msg bad'; msg.textContent = String(e); };
+  let b;
+  if (action.kind === 'pagefile_off') {
+    const letters = action.letters ?? [];
+    b = btn(S.alloc.pfBtn, {
+      kind: 'primary', cls: 'sm', ic: 'swap', test: 'remedy-pagefile',
+      onclick: () => simpleDialog({
+        title: S.alloc.pfTitle, ic: 'swap', body: S.alloc.pfBody(letters), warn: S.alloc.pfWarn, okLabel: S.alloc.pfOk,
+        onOk: () => {
+          b.disabled = true;
+          msg.className = 'ck-msg'; msg.textContent = S.common.loading;
+          invoke('fix_pagefile', { letters })
+            .then(() => { msg.textContent = S.alloc.pfDone; onFixed(); })
+            .catch((e) => { b.disabled = false; fail(e); });
+        },
+      }),
+    });
+  } else if (action.kind === 'reboot') {
+    b = btn(S.alloc.rebootBtn, {
+      kind: 'danger', cls: 'sm', ic: 'power', test: 'remedy-reboot',
+      onclick: () => simpleDialog({
+        title: S.alloc.rebootTitle, ic: 'power', body: S.alloc.rebootBody, warn: S.alloc.rebootWarn,
+        okLabel: S.alloc.rebootBtn, okKind: 'danger',
+        onOk: () => {
+          b.disabled = true;
+          invoke('reboot')
+            .then((secs) => {
+              msg.className = 'ck-msg'; msg.textContent = S.alloc.rebootDone(secs);
+              cancel.hidden = false;
+              if (isMock) onFixed();
+            })
+            .catch((e) => { b.disabled = false; fail(e); });
+        },
+      }),
+    });
+    const cancel = btn(S.alloc.rebootCancel, {
+      cls: 'sm', ic: 'cancel', test: 'remedy-reboot-cancel',
+      onclick: () => invoke('cancel_reboot')
+        .then(() => { cancel.hidden = true; b.disabled = false; msg.className = 'ck-msg'; msg.textContent = S.alloc.rebootCanceled; })
+        .catch(fail),
+    });
+    cancel.hidden = true;
+    return h('div', { class: 'ck-act' }, b, cancel, msg);
+  } else {
+    return null; // a remedy this GUI does not know: the fix text still says what to do
+  }
+  return h('div', { class: 'ck-act' }, b, msg);
+}
+
+// shown on the size screen when even the probe is refused
+function blockedPanel(ctx, plan, recheck) {
+  const bad = (plan.checks ?? []).filter((c) => c.status === 'fail');
+  return h('div', { class: 'blocked mt', 'data-test': 'alloc-blocked' },
+    callout('danger', 'error', S.alloc.blockedTitle, S.alloc.blockedBody),
+    h('div', { class: 'ck-list' }, checkRows(ctx, bad, recheck)),
+    btn(S.alloc.chkRecheck, { ic: 'refresh', test: 'alloc-recheck', onclick: recheck }));
+}
 
 export function allocChecks(ctx, st) {
   guide.stick(
@@ -239,7 +318,7 @@ export function allocChecks(ctx, st) {
       '緑: 問題ありません。黄: 注意して進めます。赤: 直すまで進めません。',
       '直したら「もう一度チェック」で再確認できます。',
     ]), 'check') +
-    guide.section('ページファイルとは', 'Windows がメモリの溢れ分を置く隠しファイル (pagefile.sys) です。開かれている間はボリュームをロックして外せないので、そのドライブは移動できません。C: など別のドライブへ移して再起動すれば解除されます。', 'info')
+    guide.section('ページファイルとは', 'Windows がメモリの溢れ分を置く隠しファイル (pagefile.sys) です。開かれている間はボリュームをロックして外せないので、そのドライブは移動できません。「ページファイルを移す」で C: へ移し、再起動すれば解除されます。', 'info')
   );
   const body = h('div', {}, h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.alloc.chkProbing));
   const foot = h('div', { class: 'wiz-foot' });
@@ -251,13 +330,10 @@ export function allocChecks(ctx, st) {
     }
     const plan = st.plan;
     if (!plan) return;
-    const rows = (plan.checks ?? []).map((c) => h('div', { class: `ck ${c.status}`, 'data-test': `check-${c.id}` },
-      icon(c.status === 'ok' ? 'check' : c.status === 'warn' ? 'warn' : 'error', 16),
-      h('div', { class: 'ck-b' },
-        h('div', { class: 'ck-t' }, c.name, h('span', { class: 'ck-d' }, c.detail)),
-        (c.fix || FIX_FOR[c.id]) && c.status !== 'ok' ? h('div', { class: 'ck-f' }, c.fix || FIX_FOR[c.id]) : null)));
-    const allOk = !rows.length || !(plan.checks ?? []).some((c) => c.status === 'fail');
+    const rows = checkRows(ctx, plan.checks ?? [], () => recheckAlloc(ctx, st));
+    const allOk = !plan.blocked && !(plan.checks ?? []).some((c) => c.status === 'fail');
     body.replaceChildren(
+      ...(allOk ? [] : [callout('danger', 'error', S.alloc.blockedTitle, S.alloc.blockedBody)]),
       h('div', { class: 'ck-list', 'data-test': 'alloc-checks' }, rows),
       ...(allOk ? [callout('safe', 'shield', S.alloc.chkOkAll)] : []),
       h('div', { class: 'mt' }, btn(S.alloc.chkRecheck, { ic: 'refresh', test: 'alloc-recheck', onclick: () => { st.planKey = null; allocPlanFetch(ctx, st, render); } })));
@@ -307,6 +383,7 @@ function allocAfterLayout(d, plan) {
 function allocPlan(ctx, st) {
   const d = disk(ctx, st.disk);
   if (!d || st.target == null || st.donor == null || st.size == null) return allocTarget(ctx, st);
+  if (st.plan?.blocked) return allocChecks(ctx, st); // never offer a plan the CLI refused
   guide.stick(
     guide.section('計画の見方', guide.list([
       '上が現在、下が実行後の配置です。黄色く示される領域が動きます。',
