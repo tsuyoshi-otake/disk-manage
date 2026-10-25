@@ -121,7 +121,8 @@ push an annotated tag that matches it: `git tag -a vX.Y.Z --cleanup=verbatim -F 
 (the release notes are the tag message after its first line; `--cleanup=verbatim` keeps `## ` headings).
 The workflow fails if the tag and Cargo.toml disagree, runs `cargo test --release`, builds both exes
 with the static CRT (`RUSTFLAGS=-C target-feature=+crt-static`) and rejects them if they import the
-VC++ runtime, zips `partmove.exe`, `ssdclone.exe` and README.md as
+VC++ runtime (the GUI may import the Universal CRT, which Windows 10/11 ship), zips `partmove.exe`,
+`ssdclone.exe`, `disk-manage-gui.exe` and README.md as
 `disk-manage-vX.Y.Z-windows-x64.zip` (folder inside named the same), writes `SHA256SUMS.txt` (zip
 and both exes), and creates a GitHub **pre-release** `vX.Y.Z (実験版)` whose notes are the tag
 message. Keep releases pre-releases while there is no real-hardware track record.

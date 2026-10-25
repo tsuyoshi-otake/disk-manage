@@ -56,8 +56,13 @@ jobs:
           cp target/release/partmove.exe target/release/ssdclone.exe gui/target/release/disk-manage-gui.exe README.md "dist/$NAME/"
           # the license files land on a different branch; ship them once they exist
           for f in LICENSE-MIT LICENSE-APACHE; do [ -f "$f" ] && cp "$f" "dist/$NAME/"; done
-          if grep -a -i -l -E 'vcruntime140|api-ms-win-crt-' "dist/$NAME"/*.exe; then
+          if grep -a -i -l -E 'vcruntime140|api-ms-win-crt-' "dist/$NAME"/partmove.exe "dist/$NAME"/ssdclone.exe; then
             echo "::error::exe imports the dynamic CRT"; exit 1
+          fi
+          # the GUI's prebuilt C deps import the Universal CRT, which is part of Windows 10/11 (as
+          # WebView2 is); only the VC++ runtime, which a fresh Windows lacks, is fatal there
+          if grep -a -i -l -E 'vcruntime140|msvcp140' "dist/$NAME"/disk-manage-gui.exe; then
+            echo "::error::disk-manage-gui.exe imports the VC++ runtime"; exit 1
           fi
           # the WebView2 loader is linked statically (wry); check nothing needs WebView2Loader.dll
           if grep -a -i -l 'WebView2Loader\.dll' "dist/$NAME"/disk-manage-gui.exe; then
