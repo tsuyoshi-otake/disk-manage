@@ -1073,11 +1073,24 @@ fn take_num(s: &str) -> (u32, usize) {
     }
 }
 
-/// reagentc /disable or /enable. Enabling also verifies `/info` reports a
-/// location again — anything else and the recovery partition is stranded.
-pub fn winre_set(enable: bool) -> Result<(), String> {
-    reagentc(&[if enable { "/enable" } else { "/disable" }])?;
-    if enable && winre_location()?.is_none() {
+/// reagentc /disable, or /enable — the latter optionally after re-registering
+/// the image at its (possibly moved) home. reagentc records the WinRE location
+/// by disk offset, so after the partition moves `/enable` alone cannot find the
+/// image ("The Windows RE image was not found"); `/setreimage` pins it to the
+/// partition's new `harddiskD\partitionP` location first. Enabling then verifies
+/// `/info` reports a location again — anything else and recovery is stranded.
+pub fn winre_set(enable: bool, at: Option<(u32, u32)>) -> Result<(), String> {
+    if !enable {
+        reagentc(&["/disable"])?;
+        return Ok(());
+    }
+    if let Some((disk, part)) = at {
+        let path = format!("\\\\?\\GLOBALROOT\\device\\harddisk{disk}\\partition{part}\\Recovery\\WindowsRE");
+        let target = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+        reagentc(&["/setreimage", "/path", &path, "/target", &target])?;
+    }
+    reagentc(&["/enable"])?;
+    if winre_location()?.is_none() {
         return Err("reagentc /enable ran but /info still reports no WinRE location".into());
     }
     Ok(())

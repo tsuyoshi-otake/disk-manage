@@ -467,8 +467,9 @@ pub struct Crash {
 pub trait Ops {
     /// Resize-Partition `part` to exactly `new_len` bytes (filesystem included).
     fn resize(&mut self, part: &Guid, new_len: u64) -> Result<(), String>;
-    /// `false`: reagentc /disable. `true`: /enable and verify it reports Enabled.
-    fn winre(&mut self, enable: bool) -> Result<(), String>;
+    /// `false`: reagentc /disable. `true`: /enable (with the image re-registered
+    /// at partition `num`'s new location) and verify it reports Enabled.
+    fn winre(&mut self, enable: bool, num: u32) -> Result<(), String>;
 }
 
 /// JournalStore the engine sees while running one move step: every save rewrites
@@ -527,8 +528,8 @@ pub fn run<D: Dev, S: AllocStore, O: Ops>(
         }
         on_step(i as u32 + 1, &step, false);
         match &step {
-            Step::WinreDisable { .. } => ops.winre(false)?,
-            Step::WinreEnable { .. } => ops.winre(true)?,
+            Step::WinreDisable { num, .. } => ops.winre(false, *num)?,
+            Step::WinreEnable { num, .. } => ops.winre(true, *num)?,
             Step::Shrink { part, from_len, new_len, .. }
             | Step::Extend { part, from_len, new_len, .. } => resize_step(d, ops, part, *from_len, *new_len)?,
             Step::Move { .. } => move_step(d, store, &mut j, &step, crash.chunks, i as u64 + 1, on_progress)?,
@@ -808,7 +809,7 @@ mod tests {
             FakeOps::set_len(self.mem, part, new_len);
             Ok(())
         }
-        fn winre(&mut self, enable: bool) -> Result<(), String> {
+        fn winre(&mut self, enable: bool, _num: u32) -> Result<(), String> {
             self.calls.borrow_mut().push(format!("winre:{enable}"));
             Ok(())
         }

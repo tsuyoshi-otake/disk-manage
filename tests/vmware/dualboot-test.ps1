@@ -18,6 +18,11 @@
 #          once via bcdedit /bootsequence; the Win10 guest verifies it runs from the moved
 #          partition (GUID + new offset, hashes) and powers off
 #   bcdfin: one more Win11 boot; guest dumps the post-move state (needs nothing prepared)
+#   alloccli: the full allocate flow inside Win11 — dry-run pagefile refusal, then the
+#          real partmove allocate --from 5 --to 3 --size <AllocGB>G run, verify, boot Win10
+#   mkcopy: clone the (pre-alloc) VHD+VMDK into $GuiDir for the GUI run
+#   allocgui: boot the copy; the guest launches the real GUI in tester's session and the
+#          CDP driver clicks through the wizard, screenshots each step, then verify+Win10
 #
 # Every stage that attaches the VHD or runs the VM takes the heavy lock
 # (X:\disk-manage-locks\heavy) and waits for it like AGENTS-BRIEF.md says.
@@ -27,9 +32,11 @@ param(
     [int]$Index11 = 1,
     [int]$Index10 = 1,
     [string]$Dir = 'X:\Virtual Machines\dualboot-test',
+    [string]$GuiDir = 'X:\Virtual Machines\dualboot-gui',
     [int]$DiskGB = 110,
     [int]$ExpGB = 8,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'oobe11', 'oobe10', 'bcdexp', 'bcdfin')] [string[]]$Stage = 'all',
+    [int]$AllocGB = 30,
+    [ValidateSet('all', 'build', 'provision', 'payload', 'oobe11', 'oobe10', 'bcdexp', 'bcdfin', 'alloccli', 'mkcopy', 'allocgui')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 150,
     [int]$LockWaitMin = 300
 )
@@ -60,7 +67,7 @@ function Exec([string]$exe) {
     & $exe @args
     if ($LASTEXITCODE -ne 0) { throw "$exe $args failed (exit $LASTEXITCODE)" }
 }
-function Test-Running { [bool]((& $vmrun -T ws list) -match [regex]::Escape($vmx)) }
+function Test-Running([string]$Vmx = $vmx) { [bool]((& $vmrun -T ws list) -match [regex]::Escape($Vmx)) }
 
 # --- the heavy lock: one host-side disk/VM user at a time, see AGENTS-BRIEF.md ---
 function Enter-Lock {
@@ -88,23 +95,23 @@ function Give-Letter($p, [int]$n, [string]$preferred) {
     }
     throw "no free drive letter for partition $($p.PartitionNumber) on disk $n"
 }
-function Mount-Vhd {
-    Invoke-DP "select vdisk file=`"$vhd`"`nattach vdisk"
+function Mount-Vhd([string]$Path = $vhd) {
+    Invoke-DP "select vdisk file=`"$Path`"`nattach vdisk"
     Start-Sleep 3 # let mountmgr finish auto-mounting the volumes
-    $n = (Get-DiskImage $vhd | Get-Disk).Number
+    $n = (Get-DiskImage $Path | Get-Disk).Number
     # the ESP needs some letter for bcdboot/bcdedit (mountmgr remembers letters, so V:
     # may be taken by an unrelated volume)
     $esp = Get-Partition -DiskNumber $n | Where-Object GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
     $script:EspLetter = Give-Letter $esp $n $L.Esp
     $n
 }
-function Dismount-Vhd {
+function Dismount-Vhd([string]$Path = $vhd) {
     for ($i = 0; $i -lt 5; $i++) {
-        Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk"
-        if (-not (Get-DiskImage $vhd).Attached) { return }
+        Invoke-DP "select vdisk file=`"$Path`"`ndetach vdisk"
+        if (-not (Get-DiskImage $Path).Attached) { return }
         Start-Sleep 5
     }
-    throw "cannot detach $vhd"
+    throw "cannot detach $Path"
 }
 function Ids { Get-Content $idsFile -Raw | ConvertFrom-Json }
 # letter of the Win11 (resp. Win10) volume while attached; mounts them if Windows did not
@@ -380,35 +387,41 @@ function Payload {
         $ids = Ids
         $w = Vol-Letter $n $ids.win11part $L.Win
         $u = Vol-Letter $n $ids.win10part $L.Win10
-        Copy-Item -Force $exe, "$PSScriptRoot\guest11.ps1", $idsFile "${w}:\ssdtest\"
+        Copy-Item -Force $exe, "$PSScriptRoot\guest11.ps1", "$PSScriptRoot\cdp-gui.ps1", "$PSScriptRoot\gui-launch.ps1", $idsFile "${w}:\ssdtest\"
+        if (Test-Path "$repo\gui\target\debug\disk-manage-gui.exe") { Copy-Item -Force "$repo\gui\target\debug\disk-manage-gui.exe" "${w}:\ssdtest\" }
         Copy-Item -Force "$PSScriptRoot\guest10.ps1", $idsFile "${u}:\ssdtest\"
         Write-Host "refreshed ${w}:\ssdtest and ${u}:\ssdtest"
     } finally { Dismount-Vhd }
 }
 
-function Write-Vmx([string]$serial) {
+function Write-Vmx([string]$serial, [string]$Vmx = $vmx, [string]$Disk = 'source.vmdk', [string]$Name = 'dualboot-test') {
     $lines = @(
         '.encoding = "UTF-8"', 'config.version = "8"', 'virtualHW.version = "16"',
-        'displayName = "dualboot-test"', 'guestOS = "windows9-64"', 'firmware = "efi"',
+        "displayName = `"$Name`"", 'guestOS = "windows9-64"', 'firmware = "efi"',
         'memsize = "4096"', 'numvcpus = "2"', 'msg.autoAnswer = "TRUE"', 'uuid.action = "keep"',
         'ethernet0.present = "FALSE"', 'usb.present = "FALSE"', 'sound.present = "FALSE"', 'floppy0.present = "FALSE"',
         'serial0.present = "TRUE"', 'serial0.fileType = "file"', "serial0.fileName = `"$serial`"",
-        'sata0.present = "TRUE"', 'sata0:0.present = "TRUE"', 'sata0:0.fileName = "source.vmdk"',
+        'sata0.present = "TRUE"', 'sata0:0.present = "TRUE"', "sata0:0.fileName = `"$Disk`"",
         # record virtual-timer delivery rates in vmware.log (the Win10 bring-up
         # crash is a starved synthetic timer; this shows whether it recurs)
         'timeTracker.periodicStats = "TRUE"', 'timeTracker.statInterval = "1"'
     )
-    Set-Content -Encoding utf8 $vmx $lines
+    if ($Vmx -ne $vmx) {
+        # the copy must not collide with the original's identities
+        $b = [guid]::NewGuid().ToByteArray() | ForEach-Object { $_.ToString('x2') }
+        $lines += "uuid.bios = `"$($b[0..7] -join ' ')-$($b[8..15] -join ' ')`""
+    }
+    Set-Content -Encoding utf8 $Vmx $lines
 }
 
-function Start-Vm([string]$serial, [string]$expect, [int]$BsodRetries = 0) {
-    $log = Join-Path $Dir $serial
-    $vmlog = Join-Path $Dir 'vmware.log'
+function Start-Vm([string]$serial, [string]$expect, [int]$BsodRetries = 0, [string]$Vmx = $vmx, [string]$Vdir = $Dir) {
+    $log = Join-Path $Vdir $serial
+    $vmlog = Join-Path $Vdir 'vmware.log'
     Remove-Item -ErrorAction SilentlyContinue $log
     for ($attempt = 1; $attempt -le 1 + $BsodRetries; $attempt++) {
         # vmware.log rotates on every power-on, so a WinBSOD line always
         # belongs to the attempt that just started
-        Exec $vmrun -T ws start $vmx nogui
+        Exec $vmrun -T ws start $Vmx nogui
         $t0 = Get-Date; $seen = 0; $bsod = $false
         do {
             Start-Sleep 15
@@ -421,15 +434,15 @@ function Start-Vm([string]$serial, [string]$expect, [int]$BsodRetries = 0) {
                 $bsod = $true; break
             }
             if ((Get-Date) - $t0 -gt [timespan]::FromMinutes($TimeoutMin)) {
-                & $vmrun -T ws stop $vmx hard
+                & $vmrun -T ws stop $Vmx hard
                 throw "VM still running after $TimeoutMin minutes"
             }
-        } while (Test-Running)
+        } while (Test-Running $Vmx)
         if (Test-Path $log) { Get-Content $log | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" } }
         if (-not $bsod) { break }          # powered off on its own: the guest finished
         # a fresh OOBE image freezes on the BSOD instead of rebooting; setup
         # tolerates the power cut, so just roll the dice again
-        & $vmrun -T ws stop $vmx hard | Out-Null
+        & $vmrun -T ws stop $Vmx hard | Out-Null
         Write-Host "guest bugchecked (attempt $attempt); hard-restarting"
         Start-Sleep 5
     }
@@ -480,5 +493,109 @@ try {
         # nothing to prepare: default is win11, mode=bcdexp, step=after10 from the last run
         Write-Vmx 'serial-bcdfin.log'
         Start-Vm 'serial-bcdfin.log' 'BCDEXP DONE'
+    }
+    if (Has 'alloccli') {
+        $n = Mount-Vhd; try {
+            $ids = Ids
+            $w = Vol-Letter $n $ids.win11part $L.Win
+            $u = Vol-Letter $n $ids.win10part $L.Win10
+            Set-Content "${w}:\ssdtest\mode.txt" 'alloc'
+            Remove-Item -ErrorAction SilentlyContinue "${u}:\ssdtest\win10-ran.txt"
+            $step = (Get-Content "${w}:\ssdtest\step.txt" -Raw -ErrorAction SilentlyContinue)
+            if ($step) {
+                # a mid-composite state is on disk: keep step.txt + alloc.json so
+                # the guest resumes the journal instead of re-planning a move
+                Write-Host "alloc already in flight (step '$($step.Trim())'); resuming"
+            } else {
+                Remove-Item -ErrorAction SilentlyContinue "${w}:\ssdtest\alloc.json"
+                # win10 will sit another --size GiB to the right: fold that into the
+                # shift its expverify expects (OldOffset + Shift = post-alloc offset)
+                $exp10 = Get-Content "${u}:\ssdtest\expect.json" -Raw | ConvertFrom-Json
+                $exp10.Shift = [int64]$exp10.Shift + [int64]$AllocGB * 1GB
+                $exp10 | ConvertTo-Json -Depth 5 | Set-Content "${u}:\ssdtest\expect.json"
+                # geometry after allocate 0 --from <win10> --to <C:> --size 30G:
+                # the donor slides right by exactly the size, C: grows by it
+                $c = Get-Partition -DiskNumber $n | Where-Object DriveLetter -eq $w
+                $p10 = Get-Partition -DiskNumber $n | Where-Object { "$($_.Guid)" -eq $ids.win10part }
+                $size = [int64]$AllocGB * 1GB
+                @{ CSize = [int64]$c.Size + $size; DOffset = [int64]$p10.Offset + $size; DSize = [int64]$p10.Size - $size } |
+                    ConvertTo-Json | Set-Content "${w}:\ssdtest\alloc-expect.json"
+            }
+            Set-BcdDefault 'win11'
+        } finally { Dismount-Vhd }
+        Write-Vmx 'serial-alloc.log'
+        # the flow needs several VM sessions: win10's verify powers the VM off,
+        # then win11 boots once more so 'after10' can see its marker and finish.
+        # Each power-on truncates serial-alloc.log, so stash each session's.
+        $done = $false
+        for ($i = 0; $i -lt 6 -and -not $done; $i++) {
+            try { Start-Vm 'serial-alloc.log' 'ALLOC DONE' 8; $done = $true }
+            catch {
+                Write-Host "session $i ended without ALLOC DONE ($_); the guest state machine continues on the next boot"
+                Copy-Item -Force -ErrorAction SilentlyContinue "$Dir\serial-alloc.log" "$Dir\serial-alloc.$i.log"
+            }
+        }
+        if (-not $done) { throw "the guest never reported ALLOC DONE" }
+    }
+    if (Has 'mkcopy') {
+        if (Test-Running) { throw "the test VM is running" }
+        New-Item -ItemType Directory -Force $GuiDir | Out-Null
+        $gvhd = Join-Path $GuiDir 'gui.vhd'
+        if (Test-Path $gvhd) { throw "$gvhd exists; delete $GuiDir first for a fresh copy" }
+        Write-Host "copying the VHD to $gvhd (110 GB, a while on a HDD)"
+        Copy-Item $vhd $gvhd
+        $gvmdk = Join-Path $GuiDir 'gui.vmdk'
+        (Get-Content (Join-Path $Dir 'source.vmdk') -Raw) -replace 'source\.vhd', 'gui.vhd' | Set-Content -Encoding ascii $gvmdk
+        Copy-Item $idsFile (Join-Path $GuiDir 'ids.json')
+        Write-Host "GUI copy staged in $GuiDir"
+    }
+    if (Has 'allocgui') {
+        $gvhd = Join-Path $GuiDir 'gui.vhd'
+        $gvmx = Join-Path $GuiDir 'gui.vmx'
+        if (-not (Test-Path $gvhd)) { throw "no GUI copy at $gvhd (run -Stage mkcopy first)" }
+        if (Test-Running $gvmx) { throw "the GUI VM is running" }
+        $n = Mount-Vhd $gvhd; try {
+            $ids = Ids
+            $w = Vol-Letter $n $ids.win11part $L.Win
+            $u = Vol-Letter $n $ids.win10part $L.Win10
+            Set-Content "${w}:\ssdtest\mode.txt" 'guirun'
+            Remove-Item -ErrorAction SilentlyContinue "${w}:\ssdtest\step.txt", "${w}:\ssdtest\gui-done.txt",
+                "${w}:\ssdtest\alloc.json", "${w}:\ssdtest\cdp-gui.log", "${w}:\ssdtest\gui-launch.log"
+            if (Test-Path "${w}:\ssdtest\shots") { Remove-Item -Recurse -Force "${w}:\ssdtest\shots" }
+            Remove-Item -ErrorAction SilentlyContinue "${u}:\ssdtest\win10-ran.txt"
+            $exp10 = Get-Content "${u}:\ssdtest\expect.json" -Raw | ConvertFrom-Json
+            $exp10.Shift = [int64]$exp10.Shift + [int64]$AllocGB * 1GB
+            $exp10 | ConvertTo-Json -Depth 5 | Set-Content "${u}:\ssdtest\expect.json"
+            $c = Get-Partition -DiskNumber $n | Where-Object DriveLetter -eq $w
+            $p10 = Get-Partition -DiskNumber $n | Where-Object { "$($_.Guid)" -eq $ids.win10part }
+            $size = [int64]$AllocGB * 1GB
+            @{ CSize = [int64]$c.Size + $size; DOffset = [int64]$p10.Offset + $size; DSize = [int64]$p10.Size - $size } |
+                ConvertTo-Json | Set-Content "${w}:\ssdtest\alloc-expect.json"
+            # the e2e GUI build + driver scripts + a current partmove.exe ride
+            # along in the payload (find_cli looks next to disk-manage-gui.exe)
+            Copy-Item -Force $exe, "$PSScriptRoot\cdp-gui.ps1", "$PSScriptRoot\gui-launch.ps1", "$PSScriptRoot\guest10.ps1",
+                "$PSScriptRoot\guest11.ps1", $idsFile "${w}:\ssdtest\"
+            Copy-Item -Force "$repo\gui\target\debug\disk-manage-gui.exe" "${w}:\ssdtest\"
+            Copy-Item -Force "$PSScriptRoot\guest10.ps1", $idsFile "${u}:\ssdtest\"
+            Set-BcdDefault 'win11'
+        } finally { Dismount-Vhd $gvhd }
+        Write-Vmx 'serial-gui.log' $gvmx 'gui.vmdk' 'dualboot-gui'
+        $done = $false
+        for ($i = 0; $i -lt 6 -and -not $done; $i++) {
+            try { Start-Vm 'serial-gui.log' 'GUIRUN DONE' 8 $gvmx $GuiDir; $done = $true }
+            catch {
+                Write-Host "gui session $i ended without GUIRUN DONE ($_); the guest state machine continues on the next boot"
+                Copy-Item -Force -ErrorAction SilentlyContinue "$GuiDir\serial-gui.log" "$GuiDir\serial-gui.$i.log"
+            }
+        }
+        if (-not $done) { throw "the guest never reported GUIRUN DONE" }
+        # pull the screenshots off the copy for the report
+        $shotsOut = "$repo\..\reports\gui-shots"
+        $n = Mount-Vhd $gvhd; try {
+            $w = Vol-Letter $n $ids.win11part $L.Win
+            New-Item -ItemType Directory -Force $shotsOut | Out-Null
+            Copy-Item "${w}:\ssdtest\shots\vm-*.png" $shotsOut -Force -ErrorAction SilentlyContinue
+            Get-ChildItem $shotsOut | Select-Object Name, Length | Format-Table -AutoSize
+        } finally { Dismount-Vhd $gvhd }
     }
 } finally { Exit-Lock }

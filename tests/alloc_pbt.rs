@@ -198,7 +198,7 @@ impl Ops for MemOps {
             Ok(())
         }
     }
-    fn winre(&mut self, enable: bool) -> Result<(), String> {
+    fn winre(&mut self, enable: bool, _num: u32) -> Result<(), String> {
         let crash = self.fault.tick();
         if !crash || self.fault.coin() {
             self.winre_on.set(enable);

@@ -179,25 +179,177 @@ if ($mode -eq 'bcdexp') {
         Show (bcdedit.exe /bootsequence $ids.win10 | Out-String)
         Reboot
     }
-    if ($step -eq 'after10') {
-        # Win10 reports onto its own volume (C:\ssdtest in its view). No report means
-        # its boot died first — /bootsequence is one-shot, so issue it again.
-        $p = Win10Part $ids
-        $ran = if ($p -and $p.DriveLetter) { "$(($p.DriveLetter)):\ssdtest\win10-ran.txt" } else { $null }
-        if ($ran -and (Test-Path $ran)) {
-            $result = (Get-Content $ran -Raw).Trim()
-            Dump-State 'bcdexp-final'
-            Say "win10 reported: $result"
-            Say 'BCDEXP DONE'
-            Off
-        }
-        Say 'win10 never ran (its bring-up bugcheck is a dice roll); re-issuing bootsequence'
-        Show (bcdedit.exe /bootsequence $ids.win10 | Out-String)
-        Reboot
-    }
-    Say "unknown step '$step'"
-    Off
+    # 'after10'/'done' belong to the shared tail below
+    if ($step -notin 'after10', 'done') { Say "unknown step '$step'" ; Off }
 }
 
-Say "unknown mode '$mode'; nothing to do"
+if ($mode -eq 'alloc') {
+    $step = (Get-Content "$dir\step.txt" -Raw -ErrorAction SilentlyContinue)
+    $step = if ($step) { $step.Trim() } else { '' }
+    Say "step='$step'"
+    if ($step -eq '') {
+        # the pagefile is on C: after bcdexp; put it back on D: so the dry run
+        # must refuse (that refusal is part of what this stage proves)
+        Say 'putting the pagefile back on D: to demonstrate the refusal'
+        Set-Pagefile 'D:\pagefile.sys 4096 4096'
+        Set-Content "$dir\step.txt" 'pf-on-d'
+        Reboot
+    }
+    if ($step -eq 'pf-on-d') {
+        $pf = @(Pagefiles)
+        Say "pagefiles: $($pf -join '; ')"
+        if (-not ($pf | Where-Object { $_ -like 'D:\*' })) { Fail 'the pagefile did not land on D:' }
+        Remove-Item -ErrorAction SilentlyContinue "$dir\alloc.json"
+        Say 'dry run: partmove allocate 0 --from 5 --to 3 --size 30G --json (must refuse)'
+        $out = & "$dir\partmove.exe" allocate 0 --from 5 --to 3 --size 30G --journal "$dir\alloc.json" --json --allow-system-disk 2>&1 | Out-String
+        $out -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Say "$_" }
+        Say "dry-run exit code: $LASTEXITCODE"
+        if ($LASTEXITCODE -eq 0) { Fail 'allocate accepted a donor whose volume holds the pagefile' }
+        if ($out -notmatch 'pagefile') { Fail "the refusal did not name the pagefile: $out" }
+        Say 'ALLOC REFUSAL OK'
+        Say 'moving the pagefile to C: (system managed)'
+        Set-Pagefile 'C:\pagefile.sys 0 0'
+        Set-Content "$dir\step.txt" 'run'
+        Reboot
+    }
+    if ($step -eq 'run') {
+        $pf = @(Pagefiles)
+        Say "pagefiles: $($pf -join '; ')"
+        if ($pf | Where-Object { $_ -like 'D:\*' }) { Fail 'the pagefile is still on D:' }
+        if (Test-Path "$dir\alloc.json") {
+            Say 'alloc journal exists — resuming the composite (partmove resume --apply --yes --json --allow-system-disk)'
+            $out = & "$dir\partmove.exe" resume --journal "$dir\alloc.json" --apply --yes --json --allow-system-disk 2>&1 | Out-String
+        } else {
+            Say 'partmove allocate 0 --from 5 --to 3 --size 30G --apply --yes --json --allow-system-disk'
+            $out = & "$dir\partmove.exe" allocate 0 --from 5 --to 3 --size 30G --journal "$dir\alloc.json" --apply --yes --json --allow-system-disk 2>&1 | Out-String
+        }
+        $out -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Say "$_" }
+        Say "exit code: $LASTEXITCODE"
+        if ($LASTEXITCODE -ne 0) { Fail "allocate exited $LASTEXITCODE" }
+        Say 'ALLOC RUN OK'
+        Dump-State 'alloc-after'
+        Set-Content "$dir\step.txt" 'verify'
+        Reboot
+    }
+    # 'verify'/'after10'/'done' belong to the shared tail below
+    if ($step -notin 'verify', 'after10', 'done') { Say "unknown alloc step '$step'" ; Off }
+}
+
+if ($mode -eq 'guirun') {
+    $step = (Get-Content "$dir\step.txt" -Raw -ErrorAction SilentlyContinue)
+    $step = if ($step) { $step.Trim() } else { '' }
+    Say "step='$step'"
+    if ($step -eq '') {
+        # launch the real GUI in tester's interactive session (elevated via the
+        # task, so no UAC prompt) and the CDP driver as SYSTEM
+        Say 'scheduling the GUI task (tester, interactive, highest) and the CDP driver (SYSTEM)'
+        Say (schtasks.exe /create /tn dbt-gui /ru tester /rp 'dualboot-test' /rl highest /it /sc onlogon `
+            /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\gui-launch.ps1" /f 2>&1 | Out-String)
+        Say (schtasks.exe /create /tn dbt-cdp /ru SYSTEM /rl highest /sc ondemand `
+            /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\cdp-gui.ps1" /f 2>&1 | Out-String)
+        Say (schtasks.exe /run /tn dbt-cdp 2>&1 | Out-String)
+        Set-Content "$dir\step.txt" 'wait'
+        Say 'GUI + CDP driver launched; the driver reports over COM1 and powers off when done'
+        exit   # keep the VM up: the driver owns the clock now
+    }
+    if ($step -eq 'wait') {
+        if (Test-Path "$dir\gui-done.txt") {
+            $result = (Get-Content "$dir\gui-done.txt" -Raw).Trim()
+            Say "gui driver reported: $result"
+            if ($result -like 'OK*') { Set-Content "$dir\step.txt" 'verify'; Reboot }
+            Fail "the GUI run did not complete: $result"
+        }
+        # we were restarted mid-run: prod the GUI + driver back to life; the
+        # driver detects the leftover journal and uses the resume screen
+        if (-not (Get-Process disk-manage-gui -ErrorAction SilentlyContinue)) { schtasks.exe /run /tn dbt-gui 2>&1 | Out-Null }
+        schtasks.exe /run /tn dbt-cdp 2>&1 | Out-Null
+        Say 'gui-done.txt not there yet; re-prodded the tasks, keep waiting'
+        exit
+    }
+    # 'verify'/'after10'/'done' belong to the shared tail below
+    if ($step -notin 'verify', 'after10', 'done') { Say "unknown guirun step '$step'" ; Off }
+}
+
+# steps shared by the alloc/guirun flows
+$step = (Get-Content "$dir\step.txt" -Raw -ErrorAction SilentlyContinue)
+$step = if ($step) { $step.Trim() } else { '' }
+if ($step -eq 'verify') {
+    $exp = Get-Content "$dir\alloc-expect.json" -Raw | ConvertFrom-Json
+    $c = Get-Partition -DriveLetter C
+    $p = Win10Part $ids
+    $fail = @()
+    if (-not $p) { Fail 'the Win10 partition (by GUID) is not there' }
+    Say ("C: {0:N2} GiB (expect {1:N2}); win10 partition #{2} offset {3:N0} (expect {4:N0}) size {5:N2} GiB (expect {6:N2})" -f `
+        ($c.Size / 1GB), ($exp.CSize / 1GB), $p.PartitionNumber, $p.Offset, $exp.DOffset, ($p.Size / 1GB), ($exp.DSize / 1GB))
+    # offsets are partition-table exact; sizes go through Windows shrink/extend,
+    # which may round by a few clusters — allow a chunk's worth of slack
+    $tol = 16MB
+    if ([math]::Abs([int64]$c.Size - [int64]$exp.CSize) -gt $tol) { $fail += "C: size $($c.Size) != $($exp.CSize)" }
+    if ([int64]$p.Offset -ne [int64]$exp.DOffset) { $fail += "win10 partition offset $($p.Offset) != $($exp.DOffset)" }
+    if ([math]::Abs([int64]$p.Size - [int64]$exp.DSize) -gt $tol) { $fail += "win10 partition size $($p.Size) != $($exp.DSize)" }
+    $letter = $p.DriveLetter
+    if (-not $letter) { $fail += 'the Win10 volume has no letter in this view' }
+    # file integrity on the moved volume
+    $hashes = @(Import-Csv "$dir\hashes-d.csv" -ErrorAction SilentlyContinue)
+    if ($letter -and $hashes) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        $bad = 0; $checked = 0
+        foreach ($w in $hashes) {
+            $path = "${letter}:\$($w.Path)"
+            if (-not (Test-Path $path)) { $bad++; Say "missing after the moves: $path"; continue }
+            $f = [IO.File]::OpenRead($path)
+            try { $h = [BitConverter]::ToString($sha.ComputeHash($f)) -replace '-' } finally { $f.Close() }
+            if ($h -ne $w.Hash) { $bad++; Say "hash differs after the moves: $path" }
+            $checked++
+        }
+        Say "$checked hashes checked, $bad bad"
+        if ($bad) { $fail += "$bad hash mismatches on the moved volume" }
+    }
+    # WinRE: alloc disabled it to move partition 4, then had to re-enable + verify
+    $re = reagentc.exe /info | Out-String
+    Show $re
+    if ($re -notmatch 'Enabled') { $fail += 'WinRE is not enabled after the recovery-partition move' }
+    foreach ($v in @('C') + @($letter)) {
+        $r = Repair-Volume -DriveLetter $v -Scan -ErrorAction SilentlyContinue
+        Say "Repair-Volume ${v}: -Scan -> $r"
+        if ("$r" -ne 'NoErrorsFound') { $fail += "volume ${v}: $r" }
+    }
+    $b = bcdedit.exe /enum $ids.win10 /v | Out-String
+    if ($b -notmatch 'device\s+partition=') { $fail += 'the win10 BCD entry lost its device element' }
+    # Win10's own verification of this state: same GUID+hashes, current offset
+    if ($letter) {
+        Remove-Item -ErrorAction SilentlyContinue "${letter}:\ssdtest\win10-ran.txt"
+        @{ Guid = $ids.win10part; OldOffset = [int64]$p.Offset; Shift = 0; Hashes = $hashes } |
+            ConvertTo-Json -Depth 4 -Compress | Set-Content "${letter}:\ssdtest\expect.json"
+    }
+    if ($fail) {
+        $fail | ForEach-Object { Say "  - $_" }
+        Say 'ALLOC VERIFY FAILED'
+        Set-Content "$dir\step.txt" 'done'
+        Off
+    }
+    Say 'ALLOC VERIFY OK'
+    Set-Content "$dir\step.txt" 'after10'
+    Say "bootsequence -> win10 ($($ids.win10))"
+    Show (bcdedit.exe /bootsequence $ids.win10 | Out-String)
+    Reboot
+}
+if ($step -eq 'done') { Say 'step done; powering off'; Off }
+if ($step -eq 'after10') {
+    $p = Win10Part $ids
+    $ran = if ($p -and $p.DriveLetter) { "$(($p.DriveLetter)):\ssdtest\win10-ran.txt" } else { $null }
+    if ($ran -and (Test-Path $ran)) {
+        $result = (Get-Content $ran -Raw).Trim()
+        Dump-State "$mode-final"
+        Say "win10 reported: $result"
+        if ($result -ne 'OK') { Fail "win10 did not verify cleanly: $result" }
+        Say "$($mode.ToUpper()) DONE"
+        Off
+    }
+    Say 'win10 never ran (its bring-up bugcheck is a dice roll); re-issuing bootsequence'
+    Show (bcdedit.exe /bootsequence $ids.win10 | Out-String)
+    Reboot
+}
+
+Say "unknown mode '$mode' / step '$step'; nothing to do"
 exit
