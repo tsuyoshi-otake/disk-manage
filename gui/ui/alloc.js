@@ -238,7 +238,8 @@ export function allocChecks(ctx, st) {
     guide.section('チェックの見方', guide.list([
       '緑: 問題ありません。黄: 注意して進めます。赤: 直すまで進めません。',
       '直したら「もう一度チェック」で再確認できます。',
-    ]), 'check')
+    ]), 'check') +
+    guide.section('ページファイルとは', 'Windows がメモリの溢れ分を置く隠しファイル (pagefile.sys) です。開かれている間はボリュームをロックして外せないので、そのドライブは移動できません。C: など別のドライブへ移して再起動すれば解除されます。', 'info')
   );
   const body = h('div', {}, h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.alloc.chkProbing));
   const foot = h('div', { class: 'wiz-foot' });
@@ -258,7 +259,7 @@ export function allocChecks(ctx, st) {
     const allOk = !rows.length || !(plan.checks ?? []).some((c) => c.status === 'fail');
     body.replaceChildren(
       h('div', { class: 'ck-list', 'data-test': 'alloc-checks' }, rows),
-      allOk ? callout('safe', 'shield', S.alloc.chkOkAll) : null,
+      ...(allOk ? [callout('safe', 'shield', S.alloc.chkOkAll)] : []),
       h('div', { class: 'mt' }, btn(S.alloc.chkRecheck, { ic: 'refresh', test: 'alloc-recheck', onclick: () => { st.planKey = null; allocPlanFetch(ctx, st, render); } })));
     foot.replaceChildren(...wizNav(ctx, {
       back: () => ctx.go('alloc/size'),

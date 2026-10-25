@@ -172,7 +172,9 @@ function allocPlan({ disk: dnum, from, to, size }) {
     { id: 'shrink', status: over ? 'fail' : 'ok', name: '縮小可能量', detail: over ? `${fmtMiBLocal(size)} は最大 ${fmtMiBLocal(max)} を超えています` : fmtMiBLocal(max), fix: over ? '移す容量を最大以下にしてください' : '' },
     { id: 'bitlocker', status: locked.length ? 'fail' : 'ok', name: 'BitLocker', detail: locked.length ? `${locked.join(', ')} で有効です` : 'not present on moved partitions', fix: locked.length ? '移動するボリュームの BitLocker を解除してください' : '' },
     { id: 'system', status: 'ok', name: '実行中の Windows', detail: 'not moved', fix: '' },
-    { id: 'pagefile', status: d.system ? 'warn' : 'ok', name: 'ページファイル', detail: d.system ? '#5 に pagefile.sys があります — 移動の間 Windows の応答が落ちることがあります' : 'not on moved volumes', fix: '' },
+    window.__MOCK_PFFAIL__
+      ? { id: 'pagefile', status: 'fail', name: 'ページファイル', detail: 'a pagefile is in use or configured on #5 (D:)', fix: '' }
+      : { id: 'pagefile', status: d.system ? 'warn' : 'ok', name: 'ページファイル', detail: d.system ? '#5 に pagefile.sys があります — 移動の間 Windows の応答が落ちることがあります' : 'not on moved volumes', fix: '' },
     { id: 'winre', status: 'ok', name: 'WinRE', detail: winre ? `#${winre.number} — 実行中は一時的に無効化します` : 'not on moved partitions', fix: '' },
   ];
   if (over) return err(`pre-check failed: 縮小可能量 — ${fmtMiBLocal(size)} は最大 ${fmtMiBLocal(max)} を超えています`);
