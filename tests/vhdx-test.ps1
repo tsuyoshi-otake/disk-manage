@@ -20,6 +20,23 @@ function Invoke-DP([string]$script) {
 }
 function PM { & $exe @args; if ($LASTEXITCODE -ne 0) { throw "partmove $args -> $LASTEXITCODE" } }
 
+# --json (docs/json-protocol.md): every stdout line must parse as one JSON event/document.
+function Parse-JsonLines { @($input | ForEach-Object { ConvertFrom-Json -InputObject $_ }) }
+# exactly these events, in this order
+function Assert-Seq($ev, [string[]]$want) {
+    if ($ev.Count -ne $want.Count) { throw "expected events [$($want -join ',')], got [$($ev.event -join ',')]" }
+    for ($i = 0; $i -lt $want.Count; $i++) { if ($ev[$i].event -ne $want[$i]) { throw "event $i is $($ev[$i].event), want $($want[$i])" } }
+}
+# a successful run: plan, then any of (warning|progress), ending in done with a 100% progress
+function Assert-Run($ev) {
+    if ($ev[0].event -ne 'plan') { throw "first event is $($ev[0].event), want plan" }
+    if ($ev[-1].event -ne 'done') { throw "last event is $($ev[-1].event), want done" }
+    $bad = $ev[1..($ev.Count - 2)] | Where-Object { $_.event -notin 'warning', 'progress' }
+    if ($bad) { throw "unexpected events mid-run: $($bad.event -join ',')" }
+    $prog = @($ev | Where-Object event -eq 'progress')
+    if (-not $prog -or $prog[-1].done -ne $prog[-1].total) { throw "no 100% progress event" }
+}
+
 # fresh disk
 Remove-Item -ErrorAction SilentlyContinue $jnl
 if (Test-Path $vhd) { Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk noerr"; Remove-Item $vhd }
@@ -71,14 +88,44 @@ $dPart = $parts | Where-Object DriveLetter -eq 'S'
 
 # 1. shrink D from its end
 Invoke-DP "select volume S`nshrink desired=$ShiftMB"
-# 2. slide D, then recovery, right
+
+# --json pass: listings and a dry run, every stdout line parsed (docs/json-protocol.md)
+$jdoc = & $exe disks --json | ConvertFrom-Json
+$jdisk = @($jdoc.disks | Where-Object number -eq $disk)
+if ($jdisk.Count -ne 1 -or $jdisk[0].style -ne 'gpt' -or $jdisk[0].partitions.Count -lt 3) { throw "disks --json lost the test disk" }
+$jdoc = & $exe list $disk --json | ConvertFrom-Json
+if ($jdoc.disk.number -ne $disk -or $jdoc.disk.free.Count -lt 1) { throw "list --json: no free gap after the shrink" }
+$jdoc = & $exe journal --journal $jnl --json | ConvertFrom-Json
+if ($jdoc.exists) { throw "journal --json: unexpected journal before the move" }
+$newStart = $dPart.Offset + $ShiftMB * 1MB
+$jev = & $exe move $disk $dPart.PartitionNumber --by "${ShiftMB}M" --journal $jnl --json | Parse-JsonLines
+if ($LASTEXITCODE -ne 0) { throw "move --json dry run -> $LASTEXITCODE" }
+Assert-Seq $jev @('plan', 'dry_run')
+if ($jev[0].disk -ne $disk -or $jev[0].partition -ne $dPart.PartitionNumber -or
+    $jev[0].direction -ne 'right' -or $jev[0].to -ne $newStart -or -not $jev[0].aligned) {
+    throw "move --json plan wrong: $($jev[0] | ConvertTo-Json -Compress)"
+}
+
+# 2. slide D, then recovery, right (the first move exercises --json --apply)
 if ($CrashTest) {
-    & $exe move $disk $dPart.PartitionNumber --by "${ShiftMB}M" --journal $jnl --apply --crash-after 7 --yes --log $log
+    $jev = & $exe move $disk $dPart.PartitionNumber --by "${ShiftMB}M" --journal $jnl --apply --crash-after 7 --yes --log $log --json | Parse-JsonLines
     if ($LASTEXITCODE -ne 99) { throw "expected simulated crash" }
+    if ($jev[0].event -ne 'plan' -or ($jev | Where-Object { $_.event -in 'done', 'error', 'dry_run' })) {
+        throw "crash run events wrong: $($jev.event -join ',')"
+    }
+    $jdoc = & $exe journal --journal $jnl --json | ConvertFrom-Json
+    if (-not $jdoc.exists -or $jdoc.phase -ne 'copy' -or $jdoc.done -le 0) { throw "journal --json after crash: $($jdoc | ConvertTo-Json -Compress)" }
     Write-Host "--- after simulated crash:"; PM list $disk
-    PM resume --journal $jnl --apply --yes --log $log
+    $jev = & $exe resume --journal $jnl --apply --yes --log $log --json | Parse-JsonLines
+    if ($LASTEXITCODE -ne 0) { throw "partmove resume --json -> $LASTEXITCODE" }
+    Assert-Run $jev
+    if (-not $jev[0].resume -or $jev[0].phase -ne 'copy' -or $jev[0].done -le 0) { throw "resume plan wrong: $($jev[0] | ConvertTo-Json -Compress)" }
+    if ($jev[-1].start -ne $newStart) { throw "resume done.start = $($jev[-1].start), want $newStart" }
 } else {
-    PM move $disk $dPart.PartitionNumber --by "${ShiftMB}M" --journal $jnl --apply --yes --log $log
+    $jev = & $exe move $disk $dPart.PartitionNumber --by "${ShiftMB}M" --journal $jnl --apply --yes --log $log --json | Parse-JsonLines
+    if ($LASTEXITCODE -ne 0) { throw "partmove move --json -> $LASTEXITCODE" }
+    Assert-Run $jev
+    if ($jev[-1].start -ne $newStart) { throw "done.start = $($jev[-1].start), want $newStart" }
 }
 PM move $disk $recov.PartitionNumber --by "${ShiftMB}M" --journal $jnl --apply --yes --log $log
 # 3. extend C into the freed space

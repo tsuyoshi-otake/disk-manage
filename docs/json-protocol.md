@@ -1,0 +1,242 @@
+# JSON protocol (`--json`)
+
+The machine interface of `partmove` and `ssdclone`, for the GUI (`GUI-SPEC.md`, part A).
+
+## General rules
+
+- `--json` is a global flag; it may appear anywhere on the command line (the shared argument
+  parser removes it with `--yes`/`--log` before the command sees its arguments). It switches
+  stdout to machine output only:
+  - **listing commands** print one JSON document;
+  - **running commands** print JSON Lines: one event object per line.
+- Every document has `"version": 1`. Every event has `"event": "<name>"`.
+- No human text on stdout in `--json` mode. Text that cannot be a protocol event (the run-log
+  path, disk identity blocks) goes to stderr.
+- Sizes, offsets and byte counts are integers in **bytes**. Never formatted strings.
+- Durations are integer seconds; `rate` fields are integer bytes/second.
+- Field order is fixed as documented here (the emitter keeps insertion order), but consumers
+  must not rely on it.
+- `null` means "not applicable / could not be determined", never an omission.
+- Exit codes: `0` success (a document listing errors per entry still exits 0 — the command
+  itself succeeded); `1` the command failed (error document/event on stdout, same message on
+  stderr); `2` command-line usage error (usage text on stderr, **not** JSON).
+
+## Errors, warnings, `--apply`
+
+- A failed listing command prints `{"version":1,"error":"<message>"}` and exits nonzero.
+- A failed running command prints `{"event":"error","message":"<message>"}` as its last line
+  and exits nonzero.
+- Warnings print `{"event":"warning","message":"<message>"}`; the message is the same text the
+  human interface prints (minus its `warning:` prefix).
+- `--json --apply` requires `--yes`. Without it the command refuses with an error event and
+  exit code 1 **before any disk is opened for writing** (the GUI does the confirmation itself
+  and passes `--yes`).
+- `progress` events are throttled to at most ~4 per second, plus always one at 100 %.
+
+## `partmove disks --json`
+
+Enumerates `\\.\PhysicalDrive0`–`\\.\PhysicalDrive63`, skipping numbers that do not exist.
+Read-only. One document:
+
+```json
+{"version":1,"system_disk":0,"volumes_error":null,"disks":[
+  {"number":0,"model":"KIOXIA-EXCERIA SATA SSD","serial":"143B63L3K0W5","bus":"SATA",
+   "size":480103981056,"sector_size":512,"physical_sector_size":512,
+   "style":"gpt","system":true,"virtual":false,"removable":false,
+   "source_ok":true,"source_error":null,
+   "target_ok":false,"target_error":"disk 0 holds the running Windows; it cannot be the target",
+   "usable_start":17408,"usable_end":480103964160,
+   "partitions":[
+     {"number":1,"kind":"msr","type_guid":"e3c9e316-0b5c-4db8-817d-f92df00215ae",
+      "type_name":"msr","name":"","id":"7bd7718d-46c5-42f4-8ca2-cc9cfe1a2c4b",
+      "start":17408,"length":134217728,"bitlocker":false,"volume":null},
+     {"number":3,"kind":"basic","type_guid":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
+      "type_name":"data","name":"Windows","id":"…",
+      "start":240123904,"length":282947747840,"bitlocker":false,
+      "volume":{"path":"\\\\?\\Volume{…}\\","letters":["C:"],"label":"Windows",
+                "fs":"NTFS","capacity":282947743744,"free":100000000000}}
+   ],
+   "error":null}
+]}
+```
+
+Fields:
+
+- `system_disk` (`number`, null when undetermined): the disk holding the running Windows.
+- `volumes_error` (**addition** to GUI-SPEC): null, or why volume enumeration failed; the
+  disks are still listed with `volume:null` everywhere.
+- Per disk:
+  - `number`, `model`, `serial`, `bus` (bus name, e.g. `"SATA"`, `"NVMe"`, `"USB"`,
+    `"File Backed Virtual"` — adapter bus appended as `"X (adapter: Y)"` when it differs),
+    `size`, `sector_size`, `physical_sector_size` (null when the device does not report it),
+    `style` (`"gpt"`, `"mbr"`, `"raw"`, `"unknown"`),
+    `system`, `virtual` (File Backed Virtual / VHD bus), `removable` (removable media flag
+    or USB/SD/MMC bus).
+  - `source_ok`/`source_error`: a valid partmove disk / clone source (basic GPT; the reason
+    from `support::check_source` otherwise).
+  - `target_ok`/`target_error`: a valid ssdclone target (not the system disk, basic disk,
+    empty partition table; the reason otherwise).
+  - `usable_start`/`usable_end`: GPT usable byte range; null on other styles.
+  - `partitions`: GPT entries only; `[]` on other styles.
+  - `error`: null normally. A disk that exists but cannot be read at all is an entry
+    `{"number":N,"error":"…"}` with no other fields — not a failure of the whole command.
+- Per partition:
+  - `number` (1-based), `kind` (`efi`, `msr`, `basic`, `recovery`, `moving`, `other`),
+    `type_guid` (lower-case), `type_name` (`guid.rs`'s `type_name()`), `name` (GPT name, may
+    be `""`), `id` (partition GUID), `start`, `length`, `bitlocker` (on-disk FVE signature;
+    null when the first sector could not be read), `volume`.
+  - `volume`: null when Windows has no volume there; otherwise `path` (volume GUID path with
+    trailing backslash), `letters` (drive letters only, e.g. `["C:"]`; folder mount points
+    are not listed), `label`, `fs` (filesystem name, `""` when unreadable), `capacity`,
+    `free` (bytes, null when unavailable).
+
+## `partmove list <disk#> --json`
+
+One document `{"version":1,"disk":{…},"volumes_error":null}` — the same disk object as a
+`disks` entry, plus `"free":[{"start":…,"length":…}]`: gaps ≥ 1 MiB inside the usable range.
+The command refuses disks partmove cannot work on (not basic GPT) with an error document.
+
+```json
+{"version":1,"disk":{"number":4,"model":"Lexar USB Flash Drive","…":"…",
+  "partitions":[…],"free":[{"start":1048576,"length":2097152}],"error":null},
+ "volumes_error":null}
+```
+
+## `partmove journal [--journal <file>] --json`
+
+Whether a journal file holds an interrupted move. Always a document, exit 0:
+
+```json
+{"version":1,"exists":false}
+{"version":1,"exists":true,"disk":4,"disk_guid":"…","part_id":"…",
+ "phase":"copy","done":150,"length":300,"from":100,"to":200,"chunk":50}
+```
+
+- `phase`: `hide` | `copy` | `finish`.
+- `disk_guid`, `chunk` (**additions** to GUI-SPEC): the disk GUID the journal is bound to
+  (resume refuses another disk) and the copy chunk size.
+- A journal file that exists but does not parse reports `{"version":1,"exists":true,
+  "error":"…"}` (exit 0 — it is a status query, not a failure).
+
+## `partmove move … --json` / `partmove resume … --json`
+
+JSON Lines. A dry run:
+
+```json
+{"event":"plan","disk":4,"partition":1,
+ "part_id":"301b5364-6226-4141-8e40-212fa57171f4","kind":"basic","type_name":"data",
+ "length":31035691008,"from":1048576,"to":17408,"direction":"left","distance":1031168,
+ "chunk":515584,"aligned":false,
+ "target":{"number":4,"model":"Lexar USB Flash Drive","serial":"54096D265D972205",
+   "bus":"USB","size":31037849600,"system":false,"removable":true,"style":"GPT",
+   "parts":[{"number":1,"start":1048576,"length":31035691008,"kind":"data","mount":"F:\\"}]}}
+{"event":"dry_run"}
+```
+
+With `--apply --yes`:
+
+```json
+{"event":"plan","disk":4,"partition":1,"…":"…"}
+{"event":"warning","message":"target 17408 is not 1 MiB aligned"}
+{"event":"progress","phase":"copy","done":515584,"total":30998958080,"rate":26843545}
+{"event":"progress","phase":"copy","done":30998958080,"total":30998958080,"rate":31000000}
+{"event":"done","start":17408,"seconds":612}
+```
+
+- The `plan` event:
+  - `direction`: `left` | `right`; `distance` = `|to − from|`; `aligned` = `to` is
+    1 MiB-aligned; `kind` (**addition** to GUI-SPEC) is the normalized kind of the
+    partition's *current* type GUID (`type_name` for resume is `orig_type`'s name — the
+    type it becomes when the move finishes; a partition mid-move reports kind `moving`).
+  - `target`: the disk-identity object (`number`, `model`, `serial`, `bus`, `size`,
+    `system`, `removable`, `style`, `parts[{number,start,length,kind,mount}]`) — the same
+    identity the confirmation prompt renders.
+  - `partition` is null only in `resume` when the partition cannot be located by id.
+- `resume` adds `"resume":true,"phase":"<phase>","done":<bytes>` to `plan`.
+- A warning can appear before or after `plan` (e.g. non-MiB-aligned `--to` warns before it).
+- `progress`: `phase` is `copy` (the only phase that reports); `done`/`total` are bytes of
+  the partition; `rate` is bytes/s.
+- `done`: `start` is the partition's new byte offset.
+- On failure, an `error` event is the last line and the exit code is nonzero (a simulated
+  crash with `--crash-after` exits 99 with no `done`; the journal stays for `resume`).
+
+## `ssdclone clone … --json`
+
+JSON Lines. A dry run:
+
+```json
+{"event":"plan","source":{"number":0,"model":"KIOXIA-EXCERIA SATA SSD","serial":"…",
+   "bus":"SATA","size":480103981056,"system":true,"removable":false,"style":"GPT",
+   "parts":[…]},
+ "target":{"number":5,"model":"Msft Virtual Disk","serial":"","bus":"File Backed Virtual",
+   "size":4294967296,"system":false,"removable":false,"style":"RAW","parts":[]},
+ "disk_guid":"…","grow_c":false,"decrypt":false,"vss":true,"verify":true,
+ "encrypted":[{"partition":3,"volume":"C:","letters":["C:"]}],
+ "partitions":[
+   {"index":1,"type_name":"efi","kind":"efi","length":104857600,"offset":135266304,
+    "target_offset":135266304,"method":"raw","method_kind":"raw",
+    "copy_bytes":104857600,"left_out":[]},
+   {"index":3,"type_name":"data","kind":"basic","length":282947747840,"offset":240123904,
+    "target_offset":240123904,"method":"NTFS via VSS, allocated clusters","method_kind":"vss",
+    "copy_bytes":160000000000,"left_out":["pagefile.sys 4.00 GiB"]}],
+ "unallocated_after":1000000,"apply":false}
+{"event":"dry_run"}
+```
+
+With `--apply --yes`, in order: `plan`, `vss` (when NTFS volumes are snapshotted), then per
+partition `progress`…, `partition_done`, then `done`. `warning`/`error` may appear anywhere
+an existing warning/error would:
+
+```json
+{"event":"vss","set_id":"{04040404-0404-0404-0404-040404040404}","volumes":2,"writers":9,
+ "failed":0,"failed_writers":[]}
+{"event":"progress","partition":3,"done":1048576,"total":160000000000,
+ "overall_done":1048576,"overall_total":300000000000,"rate":524288000}
+{"event":"partition_done","partition":3,"verified":true}
+{"event":"done","seconds":61,"moved":false,"extend_c":null,"bitlocker_reenable":false}
+```
+
+- `plan` event:
+  - `source`/`target`: the disk-identity objects (same shape as `partmove`'s `target`).
+  - `encrypted`: BitLocker source partitions. `partition` is the 1-based index, `volume`
+    (**addition**) is what `manage-bde` takes (`"C:"`, a volume GUID path with trailing
+    backslash, or `"<volume>"`), `letters` the drive letters found (usually one or none).
+  - `partitions[].index` is the 1-based GPT entry number (the `#N` of the human plan);
+    `method` is the existing human method text, `method_kind` one of `vss`,
+    `vss_decrypted`, `raw` (other values may appear, e.g. a `raw (…)` variant is still
+    `raw`).
+  - `copy_bytes`: for `raw` partitions the exact byte count; for `vss`/`vss_decrypted`
+    partitions an **estimate from the live volume's bitmap**, before the snapshot exists
+    (spec order puts `plan` before `vss`), minus the files `unstable_files` excludes; null
+    when the bitmap cannot be read. The exact copy totals for a run come from the
+    `progress` events' `overall_total`.
+  - `left_out`: files a snapshot does not freeze (the estimate lists them the same way the
+    real plan does; it may differ slightly from what the frozen bitmap reports).
+  - `apply`: whether this run writes.
+- `vss` event: `set_id` (snapshot set GUID, `{…}`-braced), `volumes` frozen, `writers`
+  reported, `failed` count, `failed_writers` as text (`'name': state (error)`). Failed
+  writers additionally produce `warning` events; `--strict-writers` turns them into an
+  `error` that ends the run.
+- `progress`: `done`/`total` are the current partition's copied/total bytes;
+  `overall_done`/`overall_total` across all partitions (includes zeroed ranges); `rate`
+  bytes/s.
+- `partition_done`: after each partition's copy+verify; `verified` mirrors `--verify`.
+- `done`: `seconds`; `moved` = `--grow-c` actually moved partitions; `extend_c` (null or a
+  PowerShell command line) = how to extend C: after booting the target;
+  `bitlocker_reenable` = a `--decrypt` clone happened: re-enable BitLocker on the target.
+
+## Deviations from GUI-SPEC (authoritative list)
+
+1. `volumes_error` on `disks`/`list` documents (volume enumeration failure reporting).
+2. `disk_guid`, `chunk` on the `journal` document; `exists:true` + `error` for an
+   unparseable journal file.
+3. `kind` on the `move`/`resume` `plan` event (the normalized kind; spec shows `type_name`).
+   `partition` may be null on `resume`.
+4. `volume` inside `plan.encrypted[]` of `ssdclone` (the manage-bde volume name).
+5. `plan` for `ssdclone` is emitted **before** the VSS snapshot is taken (spec order), so
+   `copy_bytes`/`left_out` of VSS partitions are live-bitmap estimates even with `--apply`;
+   the snapshot's real numbers appear only in `progress`/`partition_done` totals.
+6. `usable_start`/`usable_end` are null (not absent) on non-GPT disks; `physical_sector_size`
+   is null when the device does not report it; partition `bitlocker` is null when the first
+   sector cannot be read.
+7. Usage errors (bad flags/arguments, exit 2) print the human usage on stderr, not JSON.

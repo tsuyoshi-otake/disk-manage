@@ -10,10 +10,10 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers, GetVolumePathNamesForVolumeNameW,
-    MoveFileExW, ReadFile, SetFilePointerEx, WriteFile, FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING,
-    FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
-    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
+    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers, GetDiskFreeSpaceExW,
+    GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, MoveFileExW, ReadFile, SetFilePointerEx, WriteFile,
+    FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
 };
 use windows_sys::Win32::System::Ioctl::{
     DISK_EXTENT, DISK_GEOMETRY_EX, DRIVE_LAYOUT_INFORMATION_EX, DRIVE_LAYOUT_INFORMATION_GPT, FSCTL_DISMOUNT_VOLUME,
@@ -29,12 +29,19 @@ fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
 
+/// UTF-16 up to the first NUL, as a String (GPT partition names are fixed-size arrays).
+fn wide_string(s: &[u16]) -> String {
+    let n = s.iter().position(|c| *c == 0).unwrap_or(s.len());
+    String::from_utf16_lossy(&s[..n])
+}
+
 fn last_err(what: &str) -> String {
     let e = unsafe { GetLastError() };
     format!("{what} failed (Win32 error {e})")
 }
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_HANDLE_EOF: u32 = 38;
 const ERROR_MORE_DATA: u32 = 234;
@@ -173,6 +180,33 @@ struct LayoutHead {
     usable_end: u64,
 }
 
+/// One non-empty PARTITION_INFORMATION_EX, for reporting (any style).
+pub struct RawPart {
+    pub number: u32,
+    pub start: u64,
+    pub length: u64,
+    /// GPT partition type GUID (zero on MBR)
+    pub ptype: Guid,
+    /// GPT partition id (zero on MBR)
+    pub id: Guid,
+    /// MBR type byte (0 on GPT)
+    pub mbr_type: u8,
+    /// GPT attributes (0 on MBR)
+    pub attrs: u64,
+    /// GPT name as text ("" on MBR)
+    pub name: String,
+}
+
+/// A drive layout for reporting: the style as Windows numbers it (0=MBR, 1=GPT, 2=RAW),
+/// the GPT fields (meaningless on other styles), and every non-empty partition entry.
+pub struct RawLayout {
+    pub style: u32,
+    pub disk_guid: Guid,
+    pub usable_start: u64,
+    pub usable_end: u64,
+    pub parts: Vec<RawPart>,
+}
+
 /// Read the header of a layout buffer, or None if the ioctl did not even fill it.
 fn read_head(buf: &[u64], nbytes: usize) -> Option<LayoutHead> {
     if nbytes.min(buf.len() * 8) < HEAD {
@@ -204,6 +238,16 @@ impl Disk {
         // Vec<u8> is only byte-aligned; copy the struct out rather than reference it
         let geo = unsafe { std::ptr::read_unaligned(g.as_ptr() as *const DISK_GEOMETRY_EX) };
         Ok(Disk { h, number: n, sector_size: geo.Geometry.BytesPerSector, size: geo.DiskSize as u64, locks: RefCell::new(Vec::new()) })
+    }
+
+    /// `open(n, false)`, with Ok(None) when the drive number does not exist. For `disks`,
+    /// which enumerates PhysicalDrive0..63: gaps in the numbering are normal.
+    pub fn open_if_exists(n: u32) -> Result<Option<Disk>, String> {
+        match Disk::open(n, false) {
+            Ok(d) => Ok(Some(d)),
+            Err(e) if matches!(err_code(&e), Some(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)) => Ok(None),
+            Err(e) => Err(e),
+        }
     }
 
     /// The bytes of a IOCTL_DISK_GET_DRIVE_LAYOUT_EX response and how many it returned
@@ -249,6 +293,33 @@ impl Disk {
             .map(|e| (e.StartingOffset as u64, e.PartitionLength as u64))
             .collect();
         Ok((h.style, parts))
+    }
+
+    /// The full layout for reporting (any style — unlike `raw_layout`, it does not refuse
+    /// MBR or foreign types): the style as Windows numbers it, the GPT usable range, and
+    /// every non-empty entry with its type, id, attributes and name.
+    pub fn full_layout(&self) -> Result<RawLayout, String> {
+        let (mut buf, got) = self.layout_raw()?;
+        let (head, entries) = Self::split_layout(&mut buf, got);
+        let h = head.ok_or("short drive layout")?;
+        let parts = entries
+            .iter()
+            .filter(|e| e.PartitionLength > 0)
+            .map(|e| {
+                let g = unsafe { e.Anonymous.Gpt };
+                RawPart {
+                    number: e.PartitionNumber,
+                    start: e.StartingOffset as u64,
+                    length: e.PartitionLength as u64,
+                    ptype: guid_from_win(&g.PartitionType),
+                    id: guid_from_win(&g.PartitionId),
+                    mbr_type: unsafe { e.Anonymous.Mbr.PartitionType },
+                    attrs: g.Attributes,
+                    name: wide_string(&g.Name),
+                }
+            })
+            .collect();
+        Ok(RawLayout { style: h.style, disk_guid: h.disk_guid, usable_start: h.usable_start, usable_end: h.usable_end, parts })
     }
 
     fn seek(&self, off: u64) -> Result<(), String> {
@@ -438,6 +509,62 @@ pub fn system_partition() -> Option<(u32, u64)> {
     let windir = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let h = Handle::open_query(&format!(r"\\.\{}", windir.get(..2)?), 0).ok()?;
     disk_extents(&h).ok()?.first().map(|e| (e.0, e.1))
+}
+
+/// First volume in `vols` with an extent covering (disk, start..start+1).
+pub fn find_volume(vols: &[Volume], disk: u32, start: u64) -> Option<&Volume> {
+    vols.iter().find(|v| covers(v, disk, start, 1))
+}
+
+/// Drive letters ("C:") a volume is mounted at, for `dev` a GUID path like
+/// \\?\Volume{guid}. Folder mount points are not letters and are left out.
+pub fn volume_letters(dev: &str) -> Vec<String> {
+    let mut buf = [0u16; 512];
+    let mut n = 0u32;
+    let vname = wide(&format!("{}\\", dev.trim_end_matches('\\')));
+    if unsafe { GetVolumePathNamesForVolumeNameW(vname.as_ptr(), buf.as_mut_ptr(), buf.len() as u32, &mut n) } == 0 {
+        return Vec::new();
+    }
+    buf[..n as usize]
+        .split(|c| *c == 0)
+        .filter(|p| !p.is_empty())
+        .filter_map(|p| {
+            let s = String::from_utf16_lossy(p);
+            (s.len() == 3 && s.ends_with(":\\")).then(|| s[..2].to_string())
+        })
+        .collect()
+}
+
+/// (label, filesystem name) of the volume at `dev`; None when it cannot be queried
+/// (RAW, no filesystem).
+pub fn volume_info(dev: &str) -> Option<(String, String)> {
+    let root = wide(&format!("{}\\", dev.trim_end_matches('\\')));
+    let mut label = [0u16; 256];
+    let mut fs = [0u16; 64];
+    let ok = unsafe {
+        GetVolumeInformationW(
+            root.as_ptr(),
+            label.as_mut_ptr(),
+            label.len() as u32,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            fs.as_mut_ptr(),
+            fs.len() as u32,
+        )
+    };
+    if ok == 0 {
+        return None;
+    }
+    Some((wide_string(&label), wide_string(&fs)))
+}
+
+/// (total bytes, free bytes) of the volume at `dev`; None when it cannot be queried.
+pub fn volume_space(dev: &str) -> Option<(u64, u64)> {
+    let root = wide(&format!("{}\\", dev.trim_end_matches('\\')));
+    let (mut _avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut _avail, &mut total, &mut free) };
+    (ok != 0).then_some((total, free))
 }
 
 /// Mount points (drive letters) of the volume covering disk/offset, for display.
@@ -688,14 +815,13 @@ pub fn enable_backup_privilege() {
 }
 
 impl Disk {
-    /// Who this disk is and what is on it, for the confirmation before a write and the run log.
-    /// Best effort: what cannot be read stays empty (with no serial, the prompt asks for the
-    /// size instead).
-    pub fn identity(&self) -> partmove::confirm::DiskIdentity {
-        use partmove::confirm::{self, DeviceDescriptor, DiskIdentity, PartSummary};
+    /// (device descriptor, adapter bus type) from IOCTL_STORAGE_QUERY_PROPERTY.
+    /// Best effort: what the device does not report stays empty/None.
+    pub fn storage_props(&self) -> (partmove::confirm::DeviceDescriptor, Option<u32>) {
+        use partmove::confirm::{self, DeviceDescriptor};
         use windows_sys::Win32::System::Ioctl::{
             PropertyStandardQuery, StorageAdapterProperty, StorageDeviceProperty, IOCTL_STORAGE_QUERY_PROPERTY,
-            PARTITION_STYLE_MBR, PARTITION_STYLE_RAW, STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY,
+            STORAGE_PROPERTY_ID, STORAGE_PROPERTY_QUERY,
         };
         let query = |id: STORAGE_PROPERTY_ID| -> Option<Vec<u8>> {
             let q = STORAGE_PROPERTY_QUERY { PropertyId: id, QueryType: PropertyStandardQuery, AdditionalParameters: [0] };
@@ -707,6 +833,37 @@ impl Disk {
         };
         let dev = query(StorageDeviceProperty).and_then(|b| DeviceDescriptor::parse(&b)).unwrap_or_default();
         let adapter = query(StorageAdapterProperty).and_then(|b| confirm::adapter_bus_type(&b));
+        (dev, adapter)
+    }
+
+    /// BytesPerPhysicalSector of the device (STORAGE_ACCESS_ALIGNMENT_DESCRIPTOR), when
+    /// reported — the physical sector size, which can differ from `sector_size`.
+    pub fn physical_sector_size(&self) -> Option<u32> {
+        use windows_sys::Win32::System::Ioctl::{
+            PropertyStandardQuery, StorageAccessAlignmentProperty, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+        };
+        let q = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageAccessAlignmentProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let input = unsafe { std::slice::from_raw_parts(&q as *const _ as *const u8, std::mem::size_of_val(&q)) };
+        let mut out = vec![0u8; 64];
+        let n = self.h.ioctl(IOCTL_STORAGE_QUERY_PROPERTY, input, &mut out).ok()?;
+        out.truncate(n);
+        if out.len() < 24 {
+            return None;
+        }
+        Some(u32::from_le_bytes(out[20..24].try_into().unwrap()))
+    }
+
+    /// Who this disk is and what is on it, for the confirmation before a write and the run log.
+    /// Best effort: what cannot be read stays empty (with no serial, the prompt asks for the
+    /// size instead).
+    pub fn identity(&self) -> partmove::confirm::DiskIdentity {
+        use partmove::confirm::{self, DiskIdentity, PartSummary};
+        use windows_sys::Win32::System::Ioctl::{PARTITION_STYLE_MBR, PARTITION_STYLE_RAW};
+        let (dev, adapter) = self.storage_props();
 
         // not raw_layout(): that refuses MBR, and a clone target may be MBR or blank
         let (style, parts) = match self.layout_raw() {
@@ -757,6 +914,8 @@ impl Disk {
             system: system_disk().ok() == Some(self.number),
             style,
             parts,
+            bus_type: dev.bus_type,
+            adapter_bus_type: adapter,
         }
     }
 }

@@ -8,16 +8,18 @@ use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-/// `--yes` and `--log <file>`, shared by both CLIs.
+/// `--yes`, `--log <file>` and `--json`, shared by both CLIs.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ApplyArgs {
     pub yes: bool,
     pub log: Option<PathBuf>,
+    /// machine output (docs/json-protocol.md); every subcommand takes it
+    pub json: bool,
 }
 
 impl ApplyArgs {
-    /// Take `--yes` and `--log <file>` out of `args`, leaving the rest in order for the tool's
-    /// own parser.
+    /// Take `--yes`, `--log <file>` and `--json` out of `args`, leaving the rest in order for
+    /// the tool's own parser.
     pub fn split(args: Vec<String>) -> Result<(ApplyArgs, Vec<String>), String> {
         let mut a = ApplyArgs::default();
         let mut rest = Vec::new();
@@ -25,6 +27,7 @@ impl ApplyArgs {
         while let Some(s) = it.next() {
             match s.as_str() {
                 "--yes" => a.yes = true,
+                "--json" => a.json = true,
                 "--log" => match it.next() {
                     // `--log --apply` must not silently eat the --apply
                     Some(v) if !v.is_empty() && !v.starts_with("--") => a.log = Some(PathBuf::from(v)),
@@ -39,11 +42,17 @@ impl ApplyArgs {
 
 static ARGS: OnceLock<ApplyArgs> = OnceLock::new();
 
-/// Parse and remember `--yes` / `--log` for `gate`; returns the remaining arguments.
+/// Parse and remember `--yes` / `--log` / `--json` for `gate`; returns the remaining arguments.
 pub fn init(args: Vec<String>) -> Result<Vec<String>, String> {
     let (a, rest) = ApplyArgs::split(args)?;
+    crate::json::set_enabled(a.json);
     let _ = ARGS.set(a);
     Ok(rest)
+}
+
+/// Whether `--yes` was given on the command line.
+pub fn yes() -> bool {
+    ARGS.get().map(|a| a.yes).unwrap_or(false)
 }
 
 /// One partition (or MBR entry) as shown in the identity block.
@@ -74,6 +83,10 @@ pub struct DiskIdentity {
     /// "GPT", "MBR", "RAW" (no partition table) or why the layout could not be read
     pub style: String,
     pub parts: Vec<PartSummary>,
+    /// STORAGE_BUS_TYPE of the device and its adapter, for the JSON `bus`/`virtual`/`removable`
+    /// fields (the `bus` string alone mixes both)
+    pub bus_type: u32,
+    pub adapter_bus_type: Option<u32>,
 }
 
 const GB: u64 = 1_000_000_000;
@@ -234,10 +247,15 @@ fn read_console_line(prompt: &str) -> std::io::Result<String> {
 /// last; `plan` goes into the log.
 pub fn gate(tool: &str, disks: &[(&str, &DiskIdentity)], plan: &[String]) -> Result<(), String> {
     let args = ARGS.get().cloned().unwrap_or_default();
+    // in --json mode the GUI has already done the confirmation: --yes is mandatory and the
+    // prompt must never be reached (stdout is reserved for the JSON event stream)
+    if crate::json::enabled() && !args.yes {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
     let path = args.log.clone().unwrap_or_else(|| runlog::default_path(tool));
     let argv: Vec<String> = std::env::args().collect();
     runlog::begin(&path, &runlog::start_record(tool, env!("CARGO_PKG_VERSION"), &argv, disks, plan))?;
-    println!("run log: {}", path.display());
+    crate::json::info(&format!("run log: {}", path.display()));
     let &(role, target) = disks.last().ok_or("no target disk")?;
     let interactive = std::io::stdin().is_terminal();
     if interactive && !args.yes && !std::io::stdout().is_terminal() {
