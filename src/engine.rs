@@ -31,6 +31,9 @@ impl Layout {
     pub fn find_id(&self, id: &Guid) -> Option<&Part> {
         self.parts.iter().find(|p| p.id == *id)
     }
+    pub fn find_num(&self, number: u32) -> Option<&Part> {
+        self.parts.iter().find(|p| p.number == number)
+    }
 }
 
 /// A disk the engine can move partitions on.

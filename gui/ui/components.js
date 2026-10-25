@@ -26,9 +26,10 @@ export function chip(text, cls = '') {
   return h('span', { class: `chip ${cls}` }, text);
 }
 
-export function btn(label, { ic, kind = '', onclick, disabled, title, cls = '' } = {}) {
+export function btn(label, { ic, kind = '', onclick, disabled, title, cls = '', test } = {}) {
   const b = h('button', {
     class: `btn ${kind} ${cls}`, onclick, disabled, title,
+    'data-test': test,
   }, ic ? icon(ic, 16) : null, h('span', {}, label));
   if (disabled && title) b.classList.add('is-disabled');
   return b;
@@ -50,6 +51,7 @@ export function diskBar(disk, { selected, onPick, after = false } = {}) {
       class: `seg k-${s.kind}${s.part && selected === s.part.number ? ' sel' : ''}${s.moved ? ' moved' : ''}${w < 5 ? ' tiny' : ''}`,
       style: `flex-grow:${Math.round(w * 1000)}`,
       role: 'listitem', tabindex: s.part ? '0' : '-1',
+      'data-test': s.part ? `seg-part-${s.part.number}` : 'seg-free',
     },
       h('div', { class: 'seg-t' }, s.label),
       h('div', { class: 'seg-s' }, s.sub));
@@ -64,13 +66,20 @@ export function diskBar(disk, { selected, onPick, after = false } = {}) {
   return bar;
 }
 
-// Split a disk's usable range into partition + free segments.
+// Split a disk's usable range into partition + free segments. Alignment slack
+// (< 1 MiB anywhere, < 16 MiB between partitions) is hidden like AOMEI does —
+// it is never usable space.
+const MiB = 1 << 20;
 export function segmentsOf(disk, override) {
   const parts = override ?? disk.partitions ?? [];
   const segs = [];
   let cur = disk.usable_start ?? 0;
   for (const p of [...parts].sort((a, b) => a.start - b.start)) {
-    if (p.start > cur) segs.push({ kind: 'free', start: cur, length: p.start - cur, label: '空き', sub: fmtBytes(p.start - cur) });
+    const gap = p.start - cur;
+    const inner = cur > (disk.usable_start ?? 0);
+    if (gap > 0 && gap >= (inner ? 16 * MiB : MiB)) {
+      segs.push({ kind: 'free', start: cur, length: gap, label: '空き', sub: fmtBytes(gap) });
+    }
     const v = p.volume;
     const letter = v?.letters?.[0] ?? '';
     segs.push({
@@ -80,7 +89,8 @@ export function segmentsOf(disk, override) {
     });
     cur = Math.max(cur, p.start + p.length);
   }
-  if ((disk.usable_end ?? 0) > cur) segs.push({ kind: 'free', start: cur, length: disk.usable_end - cur, label: '空き', sub: fmtBytes(disk.usable_end - cur) });
+  const tail = (disk.usable_end ?? 0) - cur;
+  if (tail >= MiB) segs.push({ kind: 'free', start: cur, length: tail, label: '空き', sub: fmtBytes(tail) });
   return segs;
 }
 
@@ -97,6 +107,7 @@ export function partTable(disk, { selected, onPick, movable } = {}) {
     const row = h('tr', {
       class: `${selected === p.number ? 'sel' : ''}${okMove === false ? ' dim' : ''}`,
       tabindex: '0',
+      'data-test': `part-${p.number}`,
       onclick: () => onPick?.(p, row),
       onmouseenter: () => guide.show(guide.forPartition(disk, p)),
       onmouseleave: () => guide.show(),
@@ -160,6 +171,7 @@ export function toggleCard({ title, desc, badge, badgeCls = 'rec', checked, onch
 export function radioDiskCard(disk, { checked, disabled, reason, onclick, extra }) {
   return h('button', {
     class: `dcard${checked ? ' sel' : ''}${disabled ? ' dim' : ''}`,
+    'data-test': `disk-${disk.number}`,
     onclick: disabled ? undefined : onclick,
     onmouseenter: () => guide.show(guide.forDisk(disk) + (reason ? guide.warn(reason) : '')),
     onmouseleave: () => guide.show(),
@@ -187,9 +199,9 @@ export function diskMeta(d) {
 // The typed-confirmation dialog shown before any run.
 export function confirmDialog({ disk, warnText, onOk, onCancel }) {
   const token = confirmToken(disk);
-  const input = h('input', { class: 'cf-input', autocomplete: 'off', spellcheck: 'false', placeholder: token.kind === 'serial' ? '末尾 4 文字' : `容量 (${token.unit})` });
+  const input = h('input', { class: 'cf-input', autocomplete: 'off', spellcheck: 'false', 'data-test': 'confirm-input', placeholder: token.kind === 'serial' ? '末尾 4 文字' : `容量 (${token.unit})` });
   const msg = h('div', { class: 'cf-msg' });
-  const okBtn = btn(S.common.run, { kind: 'danger', onclick: tryOk });
+  const okBtn = btn(S.common.run, { kind: 'danger', onclick: tryOk, test: 'confirm-ok' });
   const overlay = h('div', { class: 'overlay' },
     h('div', { class: 'dialog', role: 'dialog' },
       h('div', { class: 'dlg-t' }, icon('shield', 18), S.confirm.title),
@@ -203,7 +215,7 @@ export function confirmDialog({ disk, warnText, onOk, onCancel }) {
         ' ', h('span', { class: 'cf-hint' }, `${S.confirm.hint} ${token.text}`)),
       input, msg,
       h('div', { class: 'dlg-b' },
-        btn(S.common.cancel, { onclick: close }),
+        btn(S.common.cancel, { onclick: close, test: 'confirm-cancel' }),
         okBtn)));
   function tryOk() {
     if (tokenMatches(token, input.value)) { close(); onOk(); }

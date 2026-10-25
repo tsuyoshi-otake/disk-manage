@@ -61,6 +61,32 @@ partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--yes] [--lo
 - 途中で止まったら同じ `--journal` で `resume --apply`
 - 移動するボリュームはロックできる (開いているファイルがない) 必要がある。C: 自体は動かせない
 
+## allocate (D: → C: へ容量を移す)
+
+上記 3 工程 (縮小・スライド・拡張) を 1 コマンドにまとめる。C: を使いながら起動したまま
+D: の空きを C: へ回せる:
+
+```
+partmove allocate <disk#> --from <part#> --to <part#> --size <n> [--journal <file>] [--apply] [--allow-system-disk] [--yes] [--log <file>] [--json]
+```
+
+- `--from` が `--to` より後ろにあることが前提。`C | 回復 | D` なら `--from D --to C` で、
+  間に挟まった回復・MSR などの NTFS でないパーティションは自動で右へスライドされる
+- 手順は (必要なら WinRE 無効化) → `--from` を縮小 → 間のパーティションと `--from` を右へ
+  移動 → `--to` を拡張 → (無効化したら WinRE 再有効化)。1 本のジャーナルで全部まとめて管理し、
+  どの途中で落ちても同じ `--journal` の `resume --apply` で続きから再開する。
+  再開時はまず全ステップのパーティション GUID を現在のディスクと照合してから動くので、
+  壊れた/別のディスクのジャーナルは何も実行せず拒否される
+- ドナーのパーティション GUID は変えずに移動するので、ドナーに別の Windows が入っている
+  デュアルブート構成でも BCD の指す先は変わらない (BCD は GUID でパーティションを特定する)
+- 実行前チェック: ベーシック GPT、NTFS、BitLocker なし、ドナーの縮小可能量
+  (`Get-PartitionSupportedSize`)、ページファイル/休止/スワップファイルがドナーに載っていない
+  こと、ターゲットがシステムボリュームでも良いが移動対象ではないことなど。NG なら理由を
+  出して何も触らずに拒否する
+- ページファイルが D: にある場合は先に C: へ移す (GUI 側は案内つき)。移して再起動すれば
+  チェックが通る
+- `--json` で計画・各ステップ・進捗を機械可読で出力する (GUI が使う。[docs/json-protocol.md](docs/json-protocol.md))
+
 ## 安全設計
 
 | 仕組み | 理由 |

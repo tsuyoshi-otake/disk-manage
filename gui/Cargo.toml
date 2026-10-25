@@ -1,6 +1,6 @@
 [package]
 name = "disk-manage-gui"
-version = "0.1.0"
+version = "0.2.0"
 description = "GUI wrapper for the partmove and ssdclone CLIs"
 edition = "2021"
 rust-version = "1.85"
@@ -10,8 +10,15 @@ license = "MIT OR Apache-2.0"
 # dependency set stay untouched.
 [workspace]
 
+[features]
+# e2e: test-only build that opens the WebView2 remote debugging port so the
+# VM's CDP driver can click through the real UI. build.rs refuses this in
+# release builds — it must never reach a shipped artifact.
+e2e = []
+
 [build-dependencies]
 tauri-build = { version = "2.5", features = [] }
+serde_json = "1"
 
 [dependencies]
 tauri = { version = "2.9", features = [] }

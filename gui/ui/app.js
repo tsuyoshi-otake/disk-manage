@@ -6,6 +6,7 @@ import * as guide from './guide.js';
 import { invoke, listen, isMock } from './backend.js';
 import { homeScreen, resumeScreen, logsScreen } from './screens.js';
 import { cloneScreen, moveScreen, runScreen, doneScreen, placementIntervals, movable } from './wizards.js';
+import { allocScreen, stepLabel } from './alloc.js';
 import { DISKS as _mockDisks, frozenEvents, frozenDone, setJournal } from './mock.js';
 
 const state = {
@@ -14,6 +15,7 @@ const state = {
   journal: null, sel: null,
   clone: { source: null, target: null, opts: {}, plan: null },
   move: { disk: null, part: null, to: null, plan: null },
+  alloc: { disk: null, target: null, donor: null, size: null, plan: null, probe: null },
   run: null,
 };
 
@@ -67,7 +69,7 @@ function parseHash() {
   return { path, mods };
 }
 
-const KNOWN = new Set(['home', 'clone', 'move', 'resume', 'logs']);
+const KNOWN = new Set(['home', 'clone', 'move', 'alloc', 'resume', 'logs']);
 
 function render() {
   const { path, mods } = parseHash();
@@ -87,6 +89,10 @@ function render() {
     if (sub === 'run') el = runScreen(ensureRun('move'));
     else if (sub === 'done') el = doneScreen(ensureDone('move'));
     else el = moveScreen(ctx);
+  } else if (root === 'alloc') {
+    if (sub === 'run') el = runScreen(ensureRun('alloc'));
+    else if (sub === 'done') el = doneScreen(ensureDone('alloc'));
+    else el = allocScreen(ctx);
   } else if (root === 'resume') {
     if (sub === 'run') el = runScreen(ensureRun('resume'));
     else if (sub === 'done') el = doneScreen(ensureDone('resume'));
@@ -170,7 +176,18 @@ function handleRunEvent(ev) {
     case 'plan':
       r.plan = ev;
       r.stepText = '計画を確認しています';
-      if (r.kind === 'clone' && ev.partitions) {
+      if (ev.steps) {
+        // allocate / alloc-resume plan: one row per composite step
+        const dnum = ev.disk ?? state.journal?.disk;
+        const dd = state.disks?.find((x) => x.number === dnum);
+        r.parts = ev.steps.map((s) => ({
+          index: s.n, step: true,
+          label: stepLabel(s, dd),
+          total: s.kind === 'move' ? s.length : 0, done: 0,
+          state: ev.done_steps && s.n <= ev.done_steps ? 'done' : 'pending',
+        }));
+        r.overall.total = ev.steps.filter((s) => s.kind === 'move').reduce((a, s) => a + s.length, 0);
+      } else if (r.kind === 'clone' && ev.partitions) {
         r.parts = ev.partitions.map((p) => ({
           index: p.index, label: partLabel(ev.source ?? {}, p),
           total: p.copy_bytes ?? p.length, done: 0, state: 'pending',
@@ -195,11 +212,27 @@ function handleRunEvent(ev) {
       r.vss = ev;
       r.stepText = `VSS スナップショットを作成中 (ボリューム ${ev.volumes}、ライター ${ev.writers})`;
       break;
+    case 'step': {
+      const pt = r.parts.find((p) => p.index === ev.n);
+      if (pt) pt.state = ev.state === 'done' ? 'done' : 'active';
+      const dnum = r.plan?.disk ?? state.journal?.disk;
+      const dd = state.disks?.find((x) => x.number === dnum);
+      const s = (r.plan?.steps ?? []).find((x) => x.n === ev.n);
+      r.stepText = s ? `${ev.n}/${ev.of}: ${stepLabel(s, dd)}` : `ステップ ${ev.n}/${ev.of}`;
+      break;
+    }
     case 'warning':
       r.stepText = ev.message ?? r.stepText;
       break;
     case 'progress':
-      if (r.kind === 'clone') {
+      if (r.kind === 'alloc' || (ev.step != null && r.parts.some((p) => p.step))) {
+        const pt = r.parts.find((p) => p.index === ev.step);
+        if (pt) { pt.done = ev.done; pt.total = ev.total ?? pt.total; pt.state = 'active'; }
+        r.overall.done = ev.overall_done ?? r.overall.done;
+        r.overall.total = ev.overall_total ?? r.overall.total;
+        r.rate = ev.rate ?? r.rate;
+        r.stepText = `#${pt?.label ?? ev.step} — データをコピーしています`;
+      } else if (r.kind === 'clone') {
         const pt = r.parts.find((p) => p.index === ev.partition);
         if (pt) { pt.done = ev.done; pt.state = 'active'; }
         r.overall.done = ev.overall_done ?? r.overall.done;
@@ -222,7 +255,10 @@ function handleRunEvent(ev) {
     }
     case 'done':
       r.done = ev;
-      if (r.kind !== 'clone') { r.overall.done = r.overall.total; if (r.parts[0]) r.parts[0].done = r.parts[0].total; }
+      if (r.kind !== 'clone') {
+        r.overall.done = r.overall.total;
+        for (const pt of r.parts) { pt.done = pt.total; pt.state = 'done'; }
+      }
       r.stepText = '完了しています';
       break;
     case 'error':
@@ -239,12 +275,12 @@ function handleRunExit(ev) {
   r.stderr = ev.stderr;
   const failed = r.error || (r.exit != null && r.exit !== 0 && !r.cancelled);
   if (failed || r.cancelled) { rerenderIfRun(); return; }
-  ctx.go(r.kind === 'clone' ? 'clone/done' : r.kind === 'move' ? 'move/done' : 'resume/done');
+  ctx.go(r.kind === 'clone' ? 'clone/done' : r.kind === 'move' ? 'move/done' : r.kind === 'alloc' ? 'alloc/done' : 'resume/done');
 }
 
 function rerenderIfRun() {
   const root = ctx.route.split('/')[0];
-  if (['clone', 'move', 'resume'].includes(root)) render();
+  if (['clone', 'move', 'alloc', 'resume'].includes(root)) render();
 }
 
 // ---------- shell ----------
@@ -253,6 +289,7 @@ const NAV = [
   { key: 'home', route: 'home', ic: 'disks', label: () => S.nav.home, g: 'ディスクとパーティションの一覧を表示します。' },
   { key: 'clone', route: 'clone/source', ic: 'migrate', label: () => S.nav.clone, g: 'システムディスクを別のディスクへ丸ごと複製します (OS の SSD 移行)。' },
   { key: 'move', route: 'move/disk', ic: 'move', label: () => S.nav.move, g: 'パーティションを同じディスク上の別の位置へずらします (例: C: を広げるため回復を後ろへ)。' },
+  { key: 'alloc', route: 'alloc/target', ic: 'resize', label: () => S.nav.alloc, g: '後ろのパーティションから空きを移して C: などを大きくします (空き領域の割り当て)。' },
   { key: 'resume', route: 'resume', ic: 'resume', label: () => S.nav.resume, g: '途中で止まった移動を続けます。ジャーナルがあるときだけバッジが付きます。', badge: () => (state.journal?.exists ? 1 : 0) },
   { key: 'logs', route: 'logs', ic: 'logs', label: () => S.nav.logs, g: '実行ログのフォルダを開きます。' },
 ];
@@ -280,7 +317,7 @@ function buildShell() {
   const nav = h('nav', { id: 'nav' },
     h('div', { class: 'nav-group' },
       NAV.map((n) => h('button', {
-        class: 'ni', 'data-route': n.route,
+        class: 'ni', 'data-route': n.route, 'data-test': `nav-${n.key}`,
         onclick: () => ctx.go(n.route),
         onmouseenter: () => guide.show(guide.section(n.label(), n.g, 'info')),
         onmouseleave: () => guide.show(),
@@ -328,7 +365,40 @@ async function applyMockMods(mods, path) {
     try { state.journal = await invoke('journal_status'); } catch { state.journal = null; }
   }
   if (mods.has('loadfail')) state.disksError = 'mock: 強制的な読み込み失敗';
+  if (mods.has('pffail')) window.__MOCK_PFFAIL__ = true;
   if (mods.has('sel')) state.sel = { disk: 3, part: 2 };
+  if (mods.has('ajournal')) {
+    setJournal({
+      version: 1, exists: true, kind: 'alloc', disk: 0,
+      disk_guid: 'A1B2C3D4-E5F6-7890-ABCD-EF0123456789', size: 30 * (1 << 30),
+      target_part: 'B3A5E001-1003-4003-8003-000000000003', donor_part: 'B3A5E001-1005-4005-8005-000000000005',
+      done_steps: 2, total_steps: 6,
+      steps: [
+        { n: 1, kind: 'winre_disable', partition: 4 },
+        { n: 2, kind: 'shrink', partition: 5, from_length: 500264296960, new_length: 500264296960 - 30 * (1 << 30) },
+        { n: 3, kind: 'move', partition: 5, from: 499940572672, to: 499940572672 + 30 * (1 << 30), length: 500264296960 - 30 * (1 << 30), kind_name: 'basic' },
+        { n: 4, kind: 'move', partition: 4, from: 499122683392, to: 499122683392 + 30 * (1 << 30), length: 817889280, kind_name: 'recovery' },
+        { n: 5, kind: 'winre_enable', partition: 4 },
+        { n: 6, kind: 'extend', partition: 3, from_length: 499000000000, new_length: 499000000000 + 30 * (1 << 30) },
+      ],
+      inner: null,
+    });
+    try { state.journal = await invoke('journal_status'); } catch { state.journal = null; }
+  }
+  const a = state.alloc;
+  if (a.disk == null || a.target == null) {
+    const sys = state.disks.find((d) => d.system) ?? state.disks[0];
+    const tgt = (sys?.partitions ?? []).find((p) => (p.volume?.letters ?? []).includes('C:'))
+      ?? (sys?.partitions ?? []).find((p) => p.volume?.fs === 'NTFS');
+    if (tgt) {
+      a.disk = sys.number; a.target = tgt.number;
+      if (a.donor == null) {
+        const dn = [...(sys.partitions ?? [])].reverse().find((p) => p.start > tgt.start && p.volume?.fs === 'NTFS' && p.kind === 'basic');
+        if (dn) a.donor = dn.number;
+      }
+      if (a.size == null) a.size = 30 * (1 << 30);
+    }
+  }
   const c = state.clone;
   if (c.source == null) c.source = state.systemDisk;
   if (c.target == null && (state.disks ?? []).some((d) => d.target_ok) && path !== 'clone/source') {

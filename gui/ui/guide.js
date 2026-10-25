@@ -86,6 +86,9 @@ export function forPartition(disk, p) {
   } else if (p.kind !== 'moving') {
     can.push('「パーティションを移動」で別の位置へずらせます');
   }
+  if (p.kind === 'basic' && p.volume?.fs === 'NTFS' && (disk.partitions ?? []).some((q) => q.start >= p.start + p.length && q.kind === 'basic' && q.volume?.fs === 'NTFS')) {
+    can.push('「C: を広げる」で後ろのボリュームから空きを移して大きくできます');
+  }
   if (disk.system && p.volume?.letters?.includes('C:')) {
     can.push('「OS を SSD/HDD に移行」で新しいディスクへ丸ごと移せます');
   } else if (disk.source_ok) {

@@ -211,6 +211,31 @@ pub async fn plan_move(disk: u32, partition: u32, to: u64, allow_system: Option<
 }
 
 #[tauri::command]
+pub async fn plan_alloc(disk: u32, from: u32, to: u32, size: u64, allow_system: Option<bool>) -> Result<Value, String> {
+    let journal = journal_path();
+    let allow_system = allow_system.unwrap_or(false);
+    tauri::async_runtime::spawn_blocking(move || {
+        run_oneshot("partmove.exe", cli::alloc_args(disk, from, to, size, &journal, false, allow_system))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn run_alloc(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    disk: u32,
+    from: u32,
+    to: u32,
+    size: u64,
+    allow_system: Option<bool>,
+) -> Result<(), String> {
+    let args = cli::alloc_args(disk, from, to, size, &journal_path(), true, allow_system.unwrap_or(false));
+    start_run(&app, &state, "partmove.exe", args)
+}
+
+#[tauri::command]
 pub async fn run_clone(
     app: AppHandle,
     state: State<'_, AppState>,
