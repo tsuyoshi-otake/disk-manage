@@ -109,6 +109,24 @@ pub fn resume_args(journal: &Path, apply: bool, allow_system: bool) -> Vec<Strin
     a
 }
 
+/// `partmove pagefile --off <X:>... --apply --yes --json`: move the pagefile off these
+/// drives (effective after a restart). Letters must be plain `X:` drive letters.
+pub fn pagefile_off_args(letters: &[String]) -> Result<Vec<String>, String> {
+    if letters.is_empty() {
+        return Err("no drive given".into());
+    }
+    let mut a = vec!["pagefile".to_string()];
+    for l in letters {
+        let b = l.as_bytes();
+        if !(b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+            return Err(format!("bad drive letter {l:?}"));
+        }
+        a.extend(["--off".into(), l.to_ascii_uppercase()]);
+    }
+    a.extend(["--apply".into(), "--yes".into(), "--json".into()]);
+    Ok(a)
+}
+
 /// `ssdclone clone <src#> <dst#> [flags] [--apply --yes] --json`
 pub fn clone_args(source: u32, target: u32, opts: &CloneOpts, apply: bool) -> Result<Vec<String>, String> {
     if opts.decrypt && opts.no_vss {
@@ -159,20 +177,26 @@ pub fn parse_line(line: &str) -> Line {
 }
 
 /// What a one-shot command (listing, plan/dry run) produced on stdout.
+///
+/// A plan whose pre-checks failed comes back as Ok with the CLI's error message in
+/// `blocked`: the checks carry the reason and the remedy the GUI shows.
 pub fn plan_or_doc<I: IntoIterator<Item = Line>>(lines: I) -> Result<Value, String> {
     let mut doc = None;
-    let mut plan = None;
+    let mut plan: Option<Value> = None;
     for l in lines {
         match l {
             Line::Doc(v) => doc = Some(v),
             Line::Event(v) => match v.get("event").and_then(Value::as_str) {
                 Some("plan") => plan = Some(v),
                 Some("error") => {
-                    return Err(v
-                        .get("message")
-                        .and_then(Value::as_str)
-                        .unwrap_or("unknown error")
-                        .to_string())
+                    let msg = v.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_string();
+                    return match plan {
+                        Some(mut p) if has_failed_check(&p) => {
+                            p["blocked"] = Value::String(msg);
+                            Ok(p)
+                        }
+                        _ => Err(msg),
+                    };
                 }
                 _ => {}
             },
@@ -189,6 +213,12 @@ pub fn plan_or_doc<I: IntoIterator<Item = Line>>(lines: I) -> Result<Value, Stri
         return Ok(v);
     }
     Err("the CLI produced no JSON output".into())
+}
+
+fn has_failed_check(plan: &Value) -> bool {
+    plan.get("checks")
+        .and_then(Value::as_array)
+        .is_some_and(|cs| cs.iter().any(|c| c.get("status").and_then(Value::as_str) == Some("fail")))
 }
 
 #[cfg(test)]
@@ -377,6 +407,38 @@ mod tests {
             Line::Event(json!({"event":"error","message":"disk 0 is an MBR disk"})),
         ];
         assert_eq!(plan_or_doc(lines).unwrap_err(), "disk 0 is an MBR disk");
+    }
+
+    #[test]
+    fn plan_or_doc_keeps_a_plan_blocked_by_checks() {
+        let lines = vec![
+            Line::Event(json!({"event":"plan","checks":[
+                {"id":"size","status":"ok"},
+                {"id":"pagefile","status":"fail","action":{"kind":"pagefile_off","letters":["D:"]}}]})),
+            Line::Event(json!({"event":"error","message":"pre-check failed: ページファイル — D:"})),
+        ];
+        let p = plan_or_doc(lines).unwrap();
+        assert_eq!(p["blocked"], "pre-check failed: ページファイル — D:");
+        assert_eq!(p["checks"][1]["action"]["kind"], "pagefile_off");
+        // all checks passed but the run failed anyway: still an error
+        let lines = vec![
+            Line::Event(json!({"event":"plan","checks":[{"id":"size","status":"ok"}]})),
+            Line::Event(json!({"event":"error","message":"boom"})),
+        ];
+        assert_eq!(plan_or_doc(lines).unwrap_err(), "boom");
+    }
+
+    #[test]
+    fn pagefile_off_args_validates_letters() {
+        assert_eq!(
+            pagefile_off_args(&["d:".into()]).unwrap(),
+            ["pagefile", "--off", "D:", "--apply", "--yes", "--json"]
+        );
+        assert_eq!(pagefile_off_args(&["D:".into(), "E:".into()]).unwrap().len(), 8);
+        for bad in ["", "D", "D:\\", "--apply", "1:", "DD:"] {
+            assert!(pagefile_off_args(&[bad.into()]).is_err(), "{bad}");
+        }
+        assert!(pagefile_off_args(&[]).is_err());
     }
 
     #[test]

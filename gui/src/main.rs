@@ -22,6 +22,9 @@ fn main() {
             backend::resume_move,
             backend::cancel_run,
             backend::open_logs,
+            backend::fix_pagefile,
+            backend::reboot,
+            backend::cancel_reboot,
             backend::force_exit,
         ])
         // closing the window during a run asks first; the frontend calls force_exit

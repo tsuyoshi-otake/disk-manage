@@ -8,6 +8,8 @@ pub mod clone;
 pub mod engine;
 pub mod gpt;
 pub mod guid;
+/// PagingFiles entries: which drives hold a pagefile, and moving it off a drive
+pub mod pagefile;
 pub mod support;
 pub mod layout;
 /// destination identity + typed confirmation before `--apply` writes, and the run log

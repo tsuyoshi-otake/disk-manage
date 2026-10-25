@@ -198,9 +198,11 @@ JSON Lines. A dry run:
    {"n":5,"kind":"winre_enable","partition":3},
    {"n":6,"kind":"extend","partition":2,"from_length":…,"new_length":…}],
  "checks":[
-   {"id":"size","status":"ok","name":"サイズ","detail":"32212254720 bytes","fix":""},
-   {"id":"pagefile","status":"warn","name":"ページファイル",
-    "detail":"#4 (D:) has pagefile.sys …","fix":"ページファイルを C: へ移して…"}],
+   {"id":"size","status":"ok","name":"サイズ","detail":"30720 MiB","fix":"","action":null},
+   {"id":"pagefile","status":"fail","name":"ページファイル",
+    "detail":"#4 (D:) に Windows のページファイル (pagefile.sys) が設定されています。…",
+    "fix":"ページファイルを C: へ移して Windows を再起動してください …",
+    "action":{"kind":"pagefile_off","letters":["D:"]}}],
  "moves":[4,3],"max_size":104857600000,
  "target":{"number":4,"model":"Msft Virtual Disk","…":"…"},
  "apply":false}
@@ -215,9 +217,14 @@ JSON Lines. A dry run:
     `shrink`/`extend` steps carry `from_length`/`new_length`; `move` steps carry `type`
     (the partition's real type GUID), `kind_name`, `from`/`to` byte offsets and `length`.
   - `checks[]`: every pre-check, worst-first ordering is **not** guaranteed — read them
-    all. `status` is `ok` | `warn` | `fail`; `name`/`fix` are Japanese UI strings, `detail`
-    English. A `fail` check means the command refuses after `plan` (exit 1, error event);
-    `warn` lets it continue. `id` values: `size`, `parts`, `donor_fs`, `target_fs`,
+    all. `status` is `ok` | `warn` | `fail`; `name`/`fix` are Japanese UI strings, and so
+    is `detail` (the reason) for every `warn`/`fail` the host checks raise (some `ok`
+    details and the pure-geometry checks are still English). A `fail` check means the
+    command refuses after `plan` (exit 1, error event); `warn` lets it continue.
+    `action` is null or a remedy the GUI can run for the user:
+    `{"kind":"pagefile_off","letters":["D:"]}` (run `partmove pagefile --off D: --apply`,
+    then restart; not offered when the system drive lacks the room, see below) or `{"kind":"reboot"}` (the pagefile setting is already changed, the old
+    pagefile stays in use until Windows restarts). `id` values: `size`, `parts`, `donor_fs`, `target_fs`,
     `bitlocker`, `system`, `pagefile`, `pagefile_sys`, `swapfile`, `hibernation`,
     `shrink`, `winre`, `type`, `donor_room`.
   - `moves`: partition numbers that physically move (donor + anything between).
@@ -236,6 +243,35 @@ JSON Lines. A dry run:
 - A simulated crash exits 99 with the alloc journal on disk (`kind=alloc` in `journal`);
   `resume` picks it up from the same `--journal` file. A crash with the durable record
   already pointing at the failed step is still resumable.
+
+## `partmove pagefile [--off <drive>]… [--apply] --json`
+
+Where the running Windows keeps its pagefiles, and with `--off` the change that takes them
+off those drives: the PagingFiles registry value loses every entry on an `--off` drive,
+and when none is left a system-managed `<system drive>pagefile.sys 0 0` is added. The
+system drive itself cannot be `--off`. Windows applies the value at the next boot. An
+`--off` drive with no configured pagefile is an error (nothing to change). `--apply` needs
+`--yes` in `--json` mode (the GUI confirms) and is logged to the run log like every
+`--apply`; it writes no disk. `--apply` is refused (nothing written) when the system drive
+would get a new pagefile and its free space is below `system_need` + 2 GiB.
+
+```json
+{"version":1,"system":"C:","active":["D:\\pagefile.sys"],
+ "configured":["D:\\pagefile.sys 0 0"],"after":["C:\\pagefile.sys 0 0"],
+ "system_need":11811160064,"system_free":32242831360,
+ "applied":true,"reboot_required":true}
+```
+
+- `active`: Win32_PageFileUsage paths (in use now); `configured`: PagingFiles before the
+  change; `after`: PagingFiles after `--off` (= `configured` without `--off`).
+- `system_need`: bytes the system drive takes on — the allocated size of the pagefiles in
+  use on the `--off` drives, when `after` gives the system drive a pagefile it did not
+  have (0 otherwise, and 0 without `--off`). `system_free`: its free bytes; null without
+  `--off`.
+- `applied`: the value was written (and read back equal).
+- `reboot_required`: a pagefile in use is on a drive the (new) configuration no longer
+  names.
+- Errors are an error document (`{"version":1,"error":…}`), exit 1.
 
 ## `ssdclone clone … --json`
 
@@ -320,3 +356,4 @@ an existing warning/error would:
 8. `kind` on the `journal` document (`move` | `alloc`) and the whole `allocate` section.
 9. `partitions`/`free` are populated on MBR disks too (GUI home screen lists them);
    `usable_start`/`usable_end` stay null there.
+10. `checks[].action` on the `allocate` plan and the whole `partmove pagefile` section.

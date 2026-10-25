@@ -79,16 +79,31 @@ pub struct Check {
     pub name: String,
     pub detail: String,
     pub fix: String,
+    /// a remedy the GUI can run for the user (see [Action])
+    pub action: Option<Action>,
 }
 
 impl Check {
     pub fn new(id: &'static str, status: Status, name: impl Into<String>, detail: impl Into<String>) -> Check {
-        Check { id, status, name: name.into(), detail: detail.into(), fix: String::new() }
+        Check { id, status, name: name.into(), detail: detail.into(), fix: String::new(), action: None }
     }
     pub fn fix(mut self, fix: impl Into<String>) -> Check {
         self.fix = fix.into();
         self
     }
+    pub fn action(mut self, a: Action) -> Check {
+        self.action = Some(a);
+        self
+    }
+}
+
+/// A fix the user can apply from the GUI, named in the check's JSON as ction.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Action {
+    /// partmove pagefile --off <letters> --apply: move the pagefile off these drives
+    PagefileOff(Vec<String>),
+    /// restart Windows (a changed pagefile setting takes effect at boot)
+    Reboot,
 }
 
 /// What a pure-geometry plan knows. Host-dependent checks (pagefile, shrinkable

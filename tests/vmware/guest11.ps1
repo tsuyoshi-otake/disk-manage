@@ -11,6 +11,8 @@
 #           step 'pf': shrink D: by expGB, slide it right with partmove, dump the BCD,
 #           then bcdedit /bootsequence to Win10 (whose mode is expverify)
 #           step 'after10': final Win11 boot: dump state, report BCDEXP DONE
+#   pfgui   (issue #24) pagefile -> D:, CLI refusal carries pagefile_off, then cdp-pf.ps1
+#           clicks the GUI remedy + restart; after it the check passes, PFGUI DONE
 param([string]$Event = 'startup')
 $ErrorActionPreference = 'Continue'
 $dir = 'C:\ssdtest'
@@ -274,8 +276,102 @@ if ($mode -eq 'guirun') {
     if ($step -notin 'verify', 'after10', 'done') { Say "unknown guirun step '$step'" ; Off }
 }
 
+if ($mode -eq 'pfgui') {
+    # issue #24: the GUI must explain the pagefile refusal and fix it itself
+    # (partmove pagefile --off D: --apply via the button, then restart via the button)
+    $step = (Get-Content "$dir\step.txt" -Raw -ErrorAction SilentlyContinue)
+    $step = if ($step) { $step.Trim() } else { '' }
+    Say "step='$step'"
+    function DryRun {
+        Remove-Item -ErrorAction SilentlyContinue "$dir\pf-dry.json"
+        $out = & "$dir\partmove.exe" allocate 0 --from 5 --to 3 --size 1G --journal "$dir\pf-dry.json" --json --allow-system-disk 2>&1 | Out-String
+        $out -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Say "$_" }
+        Say "dry-run exit code: $LASTEXITCODE"
+        $out
+    }
+    function PfDoc {
+        $out = & "$dir\partmove.exe" pagefile --json 2>&1 | Out-String
+        Say "partmove pagefile --json: $out (exit $LASTEXITCODE)"
+        if ($LASTEXITCODE -ne 0) { Fail 'partmove pagefile --json failed' }
+        $out | ConvertFrom-Json
+    }
+    function Launch([string]$phase) {
+        Set-Content "$dir\pf-phase.txt" $phase
+        Remove-Item -ErrorAction SilentlyContinue "$dir\pf-$phase.txt"
+        Say (schtasks.exe /create /tn dbt-gui /ru tester /rp 'dualboot-test' /rl highest /it /sc once /st 00:00 /sd 01/01/2030 `
+            /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\gui-launch.ps1" /f 2>&1 | Out-String)
+        Say (schtasks.exe /create /tn dbt-cdp /ru SYSTEM /rl highest /sc once /st 00:00 /sd 01/01/2030 `
+            /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\cdp-pf.ps1" /f 2>&1 | Out-String)
+        Say (schtasks.exe /run /tn dbt-gui 2>&1 | Out-String)
+        Say (schtasks.exe /run /tn dbt-cdp 2>&1 | Out-String)
+        Say "GUI + cdp-pf ($phase) launched; the driver reports over COM1"
+    }
+    if ($step -eq '') {
+        Say 'putting the pagefile on D: (like the user''s machine)'
+        Set-Pagefile 'D:\pagefile.sys 4096 4096'
+        Set-Content "$dir\step.txt" 'pf-on-d'
+        Reboot
+    }
+    if ($step -eq 'pf-on-d') {
+        $pf = @(Pagefiles)
+        Say "pagefiles: $($pf -join '; ')"
+        if (-not ($pf | Where-Object { $_ -like 'D:\*' })) { Fail 'the pagefile did not land on D:' }
+        $doc = PfDoc
+        if (-not (@($doc.configured) -match '^D:')) { Fail "partmove pagefile does not see D: configured" }
+        $out = DryRun
+        if ($LASTEXITCODE -eq 0) { Fail 'allocate accepted a donor whose volume holds the pagefile' }
+        if ($out -notmatch '"kind":"pagefile_off"') { Fail 'the pagefile check carries no pagefile_off action' }
+        Say 'PF REFUSAL OK'
+        # C: too full for the moved pagefile: no remedy button, and --apply refuses
+        $want = & "$dir\partmove.exe" pagefile --off D: --json 2>&1 | Out-String | ConvertFrom-Json
+        Say "system_need $($want.system_need) system_free $($want.system_free)"
+        if (-not ($want.system_need -gt 0)) { Fail 'partmove pagefile --off D: says C: needs no room' }
+        $fill = [int64]$want.system_free - [int64]$want.system_need - 1GB
+        $filler = "$dir\filler.bin"
+        Remove-Item -ErrorAction SilentlyContinue $filler
+        Say (fsutil.exe file createnew $filler $fill 2>&1 | Out-String)
+        try {
+            $out = DryRun
+            if ($out -notmatch '"id":"pagefile","status":"fail"[^}]*"action":null') { Fail 'with C: full the pagefile check still offers the remedy' }
+            $out = & "$dir\partmove.exe" pagefile --off D: --apply --yes 2>&1 | Out-String
+            Say "pagefile --apply with C: full: exit $LASTEXITCODE"
+            if ($LASTEXITCODE -eq 0) { Fail 'partmove pagefile --apply moved the pagefile onto a full C:' }
+            $pf = @((Get-ItemProperty 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Memory Management').PagingFiles)
+            if (($pf -join '|') -ne 'D:\pagefile.sys 4096 4096') { Fail "PagingFiles changed although the move was refused: $($pf -join '; ')" }
+        } finally { Remove-Item -Force -ErrorAction SilentlyContinue $filler }
+        Say 'PF ROOM REFUSAL OK'
+        Set-Content "$dir\step.txt" 'gui-fix'
+        Launch 'fix'
+        exit   # the driver clicks the remedy, then the GUI restarts Windows
+    }
+    if ($step -eq 'gui-fix') {
+        $r = (Get-Content "$dir\pf-fix.txt" -Raw -ErrorAction SilentlyContinue)
+        $r = if ($r) { $r.Trim() } else { '' }
+        Say "pf-fix.txt: '$r'"
+        if ($r -notlike 'OK*') { Fail "the GUI fix did not complete: $r" }
+        $pf = @(Pagefiles)
+        Say "pagefiles: $($pf -join '; ')"
+        if ($pf | Where-Object { $_ -like 'D:\*' }) { Fail 'the pagefile is still on D: after the GUI restart' }
+        $doc = PfDoc
+        if ($doc.reboot_required) { Fail 'partmove pagefile still says a restart is required' }
+        $out = DryRun
+        if ($out -match '"id":"pagefile","status":"fail"') { Fail 'the pagefile check still fails after the restart' }
+        if ($LASTEXITCODE -ne 0) { Fail "the 1G dry run still refuses (exit $LASTEXITCODE)" }
+        Say 'PF FIXED OK'
+        Set-Content "$dir\step.txt" 'gui-verify'
+        Launch 'verify'
+        exit   # the driver reports PFGUI DONE and powers off
+    }
+    if ($step -eq 'gui-verify') {
+        if (Test-Path "$dir\pf-verify.txt") { Fail "the verify driver ended: $((Get-Content "$dir\pf-verify.txt" -Raw).Trim())" }
+        Launch 'verify'
+        exit
+    }
+    Say "unknown pfgui step '$step'"; Off
+}
+
 # steps shared by the alloc/guirun flows
-$step = (Get-Content "$dir\step.txt" -Raw -ErrorAction SilentlyContinue)
+$step =(Get-Content "$dir\step.txt" -Raw -ErrorAction SilentlyContinue)
 $step = if ($step) { $step.Trim() } else { '' }
 if ($step -eq 'verify') {
     $exp = Get-Content "$dir\alloc-expect.json" -Raw | ConvertFrom-Json

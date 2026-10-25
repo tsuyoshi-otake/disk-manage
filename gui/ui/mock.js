@@ -172,18 +172,37 @@ function allocPlan({ disk: dnum, from, to, size }) {
     { id: 'shrink', status: over ? 'fail' : 'ok', name: '縮小可能量', detail: over ? `${fmtMiBLocal(size)} は最大 ${fmtMiBLocal(max)} を超えています` : fmtMiBLocal(max), fix: over ? '移す容量を最大以下にしてください' : '' },
     { id: 'bitlocker', status: locked.length ? 'fail' : 'ok', name: 'BitLocker', detail: locked.length ? `${locked.join(', ')} で有効です` : 'not present on moved partitions', fix: locked.length ? '移動するボリュームの BitLocker を解除してください' : '' },
     { id: 'system', status: 'ok', name: '実行中の Windows', detail: 'not moved', fix: '' },
-    window.__MOCK_PFFAIL__
-      ? { id: 'pagefile', status: 'fail', name: 'ページファイル', detail: 'a pagefile is in use or configured on #5 (D:)', fix: '' }
-      : { id: 'pagefile', status: d.system ? 'warn' : 'ok', name: 'ページファイル', detail: d.system ? '#5 に pagefile.sys があります — 移動の間 Windows の応答が落ちることがあります' : 'not on moved volumes', fix: '' },
+    pagefileCheck(d, dnr),
     { id: 'winre', status: 'ok', name: 'WinRE', detail: winre ? `#${winre.number} — 実行中は一時的に無効化します` : 'not on moved partitions', fix: '' },
   ];
-  if (over) return err(`pre-check failed: 縮小可能量 — ${fmtMiBLocal(size)} は最大 ${fmtMiBLocal(max)} を超えています`);
+  // the real CLI emits the plan, then an error event; the backend hands the GUI the
+  // plan with that message in `blocked`
+  const failed = checks.find((c) => c.status === 'fail');
   return P({
     event: 'plan', disk: dnum, from, to, size, steps, checks,
     moves: moved.map((p) => p.number), max_size: max,
     target: { number: d.number, model: d.model, serial: d.serial, size: d.size, bus: d.bus },
     apply: false,
+    ...(failed ? { blocked: `pre-check failed: ${failed.name} — ${failed.detail}` } : {}),
   });
+}
+
+// the pagefile on the donor as `partmove allocate` reports it: 'configured' (remedy:
+// pagefile_off) → after fix_pagefile 'pending' (remedy: reboot) → after reboot 'clear'.
+// `#alloc:pffail` starts in 'configured'.
+let pfState = null;
+function pagefileState() { return pfState ?? (window.__MOCK_PFFAIL__ ? 'configured' : 'clear'); }
+function pagefileCheck(d, dnr) {
+  const l = dnr.volume?.letters?.[0] ?? 'D:';
+  const where = `#${dnr.number} (${l})`;
+  switch (pagefileState()) {
+    case 'configured':
+      return { id: 'pagefile', status: 'fail', name: 'ページファイル', detail: `${where} に Windows のページファイル (pagefile.sys) が設定されています。使用中のページファイルはボリュームをロックできないため、このパーティションは動かせません`, fix: `ページファイルを C: へ移して Windows を再起動してください (GUI では下のボタン、コマンドでは partmove pagefile --off ${l} --apply)`, action: { kind: 'pagefile_off', letters: [l] } };
+    case 'pending':
+      return { id: 'pagefile', status: 'fail', name: 'ページファイル', detail: `${where} から外す設定は済んでいますが、再起動するまでは使用中のままです`, fix: 'Windows を再起動してから、もう一度チェックしてください', action: { kind: 'reboot' } };
+    default:
+      return { id: 'pagefile', status: 'ok', name: 'ページファイル', detail: 'not on moved volumes', fix: '', action: null };
+  }
 }
 function fmtMiBLocal(b) { return `${Math.round(b / MiB)} MiB`; }
 
@@ -287,6 +306,16 @@ export function invoke(cmd, a = {}) {
     case 'plan_clone': return clonePlan(a);
     case 'plan_move': return movePlan(a);
     case 'plan_alloc': return allocPlan(a);
+    case 'fix_pagefile':
+      if (pagefileState() !== 'configured') return err(`no pagefile is configured on ${(a.letters ?? []).join(', ')}: nothing to change (restart Windows to release the one in use)`);
+      pfState = 'pending';
+      return P({ version: 1, system: 'C:', active: ['D:\\pagefile.sys'], configured: ['D:\\pagefile.sys 0 0'], after: ['C:\\pagefile.sys 0 0'], applied: true, reboot_required: true });
+    case 'reboot':
+      // the preview cannot restart anything: pretend Windows came back up
+      pfState = 'clear';
+      return P(60);
+    case 'cancel_reboot':
+      return P(null);
     case 'run_alloc':
       return allocPlan({ disk: a.disk, from: a.from, to: a.to, size: a.size }).then((plan) => {
         setJournal({ version: 1, exists: true, kind: 'alloc', disk: a.disk, disk_guid: 'A1B2C3D4-E5F6-7890-ABCD-EF0123456789', size: a.size, done_steps: 0, total_steps: plan.steps.length, steps: plan.steps, inner: null });

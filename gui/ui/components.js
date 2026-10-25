@@ -229,6 +229,22 @@ export function confirmDialog({ disk, warnText, onOk, onCancel }) {
   setTimeout(() => input.focus(), 30);
 }
 
+// A plain OK/cancel dialog (no typed token): for remedies that change a Windows
+// setting or restart it, not for disk writes.
+export function simpleDialog({ title, ic = 'info', body, warn, okLabel, okKind = 'primary', onOk }) {
+  const overlay = h('div', { class: 'overlay' },
+    h('div', { class: 'dialog', role: 'dialog', 'data-test': 'simple-dialog' },
+      h('div', { class: 'dlg-t' }, icon(ic, 18), title),
+      h('p', { class: 'dlg-p' }, body),
+      warn ? callout('warn', 'warn', warn) : null,
+      h('div', { class: 'dlg-b' },
+        btn(S.common.cancel, { onclick: close, test: 'dlg-cancel' }),
+        btn(okLabel, { kind: okKind, onclick: () => { close(); onOk(); }, test: 'dlg-ok' }))));
+  function close() { overlay.remove(); }
+  overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
+  document.body.append(overlay);
+}
+
 export function pageHeader(title, why, safe) {
   return h('div', { class: 'phead' },
     h('h1', {}, title),

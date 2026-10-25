@@ -936,24 +936,65 @@ pub fn powershell(script: &str) -> Result<String, String> {
     Err(last)
 }
 
-/// Pagefile paths the running Windows uses or will use after a reboot: the active
-/// ones from Win32_PageFileUsage plus the configured set in the PagingFiles
-/// registry value (which is what a "pagefile moved, reboot pending" state looks
-/// like). Returns (letter, path) pairs; "X:" letters only.
-pub fn pagefiles() -> Result<Vec<(String, String)>, String> {
+const MEMORY_MANAGEMENT: &str = "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
+
+/// The pagefiles the running Windows uses now (Win32_PageFileUsage paths) and the
+/// PagingFiles registry entries it will use after the next boot. The two differ
+/// after the setting was changed and before the reboot; src/pagefile.rs reads them.
+pub fn pagefile_state() -> Result<(Vec<String>, Vec<String>), String> {
+    let out = powershell(&format!(
+        "$ErrorActionPreference = 'Stop'; \
+         Get-CimInstance Win32_PageFileUsage | ForEach-Object {{ 'U|' + $_.Name }}; \
+         @((Get-ItemProperty '{MEMORY_MANAGEMENT}').PagingFiles) | ForEach-Object {{ 'R|' + $_ }}"
+    ))?;
+    let (mut active, mut configured) = (Vec::new(), Vec::new());
+    for l in out.lines() {
+        if let Some(p) = l.strip_prefix("U|") {
+            active.push(p.trim().to_string());
+        } else if let Some(e) = l.strip_prefix("R|") {
+            if !e.trim().is_empty() {
+                configured.push(e.trim().to_string());
+            }
+        }
+    }
+    Ok((active, configured))
+}
+
+/// The pagefiles in use with their allocated size in MB (Win32_PageFileUsage).
+pub fn pagefile_usage() -> Result<Vec<(String, u64)>, String> {
     let out = powershell(
-        "$u = @(Get-CimInstance Win32_PageFileUsage -ErrorAction SilentlyContinue | ForEach-Object { $_.Name }); \
-         $r = @((Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management' \
-            -ErrorAction SilentlyContinue).PagingFiles); \
-         $u + $r | ForEach-Object { ($_ -split '\\s')[0] } | Where-Object { $_ -match '^[A-Za-z]:' } | Sort-Object -Unique",
+        "$ErrorActionPreference = 'Stop'; \
+         Get-CimInstance Win32_PageFileUsage | ForEach-Object { $_.Name + '|' + $_.AllocatedBaseSize }",
     )?;
-    Ok(out
-        .lines()
-        .filter_map(|l| {
-            let p = l.trim();
-            (p.len() >= 2 && p.as_bytes()[1] == b':').then(|| (p[..2].to_uppercase(), p.to_string()))
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| {
+            let (p, mb) = l.trim().rsplit_once('|').ok_or_else(|| format!("unexpected Win32_PageFileUsage line {l:?}"))?;
+            Ok((p.to_string(), mb.parse().map_err(|_| format!("unexpected pagefile size {mb:?}"))?))
         })
-        .collect())
+        .collect()
+}
+
+/// Replace the PagingFiles registry value (REG_MULTI_SZ). Takes effect at the next
+/// boot; the pagefile in use stays open until then.
+pub fn set_paging_files(entries: &[String]) -> Result<(), String> {
+    if entries.is_empty() {
+        return Err("refusing to write an empty PagingFiles list".into());
+    }
+    // single-quoted PowerShell literals: only ' needs escaping
+    let list: Vec<String> = entries.iter().map(|e| format!("'{}'", e.replace('\'', "''"))).collect();
+    powershell(&format!(
+        "$ErrorActionPreference = 'Stop'; \
+         Set-ItemProperty -LiteralPath '{MEMORY_MANAGEMENT}' -Name PagingFiles -Type MultiString -Value @({})",
+        list.join(", ")
+    ))
+    .map(|_| ())
+}
+
+/// The running Windows' drive letter (`C:`), from %SystemDrive%.
+pub fn system_drive() -> Result<String, String> {
+    let v = std::env::var("SystemDrive").map_err(|_| "%SystemDrive% is not set".to_string())?;
+    partmove::pagefile::parse_letter(&v).ok_or_else(|| format!("%SystemDrive% is {v:?}, not a drive letter"))
 }
 
 /// Does `<letter>\<name>` exist? For pagefile.sys / hiberfil.sys / swapfile.sys at
