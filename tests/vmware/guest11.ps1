@@ -243,10 +243,14 @@ if ($mode -eq 'guirun') {
         # launch the real GUI in tester's interactive session (elevated via the
         # task, so no UAC prompt) and the CDP driver as SYSTEM
         Say 'scheduling the GUI task (tester, interactive, highest) and the CDP driver (SYSTEM)'
-        Say (schtasks.exe /create /tn dbt-gui /ru tester /rp 'dualboot-test' /rl highest /it /sc onlogon `
+        # /sc once + manual /run for both: onlogon only fires on a *future*
+        # logon, and whether autologon lands before or after the task exists is
+        # a race — the first GUI launch was silently skipped half the time
+        Say (schtasks.exe /create /tn dbt-gui /ru tester /rp 'dualboot-test' /rl highest /it /sc once /st 00:00 /sd 01/01/2030 `
             /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\gui-launch.ps1" /f 2>&1 | Out-String)
-        Say (schtasks.exe /create /tn dbt-cdp /ru SYSTEM /rl highest /sc ondemand `
+        Say (schtasks.exe /create /tn dbt-cdp /ru SYSTEM /rl highest /sc once /st 00:00 /sd 01/01/2030 `
             /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\cdp-gui.ps1" /f 2>&1 | Out-String)
+        Say (schtasks.exe /run /tn dbt-gui 2>&1 | Out-String)
         Say (schtasks.exe /run /tn dbt-cdp 2>&1 | Out-String)
         Set-Content "$dir\step.txt" 'wait'
         Say 'GUI + CDP driver launched; the driver reports over COM1 and powers off when done'

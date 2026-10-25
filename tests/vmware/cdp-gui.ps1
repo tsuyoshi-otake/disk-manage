@@ -91,6 +91,16 @@ function Wait-Sel([string]$sel, [int]$sec = 90) { Wait-Expr "!!document.querySel
 function Click([string]$sel) {
     Eval "var e=document.querySelector('[data-test=$sel]'); if(e){e.click();true}else{false}"
 }
+# wizard nav is disabled while a probe/plan is in flight — .click() on a
+# disabled button silently no-ops, so always wait for the enabled state
+function Next([int]$sec = 300) {
+    if (-not (Wait-Expr "var b=document.querySelector('[data-test=alloc-next]'); b && !b.disabled" $sec)) {
+        $txt = Eval "document.querySelector('#app') ? document.querySelector('#app').innerText.slice(0,500) : ''"
+        Shot 'vm-97-next-stuck'
+        Done "FAILED: alloc-next never enabled ($sec s). Page: $txt"
+    }
+    Click 'alloc-next'
+}
 # confirm dialog + the long run: shared by the wizard path and the resume path
 function Confirm-And-Wait([string]$shotPrefix) {
     if (-not (Wait-Sel 'confirm-input' 60)) { Done 'FAILED: confirm dialog did not appear' }
@@ -134,31 +144,42 @@ try {
     Eval "var e=document.querySelector('[data-test=part-3]'); if(e){e.click();true}else{false}" | Out-Null
     Start-Sleep 1
     Shot 'vm-02-target'
-    Click 'alloc-next'
+    Next
 
     if (-not (Wait-Sel 'alloc-donor-5')) { Done 'FAILED: donor screen did not load' }
     Click 'alloc-donor-5'
     Start-Sleep 1
     Shot 'vm-03-donor'
-    Click 'alloc-next'
+    Next
 
     if (-not (Wait-Sel 'alloc-size-num')) { Done 'FAILED: size screen did not load' }
     Eval "var i=document.querySelector('[data-test=alloc-size-num]'); i.value='30'; i.dispatchEvent(new Event('change',{bubbles:true})); i.value" | Out-Null
     Start-Sleep 1
     Shot 'vm-04-size'
-    Click 'alloc-next'
+    Next
 
-    # checks run on entry; wait for them all to resolve
-    if (-not (Wait-Expr "var l=document.querySelector('[data-test=alloc-checks]'); l && l.children.length>0" 180)) { Done 'FAILED: checks never resolved' }
-    $bad = Eval "Array.from(document.querySelectorAll('#app .ck.fail')).map(e=>e.textContent).join(' | ')"
+    # checks run on entry: .ck-list rows on success, a danger callout + recheck
+    # button on a plan error — wait for either so a backend failure is reported,
+    # not timed out (alloc-recheck also renders on success, so rows decide)
+    $ok = Wait-Expr "var l=document.querySelector('[data-test=alloc-checks]'); (l && l.children.length>0) || !!document.querySelector('[data-test=alloc-recheck]')" 300
+    if (-not $ok) {
+        $txt = Eval "document.querySelector('#app') ? document.querySelector('#app').innerText.slice(0,600) : ''"
+        Shot 'vm-96-checks-stuck'
+        Done "FAILED: checks never resolved (300 s). Page: $txt"
+    }
     Start-Sleep 1
     Shot 'vm-05-checks'
+    if (-not [bool](Eval "var l=document.querySelector('[data-test=alloc-checks]'); l && l.children.length>0")) {
+        $txt = Eval "document.querySelector('#app') ? document.querySelector('#app').innerText.slice(0,600) : ''"
+        Done "FAILED: plan_alloc errored in the GUI: $txt"
+    }
+    $bad = Eval "Array.from(document.querySelectorAll('#app .ck.fail')).map(e=>e.textContent).join(' | ')"
     if ($bad) { Done "FAILED: pre-checks failed in the GUI: $bad" }
-    Click 'alloc-next'
+    Next
 
     if (-not (Wait-Expr "!!document.querySelector('.plan-list li')" 120)) { Done 'FAILED: plan screen did not load' }
     Shot 'vm-06-plan'
-    Click 'alloc-next'
+    Next
     Confirm-And-Wait 'vm-07'
 } catch {
     Say "driver exception: $_"
