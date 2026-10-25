@@ -23,7 +23,7 @@ use partmove::engine::Dev;
 use partmove::gpt;
 use partmove::support;
 use partmove::layout;
-use partmove::{confirm, runlog};
+use partmove::{confirm, json, runlog};
 use std::process::{exit, Command};
 use win::{AlignedBuf, Disk, RawVol};
 
@@ -57,11 +57,12 @@ fn main() {
         _ => {
             eprintln!(
                 "usage:\n  ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--strict-writers] \
-                 [--grow-c] [--decrypt] [--yes] [--log <file>]\n\
+                 [--grow-c] [--decrypt] [--yes] [--json] [--log <file>]\n\
                  Dry run unless --apply. The target must have no volumes (diskpart: clean).\n\
                  --strict-writers: abort if a VSS writer fails (default: warn, its data is then crash-consistent).\n\
                  --grow-c: on a larger target, move the partitions after C: to its end, so C: can be extended.\n\
                  --decrypt: copy unlocked BitLocker volumes as plain (unencrypted) NTFS.\n\
+                 --json gives machine output (docs/json-protocol.md); with --apply it requires --yes.\n\
                  --apply shows the target disk and asks you to type the last 4 characters of its serial number \
                  (or its size), --yes skips that. Each --apply run is logged to --log <file> \
                  (default %ProgramData%\\disk-manage\\logs\\ssdclone.log)."
@@ -71,6 +72,9 @@ fn main() {
     };
     runlog::finish(&r);
     if let Err(e) = r {
+        if json::enabled() {
+            json::emit(&json::error_event(&e));
+        }
         eprintln!("error: {e}");
         exit(1);
     }
@@ -132,6 +136,9 @@ struct PartPlan {
     left_out: Vec<String>,
     /// the mounted NTFS volume to read from a snapshot, while it is not in a snapshot set yet
     volume: Option<String>,
+    /// estimated copy bytes for a VSS partition before its snapshot exists (for the JSON
+    /// plan event; the real number comes from the snapshot bitmap)
+    est: Option<u64>,
 }
 
 /// Files whose clusters a VSS snapshot does not freeze, so two reads through the snapshot can
@@ -205,6 +212,7 @@ fn plan_partition(
         tail_fix: None,
         left_out: Vec::new(),
         volume: None,
+        est: None,
     };
     let boot = read_sector(src, offset, ss.max(512))?;
     let encrypted = bitlocker::is_encrypted(&boot);
@@ -238,7 +246,9 @@ fn plan_partition(
     };
     let method = if encrypted { VIA_VSS_DECRYPTED } else { VIA_VSS };
     let Some(set) = set else {
-        return Ok(PartPlan { method, volume: Some(volume), ..raw("") });
+        let mut p = PartPlan { method, volume: Some(volume.clone()), ..raw("") };
+        estimate_vss(&mut p, &volume, &geom, len);
+        return Ok(p);
     };
     let dev = set.device(&volume).ok_or(format!("{volume}: not in the VSS snapshot set"))?;
     let snap = RawVol::open(dev)?;
@@ -294,7 +304,26 @@ fn plan_partition(
         tail_fix,
         left_out,
         volume: None,
+        est: None,
     })
+}
+
+/// `copy_bytes` for the JSON plan event before a snapshot exists: the live volume's bitmap,
+/// minus what `unstable_files` will leave out. An estimate — writes between now and the
+/// snapshot change it — and None when the bitmap cannot be read. `left_out` names the files
+/// the same way the real plan does.
+fn estimate_vss(p: &mut PartPlan, volume: &str, geom: &NtfsGeom, len: u64) {
+    let Ok(snap) = RawVol::open(volume) else { return };
+    let Ok((mut bitmap, clusters)) = snap.bitmap() else { return };
+    if clusters > geom.clusters() || clusters * geom.cluster_size > len {
+        return;
+    }
+    for (name, runs, zero) in unstable_files(volume).unwrap_or_default() {
+        clone::mark_runs(&mut bitmap, clusters, &runs, false);
+        let bytes = runs.iter().map(|r| r.1).sum::<u64>() * geom.cluster_size;
+        p.left_out.push(format!("{name} {}{}", gib(bytes), if zero { " (zeroed)" } else { "" }));
+    }
+    p.est = Some(clone::runs_from_bitmap(&bitmap, clusters, geom.cluster_size, u64::MAX).iter().map(|r| r.1).sum());
 }
 
 /// Snapshot all `volumes` in one set and report the writers. A failed writer only means its data
@@ -303,21 +332,28 @@ fn plan_partition(
 fn snapshot_set(volumes: &[String], strict: bool) -> Result<vss::SnapshotSet, String> {
     let set = vss::SnapshotSet::create(volumes, vss::CONTEXT)?;
     let failed: Vec<&vss::Writer> = set.writers.iter().filter(|w| !w.ok()).collect();
-    println!(
-        "VSS snapshot set {{{}}}: {} volumes frozen at one instant, {} writers, {} failed",
-        set.id,
-        volumes.len(),
-        set.writers.len(),
-        failed.len()
-    );
-    for w in &failed {
-        eprintln!("{}: VSS writer {w}", if strict { "error" } else { "warning" });
+    if json::enabled() {
+        json::emit(&json::vss_event(&set.id, volumes.len(), set.writers.len(), &failed.iter().map(ToString::to_string).collect::<Vec<_>>()));
+        for w in &failed {
+            json::warn(&format!("VSS writer {w}"));
+        }
+    } else {
+        println!(
+            "VSS snapshot set {{{}}}: {} volumes frozen at one instant, {} writers, {} failed",
+            set.id,
+            volumes.len(),
+            set.writers.len(),
+            failed.len()
+        );
+        for w in &failed {
+            eprintln!("{}: VSS writer {w}", if strict { "error" } else { "warning" });
+        }
     }
     if !failed.is_empty() {
         if strict {
             return Err("VSS writers failed (--strict-writers): snapshot set discarded".into());
         }
-        eprintln!("warning: the data of the failed writers is copied crash-consistent, not application-consistent");
+        json::warn("the data of the failed writers is copied crash-consistent, not application-consistent");
     }
     Ok(set)
 }
@@ -334,13 +370,13 @@ fn grow_layout(src_no: u32, hdr: &gpt::Header, entries: &[gpt::Entry], ss: u64, 
     let after = |es: &[gpt::Entry]| es.iter().filter(|e| e.first_lba > c.first_lba).map(|e| e.first_lba).min();
     let free = after(&placed).unwrap_or(last + 1) - (c.last_lba + 1);
     match (after(&entries), after(&placed)) {
-        (Some(a), Some(b)) if a != b => println!(
+        (Some(a), Some(b)) if a != b => json::info(&format!(
             "--grow-c: the partitions after C: (#{}) move {} towards the end; {} free right after C:",
             c.index + 1,
             gib((b - a) * ss),
             gib(free * ss)
-        ),
-        _ => println!("--grow-c: nothing to move (target not larger, or C: is last); {} free right after C:", gib(free * ss)),
+        )),
+        _ => json::info(&format!("--grow-c: nothing to move (target not larger, or C: is last); {} free right after C:", gib(free * ss))),
     }
     Ok(placed)
 }
@@ -416,6 +452,9 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     if src_no == dst_no {
         return Err("source and target are the same disk".into());
     }
+    if json::enabled() && apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
     if win::system_disk()? == dst_no {
         return Err(format!("disk {dst_no} holds the running Windows; it cannot be the target"));
     }
@@ -454,13 +493,13 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     let target_gpt = gpt::build_target(&target_hdr, &target_raw, ss, dst.size / ss)?;
     let used_end = placed.iter().map(|e| (e.last_lba + 1) * ss).max().unwrap_or(0);
 
-    println!(
+    json::info(&format!(
         "clone disk {src_no} ({}) -> disk {dst_no} ({}), disk GUID {}, {} partitions",
         gib(src.size),
         gib(dst.size),
         hdr.disk_guid,
         entries.len()
-    );
+    ));
     // a raw copy of a mounted BitLocker volume would be torn: refuse before planning anything,
     // unless --decrypt and every encrypted volume is unlocked and fully encrypted
     let (encrypted, guid_paths): (Vec<_>, Vec<_>) = encrypted_partitions(&src, &entries, ss)?.into_iter().unzip();
@@ -475,11 +514,21 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
             let g = g.as_deref().ok_or(format!("partition #{} is BitLocker-encrypted and has no volume", e.partition))?;
             bitlocker::check_decryptable(e, &bde_state(g)?)?;
         }
-        println!("{}", bitlocker::decrypt_warning(&encrypted));
+        if json::enabled() {
+            json::warn(&bitlocker::decrypt_warning(&encrypted));
+        } else {
+            println!("{}", bitlocker::decrypt_warning(&encrypted));
+        }
     }
     let (src_id, dst_id) = (src.identity(), dst.identity());
-    println!("{}", src_id.summary("source"));
-    print!("{}", dst_id.render("target"));
+    if json::enabled() {
+        // the identities go out in the plan event; the human block still helps on stderr
+        eprintln!("{}", src_id.summary("source"));
+        eprint!("{}", dst_id.render("target"));
+    } else {
+        println!("{}", src_id.summary("source"));
+        print!("{}", dst_id.render("target"));
+    }
     if apply {
         // before the snapshots: aborting at the prompt (even with Ctrl+C) leaves nothing behind
         confirm::gate("ssdclone", &[("source", &src_id), ("target", &dst_id)], &[])?;
@@ -490,6 +539,11 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     let mut set = None;
     let mut plans = entries.iter().map(|e| plan_partition(&src, e, ss, &o, None)).collect::<Result<Vec<_>, _>>()?;
     let volumes: Vec<String> = plans.iter().filter_map(|p| p.volume.clone()).collect();
+    // the plan event describes the pre-snapshot plan: copy_bytes is an estimate from the
+    // live bitmap for VSS partitions (docs/json-protocol.md)
+    if json::enabled() {
+        json::emit(&plan_event(&src_id, &dst_id, &hdr.disk_guid, &o, &encrypted, &plans, &placed, ss, dst.size.saturating_sub(used_end)));
+    }
     if apply && !volumes.is_empty() {
         let s = set.insert(snapshot_set(&volumes, o.strict)?);
         plans = entries.iter().map(|e| plan_partition(&src, e, ss, &o, Some(&*s))).collect::<Result<_, _>>()?;
@@ -497,6 +551,19 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     for p in &mut plans {
         let e = p.entry.clone();
         let bytes: u64 = p.extents.iter().chain(&p.raw_tail).map(|x| x.len).sum();
+        let to = placed.iter().find(|x| x.index == e.index).map_or(p.offset, |x| x.first_lba * ss);
+        if to != p.offset {
+            // the same copy, written at the new place
+            for x in p.extents.iter_mut().chain(&mut p.zero).chain(&mut p.raw_tail) {
+                x.dst = x.dst - p.offset + to;
+            }
+            if let Some((off, _)) = &mut p.tail_fix {
+                *off = *off - p.offset + to;
+            }
+        }
+        if json::enabled() {
+            continue;
+        }
         println!(
             "  #{:<2} {:<6} {:>10} @ {:>10}  {}{}",
             e.index + 1,
@@ -509,23 +576,19 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
         if !p.left_out.is_empty() {
             println!("        not copied (not frozen by VSS): {}", p.left_out.join(", "));
         }
-        let to = placed.iter().find(|x| x.index == e.index).map_or(p.offset, |x| x.first_lba * ss);
         if to != p.offset {
-            // the same copy, written at the new place
-            for x in p.extents.iter_mut().chain(&mut p.zero).chain(&mut p.raw_tail) {
-                x.dst = x.dst - p.offset + to;
-            }
-            if let Some((off, _)) = &mut p.tail_fix {
-                *off = *off - p.offset + to;
-            }
             println!("        goes to {} on the target (--grow-c)", gib(to));
         }
     }
     if dst.size > used_end + MIB {
-        println!("  target has {} unallocated after the last partition (extend a volume after booting)", gib(dst.size - used_end));
+        json::info(&format!("  target has {} unallocated after the last partition (extend a volume after booting)", gib(dst.size - used_end)));
     }
     if !apply {
-        println!("dry run: nothing written (add --apply)");
+        if json::enabled() {
+            json::emit(&json::dry_run());
+        } else {
+            println!("dry run: nothing written (add --apply)");
+        }
         return Ok(());
     }
     runlog::note(&plans.iter().map(plan_line).collect::<Vec<_>>());
@@ -542,12 +605,27 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     let mut buf = AlignedBuf::new(RUN as usize);
     let mut vbuf = AlignedBuf::new(RUN as usize);
     let t0 = std::time::Instant::now();
-    for p in &plans {
+    let totals: Vec<u64> = plans.iter().map(|p| p.extents.iter().chain(&p.zero).chain(&p.raw_tail).map(|x| x.len).sum()).collect();
+    let overall_total: u64 = totals.iter().sum();
+    let mut overall_base = 0u64;
+    for (i, p) in plans.iter().enumerate() {
         let label = format!("#{}", p.entry.index + 1);
+        let pnum = p.entry.index + 1;
+        let part_total = totals[i];
         let t = std::time::Instant::now();
-        let prog = |done: u64| {
-            let rate = done as f64 / MIB as f64 / t.elapsed().as_secs_f64().max(0.001);
-            eprint!("\r  {label}: {} copied, {rate:.0} MiB/s   ", gib(done));
+        let mut last_emit: Option<std::time::Instant> = None;
+        let mut prog = |done: u64| {
+            if json::enabled() {
+                // ~4 progress events per second per the protocol, plus the final 100 % one
+                if done == part_total || last_emit.map_or(true, |x| x.elapsed().as_millis() >= 250) {
+                    last_emit = Some(std::time::Instant::now());
+                    let rate = (done as f64 / t.elapsed().as_secs_f64().max(0.001)) as u64;
+                    json::emit(&json::clone_progress(pnum, done, part_total, overall_base + done, overall_total, rate));
+                }
+            } else {
+                let rate = done as f64 / MIB as f64 / t.elapsed().as_secs_f64().max(0.001);
+                eprint!("\r  {label}: {} copied, {rate:.0} MiB/s   ", gib(done));
+            }
         };
         let mut parts: Vec<(&dyn clone::ReadAt, &[Extent])> = Vec::new();
         if let Src::Snap(s) = &p.src {
@@ -566,15 +644,20 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
                 return Err(format!("verify failed: {} bytes at target offset {off}", data.len()));
             }
         }
-        eprintln!("\r  {label}: done{}                              ", if verify { ", verified" } else { "" });
+        if json::enabled() {
+            json::emit(&json::partition_done(pnum, verify));
+        } else {
+            eprintln!("\r  {label}: done{}                              ", if verify { ", verified" } else { "" });
+        }
+        overall_base += part_total;
     }
     drop(plans); // close the snapshot devices
     if let Some(s) = set {
         // A copy backup, so BackupComplete leaves the writers' backup history and logs alone. The
         // data is already copied: a failure here is only reported. The release deletes the snapshots.
         match s.complete() {
-            Ok(writers) => writers.iter().filter(|w| !w.ok()).for_each(|w| eprintln!("warning: VSS writer {w}")),
-            Err(e) => eprintln!("warning: {e}"),
+            Ok(writers) => writers.iter().filter(|w| !w.ok()).for_each(|w| json::warn(&format!("VSS writer {w}"))),
+            Err(e) => json::warn(&e),
         }
     }
     for (e, to) in entries.iter().zip(&placed) {
@@ -594,22 +677,75 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     if gpt::parse_entries(&back_entries, &backup)? != placed || primary.disk_guid != hdr.disk_guid {
         return Err("target GPT read-back mismatch".into());
     }
-    println!(
-        "done in {:.0}s. Target has the same disk GUID as the source: Windows keeps it offline while both \
-         are attached. Shut down, remove/swap the source disk, and boot from the target.",
-        t0.elapsed().as_secs_f64()
-    );
-    if placed != entries {
+    if json::enabled() {
+        if !encrypted.is_empty() {
+            json::warn(&bitlocker::decrypt_warning(&encrypted));
+        }
+        let extend_c = (placed != entries).then_some("Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax");
+        json::emit(&json::clone_done(t0.elapsed().as_secs(), placed != entries, extend_c, !encrypted.is_empty()));
+    } else {
         println!(
-            "After booting from the target, extend C: into the free space after it (elevated PowerShell):\n  \
-             Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax\n\
-             (or diskpart: select volume C, extend)"
+            "done in {:.0}s. Target has the same disk GUID as the source: Windows keeps it offline while both \
+             are attached. Shut down, remove/swap the source disk, and boot from the target.",
+            t0.elapsed().as_secs_f64()
         );
-    }
-    if !encrypted.is_empty() {
-        println!("{}", bitlocker::decrypt_warning(&encrypted));
+        if placed != entries {
+            println!(
+                "After booting from the target, extend C: into the free space after it (elevated PowerShell):\n  \
+                 Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax\n\
+                 (or diskpart: select volume C, extend)"
+            );
+        }
+        if !encrypted.is_empty() {
+            println!("{}", bitlocker::decrypt_warning(&encrypted));
+        }
     }
     Ok(())
+}
+
+/// The `plan` event: source/target identities, the flags, encrypted volumes and the
+/// per-partition plan. `copy_bytes` is the live-bitmap estimate for VSS partitions and the
+/// exact extent sum for raw ones (null when the bitmap could not be read).
+fn plan_event(
+    src_id: &confirm::DiskIdentity,
+    dst_id: &confirm::DiskIdentity,
+    disk_guid: &partmove::guid::Guid,
+    o: &Opts,
+    encrypted: &[bitlocker::Encrypted],
+    plans: &[PartPlan],
+    placed: &[gpt::Entry],
+    ss: u64,
+    unallocated_after: u64,
+) -> json::Obj {
+    let parts: Vec<json::ClonePart> = plans
+        .iter()
+        .map(|p| {
+            let method_kind = match p.method {
+                VIA_VSS => "vss",
+                VIA_VSS_DECRYPTED => "vss_decrypted",
+                _ => "raw",
+            };
+            json::ClonePart {
+                index: p.entry.index + 1,
+                ptype: p.entry.ptype,
+                length: p.len,
+                offset: p.offset,
+                target_offset: placed.iter().find(|x| x.index == p.entry.index).map_or(p.offset, |x| x.first_lba * ss),
+                method: p.method.to_string(),
+                method_kind,
+                copy_bytes: if method_kind == "raw" { Some(p.raw_tail.iter().map(|x| x.len).sum()) } else { p.est },
+                left_out: p.left_out.clone(),
+            }
+        })
+        .collect();
+    let enc: Vec<(u32, String, Vec<String>)> = encrypted
+        .iter()
+        .map(|e| {
+            let letters = (e.volume.len() == 2 && e.volume.ends_with(':')).then(|| vec![e.volume.clone()]).unwrap_or_default();
+            (e.partition, e.volume.clone(), letters)
+        })
+        .collect();
+    json::clone_plan(src_id, dst_id, disk_guid, o.grow_c, o.decrypt, o.vss, o.verify, &enc, &parts, unallocated_after, o.apply)
 }
 
 /// One partition's plan for the run log.
