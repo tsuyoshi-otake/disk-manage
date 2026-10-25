@@ -1,0 +1,705 @@
+//! Stateful property test of the allocate composite (src/alloc.rs) against an
+//! in-memory disk with crash injection — the analogue of tests/pbt.rs for the
+//! multi-step operation.
+//!
+//! Layout: lead | target | in-between | donor (+ slack). `allocate` shrinks the
+//! donor, slides donor and in-between right by `size`, extends the target.
+//! Random crash / resume / bogus-resume sequences are checked after every step:
+//!
+//! - bytes outside the affected span never change;
+//! - every partition that is not MOVING holds its full data where the GPT points;
+//! - a MOVING partition always comes with an embedded engine journal (`inner`),
+//!   and its copied/pending regions match that journal;
+//! - the durable steps never change once written; `done` never exceeds them;
+//! - donor/target lengths only ever hold pre- or post-resize values;
+//! - when the journal is gone the final layout is exactly the plan's.
+//!
+//! The bogus-resume transition crafts a wrong journal in memory (the real file
+//! is restored after): it must be refused without touching the disk.
+
+use partmove::alloc::{self, AllocJournal, AllocStore, Ops, Step};
+use partmove::engine::{self, Dev, Layout, Part, Phase};
+use partmove::guid::{self, Guid};
+use proptest::option;
+use proptest::prelude::*;
+use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::rc::Rc;
+
+const CRASH: &str = "injected crash";
+const DISK: u32 = 7;
+const MIB: u64 = 1 << 20;
+const LEAD: u64 = 2 * MIB; // lead sentinel partition; never moves
+
+fn xorshift(s: &Cell<u64>) -> u64 {
+    let mut x = s.get() | 1;
+    x ^= x << 13;
+    x ^= x >> 7;
+    x ^= x << 17;
+    s.set(x);
+    x
+}
+
+fn id(n: u8) -> Guid {
+    let mut b = [0x77u8; 16];
+    b[0] = n;
+    Guid(b)
+}
+
+#[derive(Clone, Debug)]
+struct Geo {
+    len_t: u64, // target, bytes
+    len_x: u64, // in-between, bytes
+    len_d: u64, // donor, bytes (> size)
+    size: u64,  // bytes reallocated (MiB multiple)
+    xtype: Guid,
+    winre: bool, // in-between is the running Windows' WinRE
+    ntfs: bool,
+    seed: u64,
+}
+
+impl Geo {
+    const SS: u64 = 512;
+    fn t_start(&self) -> u64 {
+        LEAD
+    }
+    fn x_start(&self) -> u64 {
+        LEAD + self.len_t
+    }
+    fn d_start(&self) -> u64 {
+        LEAD + self.len_t + self.len_x
+    }
+    fn d_end(&self) -> u64 {
+        LEAD + self.len_t + self.len_x + self.len_d
+    }
+    fn disk_size(&self) -> u64 {
+        self.d_end() + MIB
+    }
+}
+
+/// Shared crash budget: Some(n) = crash on the (n+1)th operation from now.
+#[derive(Clone)]
+struct Fault {
+    budget: Rc<Cell<Option<u64>>>,
+    rng: Rc<Cell<u64>>,
+}
+
+impl Fault {
+    fn tick(&self) -> bool {
+        match self.budget.get() {
+            Some(0) => true,
+            Some(n) => {
+                self.budget.set(Some(n - 1));
+                false
+            }
+            None => false,
+        }
+    }
+    fn coin(&self) -> bool {
+        xorshift(&self.rng) & 1 == 1
+    }
+}
+
+struct MemDev {
+    ss: u64,
+    data: RefCell<Vec<u8>>,
+    layout: Rc<RefCell<Layout>>,
+    fault: Fault,
+}
+
+impl Dev for MemDev {
+    type Buf = Vec<u8>;
+
+    fn buffer(&self, len: usize) -> Vec<u8> {
+        vec![0; len]
+    }
+
+    fn sector_size(&self) -> u64 {
+        self.ss
+    }
+
+    fn layout(&self) -> Result<Layout, String> {
+        if self.fault.tick() {
+            return Err(CRASH.into());
+        }
+        Ok(self.layout.borrow().clone())
+    }
+
+    fn set_part(&self, pid: &Guid, start: u64, ptype: Guid) -> Result<(), String> {
+        let crash = self.fault.tick();
+        if !crash || self.fault.coin() {
+            let mut l = self.layout.borrow_mut();
+            let p = l.parts.iter_mut().find(|p| p.id == *pid).ok_or("no such partition")?;
+            p.start = start;
+            p.ptype = ptype;
+        }
+        if crash {
+            Err(CRASH.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        let ss = self.ss;
+        assert!(off % ss == 0 && buf.len() as u64 % ss == 0 && !buf.is_empty(), "unaligned read {off}+{}", buf.len());
+        if self.fault.tick() {
+            return Err(CRASH.into());
+        }
+        let d = self.data.borrow();
+        buf.copy_from_slice(&d[off as usize..off as usize + buf.len()]);
+        Ok(())
+    }
+
+    fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String> {
+        let ss = self.ss;
+        assert!(off % ss == 0 && buf.len() as u64 % ss == 0 && !buf.is_empty(), "unaligned write {off}+{}", buf.len());
+        let crash = self.fault.tick();
+        let mut d = self.data.borrow_mut();
+        for (i, sector) in buf.chunks(ss as usize).enumerate() {
+            // torn write: on a crash each sector independently made it or not
+            if !crash || self.fault.coin() {
+                let at = off as usize + i * ss as usize;
+                d[at..at + ss as usize].copy_from_slice(sector);
+            }
+        }
+        if crash {
+            Err(CRASH.into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn lock_volume(&self, _start: u64, _len: u64) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+/// Host operations (Resize-Partition, reagentc): atomic-or-absent under a crash,
+/// exactly the assumption resize_step's idempotence is built on.
+struct MemOps {
+    layout: Rc<RefCell<Layout>>,
+    winre_on: Rc<Cell<bool>>,
+    fault: Fault,
+}
+
+impl Ops for MemOps {
+    fn resize(&mut self, part: &Guid, new_len: u64) -> Result<(), String> {
+        let crash = self.fault.tick();
+        if !crash || self.fault.coin() {
+            let mut l = self.layout.borrow_mut();
+            let p = l.parts.iter_mut().find(|p| p.id == *part).ok_or("resize: no such partition")?;
+            p.length = new_len;
+        }
+        if crash {
+            Err(CRASH.into())
+        } else {
+            Ok(())
+        }
+    }
+    fn winre(&mut self, enable: bool) -> Result<(), String> {
+        let crash = self.fault.tick();
+        if !crash || self.fault.coin() {
+            self.winre_on.set(enable);
+        }
+        if crash {
+            Err(CRASH.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct MemAllocStore {
+    text: Rc<RefCell<Option<String>>>,
+    fault: Fault,
+}
+
+impl AllocStore for MemAllocStore {
+    // write-temp + rename: atomic, but a crash may hit before or after it
+    fn save(&mut self, j: &AllocJournal) -> Result<(), String> {
+        let crash = self.fault.tick();
+        if !crash || self.fault.coin() {
+            *self.text.borrow_mut() = Some(j.to_text());
+        }
+        if crash {
+            Err(CRASH.into())
+        } else {
+            Ok(())
+        }
+    }
+    fn remove(&mut self) -> Result<(), String> {
+        let crash = self.fault.tick();
+        if !crash || self.fault.coin() {
+            *self.text.borrow_mut() = None;
+        }
+        if crash {
+            Err(CRASH.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+struct World {
+    dev: MemDev,
+    journal: Rc<RefCell<Option<String>>>,
+    winre_on: Rc<Cell<bool>>,
+    geo: Geo,
+    orig_disk: Vec<u8>,
+    orig_parts: Vec<Part>,
+    /// id -> original partition bytes
+    orig_data: HashMap<Guid, Vec<u8>>,
+    /// the steps the plan produced on the pristine layout (must never change)
+    expected_steps: Vec<Step>,
+}
+
+impl World {
+    fn new(g: &Geo) -> World {
+        let rng = Cell::new(g.seed);
+        let disk: Vec<u8> = (0..g.disk_size()).map(|_| xorshift(&rng) as u8).collect();
+        let parts = vec![
+            Part { number: 1, start: 0, length: LEAD, ptype: guid::EFI, id: id(1) },
+            Part { number: 2, start: g.t_start(), length: g.len_t, ptype: guid::BASIC_DATA, id: id(2) },
+            Part { number: 3, start: g.x_start(), length: g.len_x, ptype: g.xtype, id: id(3) },
+            Part { number: 4, start: g.d_start(), length: g.len_d, ptype: guid::BASIC_DATA, id: id(4) },
+        ];
+        let mut disk = disk;
+        if g.ntfs {
+            for p in &parts {
+                // NTFS signature + the hidden-sectors field (u32 LBA at 0x1C) on both
+                // boot-sector copies, like a real volume's
+                for b in [0u64, p.length - Geo::SS] {
+                    let s = &mut disk[(p.start + b) as usize..];
+                    s[3..11].copy_from_slice(b"NTFS    ");
+                    s[0x1C..0x20].copy_from_slice(&((p.start / Geo::SS) as u32).to_le_bytes());
+                }
+            }
+        }
+        let mut orig_data = HashMap::new();
+        for p in &parts {
+            orig_data.insert(p.id, disk[p.start as usize..(p.start + p.length) as usize].to_vec());
+        }
+        let layout = Layout {
+            disk_guid: id(0),
+            usable_start: 0,
+            usable_end: g.disk_size(),
+            parts: parts.clone(),
+        };
+        let expected_steps = alloc::plan(&layout, 4, 2, g.size, g.winre.then_some(3)).steps;
+        assert!(!expected_steps.is_empty(), "fixture geometry must always plan");
+        let fault = Fault { budget: Rc::new(Cell::new(None)), rng: Rc::new(Cell::new(g.seed ^ 0x9e37)) };
+        World {
+            dev: MemDev { ss: Geo::SS, data: RefCell::new(disk.clone()), layout: Rc::new(RefCell::new(layout)), fault },
+            journal: Rc::new(RefCell::new(None)),
+            winre_on: Rc::new(Cell::new(true)),
+            geo: g.clone(),
+            orig_disk: disk,
+            orig_parts: parts,
+            orig_data,
+            expected_steps,
+        }
+    }
+
+    fn layout(&self) -> Layout {
+        self.dev.layout.borrow().clone()
+    }
+
+    fn part(&self, num: u32) -> Part {
+        self.layout().parts.iter().find(|p| p.number == num).unwrap().clone()
+    }
+
+    /// The plan's final position/length for each partition.
+    fn final_part(&self, num: u32) -> (u64, u64) {
+        let g = &self.geo;
+        match num {
+            1 => (0, LEAD),
+            2 => (g.t_start(), g.len_t + g.size),
+            3 => (g.x_start() + g.size, g.len_x),
+            4 => (g.d_start() + g.size, g.len_d - g.size),
+            _ => unreachable!(),
+        }
+    }
+
+    fn done(&self) -> bool {
+        if self.journal.borrow().is_some() {
+            return false;
+        }
+        let l = self.layout();
+        for (num, ty) in [(1u32, guid::EFI), (2, guid::BASIC_DATA), (3, self.geo.xtype), (4, guid::BASIC_DATA)] {
+            let p = l.parts.iter().find(|p| p.number == num).unwrap();
+            let (start, len) = self.final_part(num);
+            if p.start != start || p.length != len || p.ptype != ty {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// What the CLI does: resume if a journal exists, else plan + run.
+    fn attempt(&self, budget: Option<u64>, chunks: Option<u64>) -> Result<(), String> {
+        if self.done() {
+            return Ok(());
+        }
+        let saved = self.journal.borrow().clone();
+        let j = match saved {
+            Some(t) => AllocJournal::from_text(&t).expect("journal must always parse"),
+            None => alloc::plan(&self.layout(), 4, 2, self.geo.size, self.geo.winre.then_some(3)).journal(DISK),
+        };
+        self.dev.fault.budget.set(budget);
+        let mut store = MemAllocStore { text: self.journal.clone(), fault: self.dev.fault.clone() };
+        let mut ops =
+            MemOps { layout: self.dev.layout.clone(), winre_on: self.winre_on.clone(), fault: self.dev.fault.clone() };
+        let r = alloc::run(&self.dev, &mut store, &mut ops, j, alloc::Crash { step: None, chunks }, &mut |_, _, _| {}, &mut |_, _, _| {});
+        self.dev.fault.budget.set(None);
+        r
+    }
+
+    fn snapshot(&self) -> (Vec<u8>, Vec<Part>, bool) {
+        (self.dev.data.borrow().clone(), self.layout().parts, self.winre_on.get())
+    }
+
+    /// Partition bytes at `start`, with the NTFS hidden-sector fields blanked
+    /// (they legitimately change in the finish phase).
+    fn part_bytes(&self, start: u64, len: u64, from: &[u8]) -> Vec<u8> {
+        let mut v = from[start as usize..(start + len) as usize].to_vec();
+        if self.geo.ntfs {
+            v[0x1C..0x20].fill(0);
+            if len >= Geo::SS {
+                let b = (len - Geo::SS) as usize + 0x1C;
+                v[b..b + 4].fill(0);
+            }
+        }
+        v
+    }
+
+    /// `len` bytes of partition `num`'s original data (hidden fields blanked).
+    fn orig_bytes(&self, num: u32, len: u64) -> Vec<u8> {
+        let p = self.orig_parts.iter().find(|p| p.number == num).unwrap();
+        let orig = &self.orig_data[&p.id];
+        let mut v = orig[..len as usize].to_vec();
+        if self.geo.ntfs {
+            v[0x1C..0x20].fill(0);
+            if len >= Geo::SS {
+                let b = (len - Geo::SS) as usize + 0x1C;
+                v[b..b + 4].fill(0);
+            }
+        }
+        v
+    }
+
+    fn check(&self) {
+        let g = &self.geo;
+        let disk = self.dev.data.borrow();
+        // 1. bytes outside [first moved start, donor old end) never change
+        let lo = g.x_start() as usize;
+        let hi = g.d_end() as usize;
+        assert!(disk[..lo] == self.orig_disk[..lo], "bytes before the moved span changed");
+        assert!(disk[hi..] == self.orig_disk[hi..], "bytes after the donor changed");
+
+        let l = self.layout();
+        let journal = self.journal.borrow().clone();
+        let j = journal.as_deref().map(|t| AllocJournal::from_text(t).expect("journal parses"));
+
+        // 2. the durable record: same steps, sane counters, bound to this disk
+        if let Some(j) = &j {
+            assert_eq!(j.disk_guid, id(0));
+            assert_eq!(j.size, g.size);
+            assert_eq!(j.steps, self.expected_steps, "durable steps changed");
+            assert!(j.done <= j.steps.len());
+            if let Some(inner) = &j.inner {
+                let step = &j.steps[j.done];
+                assert!(matches!(step, Step::Move { part, .. } if *part == inner.part_id), "inner on a non-move step");
+            }
+        }
+
+        // 3. every partition that is not MOVING is whole at its current position;
+        //    a MOVING one is tracked by an embedded inner journal
+        let mut moving: Vec<&Part> = Vec::new();
+        for p in &l.parts {
+            if p.ptype == guid::MOVING {
+                moving.push(p);
+                continue;
+            }
+            let num = p.number;
+            let orig_len = self.orig_parts.iter().find(|o| o.number == num).unwrap().length;
+            let keep = p.length.min(orig_len);
+            assert!(
+                self.part_bytes(p.start, keep, &disk) == self.orig_bytes(num, keep),
+                "partition #{num} damaged at {} (+{} bytes)",
+                p.start,
+                keep
+            );
+        }
+        assert!(moving.len() <= 1, "two partitions MOVING at once");
+        if let Some(p) = moving.first() {
+            let j = j.expect("MOVING without a journal");
+            let inner = j.inner.as_ref().expect("MOVING without an embedded journal — resume would refuse");
+            assert_eq!(inner.part_id, p.id);
+            assert_eq!(inner.disk_guid, id(0));
+            let orig_len = self.orig_parts.iter().find(|o| o.number == p.number).unwrap().length;
+            let len = inner.length;
+            let pending = 0..(len - inner.done);
+            let copied = (len - inner.done)..len;
+            let at_new = self.part_bytes(inner.new_start, len, &disk);
+            let at_old = self.part_bytes(inner.old_start, len, &disk);
+            // the source prefix is the moved partition's own original data
+            let orig = self.orig_bytes(p.number, len.min(orig_len));
+            let r = |r: &std::ops::Range<u64>| r.start as usize..r.end as usize;
+            if matches!(inner.phase, Phase::Copy | Phase::Finish) {
+                assert!(at_new[r(&copied)] == orig[r(&copied)], "journal says copied but destination differs");
+            }
+            if matches!(inner.phase, Phase::Hide | Phase::Copy) {
+                assert!(at_old[r(&pending)] == orig[r(&pending)], "uncopied source damaged");
+            }
+            // hide and finish are a single GPT write each: while MOVING the entry
+            // still points at the old start
+            assert_eq!(p.start, inner.old_start);
+            assert_eq!(p.length, len);
+        }
+
+        // 4. resize sanity: donor and target lengths only ever hold the
+        //    pre- or post-resize values (resize_step's idempotence relies on it)
+        let dlen = self.part(4).length;
+        assert!(dlen == g.len_d || dlen == g.len_d - g.size, "donor length {dlen}");
+        let tlen = self.part(2).length;
+        assert!(tlen == g.len_t || tlen == g.len_t + g.size, "target length {tlen}");
+        assert_eq!(self.part(3).length, g.len_x);
+
+        // 5. when finished, everything is exactly where the plan wanted it
+        if self.done() {
+            for num in 1..=4u32 {
+                let p = self.part(num);
+                let (_, len) = self.final_part(num);
+                let keep = len.min(self.orig_parts.iter().find(|o| o.number == num).unwrap().length);
+                assert!(self.part_bytes(p.start, keep, &disk) == self.orig_bytes(num, keep), "#{num} content wrong");
+                if g.ntfs {
+                    // the fix must have landed where the sector is the partition's own:
+                    // offset 0 always; the last sector only while it is inside the
+                    // partition's own data (an extended target's new tail is absorbed
+                    // foreign bytes and may carry a stale signature)
+                    let orig_len = self.orig_parts.iter().find(|o| o.number == num).unwrap().length;
+                    let mut at = vec![0u64];
+                    if p.length <= orig_len {
+                        at.push(p.length - Geo::SS);
+                    }
+                    for b in at {
+                        let s = &disk[(p.start + b) as usize..];
+                        if &s[3..11] == b"NTFS    " {
+                            let lba = u32::from_le_bytes(s[0x1C..0x20].try_into().unwrap());
+                            assert_eq!(lba, (p.start / Geo::SS) as u32, "#{num} hidden sectors not fixed");
+                        }
+                    }
+                }
+            }
+            if g.winre {
+                assert!(self.winre_on.get(), "WinRE left disabled");
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum T {
+    /// run / resume, crashing after `budget` device+journal+ops operations;
+    /// `chunks` additionally crashes every move's copy loop after N chunks
+    Crash { budget: u64, chunks: Option<u64>, seed: u64 },
+    /// run / resume to completion
+    Run,
+    /// resume with a tampered journal (0 = wrong disk GUID, 1 = done overflow,
+    /// 2 = a pending resize/move step's partition GUID); must refuse without
+    /// touching the disk; the real file is restored afterwards
+    BogusResume { which: u8 },
+    /// replan on the current (possibly mid-operation) layout; must not panic
+    RePlan,
+}
+
+#[derive(Clone, Debug)]
+struct RefState {
+    geo: Geo,
+    finished: bool,
+}
+
+struct Model;
+
+impl ReferenceStateMachine for Model {
+    type State = RefState;
+    type Transition = T;
+
+    fn init_state() -> BoxedStrategy<RefState> {
+        (
+            2u64..8,                                       // len_t, MiB
+            1u64..8,                                       // len_x, MiB
+            1u64..6,                                       // size, MiB
+            1u64..9,                                       // donor headroom above size, MiB
+            prop_oneof![Just(guid::RECOVERY), Just(guid::BASIC_DATA)],
+            any::<bool>(),
+            any::<bool>(),
+            any::<u64>(),
+        )
+            .prop_map(|(lt, lx, size, headroom, xtype, winre, ntfs, seed)| RefState {
+                geo: Geo {
+                    len_t: lt * MIB,
+                    len_x: lx * MIB,
+                    len_d: (size + headroom) * MIB,
+                    size: size * MIB,
+                    xtype,
+                    winre,
+                    ntfs,
+                    seed,
+                },
+                finished: false,
+            })
+            .boxed()
+    }
+
+    fn transitions(s: &RefState) -> BoxedStrategy<T> {
+        if s.finished {
+            return prop_oneof![Just(T::Run), Just(T::RePlan)].boxed();
+        }
+        prop_oneof![
+            10 => (0u64..300, option::of(0u64..6), any::<u64>())
+                .prop_map(|(budget, chunks, seed)| T::Crash { budget, chunks, seed }),
+            2 => Just(T::Run),
+            2 => (0u8..3).prop_map(|which| T::BogusResume { which }),
+            1 => Just(T::RePlan),
+        ]
+        .boxed()
+    }
+
+    fn apply(mut s: RefState, t: &T) -> RefState {
+        if matches!(t, T::Run) {
+            s.finished = true;
+        }
+        s
+    }
+}
+
+impl StateMachineTest for World {
+    type SystemUnderTest = World;
+    type Reference = Model;
+
+    fn init_test(r: &RefState) -> World {
+        let w = World::new(&r.geo);
+        w.check();
+        w
+    }
+
+    fn apply(w: World, _r: &RefState, t: T) -> World {
+        match t {
+            T::Crash { budget, chunks, seed } => {
+                w.dev.fault.rng.set(seed);
+                match w.attempt(Some(budget), chunks) {
+                    Ok(()) => assert!(w.done()),
+                    // "simulated crash" is the engine's chunk-level crash switch
+                    Err(e) => assert!(e == CRASH || e == engine::SIMULATED_CRASH, "unexpected failure: {e}"),
+                }
+            }
+            T::Run => {
+                w.attempt(None, None).expect("run without crashes must succeed");
+                assert!(w.done());
+            }
+            T::BogusResume { which } => {
+                let saved = w.journal.borrow().clone();
+                if let Some(t) = saved {
+                    let mut j = AllocJournal::from_text(&t).unwrap();
+                    match which {
+                        0 => j.disk_guid = id(99),
+                        1 => j.done = j.steps.len() + 1,
+                        _ => {
+                            // break the partition GUID of the next mutating step
+                            match j.steps[j.done..]
+                                .iter_mut()
+                                .find(|s| matches!(s, Step::Shrink { .. } | Step::Move { .. } | Step::Extend { .. }))
+                            {
+                                Some(s) => match s {
+                                    Step::Shrink { part, .. } | Step::Move { part, .. } | Step::Extend { part, .. } => {
+                                        *part = id(99)
+                                    }
+                                    _ => unreachable!(),
+                                },
+                                None => return w, // only WinRE steps left: nothing to tamper
+                            }
+                        }
+                    }
+                    let before = w.snapshot();
+                    let mut store = MemAllocStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
+                    let mut ops = MemOps {
+                        layout: w.dev.layout.clone(),
+                        winre_on: w.winre_on.clone(),
+                        fault: w.dev.fault.clone(),
+                    };
+                    let r = alloc::run(
+                        &w.dev,
+                        &mut store,
+                        &mut ops,
+                        j,
+                        alloc::Crash { step: None, chunks: None },
+                        &mut |_, _, _| {},
+                        &mut |_, _, _| {},
+                    );
+                    assert!(r.is_err(), "tampered journal must be rejected");
+                    assert_eq!(w.snapshot(), before, "rejected resume touched the disk");
+                    // the real file was never touched by the tampering attempt;
+                    // (a real resume would have rewritten the same text anyway)
+                    *w.journal.borrow_mut() = Some(t);
+                }
+            }
+            T::RePlan => {
+                // mid-operation the on-disk state is strange (shrunk donor, MOVING
+                // types); planning over it must at least not panic. The CLI refuses
+                // earlier on journal-file-exists, which this level does not model.
+                let _ = alloc::plan(&w.layout(), 4, 2, w.geo.size, w.geo.winre.then_some(3));
+            }
+        }
+        w
+    }
+
+    fn check_invariants(w: &World, _r: &RefState) {
+        w.check();
+    }
+
+    /// Liveness: whatever happened before, one clean run finishes the composite.
+    fn teardown(w: World, _r: RefState) {
+        w.attempt(None, None).expect("final run must succeed");
+        assert!(w.done());
+        w.check();
+    }
+}
+
+prop_state_machine! {
+    #![proptest_config(ProptestConfig { cases: 400, failure_persistence: None, ..ProptestConfig::default() })]
+    #[test]
+    fn alloc_crash_resume_state_machine(sequential 1..20 => World);
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 300, failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// The composite journal text round-trips through any legal state.
+    #[test]
+    fn alloc_journal_text_roundtrip(
+        lt in 2u64..8, lx in 1u64..8, size in 1u64..5, headroom in 1u64..6,
+        xtype in prop_oneof![Just(guid::RECOVERY), Just(guid::BASIC_DATA)],
+        winre in any::<bool>(), done_frac in 0usize..=100, inner in any::<bool>(),
+    ) {
+        let g = Geo {
+            len_t: lt * MIB, len_x: lx * MIB, len_d: (size + headroom) * MIB,
+            size: size * MIB, xtype, winre, ntfs: false, seed: 1,
+        };
+        let w = World::new(&g);
+        let mut j = alloc::plan(&w.layout(), 4, 2, g.size, g.winre.then_some(3)).journal(DISK);
+        j.done = j.steps.len() * done_frac / 100;
+        if inner {
+            if let Some(Step::Move { part, orig_type, from, to, length, .. }) = j.steps.get(j.done).cloned() {
+                j.inner = Some(partmove::engine::Journal {
+                    disk: DISK, disk_guid: id(0), part_id: part, orig_type,
+                    old_start: from, new_start: to, length, chunk: (to - from).min(MIB),
+                    phase: Phase::Copy, done: length / 3,
+                });
+            }
+        }
+        prop_assert_eq!(AllocJournal::from_text(&j.to_text()).unwrap().steps, j.steps);
+    }
+}

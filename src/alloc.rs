@@ -52,6 +52,16 @@ impl Step {
             | Step::WinreEnable { num, .. } => num,
         }
     }
+    /// The partition GUID the step acts on.
+    pub fn part_guid(&self) -> &Guid {
+        match self {
+            Step::WinreDisable { part, .. }
+            | Step::Shrink { part, .. }
+            | Step::Move { part, .. }
+            | Step::Extend { part, .. }
+            | Step::WinreEnable { part, .. } => part,
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -502,8 +512,14 @@ pub fn run<D: Dev, S: AllocStore, O: Ops>(
         return Err("journal: done beyond steps".into());
     }
     // disk numbers can shift between boots; the GUID is what the journal is bound to
-    if d.layout()?.disk_guid != j.disk_guid {
+    let l = d.layout()?;
+    if l.disk_guid != j.disk_guid {
         return Err("journal's disk GUID does not match; refusing".into());
+    }
+    // every partition the journal names must still exist — checked before any op,
+    // so a crafted journal cannot run real work and only then fail
+    if j.steps.iter().any(|s| l.find_id(s.part_guid()).is_none()) {
+        return Err("journal's partition is gone".into());
     }
     // the durable record exists before the first step's mutation
     store.save(&j)?;
