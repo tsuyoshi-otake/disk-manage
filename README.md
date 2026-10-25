@@ -1,14 +1,15 @@
 # disk-manage
 
-Windows 用のディスク操作 CLI 2 本 (Rust)。
+Windows 用のディスク操作 CLI 2 本と、それを包む GUI (Rust)。
 
 | ツール | できること |
 |---|---|
 | `partmove` | GPT パーティションをデータごと同じディスク上の別の位置へスライドする。`C | 回復 | D` の並びで D を縮めて C を広げる、など Windows 標準機能ではできない配置換え用 |
 | `ssdclone` | 起動中の Windows のシステムディスクを、そのまま別の SSD へ複製する (SSD 移行用) |
+| `disk-manage-gui` | 上の 2 本を `--json` で呼ぶ GUI。ディスク一覧・OS の移行・パーティションの移動・「C: を広げる」・中断した作業の再開を、画面ごとの説明つきウィザードで行う |
 
 > [!WARNING]
-> **実験段階です (v0.1.x)。** 正しさはモデル検査・プロパティベーステスト・ミューテーションテスト・
+> **実験段階です (v0.x)。** 正しさはモデル検査・プロパティベーステスト・ミューテーションテスト・
 > VHDX・VMware で検証していますが、**物理ディスクでの実績はまだありません**。
 > 使う前に必ずバックアップを取ってください。既知の制限は [Issues](../../issues) にあります。
 >
@@ -17,8 +18,10 @@ Windows 用のディスク操作 CLI 2 本 (Rust)。
 
 ## 入手
 
-[Releases](../../releases) の zip に `partmove.exe` と `ssdclone.exe` が入っています (静的 CRT、
-追加ランタイム不要)。**管理者として開いたターミナル**から実行します。
+[Releases](../../releases) の zip に `partmove.exe`・`ssdclone.exe`・`disk-manage-gui.exe` が入っています
+(静的 CRT、追加ランタイム不要)。CLI は**管理者として開いたターミナル**から実行します。GUI は 3 つを同じ
+フォルダに置いたまま `disk-manage-gui.exe` を起動します (管理者権限を要求します。WebView2 ランタイムは
+Windows 10/11 に標準で入っています)。
 
 ソースからビルドする場合 (Rust 1.85 以降、MSVC ツールチェーン):
 
@@ -278,6 +281,15 @@ verify が VSS ストアの領域で失敗し、VSS ストア等の除外を入�
 書き戻される。暗号化した OS ボリュームの複製・読み戻し照合は BitLocker の復号が効くぶん遅い
 (この環境では約 40 分)。
 
+デュアルブートでの `allocate` (2026-10-25, `tests/vmware/dualboot-test.ps1`): PASS。ユーザー環境と同じ
+`MSR | EFI | C: Win11 | 回復 | D: 2 つ目の Windows | 回復` (SATA, UEFI, GPT, 110 GB) で、稼働中の Windows 11 から
+D: → C: へ 30 GiB を CLI と実物の GUI (WebView2 の CDP 経由で操作) の両方で移した。2 つ目の Windows は Win7 の
+メディアがないため Windows 10 評価版で代用。D: にページファイルがある間は事前チェックが拒否すること、
+C: 40 → 70 GiB、ハッシュ 235 件一致、両ボリュームとも NoErrorsFound、WinRE が移動先で有効、移動した D: から
+Windows 10 が起動しパーティション GUID が不変であることを確認。BCD は GUID でパーティションを指すため修正は不要。
+この検証で、回復パーティションの移動後に `reagentc /enable` が失敗する不具合 (ReAgent.xml が旧オフセットを持つ)
+を見つけ、`reagentc /setreimage` を先に行うよう修正した。失敗した実行は `partmove resume` で完走した。
+
 VMware テストの前提: VMware Workstation 15.5 以降 (Hyper-V 有効のホストでは WHP 経由で動く)、
 Windows 11 評価版 ISO (`-Iso`)、`-Dir` (既定 `X:\Virtual Machines\ssdclone-test`) に約 60 GB。
 Windows 11 の TPM/セキュアブート要件は DISM 展開なので問われない。
@@ -300,8 +312,11 @@ src/
   confirm.rs, runlog.rs        --apply 前の宛先確認プロンプトと実行ログ
   win.rs                       Win32 (ディスク/ボリューム IOCTL、特権)
   vss.rs                       VSS リクエスター (IVssBackupComponents: スナップショットセット、ライター)
+  alloc.rs                     partmove allocate の複合ステップ計画・ジャーナル・再開
+  json.rs                      --json のイベント出力 (docs/json-protocol.md)
   main.rs                      partmove CLI
   bin/ssdclone.rs              ssdclone CLI
+gui/                           disk-manage-gui (Tauri v2。gui/ui/ は素の HTML/CSS/JS、CLI を --json で呼ぶ)
 examples/vss_probe.rs          VSS リクエスターのホスト確認用
 spec/                          TLA+ 仕様と TLC 設定
 tests/                         PBT (Rust) と VHDX / VMware の結合テスト (PowerShell)

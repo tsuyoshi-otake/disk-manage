@@ -231,7 +231,7 @@ function handleRunEvent(ev) {
         r.overall.done = ev.overall_done ?? r.overall.done;
         r.overall.total = ev.overall_total ?? r.overall.total;
         r.rate = ev.rate ?? r.rate;
-        r.stepText = `#${pt?.label ?? ev.step} — データをコピーしています`;
+        r.stepText = `${pt?.label ?? `#${ev.step}`} — データをコピーしています`;
       } else if (r.kind === 'clone') {
         const pt = r.parts.find((p) => p.index === ev.partition);
         if (pt) { pt.done = ev.done; pt.state = 'active'; }
@@ -317,7 +317,7 @@ function buildShell() {
   const nav = h('nav', { id: 'nav' },
     h('div', { class: 'nav-group' },
       NAV.map((n) => h('button', {
-        class: 'ni', 'data-route': n.route, 'data-test': `nav-${n.key}`,
+        class: 'ni', 'data-route': n.route, 'data-test': `nav-${n.key}`, title: n.label(),
         onclick: () => ctx.go(n.route),
         onmouseenter: () => guide.show(guide.section(n.label(), n.g, 'info')),
         onmouseleave: () => guide.show(),
@@ -343,6 +343,8 @@ function buildShell() {
   const main = h('main', { id: 'main' }, h('div', { id: 'screen' }));
   app.append(titlebar, h('div', { id: 'body' }, nav, main, guideEl));
   guide.mount(document.getElementById('g-body'));
+  guide.autoFit();
+  window.addEventListener('resize', guide.autoFit);
   paintThemeBtn();
 }
 

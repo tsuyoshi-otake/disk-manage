@@ -20,6 +20,15 @@ export function stick(html) {
 export function show(html) {
   render(html ?? sticky);
 }
+// Below this window width the guide starts collapsed so the wizard keeps room;
+// an explicit open/close by the user wins until the next width-class change.
+const NARROW_PX = 1100;
+let narrow = null;
+export function autoFit() {
+  const n = window.innerWidth < NARROW_PX;
+  if (n !== narrow) { narrow = n; setCollapsed(n); }
+}
+
 export function setCollapsed(v) {
   collapsed = v;
   document.getElementById('guide')?.classList.toggle('collapsed', collapsed);

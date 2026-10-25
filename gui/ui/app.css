@@ -234,6 +234,19 @@ b, strong { font-weight: 600; }
   color: var(--ink-2); cursor: pointer;
 }
 #guide.collapsed .g-open { display: block; }
+
+/* narrow windows (small screens, high DPI scaling): give the wizard the width */
+@media (max-width: 1100px) {
+  #nav { width: 200px; }
+  #screen { padding: 18px 18px 60px; }
+}
+@media (max-width: 900px) {
+  #nav { width: 58px; padding: 12px 8px; }
+  #nav .ni-t, #nav .nav-sep, #nav .nav-group.dim { display: none; }
+  #nav .ni, #nav .ni.on { justify-content: center; padding: 9px 0; }
+  #nav .ni-badge { position: absolute; top: 2px; right: 2px; }
+  .plan-cols { grid-template-columns: 1fr; }
+}
 .g-open:hover { background: var(--surface-2); }
 .g-mute { color: var(--ink-3); }
 
