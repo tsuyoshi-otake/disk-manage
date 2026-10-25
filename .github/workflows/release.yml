@@ -42,22 +42,31 @@ jobs:
         run: cargo test --release --locked
       - name: cargo build --release
         run: cargo build --release --locked
+      # the GUI crate has its own workspace + lockfile under gui/
+      - name: cargo test --release (gui)
+        run: cargo test --release --locked --manifest-path gui/Cargo.toml
+      - name: cargo build --release (gui)
+        run: cargo build --release --locked --manifest-path gui/Cargo.toml
       - name: Package
         shell: bash
         env:
           NAME: ${{ steps.ver.outputs.name }}
         run: |
           mkdir -p "dist/$NAME"
-          cp target/release/partmove.exe target/release/ssdclone.exe README.md "dist/$NAME/"
+          cp target/release/partmove.exe target/release/ssdclone.exe gui/target/release/disk-manage-gui.exe README.md "dist/$NAME/"
           # the license files land on a different branch; ship them once they exist
           for f in LICENSE-MIT LICENSE-APACHE; do [ -f "$f" ] && cp "$f" "dist/$NAME/"; done
           if grep -a -i -l -E 'vcruntime140|api-ms-win-crt-' "dist/$NAME"/*.exe; then
             echo "::error::exe imports the dynamic CRT"; exit 1
           fi
+          # the WebView2 loader is linked statically (wry); check nothing needs WebView2Loader.dll
+          if grep -a -i -l 'WebView2Loader\.dll' "dist/$NAME"/disk-manage-gui.exe; then
+            echo "::error::disk-manage-gui.exe needs an external WebView2Loader.dll"; exit 1
+          fi
           cd dist
           pwsh -NoProfile -Command "Compress-Archive -Path '$NAME' -DestinationPath '$NAME.zip'"
           sha256sum -b "$NAME.zip" > SHA256SUMS.txt
-          (cd "$NAME" && sha256sum -b partmove.exe ssdclone.exe) >> SHA256SUMS.txt
+          (cd "$NAME" && sha256sum -b partmove.exe ssdclone.exe disk-manage-gui.exe) >> SHA256SUMS.txt
           cat SHA256SUMS.txt
       - uses: actions/upload-artifact@v7
         with:

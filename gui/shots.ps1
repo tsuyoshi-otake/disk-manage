@@ -4,7 +4,7 @@ param(
   [string]$Out = 'X:\disk-manage-wt\reports\gui-shots',
   [string]$Edge = 'C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe'
 )
-$ErrorActionPreference = 'Stop'
+$ErrorActionPreference = 'Continue'
 $base = (Resolve-Path "$PSScriptRoot\ui\index.html").Path -replace '\\', '/'
 New-Item -ItemType Directory -Force -Path $Out | Out-Null
 

@@ -95,7 +95,7 @@ function actionBar(ctx) {
   const p = (d?.partitions ?? []).find((x) => x.number === st.sel.part);
   if (!d || !p) return h('span');
   const mv = movable(d, p);
-  const moveReason = { sys: S.move.systemDisk, moving: S.move.moving, novol: S.move.noVolume, kind: S.move.noKind }[mv] ?? null;
+  const moveReason = { sysvol: S.move.sysvol, moving: S.move.moving, novol: S.move.noVolume, kind: S.move.noKind }[mv] ?? null;
   const label = `#${p.number} ${p.volume?.letters?.[0] ?? p.type_name} (${fmtBytes(p.length)})`;
   return h('div', { class: 'actbar' },
     h('div', { class: 'act-sel' }, '選択中: ', h('b', {}, `ディスク ${d.number} ${label}`)),
@@ -156,7 +156,7 @@ export function resumeScreen(ctx) {
             askConfirm(ctx, target, S.confirm.moveWarn, () => {
               ctx.beginRun('resume', `partmove resume`);
               ctx.go('resume/run');
-              invoke('resume_move').catch((e) => ctx.runError(String(e)));
+              invoke('resume_move', { allowSystem: d?.system === true }).catch((e) => ctx.runError(String(e)));
             });
           },
         }))));

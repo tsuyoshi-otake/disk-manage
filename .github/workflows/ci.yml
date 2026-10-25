@@ -48,6 +48,22 @@ jobs:
           n=$(wc -l < "$RUNNER_TEMP/lints.txt")
           if [ "$rc" -ne 0 ] || [ "$n" -ne 0 ]; then echo "::error title=clippy::$n lint(s), exit $rc"; exit 1; fi
 
+  gui:
+    name: gui build + test (windows)
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0  # v2.9.3
+        with:
+          workspaces: gui
+      - name: cargo test --release
+        run: cargo test --release --locked --manifest-path gui/Cargo.toml
+      - name: cargo build --release
+        run: cargo build --release --locked --manifest-path gui/Cargo.toml
+
   tlc:
     name: TLC model check
     # Plain Java, so it runs on the cheaper Linux runner.

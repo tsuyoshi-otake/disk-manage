@@ -44,8 +44,12 @@ pub fn journal_args(journal: &Path) -> Vec<String> {
     ]
 }
 
-/// `partmove move <disk#> <partition#> --to <offset> --journal <file> [--apply --yes] --json`
-pub fn move_args(disk: u32, partition: u32, to: u64, journal: &Path, apply: bool) -> Vec<String> {
+/// `partmove move <disk#> <partition#> --to <offset> --journal <file> [--allow-system-disk] [--apply --yes] --json`
+///
+/// `allow_system` is needed for partitions on the disk Windows is running from;
+/// the GUI sets it whenever the disk has `system: true` (the CLI still refuses
+/// volumes it cannot lock, e.g. C:, EFI, MSR).
+pub fn move_args(disk: u32, partition: u32, to: u64, journal: &Path, apply: bool, allow_system: bool) -> Vec<String> {
     let mut a = vec![
         "move".into(),
         disk.to_string(),
@@ -55,6 +59,9 @@ pub fn move_args(disk: u32, partition: u32, to: u64, journal: &Path, apply: bool
         "--journal".into(),
         path_arg(journal),
     ];
+    if allow_system {
+        a.push("--allow-system-disk".into());
+    }
     if apply {
         a.extend(["--apply".into(), "--yes".into()]);
     }
@@ -62,9 +69,12 @@ pub fn move_args(disk: u32, partition: u32, to: u64, journal: &Path, apply: bool
     a
 }
 
-/// `partmove resume --journal <file> [--apply --yes] --json`
-pub fn resume_args(journal: &Path, apply: bool) -> Vec<String> {
+/// `partmove resume --journal <file> [--allow-system-disk] [--apply --yes] --json`
+pub fn resume_args(journal: &Path, apply: bool, allow_system: bool) -> Vec<String> {
     let mut a = vec!["resume".into(), "--journal".into(), path_arg(journal)];
+    if allow_system {
+        a.push("--allow-system-disk".into());
+    }
     if apply {
         a.extend(["--apply".into(), "--yes".into()]);
     }
@@ -189,7 +199,7 @@ mod tests {
 
     #[test]
     fn move_plan_is_dry_run() {
-        let a = move_args(2, 4, 1_000_000_000, &jpath(), false);
+        let a = move_args(2, 4, 1_000_000_000, &jpath(), false, false);
         assert_eq!(
             a,
             [
@@ -202,13 +212,25 @@ mod tests {
 
     #[test]
     fn move_apply_adds_yes_before_json() {
-        let a = move_args(2, 4, 42, &jpath(), true);
+        let a = move_args(2, 4, 42, &jpath(), true, false);
         assert_eq!(&a[a.len() - 3..], ["--apply", "--yes", "--json"]);
     }
 
     #[test]
+    fn move_system_disk_flag() {
+        let a = move_args(0, 4, 42, &jpath(), true, true);
+        assert!(a.contains(&"--allow-system-disk".to_string()));
+        // flag must come before --apply so the gate sees it
+        let i = a.iter().position(|s| s == "--allow-system-disk").unwrap();
+        let j = a.iter().position(|s| s == "--apply").unwrap();
+        assert!(i < j);
+        let b = move_args(0, 4, 42, &jpath(), true, false);
+        assert!(!b.contains(&"--allow-system-disk".to_string()));
+    }
+
+    #[test]
     fn resume_apply() {
-        let a = resume_args(&jpath(), true);
+        let a = resume_args(&jpath(), true, false);
         assert_eq!(
             a,
             [
@@ -220,6 +242,8 @@ mod tests {
                 "--json"
             ]
         );
+        let b = resume_args(&jpath(), true, true);
+        assert!(b.contains(&"--allow-system-disk".to_string()));
     }
 
     #[test]

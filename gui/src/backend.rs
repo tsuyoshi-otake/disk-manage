@@ -200,10 +200,11 @@ pub async fn plan_clone(source: u32, target: u32, opts: CloneOpts) -> Result<Val
 }
 
 #[tauri::command]
-pub async fn plan_move(disk: u32, partition: u32, to: u64) -> Result<Value, String> {
+pub async fn plan_move(disk: u32, partition: u32, to: u64, allow_system: Option<bool>) -> Result<Value, String> {
     let journal = journal_path();
+    let allow_system = allow_system.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        run_oneshot("partmove.exe", cli::move_args(disk, partition, to, &journal, false))
+        run_oneshot("partmove.exe", cli::move_args(disk, partition, to, &journal, false, allow_system))
     })
     .await
     .map_err(|e| e.to_string())?
@@ -228,14 +229,15 @@ pub async fn run_move(
     disk: u32,
     partition: u32,
     to: u64,
+    allow_system: Option<bool>,
 ) -> Result<(), String> {
-    let args = cli::move_args(disk, partition, to, &journal_path(), true);
+    let args = cli::move_args(disk, partition, to, &journal_path(), true, allow_system.unwrap_or(false));
     start_run(&app, &state, "partmove.exe", args)
 }
 
 #[tauri::command]
-pub async fn resume_move(app: AppHandle, state: State<'_, AppState>) -> Result<(), String> {
-    let args = cli::resume_args(&journal_path(), true);
+pub async fn resume_move(app: AppHandle, state: State<'_, AppState>, allow_system: Option<bool>) -> Result<(), String> {
+    let args = cli::resume_args(&journal_path(), true, allow_system.unwrap_or(false));
     start_run(&app, &state, "partmove.exe", args)
 }
 

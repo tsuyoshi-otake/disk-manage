@@ -134,12 +134,13 @@ function clonePlan({ source, target, opts = {} }) {
   });
 }
 
-function movePlan({ disk: dnum, partition, to }) {
+function movePlan({ disk: dnum, partition, to, allowSystem }) {
   const d = disk(dnum);
   if (!d) return err(`disk ${dnum} not found`);
   const p = d.partitions.find((x) => x.number === partition);
   if (!p) return err(`partition ${partition} not found`);
-  if (d.system) return err(`disk ${dnum} holds the running Windows; refusing without --allow-system-disk`);
+  if (d.system && !allowSystem) return err(`disk ${dnum} holds the running Windows; refusing without --allow-system-disk`);
+  if (d.system && (p.volume?.letters ?? []).includes('C:')) return err(`cannot lock or dismount volume C:\\ (it holds the running Windows)`);
   const distance = Math.abs(to - p.start);
   return P({
     event: 'plan', disk: dnum, partition, part_id: p.id, type_name: p.kind,
@@ -218,7 +219,7 @@ export function invoke(cmd, a = {}) {
         simulate('clone', cloneEvents(plan), 9500);
       });
     case 'run_move':
-      return movePlan({ disk: a.disk, partition: a.partition, to: a.to }).then((plan) => {
+      return movePlan({ disk: a.disk, partition: a.partition, to: a.to, allowSystem: a.allowSystem }).then((plan) => {
         setJournal({ version: 1, exists: true, disk: a.disk, part_id: plan.part_id, phase: 'copy', done: Math.round(plan.length * 0.35), length: plan.length, from: plan.from, to: plan.to });
         simulate('move', moveEvents(plan), 7000);
         at(7600, () => setJournal({ version: 1, exists: false }));

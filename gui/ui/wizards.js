@@ -273,14 +273,20 @@ function startCloneRun(ctx, st) {
 // ============================ MOVE ========================================
 
 // GUI-side movability mirror of partmove's checks: a volume the tool can
-// lock+dismount (rules out EFI/MSR), not mid-move, not the running system disk.
+// lock+dismount (rules out EFI/MSR), not mid-move. On the running system disk
+// only volumes Windows lets go of are offered (not C:, EFI, MSR); those runs
+// pass --allow-system-disk.
 const MOVABLE_KINDS = new Set(['basic', 'recovery']);
 export function movable(d, p) {
-  if (d.system) return 'sys';
   if (p.kind === 'moving') return 'moving';
-  if (!MOVABLE_KINDS.has(p.kind)) return 'kind';
+  if (!MOVABLE_KINDS.has(p.kind)) return d.system ? 'sysvol' : 'kind';
   if (!p.volume) return 'novol';
+  if (d.system && (p.volume.letters ?? []).includes('C:')) return 'sysvol';
   return true;
+}
+
+export function moveAllowSystem(d) {
+  return d.system === true;
 }
 
 export function moveScreen(ctx) {
@@ -298,16 +304,15 @@ function moveDisk(ctx, st) {
     guide.section('パーティションの移動とは', 'パーティションをデータごと同じディスク上の別の位置へずらします。C: を広げたいのに直後に回復パーティションがあって Windows 標準では拡張できない、という場面で使います。', 'move') +
     guide.section('このステップで', guide.list([
       'GPT 形式のディスクが対象です。',
-      '起動中の Windows があるディスクは GUI では選べません。',
+      '起動中の Windows があるディスクでも、Windows が手放せるパーティション (回復・データ) は動かせます。',
+      'C:・EFI・MSR は起動中は動かせません (起動時実行は今後対応予定)。',
     ]), 'check')
   );
   const disks = ctx.state.disks ?? [];
   const cards = disks.map((d) => {
-    const usable = !d.system && d.style === 'gpt' && (d.partitions ?? []).some((p) => movable(d, p) === true) && !d.error;
-    const reason = d.system ? S.move.systemDisk
-      : d.error ? d.error
+    const usable = d.style === 'gpt' && (d.partitions ?? []).some((p) => movable(d, p) === true) && !d.error;
+    const reason = d.error ? d.error
       : d.style !== 'gpt' ? `${d.style.toUpperCase()} ディスクには対応していません (ベーシック GPT のみ)`
-      : !(d.partitions ?? []).length ? '移動できるパーティションがありません'
       : '移動できるパーティションがありません';
     return radioDiskCard(d, {
       checked: st.disk === d.number,
@@ -336,7 +341,7 @@ function movePart(ctx, st) {
       'システムの入ったパーティション・MSR などは動かせません。',
     ]), 'info')
   );
-  const why = { sys: S.move.systemDisk, novol: S.move.noVolume, moving: S.move.moving, kind: S.move.noKind };
+  const why = { sysvol: S.move.sysvol, novol: S.move.noVolume, moving: S.move.moving, kind: S.move.noKind };
   const tbl = partTable(d, {
     selected: st.part,
     movable: (p) => movable(d, p) === true,
@@ -482,8 +487,24 @@ function movePlan(ctx, st) {
   const startRun = () => {
     ctx.beginRun('move', `partmove move ${st.disk} ${st.part} --to ${st.to}`);
     ctx.go('move/run');
-    invoke('run_move', { disk: st.disk, partition: st.part, to: st.to }).catch((e) => ctx.runError(String(e)));
+    invoke('run_move', { disk: st.disk, partition: st.part, to: st.to, allowSystem: moveAllowSystem(d) }).catch((e) => ctx.runError(String(e)));
   };
+  // dry-run the real CLI once per (disk, part, to): refuses surface here, not at apply
+  const planKey = `${st.disk}:${st.part}:${st.to}`;
+  if (st.planKey !== planKey) {
+    st.planKey = planKey; st.planErr = null; st.planOk = false;
+    invoke('plan_move', { disk: st.disk, partition: st.part, to: st.to, allowSystem: moveAllowSystem(d) })
+      .then(() => { st.planOk = true; ctx.rerender(); })
+      .catch((e) => { st.planErr = String(e); ctx.rerender(); });
+  }
+  if (st.planErr) {
+    return wizFrame(ctx, MOVE_STEPS, 3, {
+      title: S.move.planTitle, why: S.move.planWhy,
+      content: h('div', {},
+        callout('danger', 'error', S.errors.loadFailed, st.planErr),
+        btn('移動先に戻る', { ic: 'arrowL', onclick: () => ctx.go('move/position'), cls: 'mt' })),
+    });
+  }
   return wizFrame(ctx, MOVE_STEPS, 3, {
     title: S.move.planTitle, why: S.move.planWhy,
     content,
@@ -491,6 +512,7 @@ function movePlan(ctx, st) {
       back: () => ctx.go('move/position'),
       next: () => askConfirm(ctx, d, S.confirm.moveWarn, startRun),
       nextLabel: '確認へ進む',
+      nextDisabled: !st.planOk, nextTitle: '計画を検証しています…',
     }),
   });
 }

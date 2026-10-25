@@ -112,7 +112,7 @@ export function forDisk(d) {
   else if (d.source_error) why.push(`移行元にできません: ${d.source_error}`);
   if (d.target_ok) can.push('「OS を SSD/HDD に移行」の移行先にできます (内容はすべて消えます)');
   else if (d.target_error) why.push(`移行先にできません: ${d.target_error}`);
-  if (d.system) why.push('起動中の Windows があるため、このディスク上のパーティション移動は GUI ではできません');
+  if (d.system) why.push('起動中の Windows があるディスクです。C:・EFI・MSR は動かせませんが、それ以外のボリューム (回復・D: など) は --allow-system-disk で動かせます。典型的な流れ: D: や回復パーティションを後ろへずらして C: の後ろに空きを作り、C: を拡張します (C: の拡張は Windows 標準か今後の #12 で)');
   if (can.length) h += section(S.guide.canDo, list(can), 'check');
   if (why.length) h += section(S.guide.whyNot, list(why), 'warn');
   return h;

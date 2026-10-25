@@ -1,7 +1,7 @@
 // App shell: title bar, left nav, guide panel, hash router, run-event reducer.
 import { S } from './strings.js';
 import { icon, iconHtml, logo } from './icons.js';
-import { h, chip, btn } from './components.js';
+import { h, chip, btn, callout } from './components.js';
 import * as guide from './guide.js';
 import { invoke, listen, isMock } from './backend.js';
 import { homeScreen, resumeScreen, logsScreen } from './screens.js';
@@ -426,4 +426,12 @@ async function boot() {
   render();
 }
 
-boot();
+boot().catch((e) => {
+  // last-resort surface: a boot failure must never leave a silent blank window
+  console.error(e);
+  const screen = document.getElementById('screen');
+  if (screen) {
+    screen.replaceChildren(h('div', { class: 'home' },
+      callout('danger', 'error', S.errors.loadFailed, String(e?.stack ?? e))));
+  }
+});
