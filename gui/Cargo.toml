@@ -1,6 +1,6 @@
 [package]
 name = "disk-manage-gui"
-version = "0.3.0"
+version = "0.3.1"
 description = "GUI wrapper for the partmove and ssdclone CLIs"
 edition = "2021"
 rust-version = "1.85"
