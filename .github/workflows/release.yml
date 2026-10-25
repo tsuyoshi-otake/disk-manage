@@ -1,15 +1,15 @@
 name: Release
 
-# Tag push (vX.Y.Z, must match Cargo.toml): build, zip, SHA256SUMS.txt, GitHub pre-release.
-# workflow_dispatch, and branch pushes that change this file: the same build, uploaded as a
-# workflow artifact only (no release). The branch trigger tests edits to this workflow before a
+# Tag push (vX.Y.Z, must match Cargo.toml): build, zip, Inno Setup installer, SHA256SUMS.txt,
+# GitHub pre-release. workflow_dispatch, and branch pushes that change this file or the installer:
+# the same build, uploaded as a workflow artifact only (no release). The branch trigger tests edits to this workflow before a
 # tag depends on them, and registers it so `gh workflow run --ref <branch>` works before it is on
 # the default branch. (Path filters do not apply to tag pushes.)
 on:
   push:
     tags: ['v*']
     branches: ['**']
-    paths: ['.github/workflows/release.yml']
+    paths: ['.github/workflows/release.yml', 'installer/**', 'scripts/*installer*.ps1', 'scripts/ensure-inno.ps1']
   workflow_dispatch:
 
 permissions:
@@ -70,14 +70,32 @@ jobs:
           fi
           cd dist
           pwsh -NoProfile -Command "Compress-Archive -Path '$NAME' -DestinationPath '$NAME.zip'"
-          sha256sum -b "$NAME.zip" > SHA256SUMS.txt
+      - name: Installer
+        run: |
+          $iscc = ./scripts/ensure-inno.ps1
+          ./scripts/build-installer.ps1 -IsccPath $iscc
+          $setup = "installer/out/$($env:NAME -replace '-windows-x64$', '')-setup.exe"
+          if (-not (Test-Path -LiteralPath $setup)) { throw "installer missing: $setup" }
+          Copy-Item -LiteralPath $setup dist/
+        env:
+          NAME: ${{ steps.ver.outputs.name }}
+      - name: SHA256SUMS
+        shell: bash
+        env:
+          NAME: ${{ steps.ver.outputs.name }}
+        run: |
+          cd dist
+          setup="${NAME%-windows-x64}-setup.exe"
+          sha256sum -b "$NAME.zip" "$setup" > SHA256SUMS.txt
           (cd "$NAME" && sha256sum -b partmove.exe ssdclone.exe disk-manage-gui.exe) >> SHA256SUMS.txt
           cat SHA256SUMS.txt
+          echo "SETUP=$setup" >> "$GITHUB_ENV"
       - uses: actions/upload-artifact@v7
         with:
           name: ${{ steps.ver.outputs.name }}
           path: |
             dist/${{ steps.ver.outputs.name }}.zip
+            dist/${{ env.SETUP }}
             dist/SHA256SUMS.txt
           if-no-files-found: error
           retention-days: 7
@@ -102,11 +120,12 @@ jobs:
         # without verbatim, git drops the "## " headings as comments), minus its
         # first line (the tag name). Read through the API: --notes-from-tag needs a local clone.
         run: |
-          grep " \*$NAME.zip\$" SHA256SUMS.txt | sha256sum -c -
+          SETUP="${NAME%-windows-x64}-setup.exe"
+          grep -E " \*($NAME\.zip|$SETUP)\$" SHA256SUMS.txt | sha256sum -c -
           tag=$(gh api "repos/$GITHUB_REPOSITORY/git/ref/tags/$GITHUB_REF_NAME" --jq 'select(.object.type == "tag") | .object.sha')
           [ -n "$tag" ] || { echo "::error::$GITHUB_REF_NAME is not an annotated tag"; exit 1; }
           gh api "repos/$GITHUB_REPOSITORY/git/tags/$tag" --jq .message | sed '1d' | sed '/./,$!d' > notes.md
           [ -s notes.md ] || { echo "::error::the tag message has no release notes"; exit 1; }
-          gh release create "$GITHUB_REF_NAME" "$NAME.zip" SHA256SUMS.txt \
+          gh release create "$GITHUB_REF_NAME" "$NAME.zip" "$SETUP" SHA256SUMS.txt \
             --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
             --title "$GITHUB_REF_NAME (実験版)" --notes-file notes.md

@@ -56,8 +56,10 @@ fn normalize(p: PathBuf) -> PathBuf {
     out
 }
 
-/// The CLIs ship next to the GUI exe in the release zip; in development they
-/// are in the root crate's `target/release`.
+/// The CLIs ship next to the GUI exe in the release zip and the installer; in
+/// development they are in the root crate's `target/release`. Release builds
+/// never look there: the GUI runs elevated, and the build machine's path
+/// (e.g. `D:\a\...` on CI) may be writable by a standard user on the target.
 fn find_cli(name: &str) -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
@@ -65,13 +67,15 @@ fn find_cli(name: &str) -> Option<PathBuf> {
             candidates.push(dir.join(name));
         }
     }
-    candidates.push(normalize(
-        Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("target")
-            .join("release")
-            .join(name),
-    ));
+    if cfg!(debug_assertions) {
+        candidates.push(normalize(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("..")
+                .join("target")
+                .join("release")
+                .join(name),
+        ));
+    }
     candidates.into_iter().find(|p| p.is_file())
 }
 

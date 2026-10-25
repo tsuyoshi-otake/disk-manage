@@ -18,10 +18,20 @@ Windows 用のディスク操作 CLI 2 本と、それを包む GUI (Rust)。
 
 ## 入手
 
-[Releases](../../releases) の zip に `partmove.exe`・`ssdclone.exe`・`disk-manage-gui.exe` が入っています
-(静的 CRT、追加ランタイム不要)。CLI は**管理者として開いたターミナル**から実行します。GUI は 3 つを同じ
-フォルダに置いたまま `disk-manage-gui.exe` を起動します (管理者権限を要求します。WebView2 ランタイムは
-Windows 10/11 に標準で入っています)。
+[Releases](../../releases) に 2 つの形があります。
+
+- **インストーラー `disk-manage-vX.Y.Z-setup.exe`** (おすすめ): `C:\Program Files\disk-manage` に 3 つの exe を
+  入れ、スタートメニュー (任意でデスクトップ) にショートカットを作ります。アンインストールは「設定 → アプリ」から。
+  - インストール先は Program Files 内に限られます。GUI は管理者権限で動き、同じフォルダの `partmove.exe` /
+    `ssdclone.exe` を実行するため、標準ユーザーが書き換えられる場所には置けないようにしています。
+  - partmove / ssdclone の実行中は、インストール (更新) もアンインストールも拒否します。
+  - 実行ログ (`%ProgramData%\disk-manage\logs`) とジャーナルはアンインストールしても残ります。
+  - コード署名がまだないため、初回は SmartScreen の警告が出ます ([#8](../../issues/8))。ダウンロードしたら
+    `SHA256SUMS.txt` と照合してください。
+- **zip `disk-manage-vX.Y.Z-windows-x64.zip`** (ポータブル): 展開した 3 つを同じフォルダに置いたまま使います。
+
+どちらも静的 CRT で、追加のランタイムはいりません (WebView2 ランタイムは Windows 10/11 に標準で入っています)。
+GUI は `disk-manage-gui.exe` を起動します (管理者権限を要求します)。CLI は**管理者として開いたターミナル**から実行します。
 
 ソースからビルドする場合 (Rust 1.85 以降、MSVC ツールチェーン):
 
@@ -317,6 +327,7 @@ src/
   main.rs                      partmove CLI
   bin/ssdclone.rs              ssdclone CLI
 gui/                           disk-manage-gui (Tauri v2。gui/ui/ は素の HTML/CSS/JS、CLI を --json で呼ぶ)
+installer/                     Inno Setup のインストーラー (setup.iss、ウィザード画像)。scripts/build-installer.ps1 でビルド
 examples/vss_probe.rs          VSS リクエスターのホスト確認用
 spec/                          TLA+ 仕様と TLC 設定
 tests/                         PBT (Rust) と VHDX / VMware の結合テスト (PowerShell)
