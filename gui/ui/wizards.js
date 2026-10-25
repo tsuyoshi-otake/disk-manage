@@ -540,7 +540,7 @@ export function runScreen(ctx, st) {
     guide.warn(cancelBody)
   );
   const rows = h('div', { class: 'run-parts' },
-    run.parts.map((pt) => h('div', { class: `rp ${pt.state}` },
+    run.parts.map((pt) => h('div', { class: `rp ${pt.state}`, 'data-test': pt.step ? `run-step-${pt.index}` : undefined },
       h('div', { class: 'rp-t' },
         h('span', { class: 'rp-name' }, pt.label),
         h('span', { class: 'rp-st', html:
@@ -566,7 +566,7 @@ export function runScreen(ctx, st) {
           stat(S.run.speed, fmtRate(run.rate)),
           stat(S.run.remain, run.done ? 'まもなく' : eta(run.rate, run.overall.total - run.overall.done) ?? '—'),
           stat('', run.cmd ?? '')),
-        h('div', { class: 'ro-step' }, icon('info', 14), h('span', {}, `${S.run.stepNow}: ${run.stepText}`))),
+        h('div', { class: 'ro-step', 'data-test': 'run-now' }, icon('info', 14), h('span', {}, `${S.run.stepNow}: ${run.stepText}`))),
       h('h3', { class: 'run-h' }, run.kind === 'alloc' ? 'ステップごと' : S.run.perPart),
       rows,
       callout('info', 'power', S.clone.powerTitle, powerBody)),
@@ -599,7 +599,7 @@ export function doneScreen(ctx, st) {
   return wizFrame(ctx, stepsFor(run?.kind ?? 'clone'), doneStepIdx(run?.kind ?? 'clone'), {
     title: doneTitle,
     why: doneWhy,
-    content: h('div', {},
+    content: h('div', { 'data-test': 'run-done' },
       callout('ok', 'check', isResume ? S.resume.doneTitle : doneTitle,
         done?.seconds ? `所要時間: ${fmtDuration(done.seconds)}` : null),
       h('h3', { class: 'run-h' }, S.clone.nextTitle),
