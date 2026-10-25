@@ -152,7 +152,7 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
         checks: Vec::new(),
     };
 
-    let size_ok = if size == 0 || size % MIB != 0 {
+    let size_ok = if size == 0 || !size.is_multiple_of(MIB) {
         checks.push(
             Check::new("size", Status::Fail, "サイズ", format!("{size} bytes is not a whole number of MiB"))
                 .fix("サイズは 1 MiB の倍数で指定してください"),
@@ -239,11 +239,8 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
     if size_ok && donor_len_ok && checks.iter().all(|c| c.status != Status::Fail) {
         // WinRE is disabled before anything touches its partition and re-enabled
         // after the moves, so a stranded mid-move state is never the live WinRE.
-        if let Some(wnum) = winre {
-            if mv.iter().any(|p| p.number == wnum) {
-                let g = mv.iter().find(|p| p.number == wnum).unwrap().id;
-                steps.push(Step::WinreDisable { num: wnum, part: g });
-            }
+        if let Some(wp) = winre.and_then(|w| mv.iter().find(|p| p.number == w)) {
+            steps.push(Step::WinreDisable { num: wp.number, part: wp.id });
         }
         steps.push(Step::Shrink {
             num: b.number,
@@ -262,11 +259,8 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
                 length,
             });
         }
-        if let Some(wnum) = winre {
-            if mv.iter().any(|p| p.number == wnum) {
-                let g = mv.iter().find(|p| p.number == wnum).unwrap().id;
-                steps.push(Step::WinreEnable { num: wnum, part: g });
-            }
+        if let Some(wp) = winre.and_then(|w| mv.iter().find(|p| p.number == w)) {
+            steps.push(Step::WinreEnable { num: wp.number, part: wp.id });
         }
         steps.push(Step::Extend {
             num: a.number,
@@ -347,10 +341,10 @@ impl AllocJournal {
                     "steps" => nsteps = Some(v.parse::<usize>().map_err(|_| "journal: bad steps")?),
                     "inner" => inner = Some(v.to_string()),
                     _ => {
-                        if let Some(rest) = k.strip_prefix('s') {
-                            if let Ok(i) = rest.parse::<usize>() {
-                                raw_steps.push((i, v.to_string()));
-                            }
+                        if let Some(rest) = k.strip_prefix('s')
+                            && let Ok(i) = rest.parse::<usize>()
+                        {
+                            raw_steps.push((i, v.to_string()));
                         }
                     }
                 }

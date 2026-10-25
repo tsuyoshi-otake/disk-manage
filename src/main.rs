@@ -905,10 +905,8 @@ fn run_alloc(j: AllocJournal, o: &Opts) -> Result<(), String> {
         } else {
             eprintln!("step {n}/{total_steps}: {} {}", step_desc(s), if done { "done" } else { "running" });
         }
-        if done {
-            if let alloc::Step::Move { length, .. } = s {
-                copied.set(copied.get() + length);
-            }
+        if done && let alloc::Step::Move { length, .. } = s {
+            copied.set(copied.get() + length);
         }
     };
     let mut on_progress = |n: u64, done: u64, total: u64| {
