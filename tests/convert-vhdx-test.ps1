@@ -33,6 +33,12 @@ function Assert-Seq($ev, [string[]]$want) {
 
 # Hash every file under $root\data and return (name, hash) pairs.
 function Get-Hashes([string]$letter) {
+    # the volume may take a moment to mount again after a layout change
+    for ($t = 0; $t -lt 30 -and -not (Test-Path "${letter}:\data"); $t++) { Start-Sleep 1 }
+    if (-not (Test-Path "${letter}:\data")) {
+        Get-Partition -DiskNumber $disk | Format-Table PartitionNumber, Offset, Size, Type, DriveLetter, IsOffline | Out-Host
+        Get-Volume | Where-Object DriveLetter | Format-Table DriveLetter, FileSystemLabel, FileSystem, Size | Out-Host
+    }
     @(Get-ChildItem "${letter}:\data" -File | ForEach-Object {
         [PSCustomObject]@{ Name = $_.Name; Hash = (Get-FileHash $_.FullName).Hash }
     })
@@ -53,19 +59,21 @@ function Set-PartLetter([int]$disk, [int64]$offset, [char]$letter) {
 }
 # The partition list Windows reports, reduced to (offset,size) pairs in order.
 function Get-Ranges([int]$n) {
-    @(Get-Partition -DiskNumber $n -ErrorAction SilentlyContinue | Sort-Object Offset |
+    @(Get-Partition -DiskNumber $n -ErrorAction SilentlyContinue | Where-Object { $_.MbrType -notin 5, 15 } | Sort-Object Offset |
         ForEach-Object { [PSCustomObject]@{ Offset = $_.Offset; Size = $_.Size } })
 }
 function Compare-Ranges($before, $after, [string]$what) {
     if (Compare-Object $before $after -Property Offset, Size) {
-        throw "partition ranges changed by $what: $($before | ConvertTo-Json -Compress) -> $($after | ConvertTo-Json -Compress)"
+        throw "partition ranges changed by ${what}: $($before | ConvertTo-Json -Compress) -> $($after | ConvertTo-Json -Compress)"
     }
 }
 
 try {
     # three letters the test can rely on across re-enumerations
-    $L = [char[]]([int][char]'U'..[int][char]'Z') | Where-Object { -not (Test-Path "${_}:\") }
-    if ($L.Count -lt 3) { throw "need three free drive letters U:-Z:" }
+    # GetLogicalDrives also lists stale DOS-device links a dead volume left behind
+    $used = [IO.Directory]::GetLogicalDrives() | ForEach-Object { $_[0] }
+    $L = [char[]]([int][char]'M'..[int][char]'Z') | Where-Object { $_ -notin $used }
+    if ($L.Count -lt 3) { throw "need three free drive letters M:-Z:" }
     ($L1, $L2, $L3) = $L[0..2]
 
     # fresh VHDX; diskpart cannot set the sector size, so 4Kn goes through virtdisk.dll
@@ -90,16 +98,19 @@ create partition logical
 format fs=fat32 quick label=TL2
 assign letter=$L3
 "@ | Out-Null
-    $disk = (Get-DiskImage $vhd | Get-Disk).Number
+    $img = Get-DiskImage $vhd | Get-Disk
+    if ($img.BusType -ne 'File Backed Virtual') { throw "disk $($img.Number) is not the test VHDX" }
+    $disk = $img.Number
     Write-Host "test disk = $disk (MBR, $((Get-Disk $disk).LogicalSectorSize)-byte sectors, letters ${L1}: ${L2}: ${L3}:)"
     if ((Get-Disk $disk).PartitionStyle -ne 'MBR') { throw "expected an MBR disk" }
     if ((Get-Disk $disk).LogicalSectorSize -ne $SectorSize) { throw "expected $SectorSize-byte sectors" }
     $parts0 = Get-Ranges $disk
-    if ($parts0.Count -ne 3) { throw "expected 3 partitions (1 primary + 2 logical), got $($parts0.Count)" }
+    if ($parts0.Count -ne 3) { Get-Partition -DiskNumber $disk | Format-Table PartitionNumber, Offset, Size, Type, MbrType | Out-Host; throw "expected 3 partitions (1 primary + 2 logical), got $($parts0.Count)" }
 
     # files + hashes on all three volumes
     $rng = [System.Security.Cryptography.RandomNumberGenerator]::Create()
     foreach ($d in @($L1, $L2, $L3)) {
+        for ($t = 0; $t -lt 30 -and -not (Test-Path "${d}:\"); $t++) { Start-Sleep 1 }
         New-Item -ItemType Directory -Force "${d}:\data" | Out-Null
         0..3 | ForEach-Object { $b = New-Object byte[] (4MB + 1000 * $_); $rng.GetBytes($b); [IO.File]::WriteAllBytes("${d}:\data\f$_.bin", $b) }
     }
@@ -151,6 +162,8 @@ assign letter=$L3
     & $exe convert $disk --to gpt --apply --crash-after 2 --yes --log $log | Out-Null
     if ($LASTEXITCODE -ne 99) { throw "expected simulated crash (exit 99), got $LASTEXITCODE" }
     Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk noerr`nattach vdisk" | Out-Null
+    Start-Sleep 2
+    $disk = (Get-DiskImage $vhd | Get-Disk).Number
     $style = (Get-Disk $disk).PartitionStyle
     if ($style -notin 'MBR', 'GPT') { throw "disk does not parse after the crash ($style)" }
     if (@(Get-Ranges $disk).Count -eq 0) { throw "no partitions readable after the crash" }
@@ -168,6 +181,8 @@ assign letter=$L3
     & $exe convert $disk --to mbr --apply --crash-after 1 --yes --log $log | Out-Null
     if ($LASTEXITCODE -ne 99) { throw "expected simulated crash (exit 99), got $LASTEXITCODE" }
     Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk noerr`nattach vdisk" | Out-Null
+    Start-Sleep 2
+    $disk = (Get-DiskImage $vhd | Get-Disk).Number
     $style = (Get-Disk $disk).PartitionStyle
     if ($style -notin 'MBR', 'GPT') { throw "disk does not parse after the crash ($style)" }
     if (@(Get-Ranges $disk).Count -eq 0) { throw "no partitions readable after the crash" }
@@ -186,7 +201,7 @@ assign letter=$L3
 
     Write-Host '--- refusals'
     $sys = (Get-Disk | Where-Object IsSystem).Number
-    $out = & $exe convert $sys --to mbr --apply --yes 2>&1 | ForEach-Object { "$_" }
+    $out = & $exe convert $sys --to mbr 2>&1 | ForEach-Object { "$_" }
     if ($LASTEXITCODE -eq 0 -or -not ($out -match 'running Windows')) { $out; throw "system disk not refused" }
     $out = & $exe convert $disk --to bogus 2>&1 | ForEach-Object { "$_" }
     if ($LASTEXITCODE -eq 0 -or -not ($out -match '--to must be')) { $out; throw "bogus --to not refused" }
