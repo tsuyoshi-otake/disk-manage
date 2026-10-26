@@ -19,6 +19,7 @@ use windows_sys::Win32::System::Com::{
 };
 
 const VSS_CTX_BACKUP: i32 = 0;
+const VSS_CTX_ALL: i32 = -1; // 0xffffffff
 const VSS_VOLSNAP_ATTR_NO_AUTORECOVERY: i32 = 0x2;
 const VSS_BT_COPY: i32 = 5;
 const VSS_S_ASYNC_FINISHED: HRESULT = 0x0004_230A;
@@ -656,10 +657,11 @@ pub fn delete_shadows_on(volume: &str) -> Result<usize, String> {
     let mut bc = null_mut();
     check(unsafe { CreateVssBackupComponentsInternal(&mut bc) }, "CreateVssBackupComponents")?;
     let bc = Com(bc);
-    // DeleteSnapshots needs an initialized requester; the context gates Query,
-    // not deletion — restore points (CLIENT_ACCESSIBLE) delete under plain BACKUP.
+    // DeleteSnapshots needs an initialized requester, and its context gates what it
+    // can see: under VSS_CTX_BACKUP a restore point (CLIENT_ACCESSIBLE) is
+    // VSS_E_OBJECT_NOT_FOUND — VSS_CTX_ALL, as vssadmin uses, reaches every kind
     check(vcall!(bc, INITIALIZE_FOR_BACKUP, null() => BSTR), "InitializeForBackup")?;
-    check(vcall!(bc, SET_CONTEXT, VSS_CTX_BACKUP => i32), "SetContext")?;
+    check(vcall!(bc, SET_CONTEXT, VSS_CTX_ALL => i32), "SetContext")?;
     let mut n = 0usize;
     for id in ids {
         let mut del = 0i32;

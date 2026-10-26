@@ -191,7 +191,7 @@ fn shadow_check(f: &Facts) -> Option<Check> {
                         "このボリュームにシステムの復元ポイントの記憶域があります ({} 個、使用中 {} / 上限 {})。記憶域のファイルは移動できません",
                         s.snapshots,
                         gib(s.used),
-                        gib(s.maximum),
+                        if s.maximum == u64::MAX { "なし".to_string() } else { gib(s.maximum) },
                     ),
                 )
                 .fix(format!(
