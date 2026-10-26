@@ -25,6 +25,9 @@
 #          CDP driver clicks through the wizard, screenshots each step, then verify+Win10
 #   pfgui: on the GUI copy (after allocgui): pagefile -> D:, the GUI must show the refusal
 #          with its remedy; cdp-pf.ps1 clicks 「ページファイルを移す」 and 「今すぐ再起動」 (issue #24)
+#   winre: on the GUI copy: WinRE staged by reagentc itself (as on a Setup install), v0.3.2
+#          allocate 256M (D: shrinks on every run) must fail at /setreimage (the user's host), the current build resumes
+#          it (-OldPartmove: the v0.3.2 partmove.exe)
 #
 # Every stage that attaches the VHD or runs the VM takes the heavy lock
 # (X:\disk-manage-locks\heavy) and waits for it like AGENTS-BRIEF.md says.
@@ -38,7 +41,9 @@ param(
     [int]$DiskGB = 110,
     [int]$ExpGB = 8,
     [int]$AllocGB = 30,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'oobe11', 'oobe10', 'bcdexp', 'bcdfin', 'alloccli', 'mkcopy', 'allocgui', 'pfgui')] [string[]]$Stage = 'all',
+    [ValidateSet('all', 'build', 'provision', 'payload', 'oobe11', 'oobe10', 'bcdexp', 'bcdfin', 'alloccli', 'mkcopy', 'allocgui', 'pfgui', 'winre')] [string[]]$Stage = 'all',
+    [string]$OldPartmove = 'X:\rel032\partmove-0.3.2.exe',
+    [int]$WinreMemMB = 3072,
     [int]$TimeoutMin = 150,
     [int]$LockWaitMin = 300
 )
@@ -396,11 +401,11 @@ function Payload {
     } finally { Dismount-Vhd }
 }
 
-function Write-Vmx([string]$serial, [string]$Vmx = $vmx, [string]$Disk = 'source.vmdk', [string]$Name = 'dualboot-test') {
+function Write-Vmx([string]$serial, [string]$Vmx = $vmx, [string]$Disk = 'source.vmdk', [string]$Name = 'dualboot-test', [int]$MemMB = 4096) {
     $lines = @(
         '.encoding = "UTF-8"', 'config.version = "8"', 'virtualHW.version = "16"',
         "displayName = `"$Name`"", 'guestOS = "windows9-64"', 'firmware = "efi"',
-        'memsize = "4096"', 'numvcpus = "2"', 'msg.autoAnswer = "TRUE"', 'uuid.action = "keep"',
+        "memsize = `"$MemMB`"", 'numvcpus = "2"', 'msg.autoAnswer = "TRUE"', 'uuid.action = "keep"',
         'ethernet0.present = "FALSE"', 'usb.present = "FALSE"', 'sound.present = "FALSE"', 'floppy0.present = "FALSE"',
         'serial0.present = "TRUE"', 'serial0.fileType = "file"', "serial0.fileName = `"$serial`"",
         'sata0.present = "TRUE"', 'sata0:0.present = "TRUE"', "sata0:0.fileName = `"$Disk`"",
@@ -635,5 +640,24 @@ try {
             Get-ChildItem $shotsOut | Select-Object Name, Length | Format-Table -AutoSize
         } finally { Dismount-Vhd $gvhd }
         if (-not $done) { throw "the guest never reported PFGUI DONE" }
+    }
+    if (Has 'winre') {
+        $gvhd = Join-Path $GuiDir 'gui.vhd'
+        $gvmx = Join-Path $GuiDir 'gui.vmx'
+        if (-not (Test-Path $gvhd)) { throw "no GUI copy at $gvhd" }
+        if (-not (Test-Path $OldPartmove)) { throw "no v0.3.2 partmove at $OldPartmove" }
+        if (Test-Running $gvmx) { throw "the GUI VM is running" }
+        Build-Guest
+        $n = Mount-Vhd $gvhd; try {
+            $ids = Ids
+            $w = Vol-Letter $n $ids.win11part $L.Win
+            Set-Content "${w}:\ssdtest\mode.txt" 'winre'
+            Remove-Item -ErrorAction SilentlyContinue "${w}:\ssdtest\step.txt", "${w}:\ssdtest\winre.json"
+            Copy-Item -Force $exe, "$PSScriptRoot\guest11.ps1", $idsFile "${w}:\ssdtest\"
+            Copy-Item -Force $OldPartmove "${w}:\ssdtest\pm032.exe"
+            Set-BcdDefault 'win11'
+        } finally { Dismount-Vhd $gvhd }
+        Write-Vmx 'serial-winre.log' $gvmx 'gui.vmdk' 'dualboot-gui' $WinreMemMB
+        Start-Vm 'serial-winre.log' 'WINRE DONE' 0 $gvmx $GuiDir
     }
 } finally { Exit-Lock }

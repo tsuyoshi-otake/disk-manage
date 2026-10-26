@@ -311,6 +311,15 @@ Windows 10 が起動しパーティション GUID が不変であることを確
 この検証で、回復パーティションの移動後に `reagentc /enable` が失敗する不具合 (ReAgent.xml が旧オフセットを持つ)
 を見つけ、`reagentc /setreimage` を先に行うよう修正した。失敗した実行は `partmove resume` で完走した。
 
+WinRE の再有効化 (2026-10-26, `-Stage winre`): PASS。Windows のセットアップが入れた WinRE は
+`reagentc /disable` でイメージが `C:\Windows\System32\Recovery` に戻り、回復パーティションが空になる。
+v0.3.2 はそこへ `/setreimage` して「指定されたパスに有効なイメージが見つかりませんでした」で止まった
+(実機で発生、journal は done=4)。素の `/enable` も頼れない: C: に空きがあると C: 自身に置き、
+別の回復パーティションに古い WinRE があるとそちらを拾って 0x64e で失敗する。v0.3.3 からは
+イメージを移動先の回復パーティションへコピーし直してから `/setreimage` + `/enable` し、有効化を
+確かめてから System32 側を消す。VM で v0.3.2 の失敗を再現し、v0.3.3 の `resume` で WinRE が
+移動先で有効になり C: が広がること、再起動後も有効なことを確認。
+
 VMware テストの前提: VMware Workstation 15.5 以降 (Hyper-V 有効のホストでは WHP 経由で動く)、
 Windows 11 評価版 ISO (`-Iso`)、`-Dir` (既定 `X:\Virtual Machines\ssdclone-test`) に約 60 GB。
 Windows 11 の TPM/セキュアブート要件は DISM 展開なので問われない。
