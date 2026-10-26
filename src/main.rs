@@ -966,7 +966,7 @@ fn print_alloc_plan(p: &alloc::Plan, max_size: Option<u64>) {
     } else if p.free > 0 {
         println!(
             "plan: use {} of unallocated space between the partitions, give {} to #{} (#{} stays untouched)",
-            mib(p.free), mib(p.size), p.target, p.donor
+            mib(p.free.min(p.size)), mib(p.size), p.target, p.donor
         );
     } else {
         println!("plan: take {} off #{}, give to #{}", gib(p.size), p.donor, p.target);
