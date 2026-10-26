@@ -43,6 +43,7 @@ fn last_err(what: &str) -> String {
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
+const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_NO_MORE_FILES: u32 = 18;
 const ERROR_HANDLE_EOF: u32 = 38;
 const ERROR_MORE_DATA: u32 = 234;
@@ -519,6 +520,9 @@ fn disk_extents(h: &Handle) -> Result<Vec<(u32, u64, u64)>, String> {
                 // NumberOfDiskExtents already holds the full count on a truncated reply
                 b = vec![0u64; 1 + 3 * (b[0] as u32 as usize) + 1];
             }
+            // a CD/DVD drive or a mounted ISO (CDFS/UDF) has no disk extents at all:
+            // it lies on no disk partmove touches, and must not fail the whole listing
+            Err(e) if err_code(&e) == Some(ERROR_INVALID_FUNCTION) => return Ok(Vec::new()),
             Err(e) => return Err(e),
         }
     }

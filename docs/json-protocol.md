@@ -512,7 +512,8 @@ after the partition (to grow it by taking space from a later partition, use
   (`--size` as given, or `length` + `--by`).
 - `min_length`: `Get-PartitionSupportedSize`'s `SizeMin` — the shrink floor set
   by immovable files; null when the query was not made or failed (a non-NTFS
-  partition has no answer).
+  partition has no answer). It is queried for any NTFS partition, so `--by 0`
+  (a failing `size` check, nothing else changes) is a read-only bounds probe.
 - `max_length`: the effective extend ceiling — `length` plus `free_after` (the
   free bytes directly after the partition, up to the next partition's start or
   the usable end), tightened further when `Get-PartitionSupportedSize` reports a
