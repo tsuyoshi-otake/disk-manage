@@ -10,6 +10,8 @@ pub mod clone;
 pub mod engine;
 pub mod gpt;
 pub mod guid;
+/// the NTFS allocation bitmap read back from the raw (dismounted) volume
+pub mod ntfs;
 /// PagingFiles entries: which drives hold a pagefile, and moving it off a drive
 pub mod pagefile;
 pub mod support;

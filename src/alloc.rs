@@ -954,8 +954,8 @@ mod tests {
             self.data.borrow_mut()[off as usize..off as usize + buf.len()].copy_from_slice(buf);
             Ok(())
         }
-        fn lock_volume(&self, _s: u64, _l: u64) -> Result<Option<(Vec<u8>, u64)>, String> {
-            Ok(None)
+        fn lock_volume(&self, _s: u64, _l: u64) -> Result<(), String> {
+            Ok(())
         }
     }
 

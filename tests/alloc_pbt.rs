@@ -25,6 +25,7 @@ use partmove::alloc::{self, AllocJournal, AllocStore, Ops, Step};
 use partmove::clone::NtfsGeom;
 use partmove::engine::{self, Dev, Layout, Part, Phase};
 use partmove::guid::{self, Guid};
+use partmove::ntfs;
 use proptest::option;
 use proptest::prelude::*;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
@@ -110,6 +111,20 @@ impl Geo {
     fn donor_shift(&self) -> u64 {
         self.shift(self.mids.len())
     }
+    /// the volume length partition `num`'s BPB declares: the donor shrinks its
+    /// filesystem inside Resize-Partition before the move
+    fn vol_len(&self, num: u32, part_len: u64) -> u64 {
+        if num == self.donor_num() {
+            part_len - self.donor_shift()
+        } else {
+            part_len
+        }
+    }
+    /// the synthetic image needs room for the MFT records (cluster 1, 7 KiB) and
+    /// one bitmap run — a donor shrunk below that yields no readable bitmap
+    fn has_image(vol: u64) -> bool {
+        vol / Self::SS / Self::SPC >= 4
+    }
     /// original starts of the candidates, in start order
     fn cand_starts(&self) -> Vec<u64> {
         let mut v = Vec::with_capacity(self.mids.len() + 1);
@@ -161,7 +176,6 @@ impl Fault {
 
 struct MemDev {
     ss: u64,
-    ntfs: bool,
     data: RefCell<Vec<u8>>,
     layout: Rc<RefCell<Layout>>,
     fault: Fault,
@@ -230,20 +244,8 @@ impl Dev for MemDev {
         }
     }
 
-    fn lock_volume(&self, start: u64, len: u64) -> Result<Option<(Vec<u8>, u64)>, String> {
-        if !self.ntfs {
-            return Ok(None);
-        }
-        let l = self.layout.borrow();
-        let Some(p) = l.parts.iter().find(|p| p.start == start && p.length == len) else {
-            return Ok(None);
-        };
-        // a MOVING volume cannot be mounted: its bitmap is unreadable and the
-        // copy list must come from the journal
-        if p.ptype == guid::MOVING {
-            return Ok(None);
-        }
-        Ok(Some((Geo::bitmap_of(len), Geo::clusters_of(len))))
+    fn lock_volume(&self, _start: u64, _len: u64) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -347,21 +349,23 @@ impl World {
         let mut disk = disk;
         if g.ntfs {
             for p in &parts {
+                // every data partition carries a readable NTFS volume (the EFI has
+                // none): BPB, a clean $Volume record and a $Bitmap record whose data
+                // sits in the volume's last cluster — the engine reads it straight
+                // off the disk once the volume is locked + dismounted
+                if p.number != 1 && Geo::has_image(g.vol_len(p.number, p.length)) {
+                    let vol = g.vol_len(p.number, p.length);
+                    let bm = Geo::bitmap_of(vol);
+                    let run = bm.len().div_ceil((Geo::SS * Geo::SPC) as usize) as u64;
+                    let img = ntfs::test_image(Geo::SS, Geo::SPC, vol / Geo::SS, &bm, &[(vol / Geo::SS / Geo::SPC - run, run)], false);
+                    disk[p.start as usize..p.start as usize + img.len()].copy_from_slice(&img);
+                }
                 // NTFS signature + the hidden-sectors field (u32 LBA at 0x1C) on both
                 // boot-sector copies, like a real volume's
                 for b in [0u64, p.length - Geo::SS] {
                     let s = &mut disk[(p.start + b) as usize..];
                     s[3..11].copy_from_slice(b"NTFS    ");
                     s[0x1C..0x20].copy_from_slice(&((p.start / Geo::SS) as u32).to_le_bytes());
-                }
-                // plus a BPB the engine's NtfsGeom parser accepts, so its lock_volume
-                // bitmap turns into a copy list — data partitions only, EFI has none
-                if p.number != 1 {
-                    let s = &mut disk[p.start as usize..];
-                    s[0x0B..0x0D].copy_from_slice(&(Geo::SS as u16).to_le_bytes());
-                    s[0x0D] = Geo::SPC as u8;
-                    s[0x28..0x30].copy_from_slice(&(p.length / Geo::SS).to_le_bytes());
-                    s[510..512].copy_from_slice(&[0x55, 0xAA]);
                 }
             }
         }
@@ -393,7 +397,7 @@ impl World {
         }
         let fault = Fault { budget: Rc::new(Cell::new(None)), rng: Rc::new(Cell::new(g.seed ^ 0x9e37)) };
         World {
-            dev: MemDev { ss: Geo::SS, ntfs: g.ntfs, data: RefCell::new(disk.clone()), layout: Rc::new(RefCell::new(layout)), fault },
+            dev: MemDev { ss: Geo::SS, data: RefCell::new(disk.clone()), layout: Rc::new(RefCell::new(layout)), fault },
             journal: Rc::new(RefCell::new(None)),
             winre_on: Rc::new(Cell::new(true)),
             geo: g.clone(),
@@ -498,15 +502,20 @@ impl World {
         v
     }
 
-    /// The copy list the engine derives for partition `num`'s move of `len` bytes
-    /// (the BPB reports the pre-shrink size; the bitmap count is the shrunk one's).
-    fn move_ranges(&self, num: u32, len: u64) -> Vec<(u64, u64)> {
+    /// The copy list the engine derives for partition `num`'s move of `len` bytes;
+    /// None when the disk yields no bitmap (a full copy, which is also what a
+    /// non-NTFS world does).
+    fn move_ranges(&self, num: u32, len: u64) -> Option<Vec<(u64, u64)>> {
         if !self.geo.ntfs {
-            return vec![(0, len)];
+            return None;
         }
         let orig_len = self.orig_parts.iter().find(|p| p.number == num).unwrap().length;
-        let geom = NtfsGeom { bytes_per_sector: Geo::SS, cluster_size: Geo::SS * Geo::SPC, total_sectors: orig_len / Geo::SS };
-        engine::ntfs_extents(&geom, &Geo::bitmap_of(len), Geo::clusters_of(len), len, Geo::SS).unwrap_or_else(|| vec![(0, len)])
+        let vol = self.geo.vol_len(num, orig_len);
+        if !Geo::has_image(vol) {
+            return None;
+        }
+        let geom = NtfsGeom { bytes_per_sector: Geo::SS, cluster_size: Geo::SS * Geo::SPC, total_sectors: vol / Geo::SS };
+        engine::ntfs_extents(&geom, &Geo::bitmap_of(vol), vol / Geo::SS / Geo::SPC, len, Geo::SS)
     }
 
     /// Partition `num`'s bytes at its destination once its move has run: the
@@ -519,7 +528,7 @@ impl World {
         let Some(Step::Move { from, to, length, .. }) = step else { unreachable!("#{num} has no move step") };
         let (from, to, length) = (*from, *to, *length);
         let mut v = self.orig_disk[to as usize..(to + length) as usize].to_vec();
-        for &(o, l) in &self.move_ranges(num, length) {
+        for &(o, l) in &self.move_ranges(num, length).unwrap_or_else(|| vec![(0, length)]) {
             let (o, l) = (o as usize, l as usize);
             v[o..o + l].copy_from_slice(&self.orig_disk[from as usize + o..from as usize + o + l]);
         }
@@ -596,11 +605,9 @@ impl World {
             assert_eq!(inner.disk_guid, id(0));
             let orig_len = self.orig_parts.iter().find(|o| o.number == p.number).unwrap().length;
             let len = inner.length;
-            // the copy list the journal carries is the one this volume's bitmap
-            // yields — never re-derived on resume
-            if self.geo.ntfs {
-                assert_eq!(inner.extents, Some(self.move_ranges(p.number, len)), "inner extents differ");
-            }
+            // the copy list the journal carries is exactly the one the raw disk's
+            // bitmap yields — past Hide it is never re-derived
+            assert_eq!(inner.extents, self.move_ranges(p.number, len), "inner extents differ");
             // `done` counts into the piece sequence (a sparse copy's list may skip
             // the volume's free space); it must sit on a piece boundary
             let pieces = inner.pieces();

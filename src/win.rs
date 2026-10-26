@@ -452,12 +452,11 @@ impl Dev for Disk {
         Ok(())
     }
 
-    fn lock_volume(&self, start: u64, len: u64) -> Result<Option<(Vec<u8>, u64)>, String> {
-        let mut bitmap = None;
-        for h in lock_volumes_overlapping(self.number, start, len, &mut bitmap)? {
+    fn lock_volume(&self, start: u64, len: u64) -> Result<(), String> {
+        for h in lock_volumes_overlapping(self.number, start, len)? {
             self.locks.borrow_mut().push(h);
         }
-        Ok(bitmap)
+        Ok(())
     }
 }
 
@@ -653,12 +652,7 @@ pub fn volume_label_for(disk: u32, start: u64) -> Option<String> {
 /// name but keeps a mounted filesystem that still write-protects the extent — invisible to
 /// the MountManager enumeration. Absent numbers fail with ERROR_FILE_NOT_FOUND; anything
 /// else that cannot be opened or queried is a hard error, never a silent skip.
-fn lock_volumes_overlapping(
-    disk: u32,
-    start: u64,
-    len: u64,
-    bitmap: &mut Option<(Vec<u8>, u64)>,
-) -> Result<Vec<Handle>, String> {
+fn lock_volumes_overlapping(disk: u32, start: u64, len: u64) -> Result<Vec<Handle>, String> {
     let mut out = Vec::new();
     for n in 1..=4096 {
         let dev = format!(r"\\.\HarddiskVolume{n}");
@@ -671,16 +665,9 @@ fn lock_volumes_overlapping(
         if !exts.iter().any(|&(d, off, x)| d == disk && off < start + len && off + x > start) {
             continue;
         }
-        // the volume that is exactly the range can yield its allocation bitmap (cluster 0
-        // at `start`), but only while locked and still mounted — the dismount right after
-        // ends that
-        let covers = exts.len() == 1 && exts[0] == (disk, start, len);
         let h = Handle::open(&dev, true, 0)?;
         h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut [])
             .map_err(|e| format!("cannot lock {dev} (files open? pagefile?): {e}"))?;
-        if covers {
-            *bitmap = volume_bitmap(&h).ok();
-        }
         h.ioctl(FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
         out.push(h);
     }
@@ -696,8 +683,10 @@ pub fn volume_at(disk: u32, start: u64) -> Result<Option<String>, String> {
 const FSCTL_GET_VOLUME_BITMAP: u32 = 0x0009_006F;
 
 /// NTFS cluster allocation bitmap of an open volume-ish handle: (bitmap bytes,
-/// cluster count). The volume must be mounted — call it while the handle's lock is
-/// held but before the dismount.
+/// cluster count). Only usable on a mounted volume: on a handle that already
+/// holds FSCTL_LOCK_VOLUME the ioctl fails with ERROR_NOT_READY — which is why
+/// partmove reconstructs the bitmap from the raw disk (ntfs.rs) instead. Used
+/// for ssdclone's VSS snapshots, where it works.
 fn volume_bitmap(h: &Handle) -> Result<(Vec<u8>, u64), String> {
     let mut out = vec![0u64; 2 + 1024]; // header + first guess; grown below
     for _ in 0..4 {

@@ -49,11 +49,8 @@ pub trait Dev {
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String>;
     fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String>;
     /// Keep every volume overlapping [start, start+len) locked + dismounted until the
-    /// Dev is dropped. While the volume covering the range is locked but still mounted,
-    /// its NTFS allocation bitmap is captured too: Ok(Some((bitmap bytes, cluster
-    /// count))) when it reads, Ok(None) when there is none or it will not read — the
-    /// caller then copies the whole partition. Once dismounted it cannot be re-read.
-    fn lock_volume(&self, start: u64, len: u64) -> Result<Option<(Vec<u8>, u64)>, String>;
+    /// Dev is dropped.
+    fn lock_volume(&self, start: u64, len: u64) -> Result<(), String>;
 }
 
 /// Where the journal lives; must not be on the disk being modified.
@@ -94,9 +91,9 @@ pub struct Journal {
     /// bytes of the copy sequence (`pieces`) already written — never a partition offset
     pub done: u64,
     /// the partition-relative (offset, len) ranges the copy covers, sorted and merged;
-    /// None copies the whole partition. Decided while the volume is still locked and
-    /// carried by the journal because the MOVING retype puts the allocation bitmap
-    /// out of reach — a resume must not re-derive it.
+    /// None copies the whole partition. Rebuilt from the raw disk on every Hide pass
+    /// (done is always 0 then, so the source is intact); from Copy on it is the
+    /// journal's job to pin it — an interrupted copy must finish the same ranges.
     pub extents: Option<Vec<(u64, u64)>>,
 }
 
@@ -278,10 +275,11 @@ fn merge_gaps(runs: &[(u64, u64)], gap: u64) -> Vec<(u64, u64)> {
     out
 }
 
-/// Read the boot sector and turn a locked volume's allocation bitmap into the copy
-/// list; Ok(None) when it is not NTFS or the geometry is inconsistent — the move
-/// then copies the whole partition.
-fn read_extents<D: Dev>(d: &D, start: u64, length: u64, bitmap: &[u8], clusters: u64) -> Result<Option<Vec<(u64, u64)>>, String> {
+/// Read the volume's allocation bitmap off the raw disk and turn it into the
+/// copy list; Ok(None) when it is not NTFS or its metadata does not fully parse
+/// — the move then copies the whole partition. Called only while the volume is
+/// locked + dismounted, so the on-disk $Bitmap cannot change mid-read.
+fn read_extents<D: Dev>(d: &D, start: u64, length: u64) -> Result<Option<Vec<(u64, u64)>>, String> {
     let ss = d.sector_size();
     let mut buf = d.buffer(ss as usize);
     let b = &mut buf.as_mut()[..ss as usize];
@@ -289,7 +287,18 @@ fn read_extents<D: Dev>(d: &D, start: u64, length: u64, bitmap: &[u8], clusters:
     let Some(geom) = NtfsGeom::parse(b) else {
         return Ok(None);
     };
-    Ok(ntfs_extents(&geom, bitmap, clusters, length, ss))
+    // the disk is opened unbuffered: every read must be whole sectors through an
+    // aligned buffer
+    let mut read = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+        let mut a = d.buffer(buf.len());
+        d.read_at(start + off, a.as_mut())?;
+        buf.copy_from_slice(&a.as_mut()[..buf.len()]);
+        Ok(())
+    };
+    let Some((bm, clusters)) = crate::ntfs::raw_bitmap(&mut read, ss)? else {
+        return Ok(None);
+    };
+    Ok(ntfs_extents(&geom, &bm, clusters, length, ss))
 }
 
 /// Check a requested move and build the initial journal.
@@ -333,7 +342,8 @@ pub fn plan(disk: u32, l: &Layout, sector: u64, pnum: u32, new_start: u64, max_c
         chunk,
         phase: Phase::Hide,
         done: 0,
-        // not decided yet: the bitmap is only readable once the volume is locked
+        // not decided yet: the disk's $Bitmap is only read once the volume is
+        // locked + dismounted, in the Hide phase
         extents: None,
     })
 }
@@ -386,23 +396,20 @@ pub fn run<D: Dev, S: JournalStore>(
         return Err(format!("destination {}..{} now overlaps partition #{}", j.new_start, new_end, q.number));
     }
     // Hold the volume locked + dismounted for the whole move: a retyped partition can still be
-    // remounted (RAW) by Windows, which then rejects our raw writes into its range. While it
-    // is locked its NTFS allocation bitmap is captured too — after the MOVING retype it can
-    // never be re-read, so the copy list it yields has to live in the journal.
-    let bitmap = d.lock_volume(p.start, p.length)?;
+    // remounted (RAW) by Windows, which then rejects our raw writes into its range. Dismounted
+    // also makes the volume quiescent: its NTFS allocation bitmap — which Windows will not hand
+    // out on a locked volume — is reconstructed from the raw disk instead (see ntfs.rs).
+    d.lock_volume(p.start, p.length)?;
 
     if j.phase == Phase::Hide {
-        // (Re)build the copy list while the bitmap is fresh and true: nothing has been
-        // copied yet (Hide journals always carry done = 0), and a partition that was not
-        // yet retyped may have been remounted and written since the journal was saved.
-        // With the bitmap unreadable — the partition is already MOVING — the list the
-        // journal stored (or a full copy) stands. Unreadable on a partition not yet
-        // retyped, the stored list may be stale: copy everything.
-        if let Some((bm, clusters)) = &bitmap {
-            j.extents = read_extents(d, j.old_start, j.length, bm, *clusters)?;
-        } else if p.ptype != guid::MOVING {
-            j.extents = None;
-        }
+        // (Re)build the copy list from the raw disk: nothing has been copied yet (Hide
+        // journals always carry done = 0), so the partition bytes at old_start are the
+        // intact source even when the partition is already MOVING — a crash may have hit
+        // between a previous attempt's retype and this point, and the list a stored
+        // journal carries could predate writes Windows made after remounting it. Only
+        // past Hide does the list become fixed: the MOVING type protects the source and
+        // done = 0 is durable, so from Copy on the journal's list is the one to finish.
+        j.extents = read_extents(d, j.old_start, j.length)?;
         store.save(&j)?;
         if p.ptype != guid::MOVING {
             // retype so that Windows will not mount it again, even after a crash / reboot

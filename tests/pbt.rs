@@ -9,6 +9,7 @@
 use partmove::clone::NtfsGeom;
 use partmove::engine::{self, Dev, Journal, JournalStore, Layout, Part, Phase};
 use partmove::guid::{self, Guid};
+use partmove::ntfs;
 use proptest::prelude::*;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
 use std::cell::{Cell, RefCell};
@@ -26,34 +27,38 @@ struct Geo {
     ntfs: bool,
     ptype: Guid,
     seed: u64,
-    /// the volume answers FSCTL_GET_VOLUME_BITMAP: a BPB + cluster map the move
-    /// turns into its copy list
+    /// a whole readable NTFS volume sits on the mock disk: the move reads its
+    /// $Bitmap off the raw data and turns it into the copy list in Hide
     sparse: Option<Sparse>,
-    /// a copy list the journal already decided (the bitmap cannot be re-read on a
-    /// resume): seeded into the fresh journal, and MemDev reports no bitmap
+    /// a copy list the journal already decided (trusted only past Hide): seeded
+    /// into a Copy-phase journal on a MOVING-typed partition
     extents: Option<Vec<(u64, u64)>>,
 }
 
-/// A fake NTFS volume's allocation bitmap: `used[i]` = cluster i allocated.
+/// A fake NTFS volume's allocation bitmap: `used[i]` = cluster i allocated; the
+/// sub-cluster `tail_secs` past them hold the backup boot sector.
 #[derive(Clone, Debug)]
 struct Sparse {
     spc: u64,       // sectors per cluster
-    tail_secs: u64, // volume sectors beyond the last cluster (backup boot sector)
+    tail_secs: u64, // volume sectors beyond the last cluster
     used: Vec<bool>,
 }
 
 impl Sparse {
+    /// cluster count the BPB's total-sectors implies
     fn clusters(&self) -> u64 {
-        self.used.len() as u64
+        self.total_sectors() / self.spc
     }
     /// what the BPB's total-sectors field says; kept <= the partition length
     fn total_sectors(&self) -> u64 {
-        self.clusters() * self.spc + self.tail_secs
+        self.used.len() as u64 * self.spc + self.tail_secs
     }
+    /// the volume's $Bitmap data: one bit per cluster — tail clusters read used
     fn bitmap(&self) -> Vec<u8> {
-        let mut bm = vec![0u8; self.used.len().div_ceil(8)];
-        for (i, u) in self.used.iter().enumerate() {
-            if *u {
+        let n = self.clusters() as usize;
+        let mut bm = vec![0u8; n.div_ceil(8)];
+        for i in 0..n {
+            if i >= self.used.len() || self.used[i] {
                 bm[i / 8] |= 1u8 << (i % 8);
             }
         }
@@ -67,6 +72,14 @@ impl Sparse {
             total_sectors: self.total_sectors(),
         };
         engine::ntfs_extents(&geom, &self.bitmap(), self.clusters(), g.bytes(), g.ss)
+    }
+    /// room the synthetic image needs: the MFT records live at cluster 1 and the
+    /// bitmap in the volume's last clusters
+    fn fits(&self, ss: u64) -> bool {
+        let cs = ss * self.spc;
+        let zone = (7 * ss.max(1024)).div_ceil(cs); // MFT records 0..7
+        let run = (self.bitmap().len() as u64).div_ceil(cs);
+        self.clusters() >= 1 + zone + run
     }
 }
 
@@ -89,8 +102,8 @@ impl Geo {
     fn disk_size(&self) -> u64 {
         (Self::LEAD + self.dist + self.len + Self::TAIL) * self.ss
     }
-    /// NTFS boot sectors / hidden-sector fields exist: explicit flag or any volume
-    /// the move can read a bitmap / copy list from
+    /// NTFS signature / hidden-sector fields exist: explicit flag or a readable
+    /// volume whose $Bitmap the move turns into a copy list
     fn fs(&self) -> bool {
         self.ntfs || self.sparse.is_some()
     }
@@ -228,14 +241,8 @@ impl Dev for MemDev {
         if crash { Err(CRASH.into()) } else { Ok(()) }
     }
 
-    fn lock_volume(&self, start: u64, _len: u64) -> Result<Option<(Vec<u8>, u64)>, String> {
-        let Some(sp) = &self.geo.sparse else {
-            return Ok(None);
-        };
-        // the bitmap belongs to the volume covering the move: it reads while the
-        // partition sits at its old start and is mountable — a MOVING one is not
-        let moving = self.layout.borrow().parts.iter().any(|p| p.start == start && p.ptype == guid::MOVING);
-        Ok((!moving).then(|| (sp.bitmap(), sp.clusters())))
+    fn lock_volume(&self, _start: u64, _len: u64) -> Result<(), String> {
+        Ok(())
     }
 }
 
@@ -283,18 +290,19 @@ impl World {
         let mut disk: Vec<u8> = (0..g.disk_size()).map(|_| xorshift(&rng) as u8).collect();
         let (old, n) = (g.old() as usize, g.bytes() as usize);
         if g.fs() {
+            if let Some(sp) = &g.sparse {
+                // a whole synthetic NTFS volume: the engine reads the allocation
+                // bitmap off the raw disk, so $Bitmap's data must really be there —
+                // BPB, a clean $Volume record and a run-pointed $Bitmap record
+                let cs = (g.ss * sp.spc) as usize;
+                let run = sp.bitmap().len().div_ceil(cs) as u64;
+                let img = ntfs::test_image(g.ss, sp.spc, sp.total_sectors(), &sp.bitmap(), &[(sp.clusters() - run, run)], false);
+                disk[old..old + img.len()].copy_from_slice(&img);
+            }
             for b in boot_sectors(g) {
                 let s = &mut disk[old + b..];
                 s[3..11].copy_from_slice(b"NTFS    ");
                 s[0x1C..0x20].copy_from_slice(&((g.old() / g.ss) as u32).to_le_bytes());
-            }
-            if let Some(sp) = &g.sparse {
-                // a boot sector the NTFS geometry parser accepts
-                let s = &mut disk[old..];
-                s[0x0B..0x0D].copy_from_slice(&(g.ss as u16).to_le_bytes());
-                s[0x0D] = sp.spc as u8;
-                s[0x28..0x30].copy_from_slice(&sp.total_sectors().to_le_bytes());
-                s[510..512].copy_from_slice(&[0x55, 0xAA]);
             }
         }
         // unused space keeps whatever the destination held; copied ranges get the
@@ -369,13 +377,13 @@ impl World {
             Some(t) => Journal::from_text(&t).expect("journal must always parse"),
             None => {
                 let mut j = self.plan().expect("fresh plan must succeed");
-                // a copy list the journal already decided: the bitmap is unreadable
-                // (MemDev reports none), so the engine must keep exactly this list.
-                // That only happens once the partition is retyped (before it, an
-                // unreadable bitmap means the list may be stale and everything is
-                // copied), so start from the crash right after the MOVING retype.
-                j.extents = self.geo().extents.clone();
-                if j.extents.is_some() {
+                // a copy list the journal already decided is trusted only past
+                // Hide (Hide always rebuilds it from the raw disk): model the
+                // crash right after the MOVING retype — the GPT says MOVING and
+                // the journal sits at Copy with done = 0 and the decided list.
+                if let Some(e) = self.geo().extents.clone() {
+                    j.phase = Phase::Copy;
+                    j.extents = Some(e);
                     for p in self.dev.layout.borrow_mut().parts.iter_mut() {
                         if p.start == j.old_start {
                             p.ptype = guid::MOVING;
@@ -515,8 +523,10 @@ impl ReferenceStateMachine for Model {
             .prop_map(|(ss, len, dist, right, max_chunk, ntfs, ptype, seed, sp, raw_ext)| {
                 let sparse = sp.and_then(|(spc, tail_secs, used)| {
                     let clusters = len.saturating_sub(tail_secs) / spc;
-                    (clusters >= 1 && clusters <= used.len() as u64)
-                        .then(|| Sparse { spc, tail_secs, used: used[..clusters as usize].to_vec() })
+                    let sp = (clusters >= 1 && clusters <= used.len() as u64)
+                        .then(|| Sparse { spc, tail_secs, used: used[..clusters as usize].to_vec() })?;
+                    // the MFT records and the bitmap run must fit inside it
+                    sp.fits(ss).then_some(sp)
                 });
                 // a pre-decided copy list is only possible when the volume cannot
                 // re-report its bitmap
@@ -673,6 +683,20 @@ fn sparse_geo(right: bool) -> Geo {
         used[i] = true;
     }
     Geo { ss: 512, len: 17, dist: 4, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: Some(Sparse { spc: 1, tail_secs: 1, used }), extents: None }
+}
+
+/// A sparse 4 MiB NTFS volume (4 KiB clusters like a real one): used clusters sit
+/// more than a merge gap apart, so the copy list really skips free space.
+fn big_sparse_geo(right: bool) -> Geo {
+    let mut used = vec![false; 1024];
+    for i in 0..40usize {
+        used[i] = true;
+    }
+    for i in [400usize, 700, 1000] {
+        used[i] = true;
+    }
+    // 1024 clusters of 8 sectors + 8 tail sectors (backup boot sector)
+    Geo { ss: 512, len: 8200, dist: 4, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: Some(Sparse { spc: 8, tail_secs: 8, used }), extents: None }
 }
 
 /// A journal that already carries a decided, multi-run copy list: boot sector, a
@@ -840,9 +864,9 @@ fn no_extents_means_a_full_copy() {
 
 #[test]
 fn stale_list_without_bitmap_copies_everything() {
-    // a Hide journal saved with a copy list, then a crash before the retype: Windows may
-    // have remounted and written the volume since, so with no bitmap readable now the
-    // old list must not be trusted
+    // a Hide journal saved with a copy list, then a crash before the retype: Hide
+    // always rebuilds the list from the raw disk, and this disk has no readable
+    // $Bitmap — so the stored list is dropped and everything is copied
     let w = World::new(&simple_geo(true));
     let mut j = w.plan().unwrap();
     j.extents = Some(vec![(0, 512)]);
@@ -869,6 +893,22 @@ fn sparse_journal_carries_the_copy_list() {
     w.attempt(None).unwrap();
     assert!(w.done());
     w.check();
+}
+
+#[test]
+fn sparse_move_copies_used_clusters_and_skips_free_space() {
+    // the bitmap is read off the raw disk (not through Windows): the move writes
+    // only used clusters + head/tail, and a crash mid-copy resumes the same list
+    for right in [true, false] {
+        let w = World::new(&big_sparse_geo(right));
+        w.attempt(Some(3)).unwrap_err();
+        w.attempt(None).unwrap();
+        assert!(w.done());
+        w.check();
+        let moved: u64 = w.geo().copy_ranges().iter().map(|r| r.1).sum();
+        assert!(moved < w.geo().bytes() / 4, "the list should skip most of the volume");
+        assert!(w.dev.written.get() <= moved + 2 * w.geo().ss, "wrote {}", w.dev.written.get());
+    }
 }
 
 #[test]
