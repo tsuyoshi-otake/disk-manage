@@ -751,6 +751,40 @@ pub fn align_doc(disk: u32, sector_size: u32, a: &[crate::attr::Align]) -> Obj {
     o
 }
 
+/// The `plan` event of `partmove resize`: the entry whose length will change,
+/// the direction and requested new length, the limits and the check list.
+/// `min_len` is Windows' shrink floor (null when it was not asked); `max_len`
+/// is the effective extend ceiling the CLI computed — the geometric one
+/// (`length` + `free_after`), tightened when Windows reports a lower SizeMax.
+pub fn resize_plan(
+    disk: u32,
+    p: &crate::engine::Part,
+    plan: &crate::resize::Plan,
+    min_len: Option<u64>,
+    max_len: u64,
+    apply: bool,
+    target: &DiskIdentity,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "resize")
+        .num("disk", disk as u64)
+        .num("partition", p.number as u64)
+        .str("part_id", &p.id.to_string())
+        .str("kind", kind(&p.ptype))
+        .str("type_name", p.ptype.type_name())
+        .num("start", p.start)
+        .num("length", p.length)
+        .opt_str("direction", plan.dir.map(|d| d.name()))
+        .num("new_length", plan.new_len)
+        .opt_num("min_length", min_len)
+        .num("max_length", max_len)
+        .num("free_after", plan.free_after)
+        .arr("checks", plan.checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("target", identity(target));
+    o
+}
+
 /// The `journal` document when the file holds an interrupted `allocate`.
 pub fn alloc_journal_doc(j: &AllocJournal) -> Obj {
     let mut o = doc();
@@ -1241,6 +1275,36 @@ mod tests {
         assert!(jd.contains(r#""kind":"alloc","disk":7"#), "{jd}");
         assert!(jd.contains(r#""done_steps":2,"total_steps":6"#), "{jd}");
         assert!(jd.contains(r#""inner":null"#), "{jd}");
+    }
+
+    #[test]
+    fn resize_plan_event() {
+        let l = crate::engine::Layout {
+            disk_guid: Guid([1; 16]),
+            usable_start: 0,
+            usable_end: 100 << 20,
+            parts: vec![
+                crate::engine::Part { number: 3, start: 0, length: 40 << 20, ptype: guid::BASIC_DATA, id: Guid([3; 16]) },
+                crate::engine::Part { number: 4, start: 90 << 20, length: 10 << 20, ptype: guid::BASIC_DATA, id: Guid([4; 16]) },
+            ],
+        };
+        let p = crate::resize::plan(&l, 3, 60 << 20);
+        // the reported ceiling may be tighter than the geometric 90 MiB
+        let s = resize_plan(7, &l.parts[0], &p, Some(12 << 20), 88 << 20, false, &disk_id()).render();
+        for want in [
+            r#"{"event":"plan","op":"resize","disk":7,"partition":3,"part_id":"03030303-0303-0303-0303-030303030303","#,
+            r#""kind":"basic","type_name":"data","start":0,"length":41943040,"direction":"extend","#,
+            r#""new_length":62914560,"min_length":12582912,"max_length":92274688,"free_after":52428800,"#,
+            r#""checks":[{"id":"size","status":"ok","name":"サイズ","#,
+            r#""apply":false,"target":{"number":3,"#,
+        ] {
+            assert!(s.contains(want), "missing {want:?} in {s}");
+        }
+        // a shrink with the supported-size floor unknown
+        let p2 = crate::resize::plan(&l, 3, 20 << 20);
+        let s2 = resize_plan(7, &l.parts[0], &p2, None, p2.max_len(), true, &disk_id()).render();
+        assert!(s2.contains(r#""direction":"shrink","new_length":20971520,"min_length":null"#), "{s2}");
+        assert!(s2.contains(r#""apply":true"#), "{s2}");
     }
 
     #[test]

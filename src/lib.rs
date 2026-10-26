@@ -17,6 +17,9 @@ pub mod layout;
 /// `create`/`delete`/`format`: free-extent search, the GPT entry to write, and the
 /// protection refusals (system partitions, pagefile, BitLocker)
 pub mod partops;
+/// `resize`: shrink/extend one partition in place — direction, the extend
+/// ceiling, and the host-fact checks (NTFS, BitLocker, the Windows shrink floor)
+pub mod resize;
 /// destination identity + typed confirmation before `--apply` writes, and the run log
 pub mod confirm;
 pub mod runlog;
