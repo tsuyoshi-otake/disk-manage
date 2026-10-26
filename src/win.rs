@@ -1120,19 +1120,78 @@ fn take_num(s: &str) -> (u32, usize) {
 /// image ("The Windows RE image was not found"); `/setreimage` pins it to the
 /// partition's new `harddiskD\partitionP` location first. Enabling then verifies
 /// `/info` reports a location again — anything else and recovery is stranded.
+///
+/// Where `/disable` leaves the image depends on how WinRE was installed: one that
+/// reagentc staged itself (Windows Setup, OEM images) goes back to
+/// `%SystemRoot%\System32\Recovery\Winre.wim` and the partition is emptied, so
+/// `/setreimage` on the partition fails ("no valid image found"). `/enable` alone
+/// cannot be trusted with it either: it searches every recovery partition for an
+/// "OEM" WinRE first and stages onto an old one it finds there (seen failing with
+/// 0x64e on a disk with a second recovery partition). So the image is copied onto
+/// the moved partition here, pinned with `/setreimage`, and the System32 copy is
+/// removed only once `/info` shows WinRE enabled on that partition.
 pub fn winre_set(enable: bool, at: Option<(u32, u32)>) -> Result<(), String> {
     if !enable {
         reagentc(&["/disable"])?;
         return Ok(());
     }
-    if let Some((disk, part)) = at {
-        let path = format!("\\\\?\\GLOBALROOT\\device\\harddisk{disk}\\partition{part}\\Recovery\\WindowsRE");
-        let target = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
-        reagentc(&["/setreimage", "/path", &path, "/target", &target])?;
-    }
+    let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
+    let local = Path::new(&root).join(r"System32\Recovery\Winre.wim");
+    let staged = match at {
+        Some((disk, part)) => {
+            if local.is_file() {
+                stage_winre(disk, part, &local)?;
+            }
+            let path = format!("\\\\?\\GLOBALROOT\\device\\harddisk{disk}\\partition{part}\\Recovery\\WindowsRE");
+            reagentc(&["/setreimage", "/path", &path, "/target", &root])?;
+            local.is_file()
+        }
+        None => false,
+    };
     reagentc(&["/enable"])?;
-    if winre_location()?.is_none() {
+    let now = winre_location()?;
+    if now.is_none() {
         return Err("reagentc /enable ran but /info still reports no WinRE location".into());
     }
+    // the copy in System32 is a leftover only once WinRE runs from the partition
+    if staged && now == at && local.is_file() {
+        // reagentc leaves it hidden+system, and possibly read-only
+        if let Ok(m) = std::fs::metadata(&local) {
+            let mut p = m.permissions();
+            #[allow(clippy::permissions_set_readonly_false)]
+            p.set_readonly(false);
+            let _ = std::fs::set_permissions(&local, p);
+        }
+        std::fs::remove_file(&local).map_err(|e| format!("WinRE is enabled, but removing {} failed: {e}", local.display()))?;
+    }
     Ok(())
+}
+
+/// Copy `wim` to `\Recovery\WindowsRE\Winre.wim` on the (letterless) recovery
+/// partition, through a temporary mount folder.
+fn stage_winre(disk: u32, part: u32, wim: &Path) -> Result<(), String> {
+    let base = std::env::var("ProgramData").unwrap_or_else(|_| r"C:\ProgramData".into());
+    let mnt = Path::new(&base).join(r"disk-manage\winre-mnt");
+    let q = |p: &Path| p.display().to_string().replace('\'', "''");
+    powershell(&format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $p = Get-Partition -DiskNumber {disk} -PartitionNumber {part}; \
+         $m = '{mnt}'; \
+         New-Item -ItemType Directory -Force $m | Out-Null; \
+         $p | Add-PartitionAccessPath -AccessPath \"$m\\\"; \
+         try {{ \
+           $wim = Get-Item -Force -LiteralPath '{wim}'; \
+           $free = ($p | Get-Volume).SizeRemaining; \
+           if ($free -lt $wim.Length + 16MB) {{ throw \"recovery partition #{part} has $free bytes free, Winre.wim needs $($wim.Length)\" }}; \
+           $d = Join-Path $m 'Recovery\\WindowsRE'; \
+           New-Item -ItemType Directory -Force $d | Out-Null; \
+           Copy-Item -LiteralPath $wim.FullName -Destination (Join-Path $d 'Winre.wim') -Force \
+         }} finally {{ \
+           $p | Remove-PartitionAccessPath -AccessPath \"$m\\\"; \
+           Remove-Item -LiteralPath $m \
+         }}",
+        mnt = q(&mnt),
+        wim = q(wim),
+    ))
+    .map(|_| ())
 }

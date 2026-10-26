@@ -95,7 +95,12 @@ if ($Event -eq 'register') {
 }
 # one run per boot: the startup and logon tasks race, CreateNew lets exactly one through
 $marker = "$dir\ran-$($os.LastBootUpTime.ToString('yyyyMMddHHmmss'))"
-try { [IO.File]::Open($marker, 'CreateNew').Close() } catch { Say 'already running this boot'; exit }
+try { [IO.File]::Open($marker, 'CreateNew').Close() } catch { Say 'already running this boot'; if ($com) { $com.Close() }; exit }
+# the losing task may have held COM1 when this one tried; wait for it to let go
+for ($i = 0; -not $com -and $i -lt 30; $i++) {
+    Start-Sleep 1
+    try { $com = New-Object System.IO.Ports.SerialPort 'COM1', 115200; $com.Open() } catch { $com = $null }
+}
 
 $mode = (Get-Content "$dir\mode.txt" -Raw -ErrorAction SilentlyContinue)
 if (-not $mode) { Say 'no mode.txt; nothing to do'; exit }
@@ -370,8 +375,105 @@ if ($mode -eq 'pfgui') {
     Say "unknown pfgui step '$step'"; Off
 }
 
+if ($mode -eq 'winre') {
+    # the user's host: WinRE staged by reagentc itself, so /disable takes the image
+    # off the recovery partition into System32\Recovery. v0.3.2 then failed its
+    # /setreimage on the partition; the fixed partmove must resume from there.
+    $step = (Get-Content "$dir\step.txt" -Raw -ErrorAction SilentlyContinue)
+    $step = if ($step) { $step.Trim() } else { '' }
+    Say "step='$step'"
+    $local = "$env:SystemRoot\System32\Recovery\Winre.wim"
+    function Info { $i = reagentc.exe /info | Out-String; Say $i; $i }
+    if ($step -eq '') {
+        Info | Out-Null
+        # WinRE on #4, but with its image location in System32\Recovery as Windows
+        # Setup leaves it, so the /disable inside allocate takes the image off #4.
+        # (A plain /enable of a System32 image stages it on C: itself when C: has
+        # room, so #4 is filled by hand and pinned with /setreimage first.)
+        $p4 = Get-Partition -DiskNumber 0 -PartitionNumber 4
+        Say (reagentc.exe /disable | Out-String)
+        $p4 | Add-PartitionAccessPath -AccessPath 'R:\' -ErrorAction SilentlyContinue
+        try {
+            $onpart = 'R:\Recovery\WindowsRE\Winre.wim'
+            Say "after /disable: local $(Test-Path $local), on #4 $(Test-Path $onpart)"
+            if (-not (Test-Path $onpart)) {
+                if (-not (Test-Path $local)) { Fail 'no Winre.wim anywhere' }
+                New-Item -ItemType Directory -Force 'R:\Recovery\WindowsRE' | Out-Null
+                Copy-Item -Force $local $onpart
+            }
+            Remove-Item -Force -ErrorAction SilentlyContinue $local
+            Remove-Item -Recurse -Force -ErrorAction SilentlyContinue 'C:\Recovery\WindowsRE'
+        } finally { $p4 | Remove-PartitionAccessPath -AccessPath 'R:\' -ErrorAction SilentlyContinue }
+        Say (reagentc.exe /setreimage /path '\\?\GLOBALROOT\device\harddisk0\partition4\Recovery\WindowsRE' /target "$env:SystemRoot" | Out-String)
+        Say (reagentc.exe /enable | Out-String)
+        $i = Info
+        if ($i -notmatch 'harddisk0\\partition4') { Fail 'setup: WinRE did not land on partition 4' }
+        @{ CSize = [int64](Get-Partition -DriveLetter C).Size } | ConvertTo-Json | Set-Content "$dir\winre-c.json"
+        Remove-Item -ErrorAction SilentlyContinue "$dir\winre.json", "$dir\pm032.out", "$dir\pm032.err"
+        Say 'v0.3.2: partmove allocate 0 --from 5 --to 3 --size 256M --apply (must fail at the WinRE re-enable)'
+        $pm = Start-Process -PassThru -NoNewWindow -FilePath "$dir\pm032.exe" `
+            -ArgumentList 'allocate', '0', '--from', '5', '--to', '3', '--size', '256M', '--journal', "`"$dir\winre.json`"", '--apply', '--yes', '--allow-system-disk' `
+            -RedirectStandardOutput "$dir\pm032.out" -RedirectStandardError "$dir\pm032.err"
+        # A reagentc-staged WinRE (Setup install) leaves #4 empty on /disable, with the
+        # image in System32\Recovery. reagentc keeps a /setreimage'd one on #4, so do
+        # that move by hand while allocate copies #5 (step 3), before #4 moves.
+        $done = 0
+        while (-not $pm.HasExited -and $done -lt 1) {
+            Start-Sleep 2
+            $j = Get-Content "$dir\winre.json" -ErrorAction SilentlyContinue | Select-String '^done=(\d+)$' | Select-Object -Last 1
+            if ($j) { $done = [int]$j.Matches[0].Groups[1].Value }
+        }
+        if ($done -ne 1 -and $done -ne 2) { Fail "allocate was not in step 2/3 when the image was to be moved (done=$done, exited $($pm.HasExited))" }
+        $p4 = Get-Partition -DiskNumber 0 -PartitionNumber 4
+        $p4 | Add-PartitionAccessPath -AccessPath 'R:\'
+        try {
+            if (-not (Test-Path $onpart)) { Fail '/disable took the image off #4 by itself' }
+            Copy-Item -Force $onpart $local
+            Remove-Item -Force $onpart
+        } finally { $p4 | Remove-PartitionAccessPath -AccessPath 'R:\' }
+        Say "image moved like a Setup install's /disable: local $(Test-Path $local); journal done=$done"
+        $j = Get-Content "$dir\winre.json" | Select-String '^done=(\d+)$' | Select-Object -Last 1
+        if ([int]$j.Matches[0].Groups[1].Value -ge 3) { Fail 'allocate reached the #4 move while the image was being moved' }
+        $pm.WaitForExit()
+        $code = $pm.ExitCode
+        $out = (Get-Content -Raw "$dir\pm032.out") + (Get-Content -Raw "$dir\pm032.err")
+        $out -split "`r?`n" | Where-Object { $_.Trim() -and $_ -notmatch '^copy +\d+%' } | ForEach-Object { Say "$_" }
+        Say "v0.3.2 exit code: $code"
+        if ($code -eq 0) { Fail 'v0.3.2 did not fail: the host failure is not reproduced' }
+        if ($out -notmatch 'setreimage') { Fail 'v0.3.2 failed somewhere else than /setreimage' }
+        if (-not (Select-String -Quiet -Path "$dir\winre.json" -Pattern '^done=4$')) { Fail "the journal is not at done=4: $(Get-Content "$dir\winre.json" -Raw)" }
+        Say "after the failure: local image $(Test-Path $local)"
+        Info | Out-Null
+        Say 'WINRE REPRO OK'
+        Say 'fixed: partmove resume --journal winre.json --apply --yes --allow-system-disk'
+        $out = & "$dir\partmove.exe" resume --journal "$dir\winre.json" --apply --yes --allow-system-disk 2>&1 | Out-String
+        $out -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Say "$_" }
+        Say "resume exit code: $LASTEXITCODE"
+        if ($LASTEXITCODE -ne 0) { Fail "resume failed ($LASTEXITCODE)" }
+        $i = Info
+        if ($i -notmatch 'harddisk0\\partition4') { Fail 'WinRE is not back on partition 4' }
+        if (Test-Path $local) { Fail 'the image is still in System32\Recovery' }
+        $c0 = (Get-Content "$dir\winre-c.json" -Raw | ConvertFrom-Json).CSize
+        $c1 = [int64](Get-Partition -DriveLetter C).Size
+        Say "C: $c0 -> $c1"
+        if ($c1 -ne $c0 + 256MB) { Fail 'C: did not grow by 256 MiB' }
+        Say 'WINRE RESUME OK'
+        Set-Content "$dir\step.txt" 'boot'
+        Reboot
+    }
+    if ($step -eq 'boot') {
+        $i = Info
+        if ($i -notmatch 'harddisk0\\partition4') { Fail 'WinRE is not on partition 4 after the reboot' }
+        Dump-State 'winre-final'
+        Set-Content "$dir\step.txt" 'done'
+        Say 'WINRE DONE'
+        Off
+    }
+    Say "unknown winre step '$step'"; Off
+}
+
 # steps shared by the alloc/guirun flows
-$step =(Get-Content "$dir\step.txt" -Raw -ErrorAction SilentlyContinue)
+$step = (Get-Content "$dir\step.txt" -Raw -ErrorAction SilentlyContinue)
 $step = if ($step) { $step.Trim() } else { '' }
 if ($step -eq 'verify') {
     $exp = Get-Content "$dir\alloc-expect.json" -Raw | ConvertFrom-Json

@@ -931,7 +931,7 @@ fn step_desc(s: &alloc::Step) -> String {
             format!("move #{num} right {}   (journaled copy)", gib(to - from))
         }
         alloc::Step::WinreEnable { num, .. } => {
-            format!("reagentc /setreimage + /enable    (recovery partition #{num} at its new home)")
+            format!("reagentc /setreimage + /enable    (recovery partition #{num} at its new home; Winre.wim copied back first if /disable took it off)")
         }
         alloc::Step::Extend { num, from_len, new_len, .. } => {
             format!("extend #{num}: {} -> {}   (Resize-Partition)", gib(*from_len), gib(*new_len))
