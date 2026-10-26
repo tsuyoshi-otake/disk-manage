@@ -1432,9 +1432,16 @@ fn part_status(
     let vol = win::find_volume(vols, d.number, p.start);
     st.mounted = vol.is_some();
     let mut b = [0u8; 512];
-    st.bitlocker = Dev::read_at(d, p.start, &mut b)
-        .map(|_| bitlocker::is_encrypted(&b))
-        .unwrap_or(false);
+    // fail closed: an unreadable first sector could be a BitLocker volume
+    match Dev::read_at(d, p.start, &mut b) {
+        Ok(_) => st.bitlocker = bitlocker::is_encrypted(&b),
+        Err(e) => extra.push(Check::new(
+            "bitlocker",
+            Status::Fail,
+            "BitLocker",
+            format!("先頭セクタを読めず BitLocker の有無を確認できませんでした ({e})"),
+        )),
+    }
     if let Some(v) = vol {
         let letters: Vec<String> = win::volume_letters(&v.dev)
             .iter()
