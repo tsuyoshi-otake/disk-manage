@@ -996,14 +996,14 @@ fn run_alloc(j: AllocJournal, o: &Opts) -> Result<(), String> {
         if json::enabled() {
             if done == total || last_emit.get().elapsed().as_millis() >= 250 {
                 last_emit.set(std::time::Instant::now());
-                let rate = (done as f64 / t0.elapsed().as_secs_f64().max(0.001)) as u64;
+                let rate = ((copied.get() + done) as f64 / t0.elapsed().as_secs_f64().max(0.001)) as u64;
                 json::emit(&json::alloc_progress(n, done, total, copied.get() + done, total_copy, rate));
             }
         } else {
             let pct = done * 100 / total;
             if pct != last_pct.get() {
                 last_pct.set(pct);
-                let rate = done as f64 / MIB as f64 / t0.elapsed().as_secs_f64().max(0.001);
+                let rate = (copied.get() + done) as f64 / MIB as f64 / t0.elapsed().as_secs_f64().max(0.001);
                 eprint!("\rcopy {pct:>3}%  {}  {rate:.0} MiB/s   ", mib(done));
             }
         }
