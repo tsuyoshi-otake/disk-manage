@@ -22,8 +22,10 @@
 //! is restored after): it must be refused without touching the disk.
 
 use partmove::alloc::{self, AllocJournal, AllocStore, Ops, Step};
+use partmove::clone::NtfsGeom;
 use partmove::engine::{self, Dev, Layout, Part, Phase};
 use partmove::guid::{self, Guid};
+use partmove::ntfs;
 use proptest::option;
 use proptest::prelude::*;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
@@ -66,6 +68,24 @@ struct Geo {
 
 impl Geo {
     const SS: u64 = 512;
+    const SPC: u64 = 8; // 4 KiB clusters
+    /// clusters inside `len` bytes of volume, leaving at least a tail sector over
+    fn clusters_of(len: u64) -> u64 {
+        (len / Self::SS).saturating_sub(1) / Self::SPC
+    }
+    /// the bitmap MemDev answers for a `len`-byte volume: first quarter, last
+    /// quarter and the middle cluster used — sparse on bigger volumes, dense
+    /// enough that small ones merge back to near-full copies
+    fn bitmap_of(len: u64) -> Vec<u8> {
+        let c = Self::clusters_of(len);
+        let mut bm = vec![0u8; c.div_ceil(8) as usize];
+        for i in 0..c {
+            if i < c / 4 || i >= 3 * c / 4 || i == c / 2 {
+                bm[(i / 8) as usize] |= 1u8 << (i % 8);
+            }
+        }
+        bm
+    }
     fn t_start(&self) -> u64 {
         LEAD
     }
@@ -90,6 +110,20 @@ impl Geo {
     }
     fn donor_shift(&self) -> u64 {
         self.shift(self.mids.len())
+    }
+    /// the volume length partition `num`'s BPB declares: the donor shrinks its
+    /// filesystem inside Resize-Partition before the move
+    fn vol_len(&self, num: u32, part_len: u64) -> u64 {
+        if num == self.donor_num() {
+            part_len - self.donor_shift()
+        } else {
+            part_len
+        }
+    }
+    /// the synthetic image needs room for the MFT records (cluster 1, 7 KiB) and
+    /// one bitmap run — a donor shrunk below that yields no readable bitmap
+    fn has_image(vol: u64) -> bool {
+        vol / Self::SS / Self::SPC >= 4
     }
     /// original starts of the candidates, in start order
     fn cand_starts(&self) -> Vec<u64> {
@@ -315,6 +349,17 @@ impl World {
         let mut disk = disk;
         if g.ntfs {
             for p in &parts {
+                // every data partition carries a readable NTFS volume (the EFI has
+                // none): BPB, a clean $Volume record and a $Bitmap record whose data
+                // sits in the volume's last cluster — the engine reads it straight
+                // off the disk once the volume is locked + dismounted
+                if p.number != 1 && Geo::has_image(g.vol_len(p.number, p.length)) {
+                    let vol = g.vol_len(p.number, p.length);
+                    let bm = Geo::bitmap_of(vol);
+                    let run = bm.len().div_ceil((Geo::SS * Geo::SPC) as usize) as u64;
+                    let img = ntfs::test_image(Geo::SS, Geo::SPC, vol / Geo::SS, &bm, &[(vol / Geo::SS / Geo::SPC - run, run)], false);
+                    disk[p.start as usize..p.start as usize + img.len()].copy_from_slice(&img);
+                }
                 // NTFS signature + the hidden-sectors field (u32 LBA at 0x1C) on both
                 // boot-sector copies, like a real volume's
                 for b in [0u64, p.length - Geo::SS] {
@@ -457,6 +502,44 @@ impl World {
         v
     }
 
+    /// The copy list the engine derives for partition `num`'s move of `len` bytes;
+    /// None when the disk yields no bitmap (a full copy, which is also what a
+    /// non-NTFS world does).
+    fn move_ranges(&self, num: u32, len: u64) -> Option<Vec<(u64, u64)>> {
+        if !self.geo.ntfs {
+            return None;
+        }
+        let orig_len = self.orig_parts.iter().find(|p| p.number == num).unwrap().length;
+        let vol = self.geo.vol_len(num, orig_len);
+        if !Geo::has_image(vol) {
+            return None;
+        }
+        let geom = NtfsGeom { bytes_per_sector: Geo::SS, cluster_size: Geo::SS * Geo::SPC, total_sectors: vol / Geo::SS };
+        engine::ntfs_extents(&geom, &Geo::bitmap_of(vol), vol / Geo::SS / Geo::SPC, len, Geo::SS)
+    }
+
+    /// Partition `num`'s bytes at its destination once its move has run: the
+    /// destination range is only ever written by this move's own pieces (donor
+    /// slides into its own tail, in-betweens into already-vacated space), so
+    /// uncopied ranges keep the pristine disk's bytes (hidden fields blanked).
+    fn moved_bytes(&self, num: u32) -> Vec<u8> {
+        let id = self.orig_parts.iter().find(|p| p.number == num).unwrap().id;
+        let step = self.expected_steps.iter().find(|s| matches!(s, Step::Move { part, .. } if *part == id));
+        let Some(Step::Move { from, to, length, .. }) = step else { unreachable!("#{num} has no move step") };
+        let (from, to, length) = (*from, *to, *length);
+        let mut v = self.orig_disk[to as usize..(to + length) as usize].to_vec();
+        for &(o, l) in &self.move_ranges(num, length).unwrap_or_else(|| vec![(0, length)]) {
+            let (o, l) = (o as usize, l as usize);
+            v[o..o + l].copy_from_slice(&self.orig_disk[from as usize + o..from as usize + o + l]);
+        }
+        if self.geo.ntfs {
+            v[0x1C..0x20].fill(0);
+            let b = (length - Geo::SS) as usize + 0x1C;
+            v[b..b + 4].fill(0);
+        }
+        v
+    }
+
     fn check(&self) {
         let g = &self.geo;
         let disk = self.dev.data.borrow();
@@ -498,10 +581,17 @@ impl World {
                 continue;
             }
             let num = p.number;
-            let orig_len = self.orig_parts.iter().find(|o| o.number == num).unwrap().length;
-            let keep = p.length.min(orig_len);
+            let orig = self.orig_parts.iter().find(|o| o.number == num).unwrap();
+            let keep = p.length.min(orig.length);
+            // a partition at a new start got there by a move: unused ranges keep
+            // the destination's pre-move bytes, not the source's
+            let expect = if p.start != orig.start {
+                self.moved_bytes(num)[..keep as usize].to_vec()
+            } else {
+                self.orig_bytes(num, keep)
+            };
             assert!(
-                self.part_bytes(p.start, keep, &disk) == self.orig_bytes(num, keep),
+                self.part_bytes(p.start, keep, &disk) == expect,
                 "partition #{num} damaged at {} (+{} bytes)",
                 p.start,
                 keep
@@ -515,18 +605,33 @@ impl World {
             assert_eq!(inner.disk_guid, id(0));
             let orig_len = self.orig_parts.iter().find(|o| o.number == p.number).unwrap().length;
             let len = inner.length;
-            let pending = 0..(len - inner.done);
-            let copied = (len - inner.done)..len;
+            // the copy list the journal carries is exactly the one the raw disk's
+            // bitmap yields — past Hide it is never re-derived
+            assert_eq!(inner.extents, self.move_ranges(p.number, len), "inner extents differ");
+            // `done` counts into the piece sequence (a sparse copy's list may skip
+            // the volume's free space); it must sit on a piece boundary
+            let pieces = inner.pieces();
+            let mut acc = 0u64;
+            let mut i = 0;
+            while i < pieces.len() && acc < inner.done {
+                acc += pieces[i].1;
+                i += 1;
+            }
+            assert_eq!(acc, inner.done, "inner done not on a piece boundary");
             let at_new = self.part_bytes(inner.new_start, len, &disk);
             let at_old = self.part_bytes(inner.old_start, len, &disk);
             // the source prefix is the moved partition's own original data
             let orig = self.orig_bytes(p.number, len.min(orig_len));
-            let r = |r: &std::ops::Range<u64>| r.start as usize..r.end as usize;
+            let sl = |&(o, l): &(u64, u64)| o as usize..(o + l) as usize;
             if matches!(inner.phase, Phase::Copy | Phase::Finish) {
-                assert!(at_new[r(&copied)] == orig[r(&copied)], "journal says copied but destination differs");
+                for p in &pieces[..i] {
+                    assert!(at_new[sl(p)] == orig[sl(p)], "journal says copied but destination differs at {p:?}");
+                }
             }
             if matches!(inner.phase, Phase::Hide | Phase::Copy) {
-                assert!(at_old[r(&pending)] == orig[r(&pending)], "uncopied source damaged");
+                for p in &pieces[i..] {
+                    assert!(at_old[sl(p)] == orig[sl(p)], "uncopied source damaged at {p:?}");
+                }
             }
             // hide and finish are a single GPT write each: while MOVING the entry
             // still points at the old start
@@ -550,8 +655,10 @@ impl World {
             for p in &l.parts {
                 let num = p.number;
                 let (_, len) = self.final_part(num);
-                let keep = len.min(self.orig_parts.iter().find(|o| o.number == num).unwrap().length);
-                assert!(self.part_bytes(p.start, keep, &disk) == self.orig_bytes(num, keep), "#{num} content wrong");
+                let orig = self.orig_parts.iter().find(|o| o.number == num).unwrap();
+                let keep = len.min(orig.length);
+                let expect = if p.start != orig.start { self.moved_bytes(num)[..keep as usize].to_vec() } else { self.orig_bytes(num, keep) };
+                assert!(self.part_bytes(p.start, keep, &disk) == expect, "#{num} content wrong");
                 if g.ntfs {
                     // the fix must have landed where the sector is the partition's own:
                     // offset 0 always; the last sector only while it is inside the
@@ -783,10 +890,13 @@ proptest! {
         j.done = j.steps.len() * done_frac / 100;
         if inner {
             if let Some(Step::Move { part, orig_type, from, to, length, .. }) = j.steps.get(j.done).cloned() {
+                let extents = (inner && done_frac % 2 == 0).then(|| vec![(0, MIB.min(length))]);
+                let total = extents.as_ref().map_or(length, |e| e.iter().map(|r| r.1).sum());
                 j.inner = Some(partmove::engine::Journal {
                     disk: DISK, disk_guid: id(0), part_id: part, orig_type,
                     old_start: from, new_start: to, length, chunk: (to - from).min(MIB),
-                    phase: Phase::Copy, done: length / 3,
+                    phase: Phase::Copy, done: total / 3,
+                    extents,
                 });
             }
         }

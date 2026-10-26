@@ -2,6 +2,7 @@
 //! spec/PartMove.tla models `run`; tests/pbt.rs drives it against an in-memory disk with
 //! injected crashes.
 
+use crate::clone::NtfsGeom;
 use crate::guid::{self, Guid};
 use std::fmt::Write as _;
 
@@ -87,8 +88,13 @@ pub struct Journal {
     pub length: u64,
     pub chunk: u64,
     pub phase: Phase,
-    /// bytes already copied (from the end when moving right, from the start when moving left)
+    /// bytes of the copy sequence (`pieces`) already written — never a partition offset
     pub done: u64,
+    /// the partition-relative (offset, len) ranges the copy covers, sorted and merged;
+    /// None copies the whole partition. Rebuilt from the raw disk on every Hide pass
+    /// (done is always 0 then, so the source is intact); from Copy on it is the
+    /// journal's job to pin it — an interrupted copy must finish the same ranges.
+    pub extents: Option<Vec<(u64, u64)>>,
 }
 
 impl Journal {
@@ -104,6 +110,9 @@ impl Journal {
         let _ = writeln!(s, "chunk={}", self.chunk);
         let _ = writeln!(s, "phase={}", self.phase.as_str());
         let _ = writeln!(s, "done={}", self.done);
+        if let Some(e) = &self.extents {
+            let _ = writeln!(s, "extents={}", extents_text(e));
+        }
         s
     }
 
@@ -121,6 +130,7 @@ impl Journal {
             "finish" => Phase::Finish,
             p => return Err(format!("unknown journal phase {p}")),
         };
+        let length = num("length")?;
         let j = Journal {
             disk: u32::try_from(num("disk")?).map_err(|_| "bad disk")?,
             disk_guid: guid("disk_guid")?,
@@ -128,16 +138,167 @@ impl Journal {
             orig_type: guid("orig_type")?,
             old_start: num("old_start")?,
             new_start: num("new_start")?,
-            length: num("length")?,
+            length,
             chunk: num("chunk")?,
             phase,
             done: num("done")?,
+            // no `extents=` line in a v0.3.x journal: it parses as a full copy
+            extents: match get("extents").ok() {
+                None => None,
+                Some(v) => Some(parse_extents(v, length).ok_or("bad extents")?),
+            },
         };
-        if j.chunk == 0 || j.chunk > j.old_start.abs_diff(j.new_start) || j.done > j.length {
+        if j.chunk == 0
+            || j.chunk > j.old_start.abs_diff(j.new_start)
+            || j.done > j.copy_total()
+            // Hide is only ever saved before any copy, so a Hide journal with done > 0
+            // cannot have come from a real crash
+            || (j.phase == Phase::Hide && j.done > 0)
+        {
             return Err("journal values out of range".into());
         }
         Ok(j)
     }
+
+    /// Bytes the copy sequence covers: the extents' sum, or the whole partition.
+    pub fn copy_total(&self) -> u64 {
+        self.extents.as_ref().map_or(self.length, |e| e.iter().map(|r| r.1).sum())
+    }
+
+    /// The copy sequence as partition-relative (offset, len) pieces, in write order;
+    /// `done` counts bytes into it. The runs are walked from the partition's end for a
+    /// right move, from its start for a left one, and each run is peeled into pieces of
+    /// <= chunk off the same end — so the sequence stays strictly ordered and every
+    /// write is <= chunk <= the move distance, keeping a piece's destination clear of
+    /// every source byte still to be copied (and re-copying a torn piece idempotent).
+    pub fn pieces(&self) -> Vec<(u64, u64)> {
+        let right = self.new_start > self.old_start;
+        let whole = [(0, self.length)];
+        let runs = self.extents.as_deref().unwrap_or(&whole);
+        let it: Box<dyn Iterator<Item = (u64, u64)>> = if right {
+            Box::new(runs.iter().rev().copied())
+        } else {
+            Box::new(runs.iter().copied())
+        };
+        let mut out = Vec::new();
+        for (o, l) in it {
+            for k in 0..l / self.chunk {
+                out.push(if right { (o + l - (k + 1) * self.chunk, self.chunk) } else { (o + k * self.chunk, self.chunk) });
+            }
+            let rem = l % self.chunk;
+            if rem > 0 {
+                out.push(if right { (o, rem) } else { (o + l - rem, rem) });
+            }
+        }
+        out
+    }
+}
+
+/// `o+l,o+l,...` — the `extents=` journal value; also alloc's `inner=` field 4.
+pub(crate) fn extents_text(e: &[(u64, u64)]) -> String {
+    e.iter().map(|(o, l)| format!("{o}+{l}")).collect::<Vec<_>>().join(",")
+}
+
+/// Parse `extents_text` output back into sorted, disjoint ranges within [0, len);
+/// None on anything malformed — a corrupt list is refused, never repaired.
+pub(crate) fn parse_extents(s: &str, len: u64) -> Option<Vec<(u64, u64)>> {
+    let mut out = Vec::new();
+    let mut end = 0u64;
+    for r in s.split(',') {
+        let (o, l) = r.split_once('+')?;
+        let (o, l) = (o.parse::<u64>().ok()?, l.parse::<u64>().ok()?);
+        if l == 0 || o < end || o > len || l > len - o {
+            return None;
+        }
+        out.push((o, l));
+        end = o + l;
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+/// Free gaps narrower than this are folded into the copy list: chasing every last
+/// free byte would make the journal's extent list long while saving little I/O.
+const MERGE_GAP: u64 = 1 << 20;
+/// The list rides inside the journal text, rewritten after every chunk — bound its
+/// length; the merge gap is grown until it fits, and only a partition fragmented
+/// beyond even that falls back to a full copy.
+const MAX_RUNS: usize = 4096;
+
+/// The partition-relative byte ranges a move must copy for an NTFS volume: the
+/// clusters set in its allocation bitmap (bit i = cluster i, LSB first, as
+/// FSCTL_GET_VOLUME_BITMAP returns), the head holding the boot sector, and the tail
+/// past the last cluster — the backup boot sector sits there and no bitmap bit
+/// covers it. None when the numbers do not add up or the list would not fit the
+/// journal: when in doubt, copy more.
+pub fn ntfs_extents(geom: &NtfsGeom, bitmap: &[u8], clusters: u64, length: u64, sector: u64) -> Option<Vec<(u64, u64)>> {
+    if clusters == 0
+        || clusters > geom.clusters()
+        || bitmap.len() < clusters.div_ceil(8) as usize
+        || clusters.checked_mul(geom.cluster_size)? > length
+    {
+        return None;
+    }
+    let cs = geom.cluster_size;
+    let covered = clusters * cs;
+    let mut runs = crate::clone::runs_from_bitmap(bitmap, clusters, cs, u64::MAX);
+    // cluster 0 (the boot sector) is always marked used anyway; the tail and the
+    // last sector are what no bit can cover
+    runs.push((0, cs.max(sector)));
+    runs.push((covered, length - covered));
+    runs.push((length - sector.min(length), sector.min(length)));
+    runs.retain(|&(_, l)| l > 0);
+    runs.sort_unstable();
+    for gap in [MERGE_GAP, 4 * MERGE_GAP, 16 * MERGE_GAP, 64 * MERGE_GAP] {
+        let merged = merge_gaps(&runs, gap);
+        if merged.len() <= MAX_RUNS {
+            return Some(merged);
+        }
+        runs = merged;
+    }
+    None
+}
+
+/// Merge sorted runs that overlap or sit less than `gap` bytes apart.
+fn merge_gaps(runs: &[(u64, u64)], gap: u64) -> Vec<(u64, u64)> {
+    let mut out: Vec<(u64, u64)> = Vec::with_capacity(runs.len());
+    for &(o, l) in runs {
+        if l == 0 {
+            continue;
+        }
+        match out.last_mut() {
+            Some((po, pl)) if o <= po.saturating_add(*pl).saturating_add(gap) => {
+                *pl = (o + l).max(*po + *pl) - *po;
+            }
+            _ => out.push((o, l)),
+        }
+    }
+    out
+}
+
+/// Read the volume's allocation bitmap off the raw disk and turn it into the
+/// copy list; Ok(None) when it is not NTFS or its metadata does not fully parse
+/// — the move then copies the whole partition. Called only while the volume is
+/// locked + dismounted, so the on-disk $Bitmap cannot change mid-read.
+fn read_extents<D: Dev>(d: &D, start: u64, length: u64) -> Result<Option<Vec<(u64, u64)>>, String> {
+    let ss = d.sector_size();
+    let mut buf = d.buffer(ss as usize);
+    let b = &mut buf.as_mut()[..ss as usize];
+    d.read_at(start, b)?;
+    let Some(geom) = NtfsGeom::parse(b) else {
+        return Ok(None);
+    };
+    // the disk is opened unbuffered: every read must be whole sectors through an
+    // aligned buffer
+    let mut read = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+        let mut a = d.buffer(buf.len());
+        d.read_at(start + off, a.as_mut())?;
+        buf.copy_from_slice(&a.as_mut()[..buf.len()]);
+        Ok(())
+    };
+    let Some((bm, clusters)) = crate::ntfs::raw_bitmap(&mut read, ss)? else {
+        return Ok(None);
+    };
+    Ok(ntfs_extents(&geom, &bm, clusters, length, ss))
 }
 
 /// Check a requested move and build the initial journal.
@@ -181,6 +342,9 @@ pub fn plan(disk: u32, l: &Layout, sector: u64, pnum: u32, new_start: u64, max_c
         chunk,
         phase: Phase::Hide,
         done: 0,
+        // not decided yet: the disk's $Bitmap is only read once the volume is
+        // locked + dismounted, in the Hide phase
+        extents: None,
     })
 }
 
@@ -205,7 +369,9 @@ fn check_state(j: &Journal, p: &Part) -> Result<(), String> {
     }
 }
 
-/// Run (or resume) a move until done. `progress(done, length)` is called after each chunk.
+/// Run (or resume) a move until done. `progress(done, total)` is called after each
+/// piece, where total is the bytes actually copied — the partition length for a full
+/// copy, less when NTFS lets the move skip free clusters.
 pub fn run<D: Dev, S: JournalStore>(
     d: &D,
     store: &mut S,
@@ -230,10 +396,20 @@ pub fn run<D: Dev, S: JournalStore>(
         return Err(format!("destination {}..{} now overlaps partition #{}", j.new_start, new_end, q.number));
     }
     // Hold the volume locked + dismounted for the whole move: a retyped partition can still be
-    // remounted (RAW) by Windows, which then rejects our raw writes into its range.
+    // remounted (RAW) by Windows, which then rejects our raw writes into its range. Dismounted
+    // also makes the volume quiescent: its NTFS allocation bitmap — which Windows will not hand
+    // out on a locked volume — is reconstructed from the raw disk instead (see ntfs.rs).
     d.lock_volume(p.start, p.length)?;
 
     if j.phase == Phase::Hide {
+        // (Re)build the copy list from the raw disk: nothing has been copied yet (Hide
+        // journals always carry done = 0), so the partition bytes at old_start are the
+        // intact source even when the partition is already MOVING — a crash may have hit
+        // between a previous attempt's retype and this point, and the list a stored
+        // journal carries could predate writes Windows made after remounting it. Only
+        // past Hide does the list become fixed: the MOVING type protects the source and
+        // done = 0 is durable, so from Copy on the journal's list is the one to finish.
+        j.extents = read_extents(d, j.old_start, j.length)?;
         store.save(&j)?;
         if p.ptype != guid::MOVING {
             // retype so that Windows will not mount it again, even after a crash / reboot
@@ -262,21 +438,33 @@ fn copy<D: Dev, S: JournalStore>(
     crash_after: Option<u64>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> Result<(), String> {
-    let right = j.new_start > j.old_start;
+    let pieces = j.pieces();
+    let total = j.copy_total();
+    // `done` only ever advances whole pieces — every journal save follows a whole piece
+    // write — so it must sit on a piece boundary. Anything else is a torn or hand-edited
+    // journal, and guessing which part of a piece reached the disk risks skipping bytes.
+    let mut acc = 0u64;
+    let mut start_at = pieces.len();
+    for (i, &(_, l)) in pieces.iter().enumerate() {
+        if acc == j.done {
+            start_at = i;
+            break;
+        }
+        acc += l;
+    }
+    if start_at == pieces.len() && acc != j.done {
+        return Err("journal's done is not on a copy boundary".into());
+    }
     let mut buf = d.buffer(j.chunk as usize);
     let mut chunks = 0u64;
-    while j.done < j.length {
-        let n = j.chunk.min(j.length - j.done);
-        // Moving right copies from the end, moving left from the start; n <= distance, so a
-        // chunk's write never touches source bytes not yet copied (re-running it is safe).
-        let off = if right { j.length - j.done - n } else { j.done };
+    for &(off, n) in &pieces[start_at..] {
         let b = &mut buf.as_mut()[..n as usize];
         d.read_at(j.old_start + off, b)?;
         d.write_at(j.new_start + off, b)?;
         j.done += n;
         store.save(j)?;
         chunks += 1;
-        progress(j.done, j.length);
+        progress(j.done, total);
         if crash_after == Some(chunks) {
             return Err(SIMULATED_CRASH.into());
         }
@@ -319,6 +507,7 @@ mod tests {
             chunk: 512,
             phase,
             done: 0,
+            extents: None,
         }
     }
 
@@ -360,5 +549,133 @@ mod tests {
     #[test]
     fn production_chunk_is_16_mib() {
         assert_eq!(MAX_CHUNK, 16 * 1024 * 1024);
+    }
+
+    fn geom(clusters: u64, spc: u64) -> NtfsGeom {
+        NtfsGeom {
+            bytes_per_sector: 512,
+            cluster_size: 512 * spc,
+            total_sectors: clusters * spc,
+        }
+    }
+
+    fn bitmap_of(used: &[u64], clusters: u64) -> Vec<u8> {
+        let mut bm = vec![0u8; clusters.div_ceil(8) as usize];
+        for &c in used {
+            bm[(c / 8) as usize] |= 1 << (c % 8);
+        }
+        bm
+    }
+
+    #[test]
+    fn ntfs_extents_covers_used_head_and_tail() {
+        // 16 clusters of 1 sector, partition is 17 sectors: the tail is [8192, 8704)
+        let bm = bitmap_of(&[0, 2, 3, 10], 16);
+        let e = ntfs_extents(&geom(16, 1), &bm, 16, 17 * 512, 512).unwrap();
+        // used {0,2,3,10} + head [0,512) + tail [8192,8704); gaps all < 1 MiB so 2..4 merge
+        assert!(e.iter().all(|&(o, l)| o + l <= 17 * 512));
+        for c in [0u64, 2, 3, 10] {
+            assert!(e.iter().any(|&(o, l)| o <= c * 512 && c * 512 + 512 <= o + l), "cluster {c} not covered: {e:?}");
+        }
+        // the last sector (backup boot sector) is beyond the last cluster but covered
+        assert!(e.iter().any(|&(o, l)| o <= 16 * 512 && 17 * 512 <= o + l), "tail not covered: {e:?}");
+    }
+
+    #[test]
+    fn ntfs_extents_merges_small_gaps_only() {
+        // used clusters with >= 1 MiB gaps on both sides survive as separate runs
+        let e = ntfs_extents(&geom(64, 2048), &bitmap_of(&[0, 4, 8], 64), 64, 65u64 << 20, 512).unwrap();
+        assert_eq!(e, vec![(0, 1 << 20), (4 << 20, 1 << 20), (8 << 20, 1 << 20), (64 << 20, 1 << 20)]);
+    }
+
+    #[test]
+    fn ntfs_extents_escalates_merge_gap_to_fit() {
+        // every third of 13000 1-MiB clusters used: 4334 runs > MAX_RUNS at the 1 MiB
+        // gap, so the list is rebuilt with a wider gap and collapses to ~one run
+        let g = geom(13000, 2048);
+        let used: Vec<u64> = (0..13000).filter(|c| c % 3 == 0).collect();
+        let e = ntfs_extents(&g, &bitmap_of(&used, 13000), 13000, 13001u64 << 20, 512).unwrap();
+        assert!(e.len() <= 4, "{e:?}");
+        for &c in &[0u64, 3, 12999] {
+            assert!(e.iter().any(|&(o, l)| o <= c << 20 && (c + 1) << 20 <= o + l), "cluster {c}: {e:?}");
+        }
+    }
+
+    #[test]
+    fn ntfs_extents_refuses_when_in_doubt() {
+        let g = geom(8, 1);
+        let len = 17 * 512;
+        assert_eq!(ntfs_extents(&g, &bitmap_of(&[0], 8), 0, len, 512), None, "zero clusters");
+        assert_eq!(ntfs_extents(&g, &bitmap_of(&[0], 8), 9, len, 512), None, "more clusters than the volume");
+        assert_eq!(ntfs_extents(&g, &[], 8, len, 512), None, "short bitmap");
+        assert_eq!(ntfs_extents(&g, &bitmap_of(&[0], 8), 8, 4 * 512, 512), None, "volume larger than partition");
+        // all used clusters still copy through
+        let all = ntfs_extents(&g, &bitmap_of(&(0..8).collect::<Vec<_>>(), 8), 8, len, 512).unwrap();
+        let total: u64 = all.iter().map(|r| r.1).sum();
+        assert!(total >= 8 * 512 + 512);
+    }
+
+    #[test]
+    fn ntfs_extents_too_fragmented_falls_back() {
+        // > MAX_RUNS runs even after 64 MiB-gap merging: a used 1 MiB cluster every
+        // 65 free ones, so no merge gap ever brings two runs together
+        let clusters = 66 * (MAX_RUNS as u64 + 4);
+        let geom = geom(clusters, 2048); // 1 MiB clusters
+        let used: Vec<u64> = (0..clusters).step_by(66).collect();
+        assert_eq!(ntfs_extents(&geom, &bitmap_of(&used, clusters), clusters, clusters * geom.cluster_size + 4096, 512), None);
+    }
+
+    #[test]
+    fn parse_extents_validates() {
+        assert_eq!(parse_extents("0+512,1024+512", 4096), Some(vec![(0, 512), (1024, 512)]));
+        assert_eq!(parse_extents("0+512,512+512", 4096), Some(vec![(0, 512), (512, 512)]), "adjacent ok");
+        assert_eq!(parse_extents("", 4096), None);
+        assert_eq!(parse_extents("abc", 4096), None);
+        assert_eq!(parse_extents("1024+512,0+512", 4096), None, "unsorted");
+        assert_eq!(parse_extents("0+1024,512+512", 4096), None, "overlap");
+        assert_eq!(parse_extents("0+0", 4096), None, "zero length");
+        assert_eq!(parse_extents("0+8192", 4096), None, "past the end");
+        assert_eq!(parse_extents("4096+1", 4096), None, "past the end");
+    }
+
+    #[test]
+    fn journal_extents_roundtrip() {
+        let mut j = journal(Phase::Copy);
+        j.extents = Some(vec![(0, 512), (1024, 512), (1536, 512)]);
+        j.done = 512;
+        assert_eq!(Journal::from_text(&j.to_text()), Ok(j));
+    }
+
+    #[test]
+    fn journal_rejects_bad_extents_and_done() {
+        let mut j = journal(Phase::Copy);
+        j.extents = Some(vec![(0, 512), (1024, 512)]);
+        let mut t = j.to_text();
+        assert!(Journal::from_text(&t).is_ok());
+        // done past the extents total
+        t = t.replace("done=0", "done=2000");
+        assert!(Journal::from_text(&t).is_err());
+        // hand-edited extents that overlap
+        t = t.replace("extents=0+512,1024+512", "extents=0+1024,512+512");
+        assert!(Journal::from_text(&t).is_err());
+        // a Hide journal never has done > 0
+        let mut h = journal(Phase::Hide);
+        h.done = 512;
+        assert!(Journal::from_text(&h.to_text()).is_err());
+    }
+
+    #[test]
+    fn pieces_order_and_split() {
+        let mut j = journal(Phase::Copy); // right move, chunk 512, length 2048
+        assert_eq!(j.pieces(), vec![(1536, 512), (1024, 512), (512, 512), (0, 512)]);
+        j.new_start = 512; // left move
+        assert_eq!(j.pieces(), vec![(0, 512), (512, 512), (1024, 512), (1536, 512)]);
+        // sparse: right move emits each run end-first, runs in descending order
+        j.new_start = 4096;
+        j.extents = Some(vec![(0, 768), (1536, 512)]);
+        assert_eq!(j.pieces(), vec![(1536, 512), (256, 512), (0, 256)]);
+        assert_eq!(j.copy_total(), 768 + 512);
+        j.new_start = 512;
+        assert_eq!(j.pieces(), vec![(0, 512), (512, 256), (1536, 512)]);
     }
 }

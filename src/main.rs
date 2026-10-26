@@ -483,7 +483,7 @@ fn cmd_journal(args: &[String]) -> Result<(), String> {
                         j.part_id,
                         j.phase,
                         mib(j.done),
-                        mib(j.length)
+                        mib(j.copy_total())
                     ),
                     (None, Some(e)) => println!("journal {} does not parse: {e}", o.journal.display()),
                     (None, None) => println!("no journal at {}", o.journal.display()),
@@ -1086,43 +1086,78 @@ fn print_alloc_plan(p: &alloc::Plan, max_size: Option<u64>) {
 fn run_alloc(j: AllocJournal, o: &Opts) -> Result<(), String> {
     let d = Disk::open(j.disk, true)?;
     let total_steps = j.steps.len() as u64;
-    let total_copy: u64 = j
-        .steps
-        .iter()
-        .filter_map(|s| match s {
-            alloc::Step::Move { length, .. } => Some(*length),
-            _ => None,
-        })
-        .sum();
+    // a move's copy total is its partition length only until its engine journal (a
+    // resume) or its first progress event says what the NTFS bitmap actually left
+    // to copy; the totals below are refined to the real bytes as that is learned
+    let move_len = |s: &alloc::Step| match s {
+        alloc::Step::Move { length, .. } => Some(*length),
+        _ => None,
+    };
+    let total_copy = std::cell::Cell::new(j.steps.iter().filter_map(move_len).sum::<u64>());
     // moves before the resume point already copied their bytes
     let copied = std::cell::Cell::new(
         j.steps[..j.done.min(j.steps.len())]
             .iter()
-            .filter_map(|s| match s {
-                alloc::Step::Move { length, .. } => Some(*length),
-                _ => None,
-            })
+            .filter_map(move_len)
             .sum::<u64>(),
     );
+    // the move in flight: its partition length until the real copy total is known
+    let cur_len = std::cell::Cell::new(0u64);
+    let cur_total = std::cell::Cell::new(0u64);
+    let init_inner = j.inner.clone();
     let t0 = std::time::Instant::now();
     let last_emit = std::cell::Cell::new(std::time::Instant::now());
     let last_pct = std::cell::Cell::new(u64::MAX);
+    let mut seeded = false;
     let mut on_step = |n: u32, s: &alloc::Step, done: bool| {
         if json::enabled() {
             json::emit(&json::alloc_step(n as u64, total_steps, s, done));
         } else {
             eprintln!("step {n}/{total_steps}: {} {}", step_desc(s), if done { "done" } else { "running" });
         }
-        if done && let alloc::Step::Move { length, .. } = s {
-            copied.set(copied.get() + length);
+        if let alloc::Step::Move { length, .. } = s {
+            if done {
+                // a move that reported no progress (resumed at its finish phase) counts
+                // at its last known total, else its full length
+                copied.set(
+                    copied.get()
+                        + if cur_total.get() > 0 {
+                            cur_total.get()
+                        } else {
+                            *length
+                        },
+                );
+                cur_total.set(0);
+                cur_len.set(0);
+            } else {
+                cur_len.set(*length);
+                cur_total.set(0);
+                // a move resumed mid-copy already knows its real copy list
+                if !seeded {
+                    seeded = true;
+                    if let Some(inner) = &init_inner {
+                        let t = inner.copy_total();
+                        cur_total.set(t);
+                        total_copy.set(total_copy.get() - (length - t));
+                    }
+                }
+            }
         }
     };
     let mut on_progress = |n: u64, done: u64, total: u64| {
+        if cur_total.get() != total {
+            // first report of this move's real copy total: refine the estimate that
+            // was planned as the whole partition length
+            if cur_total.get() == 0 && total <= cur_len.get() {
+                total_copy.set(total_copy.get() - (cur_len.get() - total));
+            }
+            cur_total.set(total);
+        }
         if json::enabled() {
             if done == total || last_emit.get().elapsed().as_millis() >= 250 {
                 last_emit.set(std::time::Instant::now());
                 let rate = ((copied.get() + done) as f64 / t0.elapsed().as_secs_f64().max(0.001)) as u64;
-                json::emit(&json::alloc_progress(n, done, total, copied.get() + done, total_copy, rate));
+                json::emit(&json::alloc_progress(n, done, total, copied.get() + done, total_copy.get(), rate));
             }
         } else {
             let pct = done * 100 / total;
@@ -1311,7 +1346,7 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
     }
     let j = Journal::from_text(&text)?;
     check_system_disk(j.disk, &o)?;
-    let plan = format!("resume: disk {} partition {} phase={:?} done={}/{}", j.disk, j.part_id, j.phase, mib(j.done), mib(j.length));
+    let plan = format!("resume: disk {} partition {} phase={:?} done={}/{}", j.disk, j.part_id, j.phase, mib(j.done), mib(j.copy_total()));
     let d = Disk::open(j.disk, false)?;
     let id = d.identity();
     if json::enabled() {

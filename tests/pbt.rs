@@ -6,8 +6,10 @@
 //! re-plan are checked against the same invariants as spec/PartMove.tla after every step, and
 //! every sequence must still finish correctly when finally run without crashing.
 
+use partmove::clone::NtfsGeom;
 use partmove::engine::{self, Dev, Journal, JournalStore, Layout, Part, Phase};
 use partmove::guid::{self, Guid};
+use partmove::ntfs;
 use proptest::prelude::*;
 use proptest_state_machine::{prop_state_machine, ReferenceStateMachine, StateMachineTest};
 use std::cell::{Cell, RefCell};
@@ -25,6 +27,60 @@ struct Geo {
     ntfs: bool,
     ptype: Guid,
     seed: u64,
+    /// a whole readable NTFS volume sits on the mock disk: the move reads its
+    /// $Bitmap off the raw data and turns it into the copy list in Hide
+    sparse: Option<Sparse>,
+    /// a copy list the journal already decided (trusted only past Hide): seeded
+    /// into a Copy-phase journal on a MOVING-typed partition
+    extents: Option<Vec<(u64, u64)>>,
+}
+
+/// A fake NTFS volume's allocation bitmap: `used[i]` = cluster i allocated; the
+/// sub-cluster `tail_secs` past them hold the backup boot sector.
+#[derive(Clone, Debug)]
+struct Sparse {
+    spc: u64,       // sectors per cluster
+    tail_secs: u64, // volume sectors beyond the last cluster
+    used: Vec<bool>,
+}
+
+impl Sparse {
+    /// cluster count the BPB's total-sectors implies
+    fn clusters(&self) -> u64 {
+        self.total_sectors() / self.spc
+    }
+    /// what the BPB's total-sectors field says; kept <= the partition length
+    fn total_sectors(&self) -> u64 {
+        self.used.len() as u64 * self.spc + self.tail_secs
+    }
+    /// the volume's $Bitmap data: one bit per cluster — tail clusters read used
+    fn bitmap(&self) -> Vec<u8> {
+        let n = self.clusters() as usize;
+        let mut bm = vec![0u8; n.div_ceil(8)];
+        for i in 0..n {
+            if i >= self.used.len() || self.used[i] {
+                bm[i / 8] |= 1u8 << (i % 8);
+            }
+        }
+        bm
+    }
+    /// the copy list the engine must compute from this bitmap (same code path)
+    fn extents(&self, g: &Geo) -> Option<Vec<(u64, u64)>> {
+        let geom = NtfsGeom {
+            bytes_per_sector: g.ss,
+            cluster_size: g.ss * self.spc,
+            total_sectors: self.total_sectors(),
+        };
+        engine::ntfs_extents(&geom, &self.bitmap(), self.clusters(), g.bytes(), g.ss)
+    }
+    /// room the synthetic image needs: the MFT records live at cluster 1 and the
+    /// bitmap in the volume's last clusters
+    fn fits(&self, ss: u64) -> bool {
+        let cs = ss * self.spc;
+        let zone = (7 * ss.max(1024)).div_ceil(cs); // MFT records 0..7
+        let run = (self.bitmap().len() as u64).div_ceil(cs);
+        self.clusters() >= 1 + zone + run
+    }
 }
 
 impl Geo {
@@ -46,6 +102,38 @@ impl Geo {
     fn disk_size(&self) -> u64 {
         (Self::LEAD + self.dist + self.len + Self::TAIL) * self.ss
     }
+    /// NTFS signature / hidden-sector fields exist: explicit flag or a readable
+    /// volume whose $Bitmap the move turns into a copy list
+    fn fs(&self) -> bool {
+        self.ntfs || self.sparse.is_some()
+    }
+    /// the partition-relative ranges the move copies: a seeded / derived list, or
+    /// the whole partition for a full copy
+    fn copy_ranges(&self) -> Vec<(u64, u64)> {
+        if let Some(e) = &self.extents {
+            e.clone()
+        } else if let Some(sp) = &self.sparse {
+            sp.extents(self).unwrap_or_else(|| vec![(0, self.bytes())])
+        } else {
+            vec![(0, self.bytes())]
+        }
+    }
+}
+
+/// Drop entries that are empty, out of bounds, out of order or overlapping, so the
+/// result is a list `extents=` accepts.
+fn norm_extents(mut v: Vec<(u64, u64)>, len: u64) -> Option<Vec<(u64, u64)>> {
+    v.sort();
+    let mut out = Vec::new();
+    let mut end = 0u64;
+    for (o, l) in v {
+        if l == 0 || o < end || o > len || l > len - o {
+            continue;
+        }
+        out.push((o, l));
+        end = o + l;
+    }
+    (!out.is_empty()).then_some(out)
 }
 
 fn xorshift(s: &Cell<u64>) -> u64 {
@@ -92,6 +180,7 @@ struct MemDev {
     data: RefCell<Vec<u8>>,
     layout: RefCell<Layout>,
     fault: Fault,
+    written: Cell<u64>,
 }
 
 impl Dev for MemDev {
@@ -140,6 +229,7 @@ impl Dev for MemDev {
         let (lo, hi) = self.geo.region();
         assert!(off >= lo && off + buf.len() as u64 <= hi, "write {off}+{} outside move region {lo}..{hi}", buf.len());
         let crash = self.fault.tick();
+        self.written.set(self.written.get() + buf.len() as u64);
         let mut d = self.data.borrow_mut();
         for (i, sector) in buf.chunks(ss as usize).enumerate() {
             // torn write: on a crash each sector independently made it or not
@@ -196,19 +286,39 @@ fn boot_sectors(g: &Geo) -> [usize; 2] {
 impl World {
     fn new(g: &Geo) -> World {
         let rng = Cell::new(g.seed);
+        // the whole disk, including the volume's unused space, holds garbage
         let mut disk: Vec<u8> = (0..g.disk_size()).map(|_| xorshift(&rng) as u8).collect();
         let (old, n) = (g.old() as usize, g.bytes() as usize);
-        if g.ntfs {
+        if g.fs() {
+            if let Some(sp) = &g.sparse {
+                // a whole synthetic NTFS volume: the engine reads the allocation
+                // bitmap off the raw disk, so $Bitmap's data must really be there —
+                // BPB, a clean $Volume record and a run-pointed $Bitmap record
+                let cs = (g.ss * sp.spc) as usize;
+                let run = sp.bitmap().len().div_ceil(cs) as u64;
+                let img = ntfs::test_image(g.ss, sp.spc, sp.total_sectors(), &sp.bitmap(), &[(sp.clusters() - run, run)], false);
+                disk[old..old + img.len()].copy_from_slice(&img);
+            }
             for b in boot_sectors(g) {
                 let s = &mut disk[old + b..];
                 s[3..11].copy_from_slice(b"NTFS    ");
                 s[0x1C..0x20].copy_from_slice(&((g.old() / g.ss) as u32).to_le_bytes());
             }
         }
-        let mut expect_new = disk[old..old + n].to_vec();
-        if g.ntfs {
+        // unused space keeps whatever the destination held; copied ranges get the
+        // source's bytes
+        let mut expect_new = disk[g.new() as usize..g.new() as usize + n].to_vec();
+        for &(o, l) in &g.copy_ranges() {
+            let (o, l) = (o as usize, l as usize);
+            expect_new[o..o + l].copy_from_slice(&disk[old + o..old + o + l]);
+        }
+        // the finish phase patches the hidden-sectors field wherever the sector
+        // actually carries the NTFS signature (a copied or still-garbage one)
+        if g.fs() {
             for b in boot_sectors(g) {
-                expect_new[b + 0x1C..b + 0x20].copy_from_slice(&((g.new() / g.ss) as u32).to_le_bytes());
+                if &expect_new[b + 3..b + 11] == b"NTFS    " {
+                    expect_new[b + 0x1C..b + 0x20].copy_from_slice(&((g.new() / g.ss) as u32).to_le_bytes());
+                }
             }
         }
         let ss = g.ss;
@@ -230,6 +340,7 @@ impl World {
                 data: RefCell::new(disk.clone()),
                 layout: RefCell::new(Layout { disk_guid: id(0), usable_start: 0, usable_end: g.disk_size(), parts: parts.clone() }),
                 fault,
+                written: Cell::new(0),
             },
             journal: Rc::new(RefCell::new(None)),
             orig_disk: disk,
@@ -264,7 +375,24 @@ impl World {
         let saved = self.journal.borrow().clone();
         let j = match saved {
             Some(t) => Journal::from_text(&t).expect("journal must always parse"),
-            None => self.plan().expect("fresh plan must succeed"),
+            None => {
+                let mut j = self.plan().expect("fresh plan must succeed");
+                // a copy list the journal already decided is trusted only past
+                // Hide (Hide always rebuilds it from the raw disk): model the
+                // crash right after the MOVING retype — the GPT says MOVING and
+                // the journal sits at Copy with done = 0 and the decided list.
+                if let Some(e) = self.geo().extents.clone() {
+                    j.phase = Phase::Copy;
+                    j.extents = Some(e);
+                    for p in self.dev.layout.borrow_mut().parts.iter_mut() {
+                        if p.start == j.old_start {
+                            p.ptype = guid::MOVING;
+                        }
+                    }
+                    *self.journal.borrow_mut() = Some(j.to_text());
+                }
+                j
+            }
         };
         self.dev.fault.budget.set(budget);
         let mut store = MemStore { text: self.journal.clone(), fault: self.dev.fault.clone() };
@@ -282,7 +410,7 @@ impl World {
     fn part_bytes(&self, start: u64, from: &[u8]) -> Vec<u8> {
         let g = self.geo();
         let mut v = from[start as usize..(start + g.bytes()) as usize].to_vec();
-        if g.ntfs {
+        if g.fs() {
             for b in boot_sectors(g) {
                 v[b + 0x1C..b + 0x20].fill(0);
             }
@@ -321,19 +449,27 @@ impl World {
         if let Some(t) = self.journal.borrow().as_ref() {
             let j = Journal::from_text(t).expect("journal parses");
             assert_eq!((j.old_start, j.new_start, j.length), (g.old(), g.new(), g.bytes()));
-            let (copied, pending) = if g.right {
-                ((g.bytes() - j.done)..g.bytes(), 0..(g.bytes() - j.done))
-            } else {
-                (0..j.done, j.done..g.bytes())
-            };
+            // `done` counts bytes of the piece sequence; it must sit on a boundary
+            let pieces = j.pieces();
+            let mut acc = 0u64;
+            let mut i = 0;
+            while i < pieces.len() && acc < j.done {
+                acc += pieces[i].1;
+                i += 1;
+            }
+            assert_eq!(acc, j.done, "journal's done is not on a piece boundary");
             let at_new = self.part_bytes(g.new(), &disk);
             let at_old = self.part_bytes(g.old(), &disk);
-            let r = |r: &std::ops::Range<u64>| r.start as usize..r.end as usize;
+            let sl = |&(o, l): &(u64, u64)| o as usize..(o + l) as usize;
             if matches!(j.phase, Phase::Copy | Phase::Finish) {
-                assert!(at_new[r(&copied)] == orig[r(&copied)], "journal says copied but destination differs");
+                for p in &pieces[..i] {
+                    assert!(at_new[sl(p)] == orig[sl(p)], "journal says copied but destination differs at {p:?}");
+                }
             }
             if matches!(j.phase, Phase::Hide | Phase::Copy) {
-                assert!(at_old[r(&pending)] == orig[r(&pending)], "uncopied source damaged");
+                for p in &pieces[i..] {
+                    assert!(at_old[sl(p)] == orig[sl(p)], "uncopied source damaged at {p:?}");
+                }
             }
         }
         // 5. Done
@@ -377,10 +513,32 @@ impl ReferenceStateMachine for Model {
             any::<bool>(),
             prop_oneof![Just(guid::BASIC_DATA), Just(guid::RECOVERY)],
             any::<u64>(),
+            prop_oneof![
+                2 => Just(None),
+                4 => (prop_oneof![Just(1u64), Just(2), Just(4)], 1u64..3, proptest::collection::vec(any::<bool>(), 0..64))
+                        .prop_map(Some),
+            ],
+            proptest::collection::vec((0u64..24, 1u64..24), 0..6),
         )
-            .prop_map(|(ss, len, dist, right, max_chunk, ntfs, ptype, seed)| RefState {
-                geo: Geo { ss, len, dist, right, max_chunk, ntfs, ptype, seed },
-                finished: false,
+            .prop_map(|(ss, len, dist, right, max_chunk, ntfs, ptype, seed, sp, raw_ext)| {
+                let sparse = sp.and_then(|(spc, tail_secs, used)| {
+                    let clusters = len.saturating_sub(tail_secs) / spc;
+                    let sp = (clusters >= 1 && clusters <= used.len() as u64)
+                        .then(|| Sparse { spc, tail_secs, used: used[..clusters as usize].to_vec() })?;
+                    // the MFT records and the bitmap run must fit inside it
+                    sp.fits(ss).then_some(sp)
+                });
+                // a pre-decided copy list is only possible when the volume cannot
+                // re-report its bitmap
+                let extents = if sparse.is_none() && ntfs && raw_ext.len() >= 2 {
+                    norm_extents(raw_ext.iter().map(|&(o, l)| (o * ss, l * ss)).collect(), len * ss)
+                } else {
+                    None
+                };
+                RefState {
+                    geo: Geo { ss, len, dist, right, max_chunk, ntfs, ptype, seed, sparse, extents },
+                    finished: false,
+                }
             })
             .boxed()
     }
@@ -484,10 +642,16 @@ proptest! {
     #[test]
     fn journal_text_roundtrip(disk in any::<u32>(), g in any::<[u8; 16]>(), done_frac in 0u64..=100, len in 1u64..1<<40,
                               old in 0u64..1<<40, dist in 1u64..1<<40, chunk_frac in 1u64..=100,
-                              phase in prop_oneof![Just(Phase::Hide), Just(Phase::Copy), Just(Phase::Finish)]) {
+                              phase in prop_oneof![Just(Phase::Hide), Just(Phase::Copy), Just(Phase::Finish)],
+                              ex in proptest::collection::vec((0u64..1<<30, 1u64..1<<20), 0..8)) {
+        let extents = norm_extents(ex, len);
+        let total = extents.as_ref().map(|e| e.iter().map(|r| r.1).sum()).unwrap_or(len);
         let j = Journal {
             disk, disk_guid: Guid(g), part_id: id(7), orig_type: guid::RECOVERY, old_start: old, new_start: old + dist,
-            length: len, chunk: (dist * chunk_frac / 100).max(1), phase, done: len * done_frac / 100,
+            length: len, chunk: (dist * chunk_frac / 100).max(1), phase,
+            // a Hide journal is only ever written before the first piece
+            done: if phase == Phase::Hide { 0 } else { total * done_frac / 100 },
+            extents,
         };
         prop_assert_eq!(Journal::from_text(&j.to_text()), Ok(j));
     }
@@ -509,7 +673,36 @@ proptest! {
 }
 
 fn simple_geo(right: bool) -> Geo {
-    Geo { ss: 512, len: 8, dist: 3, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42 }
+    Geo { ss: 512, len: 8, dist: 3, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: None }
+}
+
+/// A volume with a real allocation bitmap: 16 clusters of 1 sector + 1 tail sector.
+fn sparse_geo(right: bool) -> Geo {
+    let mut used = vec![false; 16];
+    for i in [0usize, 2, 3, 10, 14] {
+        used[i] = true;
+    }
+    Geo { ss: 512, len: 17, dist: 4, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: Some(Sparse { spc: 1, tail_secs: 1, used }), extents: None }
+}
+
+/// A sparse 4 MiB NTFS volume (4 KiB clusters like a real one): used clusters sit
+/// more than a merge gap apart, so the copy list really skips free space.
+fn big_sparse_geo(right: bool) -> Geo {
+    let mut used = vec![false; 1024];
+    for i in 0..40usize {
+        used[i] = true;
+    }
+    for i in [400usize, 700, 1000] {
+        used[i] = true;
+    }
+    // 1024 clusters of 8 sectors + 8 tail sectors (backup boot sector)
+    Geo { ss: 512, len: 8200, dist: 4, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: Some(Sparse { spc: 8, tail_secs: 8, used }), extents: None }
+}
+
+/// A journal that already carries a decided, multi-run copy list: boot sector, a
+/// middle run and the tail over an otherwise garbage partition.
+fn extents_geo(right: bool) -> Geo {
+    Geo { ss: 512, len: 17, dist: 4, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: Some(vec![(0, 3 * 512), (8 * 512, 2 * 512), (15 * 512, 2 * 512)]) }
 }
 
 #[test]
@@ -630,7 +823,7 @@ fn resume_rejects_occupied_destination() {
 fn resume_ignores_partition_adjacent_to_destination() {
     // a partition that ends exactly where the destination begins does NOT overlap it;
     // the gap needs room, so dist is larger than in simple_geo
-    let g = Geo { ss: 512, len: 8, dist: 10, right: true, max_chunk: 4, ntfs: true, ptype: guid::BASIC_DATA, seed: 42 };
+    let g = Geo { ss: 512, len: 8, dist: 10, right: true, max_chunk: 4, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: None };
     let w = World::new(&g);
     let j = w.plan().unwrap();
     w.dev.layout.borrow_mut().parts.push(Part {
@@ -652,4 +845,124 @@ fn non_ntfs_partition_left_alone() {
     let w = World::new(&g);
     w.attempt(None).unwrap();
     w.check(); // exact byte equality with the original contents
+}
+
+#[test]
+fn no_extents_means_a_full_copy() {
+    // a plan / v0.3.x journal has no `extents=` line: the copy covers everything
+    let w = World::new(&simple_geo(true));
+    let j = w.plan().unwrap();
+    assert_eq!(j.extents, None);
+    assert_eq!(j.pieces().iter().map(|p| p.1).sum::<u64>(), j.length);
+    assert!(!j.to_text().contains("extents="));
+    w.attempt(None).unwrap();
+    assert!(w.done());
+    w.check();
+    // a full copy wrote the whole partition (plus the two NTFS fixes)
+    assert!(w.dev.written.get() >= w.geo().bytes());
+}
+
+#[test]
+fn stale_list_without_bitmap_copies_everything() {
+    // a Hide journal saved with a copy list, then a crash before the retype: Hide
+    // always rebuilds the list from the raw disk, and this disk has no readable
+    // $Bitmap — so the stored list is dropped and everything is copied
+    let w = World::new(&simple_geo(true));
+    let mut j = w.plan().unwrap();
+    j.extents = Some(vec![(0, 512)]);
+    let mut store = MemStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
+    engine::run(&w.dev, &mut store, j, None, &mut |_, _| {}).unwrap();
+    assert!(w.done());
+    w.check();
+    assert!(w.dev.written.get() >= w.geo().bytes());
+}
+
+#[test]
+fn sparse_journal_carries_the_copy_list() {
+    // the bitmap-derived list lands in the journal, survives a crash, and the
+    // resume uses the very same list instead of re-reading the volume
+    let w = World::new(&sparse_geo(true));
+    let mut store = MemStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
+    let r = engine::run(&w.dev, &mut store, w.plan().unwrap(), Some(1), &mut |_, _| {});
+    assert_eq!(r, Err(engine::SIMULATED_CRASH.into()));
+    let t = w.journal.borrow().clone().unwrap();
+    assert!(t.contains("extents="), "the copy list must ride in the journal");
+    let j = Journal::from_text(&t).unwrap();
+    // the engine's own derivation of this world's bitmap
+    assert_eq!(j.extents.as_deref(), Some(&w.geo().copy_ranges()[..]));
+    w.attempt(None).unwrap();
+    assert!(w.done());
+    w.check();
+}
+
+#[test]
+fn sparse_move_copies_used_clusters_and_skips_free_space() {
+    // the bitmap is read off the raw disk (not through Windows): the move writes
+    // only used clusters + head/tail, and a crash mid-copy resumes the same list
+    for right in [true, false] {
+        let w = World::new(&big_sparse_geo(right));
+        w.attempt(Some(3)).unwrap_err();
+        w.attempt(None).unwrap();
+        assert!(w.done());
+        w.check();
+        let moved: u64 = w.geo().copy_ranges().iter().map(|r| r.1).sum();
+        assert!(moved < w.geo().bytes() / 4, "the list should skip most of the volume");
+        assert!(w.dev.written.get() <= moved + 2 * w.geo().ss, "wrote {}", w.dev.written.get());
+    }
+}
+
+#[test]
+fn extents_listed_bytes_move_and_the_rest_stays() {
+    // crash mid-list, then resume: only the listed ranges (plus the NTFS fix) are
+    // ever written; the destination's unused bytes keep their garbage
+    let w = World::new(&extents_geo(true));
+    w.attempt(Some(3)).unwrap_err();
+    let t = w.journal.borrow().clone().unwrap();
+    let j = Journal::from_text(&t).unwrap();
+    assert_eq!(j.extents, w.geo().extents, "resume must keep the decided list");
+    w.attempt(None).unwrap();
+    assert!(w.done());
+    w.check();
+    let moved: u64 = w.geo().copy_ranges().iter().map(|r| r.1).sum();
+    assert!(moved < w.geo().bytes());
+    assert!(w.dev.written.get() <= moved + 2 * w.geo().ss, "wrote {}", w.dev.written.get());
+}
+
+#[test]
+fn v03_journal_resumes_as_full_copy() {
+    // a v0.3.x in-flight journal: Copy phase, part done, no extents line — the
+    // move finishes by copying the whole partition even though the volume's
+    // bitmap could still be read
+    let g = sparse_geo(true);
+    let w = World::new(&g);
+    let mut store = MemStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
+    let r = engine::run(&w.dev, &mut store, w.plan().unwrap(), Some(1), &mut |_, _| {});
+    assert_eq!(r, Err(engine::SIMULATED_CRASH.into()));
+    // downgrade to what v0.3.x wrote: same journal minus the extents= line
+    let t: String = w.journal.borrow().as_ref().unwrap().lines().filter(|l| !l.starts_with("extents=")).map(|l| format!("{l}\n")).collect();
+    *w.journal.borrow_mut() = Some(t);
+    w.attempt(None).unwrap();
+    assert!(w.done());
+    // every byte moved, unused space included
+    let d = w.dev.data.borrow();
+    let mut expect = w.orig_disk[g.old() as usize..(g.old() + g.bytes()) as usize].to_vec();
+    for b in boot_sectors(&g) {
+        expect[b + 0x1C..b + 0x20].copy_from_slice(&((g.new() / g.ss) as u32).to_le_bytes());
+    }
+    assert_eq!(&d[g.new() as usize..(g.new() + g.bytes()) as usize], &expect[..]);
+}
+
+#[test]
+fn done_off_a_piece_boundary_is_refused() {
+    let w = World::new(&extents_geo(true));
+    // crash on the first piece write: the journal sits at Copy, done = 0
+    w.attempt(Some(6)).unwrap_err();
+    let mut j = Journal::from_text(w.journal.borrow().as_ref().unwrap()).unwrap();
+    assert_eq!(j.phase, Phase::Copy);
+    j.done += 1; // lands inside a piece: torn or hand-edited, not a real crash state
+    let before = w.snapshot();
+    let mut store = MemStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
+    let r = engine::run(&w.dev, &mut store, j, None, &mut |_, _| {});
+    assert!(r.unwrap_err().contains("boundary"));
+    assert!(w.snapshot() == before, "a refused resume must not touch anything");
 }

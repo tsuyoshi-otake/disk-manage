@@ -367,7 +367,11 @@ impl AllocJournal {
             let _ = writeln!(s, "s{i}={}", step_text(step));
         }
         if let Some(j) = &self.inner {
-            let _ = writeln!(s, "inner={}:{}:{}", phase_tag(j.phase), j.chunk, j.done);
+            let _ = write!(s, "inner={}:{}:{}", phase_tag(j.phase), j.chunk, j.done);
+            if let Some(e) = &j.extents {
+                let _ = write!(s, ":{}", engine::extents_text(e));
+            }
+            let _ = writeln!(s);
         }
         s
     }
@@ -435,10 +439,13 @@ impl AllocJournal {
                 let phase = it.next().and_then(parse_phase).ok_or("journal: bad inner phase")?;
                 let chunk: u64 = it.next().and_then(|v| v.parse().ok()).ok_or("journal: bad inner chunk")?;
                 let cdone: u64 = it.next().and_then(|v| v.parse().ok()).ok_or("journal: bad inner done")?;
-                if it.next().is_some() || chunk == 0 || cdone > length || chunk > to - from {
-                    return Err("journal: bad inner".into());
-                }
-                Some(Journal {
+                // field 4 (v0.4+): the move's copy extents; a v0.3.x inner has none
+                // and resumes as a full copy
+                let extents = match it.next() {
+                    None | Some("") => None,
+                    Some(v) => Some(engine::parse_extents(v, length).ok_or("journal: bad inner")?),
+                };
+                let j = Journal {
                     disk,
                     disk_guid,
                     part_id: part,
@@ -449,7 +456,17 @@ impl AllocJournal {
                     chunk,
                     phase,
                     done: cdone,
-                })
+                    extents,
+                };
+                if it.next().is_some()
+                    || chunk == 0
+                    || cdone > j.copy_total()
+                    || chunk > to - from
+                    || (phase == engine::Phase::Hide && cdone > 0)
+                {
+                    return Err("journal: bad inner".into());
+                }
+                Some(j)
             }
         };
         Ok(AllocJournal { disk, disk_guid, size, target, donor, steps, done, inner })
@@ -870,6 +887,7 @@ mod tests {
             chunk: 4 * MIB,
             phase: crate::engine::Phase::Copy,
             done: 5 * MIB,
+            extents: Some(vec![(0, 4 * MIB), (8 * MIB, MIB)]),
         });
         let t = j.to_text();
         let j2 = AllocJournal::from_text(&t).unwrap();
@@ -879,6 +897,7 @@ mod tests {
         let inner = j2.inner.unwrap();
         assert_eq!((inner.chunk, inner.done), (4 * MIB, 5 * MIB));
         assert_eq!(inner.part_id, g(4));
+        assert_eq!(inner.extents, Some(vec![(0, 4 * MIB), (8 * MIB, MIB)]));
     }
 
     #[test]

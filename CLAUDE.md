@@ -36,6 +36,9 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   - `guid.rs`: GUIDs, including the `MOVING` type GUID.
   - `gpt.rs`: parse and build GPT.
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
+  - `ntfs.rs`: the NTFS $Bitmap read back off a locked + dismounted volume's raw
+    sectors (FSCTL_GET_VOLUME_BITMAP fails on a locked volume, so move parses the
+    MFT itself). Anything unexpected yields None and the move copies everything.
   - `support.rs`: which disks are accepted (basic GPT only; no MBR, LDM, Storage Spaces; same
     logical sector size on both sides of a clone).
   - `bitlocker.rs`: the `-FVE-FS-` check and the guidance printed when ssdclone refuses.

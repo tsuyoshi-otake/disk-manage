@@ -155,10 +155,10 @@ $jev = & $exe allocate $disk --from $dNum --to $cNum --size $size --journal $jnl
 if ($LASTEXITCODE -ne 0) { $jev | ForEach-Object { $_ | ConvertTo-Json -Compress }; throw "allocate --apply -> $LASTEXITCODE" }
 $plan = Assert-AllocPlan $jev[0] $disk $dNum $cNum $size $true
 Assert-RunEvents $jev 4
-# the last move's length + the first's = overall_total of the copy
+# the copy covers at most the moves' lengths: NTFS free clusters are skipped (#31)
 $want = [int64]($plan.steps | Where-Object kind -eq 'move' | Measure-Object length -Sum).Sum
 $last = @($jev | Where-Object event -eq 'progress')[-1]
-if ($last.overall_total -ne $want) { throw "overall_total $($last.overall_total), want $want" }
+if ($last.overall_total -le 0 -or $last.overall_total -gt $want) { throw "overall_total $($last.overall_total), want 1..$want" }
 $jdoc = & $exe journal --journal $jnl --json | ConvertFrom-Json
 if ($jdoc.exists) { throw "journal left after a clean run" }
 $expect.dOff += $size; $expect.dLen -= $size; $expect.rOff += $size; $expect.cLen += $size
