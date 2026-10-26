@@ -430,7 +430,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | パーティションの移動 (`partmove move`) | ✅ 512e / 4Kn | ✅ | — | 実機では `allocate` の一部として動作 |
 | 途中で止まった作業の再開 (`resume`) | ✅ 強制終了 → 再開 | ✅ エラー → 再開 | ✅ エラー → 再開 | 電源断そのものはモデル検査と PBT で確認 |
 | 回復パーティションの移動と WinRE の再有効化 | — | ✅ | ✅ | VMware はセットアップ式の WinRE (v0.3.3 の修正) と `/setreimage` 式の両方 |
-| デュアルブート (移動した D: の Windows が起動) | — | ✅ Win10 | — | 実機の D: の Windows はまだ起動して確かめていない |
+| デュアルブート (移動した D: の Windows が起動) | — | ✅ Win10 | ✅ Win7 | 実機は 2 回の移動 (計 39 GiB) のあと、D: の Windows 7 がそのまま起動。BCD の修正は不要 |
 | ページファイルを C: へ移す (GUI のボタン、再起動、取り消し) | — | ✅ | ✅ | C: の空きが足りないときの拒否は VMware で確認 |
 | 事前チェックでの拒否 (ページファイルなど) | — | ✅ | ✅ | 理由と対処を GUI に表示 |
 | MBR・ダイナミックディスク・512 ↔ 4Kn の拒否 | ✅ | — | — | ディスクが無傷のことも確認 |
@@ -514,6 +514,8 @@ v0.3.2 はそこへ `/setreimage` して「指定されたパスに有効なイ�
 4. 続けて v0.3.3 の CLI (`partmove allocate 0 --from 5 --to 3 --size 20G --allow-system-disk --apply`) で
    さらに 20 GiB を移した。1712 秒で完了。C: 282.5 → 302.5 GiB、D: 162.4 → 142.4 GiB、WinRE は移動先で有効、
    `Repair-Volume -Scan` は C:, D: とも NoErrorsFound。ログは「利用例: コマンドラインで…」に掲載。
+5. 2 回の移動で D: は元の位置から 39 GiB 後ろへずれたが、ブートメニューから D: の Windows 7 がそのまま
+   起動した。BCD はパーティションを GUID で指しており、partmove は GUID を変えずに移動するため、修正は不要。
 
 VMware テストの前提: VMware Workstation 15.5 以降 (Hyper-V 有効のホストでは WHP 経由で動く)、
 Windows 11 評価版 ISO (`-Iso`)、`-Dir` (既定 `X:\Virtual Machines\ssdclone-test`) に約 60 GB。
