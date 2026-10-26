@@ -250,11 +250,265 @@ fn has_failed_check(plan: &Value) -> bool {
         .is_some_and(|cs| cs.iter().any(|c| c.get("status").and_then(Value::as_str) == Some("fail")))
 }
 
+/// `partmove create` options (from the create wizard).
+#[derive(serde::Deserialize)]
+#[serde(default)]
+pub struct CreateOpts {
+    /// partition length in bytes (required)
+    pub size: u64,
+    /// start byte offset; None = first-fit
+    pub offset: Option<u64>,
+    /// --type data|recovery|esp|msr
+    pub ptype: String,
+    /// --fs ntfs|fat32|exfat|none
+    pub fs: String,
+    pub label: Option<String>,
+    /// explicit --letter X; None + no_letter false = auto
+    pub letter: Option<String>,
+    #[serde(rename = "noLetter")]
+    pub no_letter: bool,
+}
+
+impl Default for CreateOpts {
+    fn default() -> Self {
+        Self { size: 0, offset: None, ptype: "data".into(), fs: "ntfs".into(), label: None, letter: None, no_letter: false }
+    }
+}
+
+/// Shared tail for the small commands: `--allow-system-disk` (needed for
+/// partitions on the running disk) goes before `--apply --yes` so the gate
+/// sees it, and `--json` is always last.
+fn tail(mut a: Vec<String>, apply: bool, allow_system: bool) -> Vec<String> {
+    if allow_system {
+        a.push("--allow-system-disk".into());
+    }
+    if apply {
+        a.extend(["--apply".into(), "--yes".into()]);
+    }
+    a.push("--json".into());
+    a
+}
+
+/// `partmove create <disk> --size N [--offset O] [--type T] [--fs F] [--label L] [--letter X|--no-letter]`
+pub fn create_args(disk: u32, o: &CreateOpts, apply: bool, allow_system: bool) -> Vec<String> {
+    let mut a = vec!["create".into(), disk.to_string(), "--size".into(), o.size.to_string()];
+    if let Some(off) = o.offset {
+        a.extend(["--offset".into(), off.to_string()]);
+    }
+    if o.ptype != "data" {
+        a.extend(["--type".into(), o.ptype.clone()]);
+    }
+    if o.fs != "ntfs" {
+        a.extend(["--fs".into(), o.fs.clone()]);
+    }
+    if let Some(l) = &o.label {
+        a.extend(["--label".into(), l.clone()]);
+    }
+    if let Some(l) = &o.letter {
+        a.extend(["--letter".into(), l.clone()]);
+    } else if o.no_letter {
+        a.push("--no-letter".into());
+    }
+    tail(a, apply, allow_system)
+}
+
+/// `partmove delete <disk> <part>`
+pub fn delete_args(disk: u32, partition: u32, apply: bool, allow_system: bool) -> Vec<String> {
+    tail(vec!["delete".into(), disk.to_string(), partition.to_string()], apply, allow_system)
+}
+
+/// `partmove format` options.
+#[derive(serde::Deserialize)]
+#[serde(default)]
+pub struct FormatOpts {
+    /// --fs ntfs|fat32|exfat|none
+    pub fs: String,
+    pub label: Option<String>,
+    /// full overwrite instead of quick
+    pub full: bool,
+}
+
+impl Default for FormatOpts {
+    fn default() -> Self {
+        Self { fs: "ntfs".into(), label: None, full: false }
+    }
+}
+
+/// `partmove format <disk> <part> --fs F [--label L] [--full]`
+pub fn format_args(disk: u32, partition: u32, o: &FormatOpts, apply: bool, allow_system: bool) -> Vec<String> {
+    let mut a = vec!["format".into(), disk.to_string(), partition.to_string(), "--fs".into(), o.fs.clone()];
+    if let Some(l) = &o.label {
+        a.extend(["--label".into(), l.clone()]);
+    }
+    if o.full {
+        a.push("--full".into());
+    }
+    tail(a, apply, allow_system)
+}
+
+/// `partmove resize <disk> <part> --size N`; size None is the bounds probe `--by 0` (the plan
+/// carries min_length/max_length without a direction).
+pub fn resize_args(disk: u32, partition: u32, size: Option<u64>, apply: bool, allow_system: bool) -> Vec<String> {
+    let mut a = vec!["resize".into(), disk.to_string(), partition.to_string()];
+    match size {
+        Some(s) => a.extend(["--size".into(), s.to_string()]),
+        // a no-change request: its plan fails the size check but still reports
+        // min_length / max_length (json-protocol, resize)
+        None => a.extend(["--by".into(), "0".into()]),
+    }
+    tail(a, apply, allow_system)
+}
+
+/// `partmove copy` options (from the copy wizard).
+#[derive(serde::Deserialize)]
+#[serde(default)]
+pub struct CopyOpts {
+    /// grow the copy to this length; None = same as source
+    pub size: Option<u64>,
+    /// --letter X; None = Windows assigns one
+    pub letter: Option<String>,
+    #[serde(rename = "noVss")]
+    pub no_vss: bool,
+    #[serde(rename = "noVerify")]
+    pub no_verify: bool,
+    #[serde(rename = "strictWriters")]
+    pub strict_writers: bool,
+}
+
+impl Default for CopyOpts {
+    fn default() -> Self {
+        Self { size: None, letter: None, no_vss: false, no_verify: false, strict_writers: false }
+    }
+}
+
+/// `partmove copy <src-disk> <src-part> <dst-disk> [--size N] [--letter X] [--no-vss] [--no-verify] [--strict-writers]`
+pub fn copy_args(src_disk: u32, src_part: u32, dst_disk: u32, o: &CopyOpts, apply: bool, allow_system: bool) -> Vec<String> {
+    let mut a = vec!["copy".into(), src_disk.to_string(), src_part.to_string(), dst_disk.to_string()];
+    if let Some(s) = o.size {
+        a.extend(["--size".into(), s.to_string()]);
+    }
+    if let Some(l) = &o.letter {
+        a.extend(["--letter".into(), l.clone()]);
+    }
+    if o.no_vss {
+        a.push("--no-vss".into());
+    }
+    if o.no_verify {
+        a.push("--no-verify".into());
+    }
+    if o.strict_writers {
+        a.push("--strict-writers".into());
+    }
+    tail(a, apply, allow_system)
+}
+
+/// `partmove convert <disk> --to gpt|mbr`. Never run on the system disk.
+pub fn convert_args(disk: u32, to: &str, apply: bool) -> Vec<String> {
+    tail(vec!["convert".into(), disk.to_string(), "--to".into(), to.into()], apply, false)
+}
+
+/// `partmove wipe` options.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct WipeOpts {
+    pub verify: bool,
+    pub trim: bool,
+}
+
+/// `partmove wipe <disk> [part] [--verify] [--trim]`; partition None = whole disk.
+pub fn wipe_args(disk: u32, partition: Option<u32>, o: &WipeOpts, apply: bool, allow_system: bool) -> Vec<String> {
+    let mut a = vec!["wipe".into(), disk.to_string()];
+    if let Some(p) = partition {
+        a.push(p.to_string());
+    }
+    if o.verify {
+        a.push("--verify".into());
+    }
+    if o.trim {
+        a.push("--trim".into());
+    }
+    tail(a, apply, allow_system)
+}
+
+/// `partmove recover <disk> [--deep] [--pick n --apply]`; apply needs a pick.
+pub fn recover_args(disk: u32, deep: bool, pick: Option<u64>, apply: bool, allow_system: bool) -> Result<Vec<String>, String> {
+    if apply && pick.is_none() {
+        return Err("recover --apply needs --pick".into());
+    }
+    let mut a = vec!["recover".into(), disk.to_string()];
+    if deep {
+        a.push("--deep".into());
+    }
+    if let Some(p) = pick {
+        a.extend(["--pick".into(), p.to_string()]);
+    }
+    Ok(tail(a, apply, allow_system))
+}
+
+/// `partmove align-check <disk>` (read-only).
+pub fn align_check_args(disk: u32) -> Vec<String> {
+    vec!["align-check".into(), disk.to_string(), "--json".into()]
+}
+
+/// One property change from the partition properties dialog.
+#[derive(serde::Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+pub enum PropOp {
+    /// letter <disk> <part> (--set X | --remove)
+    Letter { set: Option<String> },
+    /// label <disk> <part> <label> ("" clears)
+    Label { label: String },
+    /// set-type <disk> <part> --type T
+    SetType { ty: String },
+    /// set-attr <disk> <part> [--hidden on|off] [--read-only on|off] [--no-automount on|off]
+    SetAttr {
+        hidden: Option<bool>,
+        read_only: Option<bool>,
+        no_automount: Option<bool>,
+    },
+}
+
+/// argv for one property op. Errors here are caller bugs, surfaced like other arg errors.
+pub fn prop_args(disk: u32, partition: u32, op: &PropOp, apply: bool, allow_system: bool) -> Result<Vec<String>, String> {
+    let d = disk.to_string();
+    let p = partition.to_string();
+    let a = match op {
+        PropOp::Letter { set } => match set {
+            Some(l) => {
+                let l = l.trim_end_matches(':');
+                if l.len() != 1 || !l.as_bytes()[0].is_ascii_alphabetic() {
+                    return Err("bad drive letter".into());
+                }
+                vec!["letter".into(), d, p, "--set".into(), l.to_ascii_uppercase()]
+            }
+            None => vec!["letter".into(), d, p, "--remove".into()],
+        },
+        PropOp::Label { label } => vec!["label".into(), d, p, label.clone()],
+        PropOp::SetType { ty } => vec!["set-type".into(), d, p, "--type".into(), ty.clone()],
+        PropOp::SetAttr { hidden, read_only, no_automount } => {
+            let mut a = vec!["set-attr".into(), d, p];
+            for (flag, v) in [("--hidden", hidden), ("--read-only", read_only), ("--no-automount", no_automount)] {
+                if let Some(on) = v {
+                    a.extend([flag.into(), if *on { "on".into() } else { "off".into() }]);
+                }
+            }
+            if a.len() == 3 {
+                return Err("no attribute change".into());
+            }
+            a
+        }
+    };
+    Ok(tail(a, apply, allow_system))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
     use std::path::PathBuf;
+
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
 
     fn jpath() -> PathBuf {
         PathBuf::from(r"C:\ProgramData\disk-manage\partmove.journal")
@@ -501,5 +755,132 @@ mod tests {
     fn plan_or_doc_empty() {
         assert!(plan_or_doc(vec![]).is_err());
         assert!(plan_or_doc(vec![Line::Noise("x".into())]).is_err());
+    }
+
+    #[test]
+    fn create_argv() {
+        let o = CreateOpts { size: 20 * GIB, offset: None, ptype: "data".into(), fs: "ntfs".into(), label: Some("Data".into()), letter: Some("R".into()), no_letter: false };
+        assert_eq!(
+            create_args(3, &o, true, false),
+            ["create", "3", "--size", "21474836480", "--label", "Data", "--letter", "R", "--apply", "--yes", "--json"]
+                .iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        let o2 = CreateOpts { size: MIB, offset: Some(2 * MIB), ptype: "recovery".into(), fs: "none".into(), label: None, letter: None, no_letter: true };
+        assert_eq!(
+            create_args(2, &o2, false, true),
+            ["create", "2", "--size", "1048576", "--offset", "2097152", "--type", "recovery", "--fs", "none", "--no-letter", "--allow-system-disk", "--json"]
+                .iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn delete_argv() {
+        assert_eq!(delete_args(4, 2, false, false), ["delete", "4", "2", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            delete_args(0, 5, true, true),
+            ["delete", "0", "5", "--allow-system-disk", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn format_argv() {
+        let o = FormatOpts { fs: "exfat".into(), label: Some("USB".into()), full: true };
+        assert_eq!(
+            format_args(2, 1, &o, true, false),
+            ["format", "2", "1", "--fs", "exfat", "--label", "USB", "--full", "--apply", "--yes", "--json"]
+                .iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn resize_argv() {
+        // no --size is the dry-run bounds probe
+        assert_eq!(resize_args(0, 5, None, false, true), ["resize", "0", "5", "--by", "0", "--allow-system-disk", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            resize_args(0, 5, Some(150 * GIB), true, true),
+            ["resize", "0", "5", "--size", "161061273600", "--allow-system-disk", "--apply", "--yes", "--json"]
+                .iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn copy_argv() {
+        let o = CopyOpts::default();
+        assert_eq!(copy_args(0, 5, 3, &o, false, true), ["copy", "0", "5", "3", "--allow-system-disk", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        let o2 = CopyOpts { size: Some(100 * GIB), letter: Some("E".into()), no_vss: true, no_verify: true, strict_writers: true };
+        assert_eq!(
+            copy_args(0, 5, 3, &o2, true, true),
+            ["copy", "0", "5", "3", "--size", "107374182400", "--letter", "E", "--no-vss", "--no-verify", "--strict-writers", "--allow-system-disk", "--apply", "--yes", "--json"]
+                .iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn convert_argv() {
+        assert_eq!(convert_args(4, "gpt", false), ["convert", "4", "--to", "gpt", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            convert_args(4, "mbr", true),
+            ["convert", "4", "--to", "mbr", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn wipe_argv() {
+        let o = WipeOpts { verify: true, trim: false };
+        assert_eq!(
+            wipe_args(3, Some(1), &o, true, false),
+            ["wipe", "3", "1", "--verify", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        let o2 = WipeOpts { verify: true, trim: true };
+        assert_eq!(
+            wipe_args(2, None, &o2, false, false),
+            ["wipe", "2", "--verify", "--trim", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn recover_argv() {
+        assert!(recover_args(3, false, None, true, false).is_err());
+        assert_eq!(
+            recover_args(3, true, None, false, false).unwrap(),
+            ["recover", "3", "--deep", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            recover_args(3, true, Some(2), true, true).unwrap(),
+            ["recover", "3", "--deep", "--pick", "2", "--allow-system-disk", "--apply", "--yes", "--json"]
+                .iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn align_check_argv() {
+        assert_eq!(align_check_args(0), ["align-check", "0", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn prop_argv() {
+        assert_eq!(
+            prop_args(0, 3, &PropOp::Letter { set: Some("r:".into()) }, true, true).unwrap(),
+            ["letter", "0", "3", "--set", "R", "--allow-system-disk", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            prop_args(0, 3, &PropOp::Letter { set: None }, false, false).unwrap(),
+            ["letter", "0", "3", "--remove", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            prop_args(0, 3, &PropOp::Label { label: "動画".into() }, true, true).unwrap(),
+            ["label", "0", "3", "動画", "--allow-system-disk", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            prop_args(0, 3, &PropOp::SetType { ty: "recovery".into() }, true, true).unwrap(),
+            ["set-type", "0", "3", "--type", "recovery", "--allow-system-disk", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            prop_args(0, 3, &PropOp::SetAttr { hidden: Some(true), read_only: None, no_automount: Some(false) }, true, true).unwrap(),
+            ["set-attr", "0", "3", "--hidden", "on", "--no-automount", "off", "--allow-system-disk", "--apply", "--yes", "--json"]
+                .iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        assert!(prop_args(0, 3, &PropOp::SetAttr { hidden: None, read_only: None, no_automount: None }, false, false).is_err());
+        assert!(prop_args(0, 3, &PropOp::Letter { set: Some("AB".into()) }, false, false).is_err());
     }
 }

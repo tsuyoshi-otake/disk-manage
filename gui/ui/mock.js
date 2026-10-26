@@ -368,6 +368,213 @@ function moveEvents(plan, resume = false) {
   return evs;
 }
 
+// ---------- mock plans for the op flows (#11-#18) --------------------------
+
+const chk = (id, status, name, detail = '', fix = '', action = null) => ({ id, status, name, detail, fix, action });
+const tgt = (d) => ({ number: d.number, model: d.model, serial: d.serial, size: d.size, bus: d.bus });
+const findPart = (dn, pn) => (disk(dn)?.partitions ?? []).find((p) => p.number === pn);
+const freeOf = (d) => {
+  // mock equivalent of freeExtents(): usable area minus partition ranges
+  const ex = [];
+  let cur = d.usable_start ?? 1048576;
+  for (const p of [...(d.partitions ?? [])].sort((x, y) => x.start - y.start)) {
+    if (p.start > cur) ex.push({ start: cur, length: p.start - cur });
+    cur = Math.max(cur, p.start + p.length);
+  }
+  if ((d.usable_end ?? d.size) > cur) ex.push({ start: cur, length: d.usable_end - cur });
+  return ex;
+};
+const firstFit = (d, len) => freeOf(d).find((e) => e.length >= len);
+
+function protectChecks(d, p, op) {
+  // mirrors partops::protect_checks: hard fails on windows/boot_esp/moving,
+  // warn-or-fail on esp/msr/recovery/bitlocker/pagefile, ok on volume
+  const sys = disk(0);
+  const winPart = (sys?.partitions ?? []).find((q) => q.volume?.letters?.includes('C:'));
+  const checks = [];
+  if (d.system && winPart && p.number === winPart.number) {
+    checks.push(chk('windows', 'fail', 'Windows', '実行中の Windows があるパーティションは操作できません'));
+  }
+  if (p.kind === 'moving') checks.push(chk('moving', 'fail', '移動の中断', 'partmove の移動が途中で止まっています。先に再開してください'));
+  if (p.kind === 'efi') checks.push(chk('esp', 'warn', 'EFI システム', 'ESP です。削除・消去すると起動できなくなる恐れがあります'));
+  if (p.kind === 'msr') checks.push(chk('msr', 'fail', 'MSR', 'Microsoft 予約パーティションは操作できません'));
+  if (p.kind === 'recovery') checks.push(chk('recovery', 'warn', '回復パーティション', 'Windows 回復環境が入っています'));
+  if (p.bitlocker) checks.push(chk('bitlocker', 'warn', 'BitLocker', '暗号化されたボリュームです'));
+  if (p.volume) checks.push(chk('volume', 'ok', 'ボリューム', 'マウント中のボリュームをロックして dismount します'));
+  else if (op === 'format') checks.push(chk('volume', 'fail', 'ボリューム', 'フォーマットできるボリュームがありません'));
+  return checks;
+}
+
+function createPlanMock({ disk: dn, opts = {}, allowSystem }) {
+  const d = disk(dn);
+  if (!d) return err(`disk ${dn} not found`);
+  const size = Math.ceil((opts.size ?? 0) / MiB) * MiB;
+  const checks = [chk('size', size > 0 ? 'ok' : 'fail', 'サイズ', `${(size / MiB).toFixed(1)} MiB`, size > 0 ? '' : '--size を指定してください')];
+  const fit = firstFit(d, size);
+  checks.push(chk('fit', fit ? 'ok' : 'fail', '空き領域', fit ? `先頭 ${(fit.length / MiB).toFixed(0)} MiB の空き領域に収まります` : 'このサイズが入る空き領域がありません'));
+  checks.push(chk('slot', 'ok', 'スロット', 'GPT エントリに空きがあります'));
+  if (opts.fs === 'ntfs' && opts.type === 'esp') checks.push(chk('type', 'warn', '種類とファイルシステム', 'ESP は通常 FAT32 です'));
+  return P({
+    event: 'plan', op: 'create', disk: dn, partition: (d.partitions ?? []).length + 1, kind: 'basic',
+    type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: opts.type ?? 'data',
+    part_id: 'E5F60000-0000-4000-8000-0000000000C1', start: fit?.start ?? null, length: size,
+    requested: opts.size ?? 0, offset_fixed: !!opts.offset,
+    fs: opts.fs ?? 'ntfs', label: opts.label || null, letter: opts.letter ?? 'auto',
+    checks, apply: false, target: tgt(d),
+  });
+}
+
+function deletePlanMock({ disk: dn, partition }) {
+  const d = disk(dn), p = findPart(dn, partition);
+  if (!d || !p) return err(`partition ${partition} not found on disk ${dn}`);
+  return P({
+    event: 'plan', op: 'delete', disk: dn, partition, part_id: p.id ?? 'C7E20000',
+    kind: p.kind, type_name: p.type_name, start: p.start, length: p.length,
+    checks: protectChecks(d, p, 'delete'), apply: false, target: tgt(d),
+  });
+}
+
+function formatPlanMock({ disk: dn, partition, opts = {} }) {
+  const d = disk(dn), p = findPart(dn, partition);
+  if (!d || !p) return err(`partition ${partition} not found on disk ${dn}`);
+  return P({
+    event: 'plan', op: 'format', disk: dn, partition, part_id: p.id, kind: p.kind,
+    start: p.start, length: p.length, fs: opts.fs ?? 'ntfs', label: opts.label || null, quick: !opts.full,
+    checks: protectChecks(d, p, 'format'), apply: false, target: tgt(d),
+  });
+}
+
+function resizePlanMock({ disk: dn, partition, size, allowSystem }) {
+  const d = disk(dn), p = findPart(dn, partition);
+  if (!d || !p) return err(`partition ${partition} not found on disk ${dn}`);
+  const after = (d.partitions ?? []).filter((q) => q.start >= p.start + p.length).map((q) => q.start).concat([d.usable_end ?? d.size]);
+  const freeAfter = Math.min(...after) - (p.start + p.length);
+  const used = p.volume ? p.volume.capacity - p.volume.free : Math.round(p.length * 0.6);
+  const minLen = Math.ceil(used / MiB) * MiB;
+  const maxLen = p.length + Math.max(0, freeAfter);
+  if (size == null) {
+    // bounds probe only: the GUI asks for min/max before offering the slider
+    return P({ event: 'plan', op: 'resize', disk: dn, partition, length: p.length, min_length: minLen, max_length: maxLen, free_after: Math.max(0, freeAfter), probe: true });
+  }
+  const newLen = Math.ceil(size / MiB) * MiB;
+  const direction = newLen < p.length ? 'shrink' : newLen > p.length ? 'extend' : null;
+  const checks = [
+    chk('size', newLen === p.length ? 'fail' : 'ok', 'サイズ', `${(newLen / MiB).toFixed(1)} MiB`, newLen === p.length ? 'すでにそのサイズです' : ''),
+    chk('part', p.kind === 'basic' || p.kind === 'recovery' ? 'ok' : 'fail', 'パーティション', p.type_name),
+    chk('fs', p.volume?.fs === 'NTFS' ? 'ok' : 'fail', 'ファイルシステム', p.volume?.fs ?? 'なし', p.volume?.fs === 'NTFS' ? '' : 'NTFS のみ対応しています'),
+  ];
+  if (direction === 'shrink') {
+    checks.push(chk('shrink', newLen >= minLen ? 'ok' : 'fail', '縮小可能範囲', `最小 ${(minLen / MiB).toFixed(0)} MiB`));
+    if (window.__MOCK_BLOCKERS__) {
+      checks.push(chk('blocker_hibernation', 'fail', '休止ファイル', 'hiberfil.sys が縮小範囲をふさいでいます', '休止状態を無効にする', { kind: 'hibernate_off' }));
+      checks.push(chk('blocker_shadow', 'fail', 'シャドウコピー', '復元ポイントが縮小範囲をふさいでいます', 'シャドウコピーを削除する', { kind: 'shadows_delete', volume: p.volume?.path ?? 'D:' }));
+    }
+  }
+  if (direction === 'extend') checks.push(chk('room', 'ok', '空き領域', `直後に ${(Math.max(0, freeAfter) / MiB).toFixed(0)} MiB の空き`));
+  if (p.bitlocker) checks.push(chk('bitlocker', 'warn', 'BitLocker', '暗号化されたボリュームです'));
+  return P({
+    event: 'plan', op: 'resize', disk: dn, partition, part_id: p.id, kind: p.kind, type_name: p.type_name,
+    start: p.start, length: p.length, direction, new_length: newLen,
+    min_length: minLen, max_length: maxLen, free_after: Math.max(0, freeAfter),
+    checks, apply: false, target: tgt(d),
+  });
+}
+
+function copyPlanMock({ srcDisk, partition, dstDisk, opts = {}, allowSystem }) {
+  const s = disk(srcDisk), t = disk(dstDisk), p = findPart(srcDisk, partition);
+  if (!s || !t || !p) return err(`copy: bad disk/partition`);
+  const len = Math.ceil((opts.size ?? p.length) / MiB) * MiB;
+  const fit = firstFit(t, len);
+  const checks = [
+    chk('source', 'ok', 'コピー元', `${p.type_name} ${(p.length / GiB).toFixed(1)} GiB`),
+    chk('fit', fit ? 'ok' : 'fail', 'コピー先の空き', fit ? `先頭 ${(fit.length / MiB).toFixed(0)} MiB の空き領域` : '収まる空き領域がありません'),
+    chk('slot', 'ok', 'スロット', 'GPT エントリに空きがあります'),
+  ];
+  return P({
+    event: 'plan', op: 'copy', src_disk: srcDisk, src_partition: partition, src_part_id: p.id,
+    kind: p.kind, type_guid: p.type_guid, type_name: p.type_name,
+    src_start: p.start, src_length: p.length,
+    disk: dstDisk, partition: (t.partitions ?? []).length + 1, part_id: 'E5F60000-0000-4000-8000-0000000000C2',
+    start: fit?.start ?? null, length: len, requested: opts.size ?? null, offset_fixed: false,
+    letter: opts.letter ?? 'none', vss: !opts.no_vss, verify: !opts.no_verify,
+    method: p.volume?.fs === 'NTFS' ? 'VSS snapshot' : 'raw copy',
+    method_kind: p.volume?.fs === 'NTFS' ? 'vss' : 'raw',
+    copy_bytes: p.volume ? p.volume.capacity - p.volume.free : p.length,
+    left_out: [], checks, apply: false, source: tgt(s), target: tgt(t),
+  });
+}
+
+function convertPlanMock({ disk: dn, to }) {
+  const d = disk(dn);
+  if (!d) return err(`disk ${dn} not found`);
+  if (d.system) return err(`disk ${dn} holds the running Windows: it cannot be converted`);
+  const from = d.style;
+  const checks = [chk('style', from === 'mbr' || from === 'gpt' ? 'ok' : 'fail', 'パーティション形式', from)];
+  if (from === to) checks.push(chk('already', 'warn', '変換不要', `すでに ${to.toUpperCase()} です`));
+  const parts = (d.partitions ?? []).map((p, i) => ({
+    number: p.number, start: p.start, length: p.length,
+    mbr_type: to === 'mbr' ? 7 : (p.kind === 'basic' ? 7 : 0), kind: p.kind,
+    type_guid: p.type_guid ?? 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7',
+    logical: from === 'mbr' && i > 3, boot: false,
+  }));
+  return P({
+    event: 'plan', op: 'convert', disk: dn, from, to, already: from === to,
+    disk_guid: 'A1B2C3D4-E5F6-7890-ABCD-EF0123456789', signature: 2882191156,
+    parts, dropped: [], checks, apply: false, target: tgt(d),
+  });
+}
+
+function wipePlanMock({ disk: dn, partition, opts = {}, allowSystem }) {
+  const d = disk(dn);
+  if (!d) return err(`disk ${dn} not found`);
+  const p = partition != null ? findPart(dn, partition) : null;
+  if (partition != null && !p) return err(`partition ${partition} not found on disk ${dn}`);
+  const checks = p ? protectChecks(d, p, 'wipe') : [
+    chk('windows', d.system ? 'fail' : 'ok', 'Windows', d.system ? '実行中の Windows があるディスクは消去できません' : 'システムディスクではありません'),
+    chk('volume', 'ok', 'ボリューム', 'マウント中のボリュームをロックして dismount します'),
+  ];
+  return P({
+    event: 'plan', op: 'wipe', disk: dn,
+    ...(p ? { partition, part_id: p.id, kind: p.kind, type_name: p.type_name } : {}),
+    start: p ? p.start : 0, length: p ? p.length : d.size,
+    verify: !!opts.verify, trim: !!opts.trim,
+    checks, apply: false, target: tgt(d),
+  });
+}
+
+const CANDIDATES = [
+  { n: 1, fs: 'ntfs', start: 17825792, length: 734003200, label: 'DATA', via_backup: false, confidence: 'high', notes: ['backup boot sector', '$MFT', '$MFTMirr'] },
+  { n: 2, fs: 'exfat', start: 107480088576, length: 32212254720, label: null, via_backup: true, confidence: 'low', notes: ['backup boot sector only'] },
+];
+
+function recoverPlanMock({ disk: dn, deep, pick }) {
+  const d = disk(dn);
+  if (!d) return err(`disk ${dn} not found`);
+  const c = CANDIDATES.find((x) => x.n === pick);
+  if (!c) return err(`candidate ${pick} not found`);
+  return P({
+    event: 'plan', op: 'recover', disk: dn, pick, candidate: c,
+    partition: (d.partitions ?? []).length + 1, kind: 'basic',
+    part_id: 'E5F60000-0000-4000-8000-0000000000C3',
+    checks: [
+      chk('fit', 'ok', '範囲', '使用可能領域の内側でセクタ整列しています'),
+      chk('overlap', 'ok', '重なり', '既存パーティションと重なりません'),
+      chk('slot', 'ok', 'スロット', 'GPT エントリに空きがあります'),
+    ],
+    apply: false, target: tgt(d),
+  });
+}
+
+function propPlanMock({ disk: dn, partition, op }) {
+  const d = disk(dn), p = findPart(dn, partition);
+  if (!d || !p) return err(`partition ${partition} not found on disk ${dn}`);
+  const base = { event: 'plan', op: op.op, disk: dn, partition, part_id: p.id, changed: true, apply: false, target: tgt(d) };
+  if (op.op === 'letter') return P({ ...base, action: op.set ? 'set' : 'remove', letter: op.set ?? undefined, letters_before: p.volume?.letters ?? [], volume: p.volume?.path });
+  if (op.op === 'label') return P({ ...base, old_label: p.volume?.label ?? '', label: op.label ?? '', fs: p.volume?.fs, volume: p.volume?.path });
+  if (op.op === 'set_type') return P({ ...base, old_type: p.type_guid, type_guid: op.ty });
+  return P({ ...base, old_attrs: p.attrs, attrs: { hidden: op.hidden, read_only: op.read_only, no_automount: op.no_automount } });
+}
+
 export function invoke(cmd, a = {}) {
   switch (cmd) {
     case 'app_info':
@@ -430,6 +637,97 @@ export function invoke(cmd, a = {}) {
       at(7600, () => setJournal({ version: 1, exists: false }));
       return P(null);
     }
+    // ---- op flows (#11-#18) ----
+    case 'plan_create': return createPlanMock(a);
+    case 'plan_delete': return deletePlanMock(a);
+    case 'plan_format': return formatPlanMock(a);
+    case 'plan_resize': return resizePlanMock(a);
+    case 'plan_copy': return copyPlanMock(a);
+    case 'plan_convert': return convertPlanMock(a);
+    case 'plan_wipe': return wipePlanMock(a);
+    case 'plan_recover': return recoverPlanMock(a);
+    case 'plan_prop': return propPlanMock(a);
+    case 'run_prop': {
+      // one-shot apply: plan again then done
+      return propPlanMock({ ...a, }).then((plan) => ({ ...plan, apply: true, done: true }));
+    }
+    case 'align_check': {
+      const d = disk(a.disk);
+      if (!d) return err(`disk ${a.disk} not found`);
+      return P({
+        version: 1, disk: a.disk, sector_size: d.sector_size,
+        misaligned: window.__MOCK_MISALIGN__ ? 1 : 0,
+        parts: (d.partitions ?? []).map((p, i) => ({
+          number: p.number, start: p.start, length: p.length,
+          off_mib: window.__MOCK_MISALIGN__ && i === 0 ? 8388608 : 0,
+          off_4k: 0, fix_to: window.__MOCK_MISALIGN__ && i === 0 ? p.start - 8388608 : null,
+        })),
+      });
+    }
+    case 'run_create':
+      return createPlanMock(a).then((plan) => {
+        const evs = [{ event: 'plan', ...plan, apply: true }];
+        if (plan.fs && plan.fs !== 'none') {
+          for (let i = 0; i <= 5; i++) evs.push({ event: 'progress', phase: 'format', done: Math.round(i * 20), total: 100 });
+        }
+        evs.push({ event: 'done', seconds: 3.1 });
+        simulate('create', evs, 3200);
+      });
+    case 'run_delete':
+      return deletePlanMock(a).then((plan) => {
+        simulate('delete', [{ event: 'plan', ...plan, apply: true }, { event: 'done', seconds: 0.4 }], 1200);
+      });
+    case 'run_format':
+      return formatPlanMock(a).then((plan) => {
+        const evs = [{ event: 'plan', ...plan, apply: true }];
+        const steps = plan.quick ? 4 : 8;
+        for (let i = 0; i <= steps; i++) evs.push({ event: 'progress', phase: 'format', done: Math.round((i * 100) / steps), total: 100 });
+        evs.push({ event: 'done', seconds: plan.quick ? 2.8 : 41.5 });
+        simulate('format', evs, plan.quick ? 2600 : 8000);
+      });
+    case 'run_resize':
+      return resizePlanMock({ ...a }).then((plan) => {
+        simulate('resize', [{ event: 'plan', ...plan, apply: true }, { event: 'done', seconds: 2.3 }], 1500);
+      });
+    case 'run_copy':
+      return copyPlanMock(a).then((plan) => {
+        const evs = [{ event: 'plan', ...plan, apply: true }];
+        const total = plan.copy_bytes ?? plan.length;
+        for (let i = 0; i <= 6; i++) evs.push({ event: 'progress', phase: 'copy', done: Math.round((total * i) / 6), total, rate: 620 * MiB });
+        evs.push({ event: 'done', op: 'copy', seconds: 18.7 });
+        simulate('copy', evs, 7000);
+      });
+    case 'run_convert':
+      return convertPlanMock(a).then((plan) => {
+        simulate('convert', [
+          { event: 'plan', ...plan, apply: true },
+          { event: 'progress', phase: 'write', done: 5, total: 5 },
+          { event: 'done', op: 'convert', seconds: 1.1 },
+        ], 1500);
+      });
+    case 'run_wipe':
+      return wipePlanMock(a).then((plan) => {
+        const evs = [{ event: 'plan', ...plan, apply: true }];
+        const total = Math.min(plan.length, 50 * GiB);
+        for (let i = 0; i <= 5; i++) evs.push({ event: 'progress', phase: 'wipe', done: Math.round((total * i) / 5), total, rate: 500 * MiB });
+        if (plan.verify) for (let i = 0; i <= 4; i++) evs.push({ event: 'progress', phase: 'verify', done: Math.round((total * i) / 4), total, rate: 900 * MiB });
+        evs.push({ event: 'done', op: 'wipe', seconds: 22.4, verified: !!plan.verify, trim: plan.trim ? 'done' : null });
+        simulate('wipe', evs, 8000);
+      });
+    case 'scan_recover': {
+      const d = disk(a.disk);
+      if (!d) return err(`disk ${a.disk} not found`);
+      const total = freeOf(d).reduce((x, e) => x + e.length, 0) || 3 * GiB;
+      const evs = [];
+      for (let i = 0; i <= 4; i++) evs.push({ event: 'progress', phase: 'scan', done: Math.round((total * i) / 4), total, rate: 268435456 });
+      evs.push({ event: 'candidates', disk: a.disk, deep: !!a.deep, scanned: total, candidates: window.__MOCK_NOCAND__ ? [] : CANDIDATES });
+      simulate('recscan', evs, 3500);
+      return P(null);
+    }
+    case 'run_recover':
+      return recoverPlanMock(a).then((plan) => {
+        simulate('recover', [{ event: 'plan', ...plan, apply: true }, { event: 'done', op: 'recover', seconds: 0.8 }], 1200);
+      });
     case 'cancel_run': cancelTimers(); emit('run-exit', { code: 1, stderr: '' }); return P(true);
     case 'open_logs': return P(null);
     case 'force_exit': return P(null);
@@ -488,6 +786,45 @@ export function frozenEvents(kind) {
       { event: 'progress', step: 3, done: mv3done, total: dnrLen - size, overall_done: mv3done, overall_total: moveTotal, rate: 680 * MiB },
     ];
   }
+  if (kind === 'create') {
+    return [
+      { event: 'plan', op: 'create', disk: 3, partition: 4, kind: 'basic', type_name: 'data', start: 108297977856, length: 20 * GiB, fs: 'ntfs', letter: 'auto', apply: true },
+      { event: 'progress', phase: 'format', done: 55, total: 100 },
+    ];
+  }
+  if (kind === 'delete' || kind === 'resize' || kind === 'recover' || kind === 'convert') {
+    const ops = {
+      delete: { op: 'delete', disk: 3, partition: 2, kind: 'basic', type_name: 'data', length: 107374182400 },
+      resize: { op: 'resize', disk: 3, partition: 2, kind: 'basic', type_name: 'data', length: 107374182400, direction: 'shrink', new_length: 60 * GiB },
+      recover: { op: 'recover', disk: 3, pick: 1, candidate: CANDIDATES[0], kind: 'basic', length: 734003200 },
+      convert: { op: 'convert', disk: 4, from: 'mbr', to: 'gpt', length: 250059350016 },
+    }[kind];
+    return [{ event: 'plan', ...ops, apply: true }];
+  }
+  if (kind === 'format') {
+    return [
+      { event: 'plan', op: 'format', disk: 3, partition: 2, kind: 'basic', fs: 'ntfs', quick: true, length: 107374182400, apply: true },
+      { event: 'progress', phase: 'format', done: 60, total: 100 },
+    ];
+  }
+  if (kind === 'copy') {
+    const total = 200 * GiB;
+    return [
+      { event: 'plan', op: 'copy', src_disk: 0, src_partition: 5, disk: 3, start: 108297977856, length: 500264296960, copy_bytes: total, method: 'VSS snapshot', apply: true },
+      { event: 'progress', phase: 'copy', done: Math.round(total * 0.35), total, rate: 620 * MiB },
+    ];
+  }
+  if (kind === 'wipe') {
+    const total = 107374182400;
+    return [
+      { event: 'plan', op: 'wipe', disk: 3, partition: 2, kind: 'basic', length: total, verify: true, apply: true },
+      { event: 'progress', phase: 'wipe', done: Math.round(total * 0.62), total, rate: 500 * MiB },
+    ];
+  }
+  if (kind === 'recscan') {
+    const total = 3 * GiB;
+    return [{ event: 'progress', phase: 'scan', done: Math.round(total * 0.45), total, rate: 268435456 }];
+  }
   const j = { length: 107374182400, from: 105906176, to: 358615252992 };
   return [
     { event: 'plan', disk: 3, partition: 2, part_id: 'D11A0000-0002-4000-8000-0000000000BB', type_name: 'basic', length: j.length, from: j.from, to: j.to, direction: 'right', distance: j.to - j.from, chunk: 256 * MiB, aligned: true, resume: kind === 'resume', target: { number: 3, model: 'CT500MX500SSD1', serial: '2028E4AB91C7', size: 500107862016, bus: 'SATA' } },
@@ -502,5 +839,13 @@ export function frozenDone(kind) {
       { __exit: true, code: 0 },
     ];
   }
+  const short = {
+    create: { event: 'done', seconds: 3.1 }, delete: { event: 'done', seconds: 0.4 },
+    format: { event: 'done', seconds: 2.8 }, resize: { event: 'done', seconds: 2.3 },
+    copy: { event: 'done', op: 'copy', seconds: 18.7 }, convert: { event: 'done', op: 'convert', seconds: 1.1 },
+    wipe: { event: 'done', op: 'wipe', seconds: 22.4, verified: true, trim: null },
+    recover: { event: 'done', op: 'recover', seconds: 0.8 },
+  }[kind];
+  if (short) return [short, { __exit: true, code: 0 }];
   return [{ event: 'done', start: 358615252992, seconds: 380 }, { __exit: true, code: 0 }];
 }
