@@ -1101,9 +1101,10 @@ pub fn file_runs(path: &str) -> Result<Option<Vec<(u64, u64)>>, String> {
     }
 }
 
-/// Enable SeBackupPrivilege (Administrators hold it, disabled) so files in System Volume
-/// Information can be opened. Best effort: without it those opens fail with a clear error.
-pub fn enable_backup_privilege() {
+/// Enable a named privilege the process token holds but has disabled (admins hold
+/// SeBackup/SeShutdown this way). Best effort: without it the calls that need it
+/// fail with a clear error.
+fn enable_privilege(name: &str) {
     use windows_sys::Win32::Security::{
         AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
         TOKEN_PRIVILEGES,
@@ -1119,16 +1120,22 @@ pub fn enable_backup_privilege() {
             PrivilegeCount: 1,
             Privileges: [LUID_AND_ATTRIBUTES { Luid: std::mem::zeroed(), Attributes: SE_PRIVILEGE_ENABLED }],
         };
-        if LookupPrivilegeValueW(null(), wide("SeBackupPrivilege").as_ptr(), &mut tp.Privileges[0].Luid) != 0 {
+        if LookupPrivilegeValueW(null(), wide(name).as_ptr(), &mut tp.Privileges[0].Luid) != 0 {
             // AdjustTokenPrivileges reports success even when it assigned nothing;
             // GetLastError distinguishes ERROR_NOT_ALL_ASSIGNED
             let ok = AdjustTokenPrivileges(tok.0, 0, &tp, 0, null_mut(), null_mut());
             let e = GetLastError();
             if ok == 0 || e == ERROR_NOT_ALL_ASSIGNED {
-                eprintln!("warning: could not enable SeBackupPrivilege (Win32 error {e})");
+                eprintln!("warning: could not enable {name} (Win32 error {e})");
             }
         }
     }
+}
+
+/// Enable SeBackupPrivilege (Administrators hold it, disabled) so files in System Volume
+/// Information can be opened. Best effort: without it those opens fail with a clear error.
+pub fn enable_backup_privilege() {
+    enable_privilege("SeBackupPrivilege");
 }
 
 impl Disk {
@@ -1384,6 +1391,12 @@ pub fn root_file_exists(letter: &str, name: &str) -> bool {
     Path::new(&format!("{letter}\\{name}")).exists()
 }
 
+/// The byte length of `<letter>\<name>` (attributes only — a file open elsewhere
+/// still answers). None when absent or unreadable.
+pub fn root_file_len(letter: &str, name: &str) -> Option<u64> {
+    std::fs::metadata(format!("{letter}\\{name}")).ok().map(|m| m.len())
+}
+
 /// Is `<letter>:\hiberfil.sys` a real hibernation image? The first 4 bytes carry
 /// the PO_MEMORY_IMAGE signature ('hibr' hibernated, 'wake' resuming). Ok(None)
 /// when the file is absent; Err when it exists but cannot be read — a moved
@@ -1414,6 +1427,28 @@ pub fn hibernation_active(letter: &str) -> Result<Option<bool>, String> {
         return Err(last_err(&format!("read {path}")));
     }
     Ok(Some(matches!(&b, b"hibr" | b"wake" | b"watr" | b"WAKE")))
+}
+
+/// CallNtPowerInformation(SystemReserveHiberFile, reserve) — the documented
+/// API behind `powercfg /hibernate on|off`: with `reserve` false it deletes
+/// hiberfil.sys on the system drive and disables hibernation + fast startup;
+/// with true it recreates the file. Used instead of spawning powercfg: the
+/// tool already runs elevated, and a documented call has a checkable return
+/// code instead of a localized message. Needs SE_SHUTDOWN_NAME, enabled first.
+/// Effective immediately — no reboot.
+pub fn hibernation_reserve(reserve: bool) -> Result<(), String> {
+    use windows_sys::Win32::System::Power::{CallNtPowerInformation, SystemReserveHiberFile};
+    enable_privilege("SeShutdownPrivilege");
+    let mut on = u8::from(reserve);
+    let st = unsafe {
+        CallNtPowerInformation(SystemReserveHiberFile, &mut on as *mut u8 as *mut _, 1, null_mut(), 0)
+    };
+    // NTSTATUS: 0 STATUS_SUCCESS; negatives are failures (e.g. 0xC0000061
+    // STATUS_PRIVILEGE_NOT_HELD when not elevated)
+    if st != 0 {
+        return Err(format!("CallNtPowerInformation(SystemReserveHiberFile, {reserve}) failed: NTSTATUS {st:#010x}"));
+    }
+    Ok(())
 }
 
 /// (SizeMin, SizeMax) of Get-PartitionSupportedSize: how far Windows can shrink

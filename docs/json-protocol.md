@@ -244,10 +244,25 @@ JSON Lines. A dry run:
     command refuses after `plan` (exit 1, error event); `warn` lets it continue.
     `action` is null or a remedy the GUI can run for the user:
     `{"kind":"pagefile_off","letters":["D:"]}` (run `partmove pagefile --off D: --apply`,
-    then restart; not offered when the system drive lacks the room, see below) or `{"kind":"reboot"}` (the pagefile setting is already changed, the old
-    pagefile stays in use until Windows restarts). `id` values: `size`, `parts`, `donor_fs`, `target_fs`,
+    then restart; not offered when the system drive lacks the room, see below),
+    `{"kind":"reboot"}` (the pagefile setting is already changed, the old
+    pagefile stays in use until Windows restarts),
+    `{"kind":"hibernate_off"}` (run `partmove hibernate --off --apply`: delete
+    the running Windows' hiberfil.sys — hibernation **and fast startup** off,
+    effective at once) or `{"kind":"shadows_delete","volume":"\\\\?\\Volume{…}"}`
+    (run `partmove shadows --delete <volume> --apply`: delete every shadow copy
+    stored on that volume — **the restore points are destroyed**). The last two
+    only ever appear on the `blocker_*` rows below a failed `shrink` check (the
+    online-shrink diagnosis, issue #13 stage A): `blocker_pagefile`,
+    `blocker_hibernation`, `blocker_shadow` list what immovable thing holds the
+    floor (with its size), `blocker_other` warns that nothing known was found
+    (the "last unmovable file" is not diagnosed — skipped deliberately), and
+    `shrink_offline` is the reserved stage-B note (オフラインでの縮小 — not yet
+    implemented). Removing a blocker may raise the online floor; re-run the plan
+    to re-measure. `id` values: `size`, `parts`, `donor_fs`, `target_fs`,
     `bitlocker`, `system`, `pagefile`, `pagefile_sys`, `swapfile`, `hibernation`,
-    `shrink`, `winre`, `type`, `donor_room`.
+    `shrink`, `winre`, `type`, `donor_room`, `blocker_pagefile`,
+    `blocker_hibernation`, `blocker_shadow`, `blocker_other`, `shrink_offline`.
   - `moves`: partition numbers that physically move — only those whose shift is
     nonzero (the donor is absent when the gaps cover the request).
   - `max_size`: how much the request could be — the donor's shrinkable room per
@@ -511,7 +526,11 @@ after the partition (to grow it by taking space from a later partition, use
   (shrink only: `new_length` ≥ `SizeMin`; `fail` when the floor cannot be read),
   `extend` (extend only: `new_length` ≤ `SizeMax`; `warn` when the query itself
   failed — the geometric `max_length` still stands), `hibernation` (shrink
-  only: a live hibernation image on the volume fails closed, like `allocate`).
+  only: a live hibernation image on the volume fails closed, like `allocate`),
+  and — after a failed `shrink` — the same online-shrink blocker diagnosis as
+  `allocate`: `blocker_pagefile`, `blocker_hibernation`, `blocker_shadow`,
+  `blocker_other`, `shrink_offline` (see `allocate`; `hibernate_off` and
+  `shadows_delete` actions are offered there too).
 - With `--apply --yes`: `plan`, then `{"event":"done","seconds":…}` — one
   `Resize-Partition`, so no journal and nothing to resume. A retried `--apply`
   that finds the partition already at `new_length` is a no-op success; the
@@ -544,6 +563,55 @@ would get a new pagefile and its free space is below `system_need` + 2 GiB.
 - `applied`: the value was written (and read back equal).
 - `reboot_required`: a pagefile in use is on a drive the (new) configuration no longer
   names.
+- Errors are an error document (`{"version":1,"error":…}`), exit 1.
+
+## `partmove hibernate [--off] [--apply] --json`
+
+The running Windows' hiberfil.sys. Without `--off` this is a read-only listing;
+with `--off --apply` it deletes the file through the documented
+`CallNtPowerInformation(SystemReserveHiberFile)` call (hibernation and fast
+startup off, effective at once — no reboot), not a `powercfg /h off` shell-out:
+no child process, no parsing, and it is exactly the operation the OS exposes
+for this. `--apply` needs `--yes` in `--json` mode and is logged like every
+`--apply`; `--off` on a system without hiberfil.sys is an error (nothing to
+change). After `--apply` the file's absence is verified.
+
+```json
+{"version":1,"system":"C:","path":"C:\\hiberfil.sys","exists":true,
+ "size":8574435328,"applied":true}
+```
+
+- `system`: the running Windows' drive; `path`: the hiberfil.sys it governs.
+- `exists`/`size`: before any change (`size` null when unreadable).
+- `applied`: `hibernate --off --apply` ran (hiberfil.sys verified gone).
+- Errors are an error document (`{"version":1,"error":…}`), exit 1.
+
+## `partmove shadows [--delete <volume>]… [--apply] --json`
+
+System Restore's shadow storage per volume — the VSS diff areas physically
+hosted on it — through the VSS management COM interfaces
+(`IVssSnapshotMgmt`/`IVssDifferentialSoftwareSnapshotMgmt`; no `vssadmin`
+shell-out). Without `--delete` every volume is listed; with it, only the named
+volumes are listed — and with `--apply` every shadow copy stored on each named
+volume is deleted, destroying the restore points on it (the diff area
+associations stay). A volume is a drive letter (`D:`) or a `\\?\Volume{guid}`
+path — what `shadows_delete` actions carry. `--apply` needs `--yes` in `--json`
+mode and is logged like every `--apply`.
+
+```json
+{"version":1,"volumes":[
+  {"volume":"\\\\?\\Volume{1b4e28ba-…}","letters":["D:"],
+   "snapshots":3,"used":5368709120,"allocated":8589934592,
+   "maximum":17179869184}],
+ "applied":true,"deleted":3}
+```
+
+- `volumes[]`: `snapshots` shadow copies stored on the volume, `used`/`allocated`
+  /`maximum` the diff-area bytes (in use / reserved now / cap; `maximum` is
+  18446744073709551615 = u64::MAX for "no cap"), or `error` when the volume could
+  not be queried.
+- `applied`: `--apply` ran; `deleted`: shadow copies removed across the named
+  volumes (0 without `--apply`).
 - Errors are an error document (`{"version":1,"error":…}`), exit 1.
 
 ## `partmove align-check <disk#> --json`
@@ -749,3 +817,6 @@ an existing warning/error would:
     are live-bitmap estimates even with `--apply`.
 16. The whole `wipe` / `recover` sections; the `progress` phases `wipe`,
     `verify` and `scan` are new, as is the `candidates` event.
+17. The `blocker_*`/`shrink_offline` check ids and the `hibernate_off` /
+    `shadows_delete` action kinds on `allocate`/`resize` plans, and the whole
+    `hibernate` / `shadows` sections.

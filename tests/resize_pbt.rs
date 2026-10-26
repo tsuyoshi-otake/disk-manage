@@ -7,6 +7,7 @@ use partmove::alloc::Status;
 use partmove::engine::{Layout, Part};
 use partmove::guid::{self, Guid};
 use partmove::resize::{self, Dir, Hibernation, Host};
+use partmove::{blockers, pagefile};
 use proptest::prelude::*;
 
 const M: u64 = resize::ALIGN;
@@ -81,7 +82,51 @@ fn clean_host() -> Host {
         bitlocker: Ok(false),
         supported: None,
         hibernation: Hibernation::Clear,
+        blockers: None,
     }
+}
+
+/// Arbitrary blocker facts the way main.rs would fill them after a failed
+/// shrink: any combination of pagefile state, hiberfil, shadow storage.
+fn facts_strat() -> impl Strategy<Value = blockers::Facts> {
+    (
+        prop::collection::vec("[A-Z]:", 0..3),
+        prop_oneof![
+            3 => Just(Ok(pagefile::State::Clear)),
+            1 => prop::collection::vec("[A-Z]:", 1..3).prop_map(|ls| Ok(pagefile::State::Configured(ls))),
+            1 => prop::collection::vec("[A-Z]:", 1..3).prop_map(|ls| Ok(pagefile::State::RebootPending(ls))),
+            1 => Just(Err("no read".to_string())),
+        ],
+        prop_oneof![
+            3 => Just(blockers::Hiberfil::Absent),
+            1 => (any::<bool>(), 0u64..40).prop_map(|(live, g)| blockers::Hiberfil::Present {
+                letter: "D:".into(),
+                bytes: g << 30,
+                live,
+            }),
+            1 => Just(blockers::Hiberfil::Unreadable { letter: "D:".into(), bytes: Some(4 << 30) }),
+        ],
+        prop_oneof![
+            3 => Just(Ok(blockers::ShadowStorage::default())),
+            1 => (0usize..20, 0u64..100, 0u64..200).prop_map(|(n, u, a)| Ok(blockers::ShadowStorage {
+                snapshots: n,
+                used: u << 30,
+                allocated: a << 30,
+                maximum: (a.max(u) + 1) << 30,
+            })),
+            1 => Just(Err("no vss".to_string())),
+        ],
+        any::<Option<u64>>(),
+    )
+        .prop_map(|(letters, pagefile, hiberfil, shadow, pagefile_bytes)| blockers::Facts {
+            volume: "\\\\?\\Volume{00000000-0000-0000-0000-000000000000}".into(),
+            letters,
+            system_drive: "C:".into(),
+            pagefile,
+            pagefile_bytes,
+            hiberfil,
+            shadow,
+        })
 }
 
 proptest! {
@@ -183,6 +228,7 @@ proptest! {
             1 => Just(Hibernation::Live("R:".to_string())),
             1 => Just(Hibernation::Unreadable("R:".to_string()))
         ],
+        blockers in prop_oneof![4 => Just(None), 1 => facts_strat().prop_map(Some)],
         force in any::<bool>(),
     ) {
         // partition 1: [0,40) of 100; a later partition caps the extend at 70
@@ -199,7 +245,7 @@ proptest! {
             Dir::Shrink => 30 * M,
             Dir::Extend => 60 * M,
         };
-        let h = Host { fs, bitlocker: bitlocker.clone(), supported, hibernation };
+        let h = Host { fs, bitlocker: bitlocker.clone(), supported, hibernation, blockers };
         let pl = full_plan(&l, 1, new_len, &h, force);
 
         prop_assert_eq!(!fails(&pl.checks, "fs"), h.fs.as_deref() == Some("NTFS"));
@@ -231,6 +277,21 @@ proptest! {
         }
         let hib_fail = matches!(h.hibernation, Hibernation::Live(_) | Hibernation::Unreadable(_));
         prop_assert_eq!(fails(&pl.checks, "hibernation"), dir == Dir::Shrink && hib_fail);
+        // the blocker diagnosis rides on the shrink-floor failure — its rows
+        // follow the shrink check verbatim (blockers.rs's own tests cover content)
+        let shrink_failed = dir == Dir::Shrink && matches!(&h.supported, Some(Ok((mn, _))) if new_len < *mn);
+        match &h.blockers {
+            Some(f) if shrink_failed => {
+                let want = blockers::checks(f);
+                let ids: Vec<_> = pl.checks.iter().map(|c| c.id).collect();
+                let pos = ids.iter().position(|id| *id == "shrink").unwrap();
+                prop_assert_eq!(
+                    ids[pos + 1..pos + 1 + want.len()].to_vec(),
+                    want.iter().map(|c| c.id).collect::<Vec<_>>()
+                );
+            }
+            _ => prop_assert!(!pl.checks.iter().any(|c| c.id.starts_with("blocker_") || c.id == "shrink_offline")),
+        }
         // a fully clean host on an NTFS data partition never fails
         if h.fs.as_deref() == Some("NTFS")
             && h.bitlocker == Ok(false)

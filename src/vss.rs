@@ -12,13 +12,14 @@ use std::ffi::c_void;
 use std::fmt;
 use std::ptr::{null, null_mut};
 use windows_sys::core::{BSTR, GUID, HRESULT};
-use windows_sys::Win32::Foundation::{SysFreeString, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE};
+use windows_sys::Win32::Foundation::{SysFreeString, E_INVALIDARG, RPC_E_CHANGED_MODE, RPC_E_TOO_LATE};
 use windows_sys::Win32::System::Com::{
-    CoInitializeEx, CoInitializeSecurity, COINIT_MULTITHREADED, EOAC_DYNAMIC_CLOAKING, RPC_C_AUTHN_LEVEL_PKT_PRIVACY,
-    RPC_C_IMP_LEVEL_IDENTIFY,
+    CoCreateInstance, CoInitializeEx, CoInitializeSecurity, CoTaskMemFree, CLSCTX_ALL, COINIT_MULTITHREADED,
+    EOAC_DYNAMIC_CLOAKING, RPC_C_AUTHN_LEVEL_PKT_PRIVACY, RPC_C_IMP_LEVEL_IDENTIFY,
 };
 
 const VSS_CTX_BACKUP: i32 = 0;
+const VSS_CTX_ALL: i32 = -1; // 0xffffffff
 const VSS_VOLSNAP_ATTR_NO_AUTORECOVERY: i32 = 0x2;
 const VSS_BT_COPY: i32 = 5;
 const VSS_S_ASYNC_FINISHED: HRESULT = 0x0004_230A;
@@ -49,10 +50,35 @@ const SET_CONTEXT: usize = 35;
 const START_SNAPSHOT_SET: usize = 36;
 const ADD_TO_SNAPSHOT_SET: usize = 37;
 const DO_SNAPSHOT_SET: usize = 38;
+const DELETE_SNAPSHOTS: usize = 39;
 const GET_SNAPSHOT_PROPERTIES: usize = 42;
 // IVssAsync
 const ASYNC_WAIT: usize = 4;
 const ASYNC_QUERY_STATUS: usize = 5;
+
+// VSS_OBJECT_TYPE (vss.h)
+const VSS_OBJECT_SNAPSHOT: i32 = 3;
+// VSS_MGMT_OBJECT_TYPE (vsmgmt.h)
+const VSS_MGMT_OBJECT_DIFF_AREA: i32 = 3;
+
+/// vsmgmt.h — CLSID_VssSnapshotMgmt (the VSS management COM object)
+const CLSID_VSS_SNAPSHOT_MGMT: GUID = GUID::from_u128(0x0B5A2C52_3EB9_470A_96E2_6C6D4570E40F);
+/// IID_IVssSnapshotMgmt
+const IID_VSS_SNAPSHOT_MGMT: GUID = GUID::from_u128(0xFA7DF749_66E7_4986_A27F_E2F04AE53772);
+/// IID_IVssDifferentialSoftwareSnapshotMgmt
+const IID_VSS_DIFF_SOFTWARE_SNAPSHOT_MGMT: GUID = GUID::from_u128(0x214A0F28_B737_4026_B847_4F9E37D79529);
+/// the Microsoft Software Shadow Copy Provider — the provider that keeps
+/// persistent restore-point shadow copies on the volume itself
+const VSS_SW_PROVIDER: GUID = GUID::from_u128(0xB5946137_7B9F_4925_AF80_51ABD60B20D5);
+
+// IVssSnapshotMgmt slots
+const GET_PROVIDER_MGMT_INTERFACE: usize = 3;
+const QUERY_SNAPSHOTS_BY_VOLUME: usize = 5;
+// IVssDifferentialSoftwareSnapshotMgmt slots
+const QUERY_DIFF_AREAS_ON_VOLUME: usize = 7;
+const QUERY_DIFF_AREAS_FOR_SNAPSHOT: usize = 8;
+// IVssEnumObject and IVssEnumMgmtObject both put Next right after IUnknown
+const ENUM_NEXT: usize = 3;
 
 /// VSS_SNAPSHOT_PROP
 #[repr(C)]
@@ -380,6 +406,278 @@ pub fn snapshot_set(volumes: &[String], strict: bool) -> Result<SnapshotSet, Str
         json::warn("the data of the failed writers is copied crash-consistent, not application-consistent");
     }
     Ok(set)
+}
+
+// ---- shadow-storage management (issue #13 stage A) ----
+//
+// The VSS management interfaces (vsmgmt.h): which diff areas are physically
+// hosted on a volume — the "Shadow Copy Storage" whose files a shrink cannot
+// move — and which shadow copies (restore points) occupy them. Used by
+// `partmove shadows` and the online-shrink blocker diagnosis.
+
+/// VSS_DIFF_AREA_PROP — also exactly the largest arm of VSS_MGMT_OBJECT_PROP's
+/// union, so `MgmtObjectProp` below has the right size for the enumerator.
+#[repr(C)]
+struct DiffAreaProp {
+    volume_name: *mut u16,       // volume the diff area protects
+    diff_area_volume_name: *mut u16, // volume physically hosting the diff area
+    maximum: i64,
+    allocated: i64,
+    used: i64,
+}
+
+/// VSS_MGMT_OBJECT_PROP: Type + the union (VSS_DIFF_AREA_PROP is its largest arm).
+#[repr(C)]
+struct MgmtObjectProp {
+    ty: i32,
+    obj: DiffAreaProp,
+}
+
+/// VSS_OBJECT_PROP: Type + the union (VSS_SNAPSHOT_PROP is its largest arm).
+#[repr(C)]
+struct ObjectProp {
+    ty: i32,
+    snap: SnapshotProp,
+}
+
+/// One diff-area association: protected volume -> hosting volume + byte counts.
+#[derive(Debug)]
+struct DiffArea {
+    /// volume whose data is protected
+    volume: String,
+    /// volume physically hosting the diff data
+    on_volume: String,
+    maximum: i64,
+    allocated: i64,
+    used: i64,
+}
+
+fn guid_win(g: Guid) -> GUID {
+    let b = g.0;
+    GUID {
+        data1: u32::from_le_bytes(b[0..4].try_into().unwrap()),
+        data2: u16::from_le_bytes(b[4..6].try_into().unwrap()),
+        data3: u16::from_le_bytes(b[6..8].try_into().unwrap()),
+        data4: b[8..16].try_into().unwrap(),
+    }
+}
+
+/// `volume` ("D:" or "\\?\Volume{…}", trailing backslash optional) as the VSS
+/// APIs want it: a volume path ending in a backslash.
+fn vol_name(volume: &str) -> Vec<u16> {
+    wide(&format!("{}\\", volume.trim_end_matches('\\')))
+}
+
+/// Volume names compare caselessly and without the trailing backslash —
+/// "\\?\Volume{guid}\\" vs the same without it (callers pass GUID paths).
+fn same_volume(a: &str, b: &str) -> bool {
+    a.trim_end_matches('\\').eq_ignore_ascii_case(b.trim_end_matches('\\'))
+}
+
+/// Free the strings of one MgmtObjectProp (caller-owned, CoTaskMem).
+unsafe fn free_mgmt(p: &MgmtObjectProp) {
+    // all three arms (VOLUME / DIFF_VOLUME / DIFF_AREA) lead with exactly two
+    // string pointers, so they free the same way
+    unsafe {
+        let s = &p.obj as *const DiffAreaProp as *const *mut u16;
+        CoTaskMemFree(*s as _);
+        CoTaskMemFree(*s.add(1) as _);
+    }
+}
+
+/// Every diff area an IVssEnumMgmtObject yields. Strings are copied out and
+/// freed with CoTaskMemFree.
+fn diff_areas(e: &Com) -> Result<Vec<DiffArea>, String> {
+    let mut v = Vec::new();
+    loop {
+        let mut p: MgmtObjectProp = unsafe { std::mem::zeroed() };
+        let mut got = 0u32;
+        let hr = vcall!(e, ENUM_NEXT, 1u32 => u32, &mut p => *mut MgmtObjectProp, &mut got => *mut u32);
+        if hr < 0 {
+            return Err(format!("VSS enum Next failed: {}", hresult(hr)));
+        }
+        if got == 0 {
+            break;
+        }
+        if p.ty == VSS_MGMT_OBJECT_DIFF_AREA {
+            v.push(DiffArea {
+                volume: unsafe { from_wide(p.obj.volume_name) },
+                on_volume: unsafe { from_wide(p.obj.diff_area_volume_name) },
+                maximum: p.obj.maximum,
+                allocated: p.obj.allocated,
+                used: p.obj.used,
+            });
+        }
+        unsafe { free_mgmt(&p) };
+    }
+    Ok(v)
+}
+
+/// Every snapshot id an IVssEnumObject yields (snapshot props only —
+/// QuerySnapshotsByVolume returns no other arm). The prop's strings are freed
+/// with VssFreeSnapshotProperties, per the API contract.
+fn snapshot_ids(e: &Com) -> Result<Vec<Guid>, String> {
+    let mut v = Vec::new();
+    loop {
+        let mut p: ObjectProp = unsafe { std::mem::zeroed() };
+        let mut got = 0u32;
+        let hr = vcall!(e, ENUM_NEXT, 1u32 => u32, &mut p => *mut ObjectProp, &mut got => *mut u32);
+        if hr < 0 {
+            return Err(format!("VSS enum Next failed: {}", hresult(hr)));
+        }
+        if got == 0 {
+            break;
+        }
+        if p.ty == VSS_OBJECT_SNAPSHOT {
+            v.push(guid(p.snap.snapshot_id));
+            unsafe { VssFreeSnapshotPropertiesInternal(&mut p.snap) };
+        }
+    }
+    Ok(v)
+}
+
+/// The snapshot-management object (IVssSnapshotMgmt) plus the software
+/// provider's diff-area interface (IVssDifferentialSoftwareSnapshotMgmt).
+fn mgmt() -> Result<(Com, Com), String> {
+    init_com()?;
+    let mut sm = null_mut();
+    check(
+        unsafe {
+            CoCreateInstance(&CLSID_VSS_SNAPSHOT_MGMT, null_mut(), CLSCTX_ALL, &IID_VSS_SNAPSHOT_MGMT, &mut sm)
+        },
+        "CoCreateInstance(VssSnapshotMgmt)",
+    )?;
+    let sm = Com(sm);
+    let mut dm = null_mut();
+    check(
+        vcall!(sm, GET_PROVIDER_MGMT_INTERFACE,
+            VSS_SW_PROVIDER => GUID,
+            &IID_VSS_DIFF_SOFTWARE_SNAPSHOT_MGMT => *const GUID,
+            &mut dm => *mut *mut c_void),
+        "GetProviderMgmtInterface(IVssDifferentialSoftwareSnapshotMgmt)",
+    )?;
+    Ok((sm, Com(dm)))
+}
+
+/// The diff-area associations physically hosted on `volume`.
+fn diff_areas_on(dm: &Com, volume: &str) -> Result<Vec<DiffArea>, String> {
+    let mut e = null_mut();
+    let hr = vcall!(dm, QUERY_DIFF_AREAS_ON_VOLUME,
+        vol_name(volume).as_ptr() => *const u16,
+        &mut e => *mut *mut c_void);
+    // a volume that cannot host shadow storage at all (FAT32/exFAT, seen on a
+    // card reader) answers E_INVALIDARG or VSS_E_VOLUME_NOT_SUPPORTED: no diff areas
+    if hr == E_INVALIDARG || hr as u32 == 0x8004_230C {
+        return Ok(Vec::new());
+    }
+    check(hr, &format!("QueryDiffAreasOnVolume {volume}"))?;
+    diff_areas(&Com(e))
+}
+
+/// The diff-area associations of one snapshot (where its diff data lives).
+fn diff_areas_of(dm: &Com, id: Guid) -> Result<Vec<DiffArea>, String> {
+    let mut e = null_mut();
+    check(
+        vcall!(dm, QUERY_DIFF_AREAS_FOR_SNAPSHOT, guid_win(id) => GUID, &mut e => *mut *mut c_void),
+        "QueryDiffAreasForSnapshot",
+    )?;
+    diff_areas(&Com(e))
+}
+
+/// Ids of the shadow copies OF `volume` (snapshots taken of that volume's data).
+fn snapshots_of(sm: &Com, volume: &str) -> Result<Vec<Guid>, String> {
+    let mut e = null_mut();
+    check(
+        vcall!(sm, QUERY_SNAPSHOTS_BY_VOLUME,
+            vol_name(volume).as_ptr() => *const u16,
+            VSS_SW_PROVIDER => GUID,
+            &mut e => *mut *mut c_void),
+        &format!("QuerySnapshotsByVolume {volume}"),
+    )?;
+    snapshot_ids(&Com(e))
+}
+
+/// Ids of the shadow copies whose diff data physically lives on `volume`:
+/// every snapshot of a volume that has a diff area here — filtered back
+/// through QueryDiffAreasForSnapshot so an association stored elsewhere is
+/// not claimed (nor deleted).
+fn shadows_on(sm: &Com, dm: &Com, volume: &str) -> Result<Vec<Guid>, String> {
+    // the volumes the diff areas on `volume` protect — their snapshots are the
+    // candidates for "stored on `volume`"
+    let mut protected: Vec<String> = diff_areas_on(dm, volume)?.into_iter().map(|a| a.volume).collect();
+    protected.sort();
+    protected.dedup();
+    let mut out = Vec::new();
+    for pv in protected {
+        for id in snapshots_of(sm, &pv)? {
+            let here = diff_areas_of(dm, id)?
+                .iter()
+                .any(|d| same_volume(&d.volume, &pv) && same_volume(&d.on_volume, volume));
+            if here && !out.contains(&id) {
+                out.push(id);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// The shadow storage physically hosted on `volume` (a drive letter or a
+/// \\?\Volume{guid} path): the restore points it holds and the diff-area byte
+/// counts — the shrink-blocker diagnosis. `maximum` is u64::MAX when a diff
+/// area is uncapped (VSS_ASSOC_NO_MAX_SPACE).
+pub fn shadow_storage_on(volume: &str) -> Result<partmove::blockers::ShadowStorage, String> {
+    let (sm, dm) = mgmt()?;
+    let mut out = partmove::blockers::ShadowStorage::default();
+    let mut uncapped = false;
+    for a in diff_areas_on(&dm, volume)? {
+        out.used += a.used.max(0) as u64;
+        out.allocated += a.allocated.max(0) as u64;
+        if a.maximum < 0 {
+            uncapped = true;
+        } else {
+            out.maximum += a.maximum as u64;
+        }
+    }
+    if uncapped {
+        out.maximum = u64::MAX;
+    }
+    out.snapshots = shadows_on(&sm, &dm, volume)?.len();
+    Ok(out)
+}
+
+/// Delete every shadow copy whose diff data physically lives on `volume` —
+/// `vssadmin delete shadows /on=<vol>` without the shell-out. Destructive:
+/// those restore points are gone. Returns how many were deleted.
+pub fn delete_shadows_on(volume: &str) -> Result<usize, String> {
+    let (sm, dm) = mgmt()?;
+    let ids = shadows_on(&sm, &dm, volume)?;
+    if ids.is_empty() {
+        return Ok(0);
+    }
+    let mut bc = null_mut();
+    check(unsafe { CreateVssBackupComponentsInternal(&mut bc) }, "CreateVssBackupComponents")?;
+    let bc = Com(bc);
+    // DeleteSnapshots needs an initialized requester, and its context gates what it
+    // can see: under VSS_CTX_BACKUP a restore point (CLIENT_ACCESSIBLE) is
+    // VSS_E_OBJECT_NOT_FOUND — VSS_CTX_ALL, as vssadmin uses, reaches every kind
+    check(vcall!(bc, INITIALIZE_FOR_BACKUP, null() => BSTR), "InitializeForBackup")?;
+    check(vcall!(bc, SET_CONTEXT, VSS_CTX_ALL => i32), "SetContext")?;
+    let mut n = 0usize;
+    for id in ids {
+        let mut del = 0i32;
+        let mut nondeleted = NO_GUID;
+        check(
+            vcall!(bc, DELETE_SNAPSHOTS,
+                guid_win(id) => GUID,
+                VSS_OBJECT_SNAPSHOT => i32,
+                true => bool,
+                &mut del => *mut i32,
+                &mut nondeleted => *mut GUID),
+            &format!("DeleteSnapshots {}", id),
+        )?;
+        n += del as usize;
+    }
+    Ok(n)
 }
 
 #[cfg(test)]

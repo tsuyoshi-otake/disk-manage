@@ -21,7 +21,7 @@ use partmove::alloc::{self, AllocJournal, AllocStore};
 use partmove::clone::{self, Extent, NtfsGeom};
 use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::support::{self, PartType, Style};
-use partmove::{attr, bitlocker, confirm, convert, copy, guid, json, pagefile, partops, recover, resize, runlog, wipe};
+use partmove::{attr, bitlocker, blockers, confirm, convert, copy, guid, json, pagefile, partops, recover, resize, runlog, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -91,7 +91,10 @@ fn main() {
         eprintln!("error: {e}");
         exit(2)
     });
-    let doc = matches!(args.first().map(String::as_str), Some("disks" | "list" | "journal" | "pagefile" | "align-check"));
+    let doc = matches!(
+        args.first().map(String::as_str),
+        Some("disks" | "list" | "journal" | "pagefile" | "align-check" | "hibernate" | "shadows")
+    );
     let r = match args.first().map(String::as_str) {
         Some("disks") if args.len() == 1 => cmd_disks(),
         Some("list") if args.len() == 2 => args[1].parse().map_err(|_| "bad disk number".into()).and_then(cmd_list),
@@ -113,6 +116,8 @@ fn main() {
         Some("set-type") => cmd_set_type(&args[1..]),
         Some("set-attr") => cmd_set_attr(&args[1..]),
         Some("pagefile") => cmd_pagefile(&args[1..]),
+        Some("hibernate") => cmd_hibernate(&args[1..]),
+        Some("shadows") => cmd_shadows(&args[1..]),
         _ => {
             eprintln!(
                 "usage:\n  partmove disks [--json]\n  partmove list <disk#> [--json]\n  \
@@ -149,6 +154,8 @@ fn main() {
                  partmove set-attr <disk#> <partition#> [--hidden on|off] [--read-only on|off] \
                  [--no-automount on|off] [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove pagefile [--off <drive>]... [--apply] [--json] [--yes] [--log <file>]\n\
+                 partmove hibernate [--off] [--apply] [--json] [--yes] [--log <file>]\n\
+                 partmove shadows [--delete <volume>]... [--apply] [--json] [--yes] [--log <file>]\n\
                  sizes: bytes or with K/M/G/T suffix (binary). Dry run unless --apply.\n\
                  allocate takes --size bytes of free space off --from and gives them to --to \
                  (unallocated space in between counts first; Windows shrinks and extends, \
@@ -186,6 +193,10 @@ fn main() {
                  conversion. The disk that runs Windows is refused, always.\n\
                  pagefile lists the pagefiles; --off takes them off a drive (a system-managed one goes on the \
                  system drive if none is left), effective after a restart.\n\
+                 hibernate --off deletes the running Windows' hiberfil.sys through \
+                 CallNtPowerInformation (hibernation and fast startup off, effective at once).\n\
+                 shadows lists the volumes holding System Restore shadow storage; --delete removes every \
+                 shadow copy stored on that volume — the restore points are destroyed.\n\
                  --json gives machine output (docs/json-protocol.md); with --apply it requires --yes.\n\
                  --apply shows the disk and asks you to type the last 4 characters of its serial number (or its \
                  size), --yes skips that. Each --apply run is logged to --log <file> \
@@ -991,32 +1002,30 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                     format!("{} available, {} requested", mib(room), mib(shrink_amt)),
                 ));
             } else {
-                // the pagefile is one of the immovable files that cap the shrink
-                let pagefile_blocks = p.checks.iter().any(|c| c.id == "pagefile" && c.status == Status::Fail);
+                // the request is over the online floor: name the immovable things
+                // that hold it (pagefile, hiberfil, shadow storage) so the user can
+                // remove them and re-measure — issue #13 stage A
                 p.checks.push(
                     Check::new(
                         "shrink",
                         Status::Fail,
                         "縮小可能な量",
                         format!(
-                            "#{} を Windows が縮められるのは {} までです (空きを引いてなお {} 必要)。ボリュームの後ろのほうに移動できないファイルがあるためです",
+                            "#{} をオンラインで縮められるのは {} までです (空きを引いてなお {} 必要)。ボリュームの後ろのほうに移動できないファイルがあるためです",
                             p.donor,
                             gib(room),
                             gib(shrink_amt)
                         ),
                     )
-                    .fix(if pagefile_blocks {
-                        format!(
-                            "サイズを {} 以下にしてください。ページファイルは移動できないファイルの代表なので、先にページファイルを移して再起動すると、縮められる量が増えることがあります",
-                            gib(room + p.free)
-                        )
-                    } else {
-                        format!(
-                            "サイズを {} 以下にしてください。休止状態 (powercfg /h off)・システムの復元ポイントなど、移動できないファイルを減らすと増えることがあります",
-                            gib(room + p.free)
-                        )
-                    }),
+                    .fix(format!(
+                        "サイズを {} 以下にしてください。{}",
+                        gib(room + p.free),
+                        blockers::REMEDY_HINT
+                    )),
                 );
+                if let Some(v) = vol(p.donor) {
+                    p.checks.extend(blockers::checks(&blocker_facts(v, &sysdrive)));
+                }
             }
             Some(room + p.free)
         }
@@ -1272,6 +1281,59 @@ fn resume_alloc(j: AllocJournal, o: &Opts) -> Result<(), String> {
 /// drives (the PagingFiles registry value; a system-managed one on the system drive when
 /// none is left). Windows applies the change at the next boot: allocate refuses to move a
 /// volume whose pagefile is in use until then.
+/// What can hold an online shrink back on `v` — the immovable things a failed
+/// Get-PartitionSupportedSize floor points at (issue #13 stage A). Only called
+/// when a shrink already refused: every query here (pagefile usage, hiberfil,
+/// VSS diff areas) is a cost paid on the failure path alone.
+fn blocker_facts(v: &win::Volume, sysdrive: &str) -> blockers::Facts {
+    let letters: Vec<String> = win::volume_letters(&v.dev).into_iter().map(|l| l.to_ascii_uppercase()).collect();
+    let (pf_state, pagefile_bytes) = match win::pagefile_state() {
+        Ok((active, configured)) => {
+            let state = pagefile::classify(&active, &configured, &letters);
+            // the usage query is only worth spawning when a pagefile is actually
+            // on this volume — its size goes into the blocker row
+            let bytes = match &state {
+                pagefile::State::Clear => None,
+                _ => win::pagefile_usage().ok().map(|u| {
+                    u.iter()
+                        .filter(|(p, _)| pagefile::letter(p).is_some_and(|l| letters.contains(&l)))
+                        .map(|(_, mb)| mb << 20)
+                        .sum()
+                }),
+            };
+            (Ok(state), bytes)
+        }
+        Err(e) => (Err(e), None),
+    };
+    let mut hiberfil = blockers::Hiberfil::Absent;
+    for l in &letters {
+        match win::hibernation_active(l) {
+            Ok(Some(live)) => {
+                hiberfil = blockers::Hiberfil::Present {
+                    letter: l.clone(),
+                    bytes: win::root_file_len(l, "hiberfil.sys").unwrap_or(0),
+                    live,
+                };
+                break;
+            }
+            Ok(None) => {}
+            Err(_) => {
+                hiberfil = blockers::Hiberfil::Unreadable { letter: l.clone(), bytes: win::root_file_len(l, "hiberfil.sys") };
+                break;
+            }
+        }
+    }
+    blockers::Facts {
+        volume: v.dev.clone(),
+        letters,
+        system_drive: sysdrive.to_string(),
+        pagefile: pf_state,
+        pagefile_bytes,
+        hiberfil,
+        shadow: vss::shadow_storage_on(&v.dev),
+    }
+}
+
 fn cmd_pagefile(args: &[String]) -> Result<(), String> {
     let mut off: Vec<String> = Vec::new();
     let mut apply = false;
@@ -1356,6 +1418,188 @@ fn cmd_pagefile(args: &[String]) -> Result<(), String> {
             println!("dry run: nothing changed (add --apply)");
         } else if pending {
             println!("a pagefile in use is no longer configured: restart Windows to release it");
+        }
+    }
+    Ok(())
+}
+
+/// `partmove hibernate [--off] [--apply]`: report the running Windows'
+/// hiberfil.sys, or with --off delete it through
+/// CallNtPowerInformation(SystemReserveHiberFile) — the documented API behind
+/// `powercfg /h off`, so no shell-out and no reboot. A shrink-blocker check
+/// offers this when hiberfil.sys sits on the system volume.
+fn cmd_hibernate(args: &[String]) -> Result<(), String> {
+    let mut off = false;
+    let mut apply = false;
+    for a in args {
+        match a.as_str() {
+            "--off" => off = true,
+            "--apply" => apply = true,
+            other => return Err(format!("hibernate: unexpected argument {other:?}")),
+        }
+    }
+    if apply && !off {
+        return Err("--apply needs --off".into());
+    }
+    let system = win::system_drive()?;
+    let path = format!("{system}\\hiberfil.sys");
+    let exists = Path::new(&path).exists();
+    let size = std::fs::metadata(&path).ok().map(|m| m.len());
+    if off && !exists {
+        return Err(format!("{path} does not exist: nothing to change"));
+    }
+    let applied = if apply {
+        confirm::gate_setting("partmove", &[format!("hibernate off: delete {path} (disables fast startup too)")])?;
+        win::hibernation_reserve(false)?;
+        if Path::new(&path).exists() {
+            return Err(format!("SystemReserveHiberFile returned but {path} still exists"));
+        }
+        runlog::note(&[format!("{path} deleted; hibernation disabled")]);
+        true
+    } else {
+        false
+    };
+    if json::enabled() {
+        let mut o = json::doc();
+        o.str("system", &system)
+            .str("path", &path)
+            .bool("exists", exists)
+            .opt_num("size", size)
+            .bool("applied", applied);
+        json::emit(&o);
+    } else {
+        match (exists, size) {
+            (true, Some(n)) => println!("{path}: {n} bytes (hibernation file)"),
+            (true, None) => println!("{path}: present, size unreadable"),
+            _ => println!("{path}: absent (hibernation off)"),
+        }
+        if applied {
+            println!("deleted. Hibernation and fast startup are off; no restart needed.");
+        } else if off {
+            println!("dry run: nothing changed (add --apply)");
+        }
+    }
+    Ok(())
+}
+
+/// `partmove shadows [--delete <vol>]... [--apply]`: which volumes host System
+/// Restore shadow storage (VSS diff areas), and how much sits on each. With
+/// --delete, every shadow copy stored on the volume is deleted — restore
+/// points are destroyed — through the VSS COM API (no vssadmin). A
+/// shrink-blocker check offers this when diff areas cap the shrink.
+fn cmd_shadows(args: &[String]) -> Result<(), String> {
+    let mut dels: Vec<String> = Vec::new();
+    let mut apply = false;
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--apply" => apply = true,
+            "--delete" => {
+                let v = args.get(i + 1).ok_or("--delete needs a volume")?;
+                dels.push(v.clone());
+                i += 1;
+            }
+            other => return Err(format!("shadows: unexpected argument {other:?}")),
+        }
+        i += 1;
+    }
+    if apply && dels.is_empty() {
+        return Err("--apply needs --delete <volume>".into());
+    }
+    // a drive letter resolves to the volume's \\?\Volume{guid} device path —
+    // the JSON action always carries the path
+    let resolve = |name: &str| -> Result<String, String> {
+        if let Some(l) = pagefile::parse_letter(name) {
+            let vols = win::volumes()?;
+            for v in &vols {
+                if win::volume_letters(&v.dev).iter().any(|x| x.eq_ignore_ascii_case(&l)) {
+                    return Ok(v.dev.clone());
+                }
+            }
+            return Err(format!("no volume mounted at {l}"));
+        }
+        if name.starts_with(r"\\?\Volume{") || name.starts_with(r"\\.\Volume{") {
+            return Ok(name.trim_end_matches('\\').to_string());
+        }
+        Err(format!("bad volume {name:?}: give a drive letter or \\\\?\\Volume{{guid}}"))
+    };
+    let dels: Vec<String> = dels.iter().map(|d| resolve(d)).collect::<Result<_, _>>()?;
+    // listing mode asks every volume; --delete asks only its targets
+    let devs: Vec<String> = if dels.is_empty() {
+        win::volumes()?.into_iter().map(|v| v.dev).collect()
+    } else {
+        dels.clone()
+    };
+    let label = |dev: &str| match win::volume_letters(dev).first() {
+        Some(l) => l.clone(),
+        None => dev.to_string(),
+    };
+    if apply {
+        confirm::gate_setting(
+            "partmove",
+            &dels
+                .iter()
+                .map(|d| format!("delete every shadow copy (restore point) stored on {}", label(d)))
+                .collect::<Vec<_>>(),
+        )?;
+    }
+    let mut rows = Vec::new();
+    for dev in &devs {
+        rows.push((dev.clone(), vss::shadow_storage_on(dev)));
+    }
+    let mut deleted = 0usize;
+    if apply {
+        for dev in &dels {
+            deleted += vss::delete_shadows_on(dev)?;
+        }
+        runlog::note(&[format!("deleted {deleted} shadow copies on {}", dels.join(", "))]);
+    }
+    if json::enabled() {
+        let mut o = json::doc();
+        o.arr(
+            "volumes",
+            rows.iter()
+                .map(|(dev, r)| {
+                    let letters = win::volume_letters(dev).into_iter().map(json::Val::Str).collect();
+                    let mut fields = vec![
+                        ("volume".into(), json::Val::Str(dev.to_string())),
+                        ("letters".into(), json::Val::Arr(letters)),
+                    ];
+                    match r {
+                        Ok(s) => fields.extend([
+                            ("snapshots".into(), json::Val::Num(s.snapshots as u64)),
+                            ("used".into(), json::Val::Num(s.used)),
+                            ("allocated".into(), json::Val::Num(s.allocated)),
+                            ("maximum".into(), json::Val::Num(s.maximum)),
+                        ]),
+                        Err(e) => fields.push(("error".into(), json::Val::Str(e.clone()))),
+                    }
+                    json::Val::Obj(fields)
+                })
+                .collect(),
+        )
+        .bool("applied", apply)
+        .num("deleted", deleted as u64);
+        json::emit(&o);
+    } else {
+        for (dev, r) in &rows {
+            match r {
+                Ok(s) if s.snapshots > 0 || s.allocated > 0 => println!(
+                    "{}: {} shadow copies, {} in use (allocated {}, max {})",
+                    label(dev),
+                    s.snapshots,
+                    gib(s.used),
+                    gib(s.allocated),
+                    if s.maximum == u64::MAX { "no cap".into() } else { gib(s.maximum) },
+                ),
+                Ok(_) => println!("{}: no shadow storage", label(dev)),
+                Err(e) => println!("{}: {e}", label(dev)),
+            }
+        }
+        if apply {
+            println!("deleted {deleted} shadow copies");
+        } else if !dels.is_empty() {
+            println!("dry run: nothing deleted (add --apply)");
         }
     }
     Ok(())
@@ -2681,7 +2925,16 @@ fn cmd_resize(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let host = resize::Host { fs, bitlocker, supported, hibernation };
+    // when the request dips under Windows' online floor, diagnose which immovable
+    // things hold it up (issue #13 stage A) — the queries only run on the failure path
+    let blockers = match (plan.dir, &supported) {
+        (Some(resize::Dir::Shrink), Some(Ok((min, _)))) if new_len < *min => {
+            let sysdrive = win::system_drive().unwrap_or_else(|_| "C:".into());
+            vol.map(|v| blocker_facts(v, &sysdrive))
+        }
+        _ => None,
+    };
+    let host = resize::Host { fs, bitlocker, supported, hibernation, blockers };
     plan.checks.extend(resize::host_checks(&plan, &host, o.force_system));
 
     let (min_len, max_len) = match &host.supported {

@@ -368,6 +368,7 @@ async function applyMockMods(mods, path) {
   }
   if (mods.has('loadfail')) state.disksError = 'mock: 強制的な読み込み失敗';
   if (mods.has('pffail')) window.__MOCK_PFFAIL__ = true;
+  if (mods.has('blockers')) window.__MOCK_BLOCKERS__ = true;
   if (mods.has('sel')) state.sel = { disk: 3, part: 2 };
   if (mods.has('ajournal')) {
     setJournal({

@@ -127,6 +127,35 @@ pub fn pagefile_off_args(letters: &[String]) -> Result<Vec<String>, String> {
     Ok(a)
 }
 
+/// `partmove hibernate --off --apply --yes --json`: delete the running Windows'
+/// hiberfil.sys through CallNtPowerInformation — hibernation and fast startup
+/// off, effective at once. The shrink-blocker remedy for a hiberfil on the
+/// volume being shrunk.
+pub fn hibernate_off_args() -> Vec<String> {
+    vec!["hibernate".into(), "--off".into(), "--apply".into(), "--yes".into(), "--json".into()]
+}
+
+/// `partmove shadows --delete <volume> --apply --yes --json`: delete every shadow
+/// copy whose diff storage sits on `volume` — destroys restore points. `volume`
+/// is a drive letter or the `\\?\Volume{guid}` path the action's JSON carries.
+pub fn shadows_delete_args(volume: &str) -> Result<Vec<String>, String> {
+    let b = volume.as_bytes();
+    let letter = b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+    let guid_path = (volume.starts_with(r"\\?\Volume{") || volume.starts_with(r"\\.\Volume{"))
+        && volume.trim_end_matches('\\').ends_with('}');
+    if !letter && !guid_path {
+        return Err(format!("bad volume {volume:?}"));
+    }
+    Ok(vec![
+        "shadows".into(),
+        "--delete".into(),
+        volume.into(),
+        "--apply".into(),
+        "--yes".into(),
+        "--json".into(),
+    ])
+}
+
 /// `ssdclone clone <src#> <dst#> [flags] [--apply --yes] --json`
 pub fn clone_args(source: u32, target: u32, opts: &CloneOpts, apply: bool) -> Result<Vec<String>, String> {
     if opts.decrypt && opts.no_vss {
@@ -439,6 +468,27 @@ mod tests {
             assert!(pagefile_off_args(&[bad.into()]).is_err(), "{bad}");
         }
         assert!(pagefile_off_args(&[]).is_err());
+    }
+
+    #[test]
+    fn hibernate_off_is_apply_yes() {
+        assert_eq!(hibernate_off_args(), ["hibernate", "--off", "--apply", "--yes", "--json"]);
+    }
+
+    #[test]
+    fn shadows_delete_args_validates_the_volume() {
+        assert_eq!(
+            shadows_delete_args("d:").unwrap(),
+            ["shadows", "--delete", "d:", "--apply", "--yes", "--json"]
+        );
+        assert_eq!(
+            shadows_delete_args(r"\\?\Volume{11111111-2222-3333-4444-555555555555}").unwrap()[1],
+            "--delete"
+        );
+        assert!(shadows_delete_args(r"\\?\Volume{11111111-2222-3333-4444-555555555555}\").is_ok());
+        for bad in ["", "D", "--apply", "C:\\", r"\\?\C:\", "Volume{guid}", "D: && format"] {
+            assert!(shadows_delete_args(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]

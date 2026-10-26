@@ -268,7 +268,17 @@ partmove allocate <disk#> --from <part#> --to <part#> --size <n> [--journal <fil
   ドナー)、BitLocker なし、実際に動くボリュームにページファイル/休止/スワップファイルが
   載っていないこと、ターゲットがシステムボリュームでも良いが移動対象ではないことなど。
   ドナーの縮小可能量 (`Get-PartitionSupportedSize`) は既存の空きで足りない分だけを
-  見る。NG なら理由を出して何も触らずに拒否する
+  見る。NG なら理由を出して何も触らずに拒否する。要求がこのオンライン下限を
+  超えたときは、「何が移動できないせいで止まっているか」をボリュームごとに診断して
+  一覧にする: そのドライブ上のページファイル (使用中の大きさ付き)、システム
+  ドライブの `hiberfil.sys` (休止状態・高速スタートアップ用)、そのボリュームに置かれた
+  システムの復元ポイントの記憶域 (VSS シャドウ コピー) とサイズ。GUI は各項目に対処
+  ボタンを出す (ページファイルを移す→再起動、休止状態をオフにする、復元ポイントを
+  削除する — 削除した復元ポイントは元に戻せない)。対処後は「もう一度チェック」で
+  縮小可能量を測り直す。どのファイルが残っているか (「最後の移動できないファイル」) は
+  特定しない — Windows が確実に報告する手段がないため、分かるものだけを挙げて
+  「これ以外は特定できません」と明示する。移動できないファイルの先まで縮める
+  オフライン処理は今後の予定 (issue #13)
 - ページファイルが D: にある場合は先に C: へ移して再起動する。GUI は止まった理由と対処を
   表示し、「ページファイルを移す」→「今すぐ再起動」のボタンでそのまま実行できる。C: には今の
   ページファイルと同じくらいの容量 (+ 余裕 2 GiB) が要り、足りなければボタンを出さず変更も
@@ -282,6 +292,26 @@ partmove allocate <disk#> --from <part#> --to <part#> --size <n> [--journal <fil
   変更するのはレジストリの PagingFiles (仮想メモリ設定) だけで、ディスクには書き込まない。
   `--apply` は確認 (`yes` 入力か `--yes`) が必要で、実行ログに残る。反映は再起動後
   (再起動前は事前チェックが「再起動待ち」として止める)
+- 休止状態ファイル (`hiberfil.sys`) が下限を支えているときは、休止状態を無効にして
+  ファイルを削除する:
+
+  ```
+  partmove hibernate                           # hiberfil.sys の有無とサイズを表示
+  partmove hibernate --off [--apply]           # 削除し、休止状態と高速スタートアップを無効化
+  ```
+
+  `powercfg /h off` と同じ効果だが、子プロセスを起こさず Windows の公開 API
+  (`CallNtPowerInformation`) で行う。即時反映で再起動は要らない
+- 復元ポイント (シャドウ コピー) の記憶域が下限を支えているときは、そのボリュームの
+  シャドウ コピーをすべて削除する:
+
+  ```
+  partmove shadows                             # ボリュームごとの記憶域を表示
+  partmove shadows --delete D: [--apply]       # D: に置かれたシャドウ コピーを全て削除
+  ```
+
+  **削除した復元ポイントは元に戻せない** (コマンドと GUI のボタンはどちらも確認を求める)。
+  VSS の管理 API 経由で行い、`vssadmin` には頼らない
 - 回復パーティション (稼働中の WinRE) を動かすときは、先に `reagentc /disable` し、移動後に
   有効へ戻す。Windows のセットアップが入れた WinRE は無効化でイメージ (`Winre.wim`) が
   `C:\Windows\System32\Recovery` へ戻り回復パーティションが空になるので、イメージを移動先へ
@@ -394,7 +424,10 @@ partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) [--force-system] [--
 
 - `--size` は変更後のサイズ、`--by` は増減 (`+` で拡張、`-` で縮小)。サイズは必ず 1 MiB 単位
 - 縮小: `Get-PartitionSupportedSize` が答える下限 (移動できないファイルによる) より
-  小さくは拒否する
+  小さくは拒否する。要求がそのオンライン下限を下回るときは、`allocate` と同じ診断で
+  移動できないもの (ページファイル・hiberfil.sys・復元ポイントの記憶域) とサイズを
+  一覧し、取り除く対処 (上記 `partmove hibernate --off` / `partmove shadows --delete` /
+  `pagefile --off` + 再起動) を案内する。対処後に再実行すれば下限を測り直せる
 - 拡張: パーティションの直後にある空き領域にしか広げない。直後が別のパーティションの
   ときは拒否し、`partmove allocate` (後ろのパーティションから容量を移す) を案内する。
   ファイルシステムは新しいパーティションサイズいっぱいまで広がる
@@ -671,6 +704,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | パーティションのコピー (`copy`) | ✅ | — | — | マウント中の NTFS を VSS 経由で別 VHDX へ同サイズ・+1 GiB (NTFS 拡張) でコピー、ハッシュ + chkdsk、拒否。配置・サイズ規則・クラッシュ順序は PBT |
 | ドライブ文字・ラベル・タイプ・属性・アライメント確認 | ✅ | — | — | `letter`/`label`/`set-type`/`set-attr`/`align-check` と拒否 (起動中の Windows・MSR・MBR など)。FAT32 ラベルは大文字で保存される |
 | パーティションの縮小・拡張 (`resize`) | ✅ | — | — | データパーティションの縮小・拡張、回復パーティション (Windows が縮められない)・非 NTFS などの拒否 |
+| 縮小の妨げの診断 (ページファイル・休止状態・復元ポイント) | ✅ 復元ポイント | — | — | 縮小下限を超える要求で、妨げになっているものと対処 (`shadows --delete` / `hibernate --off`) を表示。ページファイル・hiberfil の実行は VMware で未確認 |
 | OS の移行 (`ssdclone`) → 複製だけで起動 | ✅ データボリューム | ✅ | ✅ USB 宛先 (データ) | 読み戻し照合、ハッシュ、`Repair-Volume`。実機は VHDX → SD カードの複製のみで、起動はまだ |
 | 移行しながら C: を広げる (`--grow-c`) | — | ✅ | — | |
 | BitLocker のまま移行 (`--decrypt`) | — | ✅ データ / OS | — | 実験的 |
@@ -697,6 +731,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (作成/削除/フォーマット) | `tests/partops-vhdx-test.ps1`: ESP/MSR/回復のある 4 GB VHDX で、作成 → NTFS フォーマット → ファイルのハッシュ照合 → exFAT へ再フォーマット → マウント中の削除、作成の `--json` 計画、`--fs none --no-letter`、`--type recovery --offset`、保護パーティションの拒否と `--force-system` での解除まで確認 | 管理者 pwsh で `pwsh -File tests\partops-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (属性) | `tests/attr-vhdx-test.ps1`: データ/MSR/回復/FAT32/アライメントずれの各パーティションを持つ VHDX で、`letter`/`label`/`set-type`/`set-attr`/`align-check` の dry run・適用・Windows 側からの読み戻し (Get-Partition / Get-Volume) と、保護パーティション・MOVING・不正ラベル・使用中文字・MBR・システムディスク・ジャーナル中の拒否を確認 | 管理者 pwsh で `pwsh -File tests\attr-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (resize) | `tests/resize-vhdx-test.ps1`: `[TC (R:)] [TREC 回復] [TD (S:)] [TFAT fat32]` の 4 GB VHDX で、TD・TC を縮小 → ハッシュ照合 + chkdsk → 拡張 → ハッシュ照合 + chkdsk。回復パーティション (TREC) は Windows が縮められない (SizeMin = SizeMax) ため拒否されることを確認。非 NTFS・MSR・直後に空きのない拡張・下限以下の縮小・MiB 揃いでないサイズ・フラグ不備の拒否を、ディスクが無傷のまま確認 | 管理者 pwsh で `pwsh -File tests\resize-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
+| VHDX (縮小の妨げ) | `tests/shadows-vhdx-test.ps1`: NTFS VHDX のボリュームにシャドウ コピーを作り (Win32_ShadowCopy.Create)、`partmove shadows` が一覧に出すこと、下限より小さい `resize` が `blocker_shadow` 行 (`shadows_delete` アクション付き) で拒否されること、`--delete` の dry run では残り `--apply` で消えること、消した後は行が出ないことを確認。ページファイル・休止状態の行はホスト自体を変えるため VMware で確認する | 管理者 pwsh で `pwsh -File tests\shadows-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | ステートフル PBT (convert) | `tests/convert_pbt.rs`: ランダムな MBR ディスク (プライマリ + EBR チェーンの論理パーティション) と GPT ディスクで、各書き込み呼び出しの直後にクラッシュを注入 (セクタ単位の破れた書き込み)。どの時点で落ちても「MBR または GPT として読め、すべてのパーティションが範囲・内容ともに届く」ことを毎ステップ検査し、最後に 1 回の完走で変換が終わること (liveness) を確かめる | `cargo test --release` |
 | VHDX (convert) | `tests/convert-vhdx-test.ps1`: プライマリ + 論理 ×2 の MBR VHDX にファイルとハッシュを記録 → `convert gpt` → ハッシュ照合 + chkdsk → `convert mbr` (並列 3 個 → 3 プライマリ) → ハッシュ照合 + chkdsk。さらに両方向の途中クラッシュ → 取り外し/再接続で読めることを確認 → 再実行で完了、システムディスクの拒否 | 管理者 pwsh で `pwsh -File tests\convert-vhdx-test.ps1 [-SectorSize 4096] [-Dir <作業フォルダ>]` |
 | PBT (`copy`) | `tests/copy_pbt.rs`: first-fit 配置・`--offset`・サイズ規則 (小さい `--size` の拒否、大きい `--size` の grow フラグ)・拒否 (元=先、BitLocker、MOVING、MSR+`--letter`、空きなし)・新エントリが新 GUID + 元のタイプ/属性を持ち文字なしなら no_automount が立つ・ステップ列が「コピー → 検証 → GPT 書き込み」の順で、クラッシュが半途のパーティションを残さないこと (コミット点は GPT 書き込み 1 回) | `cargo test --release` |

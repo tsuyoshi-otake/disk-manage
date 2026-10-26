@@ -533,6 +533,12 @@ fn check_json(c: &alloc::Check) -> Val {
         Some(alloc::Action::Reboot) => o.obj("action", |a| {
             a.str("kind", "reboot");
         }),
+        Some(alloc::Action::HibernateOff) => o.obj("action", |a| {
+            a.str("kind", "hibernate_off");
+        }),
+        Some(alloc::Action::DeleteShadows(v)) => o.obj("action", |a| {
+            a.str("kind", "shadows_delete").str("volume", v);
+        }),
     };
     Val::Obj(o.0)
 }
