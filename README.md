@@ -31,6 +31,8 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 | **OS を SSD/HDD に移行** | 起動中の Windows のシステムディスクを VSS スナップショットから別のディスクへ複製し、そのまま起動できるようにする。複製先を大きくするなら C: を広げて複製 (`--grow-c`)。BitLocker を掛けたままの複製も可能 (実験的) | OS の移行 / ディスクのクローン |
 | **ページファイルの移動** | D: のページファイルが縮小を邪魔するとき、C: へ移して再起動するところまで GUI のボタンで行う | — |
 | **中断した作業を再開** | すべての手順を 1 本のジャーナルに記録し、電源断やエラーで止まっても続きから再開する | — |
+| **ドライブ文字・ラベル・属性** | ドライブ文字の割り当て/削除、ボリュームラベル、GPT パーティションタイプ・属性ビット (隠し/読み取り専用/自動マウントなし) の変更 | ドライブ文字の変更・ラベルの変更・パーティション属性 |
+| **アライメント確認** | 各パーティションが 1 MiB / 4 KiB 境界上にあるか調べ、ずれていれば修正する `move` コマンドを提示する | アライメントの確認 |
 | **ディスク一覧** | ディスクとパーティションの配置・種類・使用率を図で表示する | ディスクマップ |
 
 安全のための仕組み:
@@ -46,7 +48,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
   (下記「検証」)。
 
 まだできないこと (GUI の「今後追加予定」): 単独での縮小・拡張、動かせないファイルがある場合の起動時実行 /
-WinPE ブートメディア、ドライブ文字・ラベル・属性の変更、
+WinPE ブートメディア、MBR パーティションの属性変更 (タイプ ID・アクティブフラグ)、
 MBR ⇔ GPT 変換、パーティションのコピー・結合・分割、ディスクの消去。これらは今のところ Windows 標準の
 「ディスクの管理」や市販ソフトを使ってください。
 
@@ -210,8 +212,13 @@ Windows 標準機能はボリュームを「後ろから縮小」「直後の空
 
 ```
 partmove list <disk#>
+partmove align-check <disk#>
 partmove move <disk#> <partition#> (--to <offset> | --by <+/-size>) [--journal <file>] [--apply] [--allow-system-disk] [--yes] [--log <file>]
 partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--yes] [--log <file>]
+partmove letter <disk#> <partition#> (--set <X> | --remove) [--apply] [--allow-system-disk] [--yes] [--log <file>]
+partmove label <disk#> <partition#> <label> [--apply] [--allow-system-disk] [--yes] [--log <file>]
+partmove set-type <disk#> <partition#> --type <data|recovery|esp|msr|GUID> [--force-system] [--apply] [--allow-system-disk] [--yes] [--log <file>]
+partmove set-attr <disk#> <partition#> [--hidden on|off] [--read-only on|off] [--no-automount on|off] [--force-system] [--apply] [--allow-system-disk] [--yes] [--log <file>]
 ```
 
 - サイズはバイト数か K/M/G/T 付き (2 進)。`--by 600M` など
@@ -298,6 +305,40 @@ partmove format <disk#> <part#> --fs ntfs|fat32|exfat [--label <l>] [--full] [--
   パーティションと、その Windows が起動した ESP はフラグを付けても絶対に触らない**
 - これら 3 つは 1 回のパーティションテーブル書き換えで終わるのでジャーナルは書かない
   (クラッシュしても resume の対象ではなく、エントリだけ残る可能性はある)
+
+## ドライブ文字・ラベル・タイプ・属性 (letter / label / set-type / set-attr / align-check)
+
+パーティションの「中身」ではなく「まわりの情報」を変える小さな書き込みコマンド群。すべて GPT
+ディスク限定 (MBR は move と同じく拒否)、dry run → `--apply` (確認 + 実行ログ) の流れは
+move と同じ。
+
+```
+partmove letter <disk#> <partition#> (--set X | --remove)
+partmove label <disk#> <partition#> <label>
+partmove set-type <disk#> <partition#> --type <data|recovery|esp|msr|GUID>
+partmove set-attr <disk#> <partition#> [--hidden on|off] [--read-only on|off] [--no-automount on|off]
+partmove align-check <disk#>
+```
+
+- `letter`: `SetVolumeMountPointW` / `DeleteVolumeMountPointW` でドライブ文字を付け替える・外す。
+  `--set X` は X をそのボリューム唯一の文字にする (ボリュームに付けられる文字は 1 つだけなので、先に今の文字を外してから X を付ける。X が付かなければ元の文字に戻す)。
+  `--remove` は全ての文字を外す。**起動中の Windows のドライブ文字
+  (C: など) と、ページファイルがあるドライブの文字は `--set` の付け替えでも `--remove` でも外せない**
+- `label`: `SetVolumeLabelW` でボリュームラベルを変更 (空文字で消去)。NTFS は 32 文字、
+  FAT 系は 11 文字まで (DOS 予約文字・非 ASCII 不可)。その FS のルールを超えるラベルは拒否
+- `set-type`: GPT パーティションタイプ GUID を 1 回のレイアウト書き込みで変更 (move が使うのと
+  同じ書き込み経路で、書き戻し確認つき)。名前 `data`/`recovery`/`esp`/`msr` か任意の GUID。
+  移動中パーティションの専用 GUID (`MOVING`) には変更できない。**ESP / MSR / システムディスクの
+  回復パーティションは `--force-system` が要り、起動中の Windows 自身のパーティションは `--force-system` でも変更しない**
+- `set-attr`: GPT 属性ビットの変更 — `--hidden` (bit 62, エクスプローラーに出さない)、
+  `--read-only` (bit 60, ボリュームを読み取り専用にする)、`--no-automount` (bit 63, ドライブ文字を
+  自動で付けない)。複数フラグ可。関係ないビットはそのまま残るので、回復パーティションの
+  `0x8000000000000001` は壊れない。保護ルールは set-type と同じ
+- `align-check`: 各パーティションの開始位置が 1 MiB (と 4 KiB) 境界からどれだけずれているかを
+  表示する読み取り専用コマンド。ずれていれば、ずれのぶんだけスライドして直す `partmove move`
+  コマンドを隣の空きが許す範囲で提示する (自動では動かさない)
+- `list` の表示も充実させた: ドライブ文字・ファイルシステム・ラベル・使用/空き容量・属性名
+  (例 `attrs:required,no_automount`)・BitLocker を、Windows が答えられる範囲で併記する
 
 ## 安全設計
 
@@ -491,6 +532,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (拒否) | `tests/refuse-vhdx-test.ps1`: MBR ディスク、512 ↔ 4Kn の複製、ダイナミックディスクを両ツールが `--apply` でも拒否し、ディスクが無傷 (ジャーナルも残さない) ことを確認 | 管理者 pwsh で `pwsh -File tests\refuse-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (allocate、空きあり) | `tests/alloc-gap-vhdx-test.ps1`: C、回復、空き 512 MiB、D の順に並べ、空きで足りる 256 MiB (回復だけ移動、D は無傷) と足りない 512 MiB (D を 256 MiB 縮小) の 2 回。計画の手順、配置、ハッシュ、chkdsk を確認 | 管理者 pwsh で `pwsh -File tests\alloc-gap-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (作成/削除/フォーマット) | `tests/partops-vhdx-test.ps1`: ESP/MSR/回復のある 4 GB VHDX で、作成 → NTFS フォーマット → ファイルのハッシュ照合 → exFAT へ再フォーマット → マウント中の削除、作成の `--json` 計画、`--fs none --no-letter`、`--type recovery --offset`、保護パーティションの拒否と `--force-system` での解除まで確認 | 管理者 pwsh で `pwsh -File tests\partops-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
+| VHDX (属性) | `tests/attr-vhdx-test.ps1`: データ/MSR/回復/FAT32/アライメントずれの各パーティションを持つ VHDX で、`letter`/`label`/`set-type`/`set-attr`/`align-check` の dry run・適用・Windows 側からの読み戻し (Get-Partition / Get-Volume) と、保護パーティション・MOVING・不正ラベル・使用中文字・MBR・システムディスク・ジャーナル中の拒否を確認 | 管理者 pwsh で `pwsh -File tests\attr-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
 | VSS (ホスト) | `examples/vss_probe.rs`: 指定したボリュームを 1 つのスナップショットセットに入れ、ライターの状態を表示し、スナップショットデバイスからビットマップとブートセクタを読む (ライブのボリュームと比較)。`--file` でそのファイルがスナップショットにあるか、`--autorecovery` で自動回復ありの場合と比べられる。`--hold` 中に強制終了すれば、VSS がスナップショットを消すことを確認できる | 管理者で `cargo run --release --example vss_probe -- X: [<ボリューム>...] [--autorecovery] [--file <パス>] [--hold <秒>]` |
 
@@ -597,6 +639,7 @@ src/
   alloc.rs                     partmove allocate の複合ステップ計画・ジャーナル・再開
   partops.rs                   create/delete/format の計画 (空き領域検索・GPT エントリ・保護拒否。Win32 非依存)
   fmt.rs                       fmifs.dll FormatEx のバインド (フォーマット処理本体。format.com/diskpart は使わない)
+  attr.rs                      letter/label/set-type/set-attr/align-check の検証と拒否ルール (Win32 非依存)
   json.rs                      --json のイベント出力 (docs/json-protocol.md)
   pagefile.rs                  ページファイル設定 (PagingFiles) の判定と partmove pagefile --off の変更内容
   main.rs                      partmove CLI

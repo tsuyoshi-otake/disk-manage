@@ -49,10 +49,12 @@ Read-only. One document:
    "partitions":[
      {"number":1,"kind":"msr","type_guid":"e3c9e316-0b5c-4db8-817d-f92df00215ae",
       "type_name":"msr","name":"","id":"7bd7718d-46c5-42f4-8ca2-cc9cfe1a2c4b",
-      "start":17408,"length":134217728,"bitlocker":false,"volume":null},
+      "start":17408,"length":134217728,"attrs":"0x0000000000000000",
+      "bitlocker":false,"volume":null},
      {"number":3,"kind":"basic","type_guid":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7",
       "type_name":"data","name":"Windows","id":"…",
-      "start":240123904,"length":282947747840,"bitlocker":false,
+      "start":240123904,"length":282947747840,"attrs":"0x0000000000000000",
+      "bitlocker":false,
       "volume":{"path":"\\\\?\\Volume{…}\\","letters":["C:"],"label":"Windows",
                 "fs":"NTFS","capacity":282947743744,"free":100000000000}}
    ],
@@ -77,14 +79,19 @@ Fields:
   - `target_ok`/`target_error`: a valid ssdclone target (not the system disk, basic disk,
     empty partition table; the reason otherwise).
   - `usable_start`/`usable_end`: GPT usable byte range; null on other styles.
-  - `partitions`: GPT entries only; `[]` on other styles.
+  - `partitions`: every non-empty entry of the table, GPT or MBR (the home screen shows
+    MBR disks' contents too); `[]` on a raw/unreadable table. GPT-only fields
+    (`type_guid`, `id`, `name`, `attrs`) come out empty/zero on MBR entries.
   - `error`: null normally. A disk that exists but cannot be read at all is an entry
     `{"number":N,"error":"…"}` with no other fields — not a failure of the whole command.
 - Per partition:
   - `number` (1-based), `kind` (`efi`, `msr`, `basic`, `recovery`, `moving`, `other`),
     `type_guid` (lower-case), `type_name` (`guid.rs`'s `type_name()`), `name` (GPT name, may
-    be `""`), `id` (partition GUID), `start`, `length`, `bitlocker` (on-disk FVE signature;
-    null when the first sector could not be read), `volume`.
+    be `""`), `id` (partition GUID), `start`, `length`, `attrs`, `bitlocker` (on-disk FVE
+    signature; null when the first sector could not be read), `volume`.
+  - `attrs` (**addition**): the GPT attribute bits as a hex string (`"0x8000000000000001"`,
+    `"0x0000000000000000"`); a string because bits 60–63 do not survive a JS float. `0` on
+    MBR entries.
   - `volume`: null when Windows has no volume there; otherwise `path` (volume GUID path with
     trailing backslash), `letters` (drive letters only, e.g. `["C:"]`; folder mount points
     are not listed), `label`, `fs` (filesystem name, `""` when unreadable), `capacity`,
@@ -358,6 +365,44 @@ would get a new pagefile and its free space is below `system_need` + 2 GiB.
   names.
 - Errors are an error document (`{"version":1,"error":…}`), exit 1.
 
+## `partmove align-check <disk#> --json`
+
+Read-only; refuses disks partmove cannot work on (not basic GPT). One document: every
+partition's residue modulo 1 MiB and modulo 4 KiB, `misaligned` the count off 1 MiB, and
+`fix_to` the start a `partmove move` could slide it to when the slide fits (null when
+aligned or when neither neighbour gap is big enough):
+
+```json
+{"version":1,"disk":4,"sector_size":512,"misaligned":1,
+ "parts":[{"number":2,"start":952107008,"length":209715200,"off_mib":8388608,
+           "off_4k":0,"fix_to":943718400}]}
+```
+
+## `partmove letter|label|set-type|set-attr … --json`
+
+The small write commands. JSON Lines like `move`: a `plan` event, then `dry_run` without
+`--apply`; with `--apply --yes` the confirmation gate runs and `done` ends the stream.
+`plan` carries a shared header — `op` (`letter` | `label` | `set_type` | `set_attr`),
+`disk`, `partition`, `part_id`, `changed`, `target`, `apply` — plus the command's fields.
+`changed:false` means the request is already true on disk: the plan is emitted, nothing is
+written, no confirmation is asked, and `done` (with `seconds:0`) ends the run even under
+`--apply`.
+
+- `letter <disk#> <part#> --set X` adds `{"action":"set","letter":"X:",
+  "letters_before":[…],"volume":"\\?\Volume{…}\"}`; `--remove` is the same minus `letter`.
+  `--set` mounts the new letter first, then drops the others (the volume is never
+  letterless mid-op); a drive letter of the running Windows or of a drive holding a
+  pagefile cannot be dropped by either form.
+- `label <disk#> <part#> <label>` adds `{"old_label":…,"label":…,"fs":…,"volume":…}`.
+- `set-type <disk#> <part#> --type <t>` adds `from_type`/`to_type` (GUIDs) and
+  `from_name`/`to_name` (the `type_name` strings).
+- `set-attr <disk#> <part#> [--hidden on|off] …` adds `from_attrs`/`to_attrs` (hex
+  strings) and `changes` (`{"hidden":true,…}` — only the flags given).
+- `done`: `{"event":"done","op":"<op>","seconds":…}`.
+
+A refused change (protected letter, guarded partition without `--force-system`, a `MOVING`
+partition, a bad label) is an `error` event — no `plan` is emitted.
+
 ## `ssdclone clone … --json`
 
 JSON Lines. A dry run:
@@ -444,3 +489,6 @@ an existing warning/error would:
 10. `checks[].action` on the `allocate` plan and the whole `partmove pagefile` section.
 11. `op` on `plan` events and the whole `create`/`delete`/`format` sections; the
     `progress` phase `format` (percent, not bytes) is new to those.
+12. `attrs` on each partition object (GPT attribute bits as a hex string — additive, no
+    field removed), and the whole `align-check` / `letter` / `label` / `set-type` /
+    `set-attr` sections.

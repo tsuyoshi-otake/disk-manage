@@ -3,6 +3,8 @@
 
 /// `allocate`: the shrink/move/extend composite and its composite journal
 pub mod alloc;
+/// the pure rules behind `letter` / `label` / `set-type` / `set-attr` / `align-check`
+pub mod attr;
 pub mod bitlocker;
 pub mod clone;
 pub mod engine;

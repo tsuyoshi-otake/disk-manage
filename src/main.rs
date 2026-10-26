@@ -19,7 +19,8 @@ mod win;
 use partmove::alloc::{self, AllocJournal, AllocStore};
 use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::support::{self, PartType, Style};
-use partmove::{bitlocker, confirm, guid, json, pagefile, partops, runlog};
+use partmove::{attr, bitlocker, confirm, guid, json, pagefile, partops, runlog};
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use win::Disk;
@@ -72,8 +73,11 @@ impl AllocStore for FileAllocJournal<'_> {
 struct Opts {
     apply: bool,
     allow_system_disk: bool,
-    /// delete/format on a protected partition (ESP, MSR, recovery, pagefile, BitLocker)
+    /// delete/format/set-type/set-attr on a protected partition (ESP, MSR, recovery, pagefile,
+    /// BitLocker)
     force_system: bool,
+    /// letter --remove
+    remove: bool,
     journal: PathBuf,
     crash_after: Option<u64>,
     crash_chunks: Option<u64>,
@@ -85,10 +89,11 @@ fn main() {
         eprintln!("error: {e}");
         exit(2)
     });
-    let doc = matches!(args.first().map(String::as_str), Some("disks" | "list" | "journal" | "pagefile"));
+    let doc = matches!(args.first().map(String::as_str), Some("disks" | "list" | "journal" | "pagefile" | "align-check"));
     let r = match args.first().map(String::as_str) {
         Some("disks") if args.len() == 1 => cmd_disks(),
         Some("list") if args.len() == 2 => args[1].parse().map_err(|_| "bad disk number".into()).and_then(cmd_list),
+        Some("align-check") if args.len() == 2 => args[1].parse().map_err(|_| "bad disk number".into()).and_then(cmd_align_check),
         Some("journal") => cmd_journal(&args[1..]),
         Some("move") => cmd_move(&args[1..]),
         Some("allocate") => cmd_allocate(&args[1..]),
@@ -96,10 +101,15 @@ fn main() {
         Some("delete") => cmd_delete(&args[1..]),
         Some("format") => cmd_format(&args[1..]),
         Some("resume") => cmd_resume(&args[1..]),
+        Some("letter") => cmd_letter(&args[1..]),
+        Some("label") => cmd_label(&args[1..]),
+        Some("set-type") => cmd_set_type(&args[1..]),
+        Some("set-attr") => cmd_set_attr(&args[1..]),
         Some("pagefile") => cmd_pagefile(&args[1..]),
         _ => {
             eprintln!(
                 "usage:\n  partmove disks [--json]\n  partmove list <disk#> [--json]\n  \
+                 partmove align-check <disk#> [--json]\n  \
                  partmove journal [--journal <file>] [--json]\n  \
                  partmove move <disk#> <partition#> (--to <offset> | --by <+/-size>) \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
@@ -113,6 +123,14 @@ fn main() {
                  partmove format <disk#> <part#> --fs ntfs|fat32|exfat [--label <l>] [--full] \
                  [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove letter <disk#> <partition#> (--set <X> | --remove) \
+                 [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove label <disk#> <partition#> <label> \
+                 [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove set-type <disk#> <partition#> --type <data|recovery|esp|msr|GUID> \
+                 [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove set-attr <disk#> <partition#> [--hidden on|off] [--read-only on|off] \
+                 [--no-automount on|off] [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove pagefile [--off <drive>]... [--apply] [--json] [--yes] [--log <file>]\n\
                  sizes: bytes or with K/M/G/T suffix (binary). Dry run unless --apply.\n\
                  allocate takes --size bytes of free space off --from and gives them to --to \
@@ -123,6 +141,13 @@ fn main() {
                  delete/format refuse ESP, MSR and recovery partitions, a partition with a pagefile \
                  or BitLocker, unless --force-system — and never the running Windows' own partition \
                  or the ESP it booted from. format is a quick format unless --full.\n\
+                 align-check reports partitions off a 1 MiB / 4 KiB boundary and the move that \
+                 would align each (read-only).\n\
+                 letter --set makes its letter the volume's only one; --remove drops all of them. \
+                 The running Windows' letter and pagefile drives cannot be removed.\n\
+                 set-type / set-attr edit the GPT entry: ESP, MSR and the system disk's recovery \
+                 partitions need --force-system; the running Windows' own partition and a MOVING one are \
+                 never changed. MBR disks are refused everywhere (GPT only).\n\
                  pagefile lists the pagefiles; --off takes them off a drive (a system-managed one goes on the \
                  system drive if none is left), effective after a restart.\n\
                  --json gives machine output (docs/json-protocol.md); with --apply it requires --yes.\n\
@@ -179,6 +204,7 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
         apply: false,
         allow_system_disk: false,
         force_system: false,
+        remove: false,
         journal: PathBuf::from("partmove.journal"),
         crash_after: None,
         crash_chunks: None,
@@ -190,10 +216,11 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             "--apply" => o.apply = true,
             "--allow-system-disk" => o.allow_system_disk = true,
             "--force-system" => o.force_system = true,
+            "--remove" => o.remove = true,
             // valueless per-command flags ride along in kv as (flag, "")
             k @ ("--no-letter" | "--quick" | "--full") => kv.push((k.to_string(), String::new())),
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
-            | "--crash-after" | "--crash-chunks") =>
+            | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount") =>
             {
                 let v = args.get(i + 1).ok_or(format!("{k} needs a value"))?.clone();
                 match k {
@@ -379,6 +406,7 @@ fn describe_part(d: &Disk, p: &win::RawPart, vols: &[win::Volume]) -> json::Part
         name: p.name.clone(),
         start: p.start,
         length: p.length,
+        attrs: p.attrs,
         bitlocker: boot.map(|b| bitlocker::is_encrypted(&b)),
         volume,
     }
@@ -467,12 +495,39 @@ fn cmd_list(disk: u32) -> Result<(), String> {
         mib(l.usable_end),
         if win::system_disk().ok() == Some(disk) { "  [SYSTEM DISK]" } else { "" }
     );
+    // the extra columns are fail-open: a volume that cannot be queried simply
+    // shows less, like --json's volume:null
+    let vols = win::volumes().unwrap_or_default();
+    let raws = d.full_layout().map(|l| l.parts).unwrap_or_default();
     let mut parts = l.parts.clone();
     parts.sort_by_key(|p| p.start);
     let mut cursor = l.usable_start;
     for p in &parts {
         if p.start > cursor + MIB {
             println!("        free   {:>12} .. {:>12}  ({})", mib(cursor), mib(p.start), mib(p.start - cursor));
+        }
+        let mut tail = String::new();
+        if let Some(v) = win::find_volume(&vols, disk, p.start) {
+            let letters = win::volume_letters(&v.dev);
+            let mount = if letters.is_empty() {
+                "(no letter)".to_string()
+            } else {
+                letters.iter().map(|l| format!("{l}\\")).collect::<Vec<_>>().join(" ")
+            };
+            let _ = write!(tail, "  {mount}");
+            if let Some((label, fs)) = win::volume_info(&v.dev) {
+                let _ = write!(tail, "  {} \"{}\"", if fs.is_empty() { "no-fs" } else { fs.as_str() }, label);
+            }
+            if let Some((total, free)) = win::volume_space(&v.dev) {
+                let _ = write!(tail, "  {} used / {} free", gib(total - free), gib(free));
+            }
+        }
+        if let Some(r) = raws.iter().find(|q| q.number == p.number && q.attrs != 0) {
+            let _ = write!(tail, "  attrs:{}", attr::attrs_names(r.attrs));
+        }
+        let mut boot = [0u8; 512];
+        if Dev::read_at(&d, p.start, &mut boot).is_ok() && bitlocker::is_encrypted(&boot) {
+            tail += "  bitlocker";
         }
         println!(
             "  #{:<3} {:<6} {:>12} .. {:>12}  ({})  {}{}",
@@ -482,7 +537,7 @@ fn cmd_list(disk: u32) -> Result<(), String> {
             mib(p.start + p.length),
             mib(p.length),
             p.id,
-            win::volume_label_for(disk, p.start).map(|v| format!("  {v}")).unwrap_or_default()
+            tail
         );
         cursor = cursor.max(p.start + p.length);
     }
@@ -1284,6 +1339,387 @@ fn check_system_disk(disk: u32, o: &Opts) -> Result<(), String> {
     // fail closed: when we cannot tell which disk the OS is on, do not guess
     if win::system_disk()? == disk && !o.allow_system_disk {
         return Err(format!("disk {disk} holds the running Windows; refusing without --allow-system-disk"));
+    }
+    Ok(())
+}
+
+// ---- the small write commands (letter / label / set-type / set-attr) ----
+
+/// The letters of `ls` that must not be unmounted: the running Windows' own
+/// drive letter and every letter a pagefile sits on (a live pagefile keeps its
+/// volume open; unmounting the system letter strands the boot).
+fn protected_letters(ls: &[String]) -> Result<Vec<String>, String> {
+    if ls.is_empty() {
+        return Ok(Vec::new());
+    }
+    let (active, configured) = win::pagefile_state()?;
+    let pf: Vec<String> = active.iter().chain(&configured).filter_map(|e| pagefile::letter(e)).collect();
+    Ok(attr::letters_protected(ls, &win::system_drive()?, &pf))
+}
+
+const LETTER_PROTECTED: &str =
+    "a drive letter of the running Windows or of a drive that holds a pagefile cannot be removed";
+
+/// What `attr_head` hands back: options, key/value+positional args, disk, partition.
+type AttrHead = (Opts, Vec<(String, String)>, u32, u32);
+
+/// The common head of the small write commands: `pos_count` positional args
+/// (disk and partition are the first two), the --json/--apply/--yes rule, the
+/// live-journal refusal and the system-disk guard.
+fn attr_head(args: &[String], pos_count: usize, usage: &str) -> Result<AttrHead, String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    if pos.len() != pos_count {
+        return Err(usage.into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    if o.journal.exists() {
+        return Err(format!("journal {} exists: an earlier move is unfinished, use `resume`", o.journal.display()));
+    }
+    check_system_disk(disk, &o)?;
+    Ok((o, kv, disk, pnum))
+}
+
+/// The common tail: the plan is already out. A no-change request ends with
+/// `done` right away (no gate, no write), a dry run with `dry_run`, and --apply
+/// passes the confirmation gate before `f` performs the write.
+fn attr_tail(
+    o: &Opts,
+    op: &str,
+    id: &confirm::DiskIdentity,
+    plan: &str,
+    changed: bool,
+    f: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    let t0 = std::time::Instant::now();
+    if !changed {
+        if json::enabled() {
+            json::emit(&json::attr_done(op, 0));
+        } else {
+            println!("nothing to change");
+        }
+        return Ok(());
+    }
+    if !o.apply {
+        if json::enabled() {
+            json::emit(&json::dry_run());
+        } else {
+            println!("dry run: nothing written (add --apply)");
+        }
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", id)], &[plan.to_string()])?;
+    f()?;
+    if json::enabled() {
+        json::emit(&json::attr_done(op, t0.elapsed().as_secs()));
+    } else {
+        println!("done");
+    }
+    Ok(())
+}
+
+/// `letter`: give a partition's volume a drive letter, or take its letters
+/// away. --set makes the letter the volume's only mount point (mounted first,
+/// the others dropped after — the volume is never letterless mid-op); --remove
+/// drops every letter of the volume. The running Windows' drive letter and
+/// pagefile drives cannot be removed.
+fn cmd_letter(args: &[String]) -> Result<(), String> {
+    let (o, kv, disk, pnum) = attr_head(args, 2, "need <disk#> <partition#> (--set <X> | --remove)")?;
+    let set = kv.iter().find(|(k, _)| k == "--set").map(|(_, v)| v.as_str());
+    let want = match (set, o.remove) {
+        (Some(v), false) => Some(pagefile::parse_letter(v).ok_or_else(|| format!("bad drive letter {v:?}"))?),
+        (None, true) => None,
+        _ => return Err("give exactly one of --set <X> / --remove".into()),
+    };
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?;
+    let vols = win::volumes()?;
+    let v = win::find_volume(&vols, disk, p.start)
+        .ok_or("partition has no Windows volume: there is nothing to give a letter to")?;
+    let letters = win::volume_letters(&v.dev);
+    let cur = if letters.is_empty() { "(no letter)".to_string() } else { letters.join(" ") };
+    let id = d.identity();
+
+    if let Some(x) = &want {
+        let changed = !(letters.len() == 1 && letters[0].eq_ignore_ascii_case(x));
+        if changed {
+            // the letter must be free or already this volume's: reassigning a letter
+            // that belongs to another volume would steal its mount
+            if let Some((l, owner)) = vols
+                .iter()
+                .filter(|w| w.dev != v.dev)
+                .flat_map(|w| win::volume_letters(&w.dev).into_iter().map(move |l| (l, w.dev.clone())))
+                .find(|(l, _)| l.eq_ignore_ascii_case(x))
+            {
+                return Err(format!("{l} is already mounted on {owner}"));
+            }
+        }
+        // --set also drops the volume's other letters: they get the same
+        // keep-out as --remove (system letter, pagefile drives)
+        let drop = letters.iter().filter(|l| !l.eq_ignore_ascii_case(x)).cloned().collect::<Vec<_>>();
+        let blocked = protected_letters(&drop)?;
+        if !blocked.is_empty() {
+            return Err(format!("--set {x} cannot remove {}: {LETTER_PROTECTED}", blocked.join(", ")));
+        }
+        let plan = format!("letter: disk {disk} partition #{pnum} {cur} -> {x}");
+        if json::enabled() {
+            json::emit(&json::attr_plan("letter", disk, pnum, &p.id, &id, o.apply, changed, |f| {
+                f.str("action", "set")
+                    .str("letter", x)
+                    .arr("letters_before", letters.iter().map(|l| json::Val::Str(l.clone())).collect())
+                    .str("volume", &format!("{}\\", v.dev));
+            }));
+        } else {
+            println!("{plan}");
+            print!("{}", id.render("target"));
+        }
+        let dev = v.dev.clone();
+        let x = x.clone();
+        attr_tail(&o, "letter", &id, &plan, changed, move || {
+            // a volume takes one drive letter only (a second is refused with
+            // ERROR_DIR_NOT_EMPTY): take the old ones off first, and put the first one
+            // back if the new letter will not mount
+            for old in &drop {
+                win::unmount_letter(old)?;
+            }
+            if let Err(e) = win::mount_volume(&dev, &x) {
+                return Err(match drop.first() {
+                    Some(old) => match win::mount_volume(&dev, old) {
+                        Ok(()) => format!("{e} (the volume is back on {old})"),
+                        Err(e2) => format!("{e}; putting it back on {old} failed too: {e2}"),
+                    },
+                    None => e,
+                });
+            }
+            let now = win::volume_letters(&dev);
+            if now != [x.clone()] {
+                return Err(format!("the mount point did not stick (letters now: {})", now.join(" ")));
+            }
+            Ok(())
+        })
+    } else {
+        // --remove drops every letter of the volume; the ones that must stay
+        // (the running Windows' letter, pagefile drives) refuse the whole op
+        let changed = !letters.is_empty();
+        let blocked = protected_letters(&letters)?;
+        if !blocked.is_empty() {
+            return Err(format!("cannot remove {}: {LETTER_PROTECTED}", blocked.join(", ")));
+        }
+        let plan = format!("letter: disk {disk} partition #{pnum} remove {cur}");
+        if json::enabled() {
+            json::emit(&json::attr_plan("letter", disk, pnum, &p.id, &id, o.apply, changed, |f| {
+                f.str("action", "remove")
+                    .arr("letters_before", letters.iter().map(|l| json::Val::Str(l.clone())).collect())
+                    .str("volume", &format!("{}\\", v.dev));
+            }));
+        } else {
+            println!("{plan}");
+            print!("{}", id.render("target"));
+        }
+        let dev = v.dev.clone();
+        attr_tail(&o, "letter", &id, &plan, changed, move || {
+            for l in &letters {
+                win::unmount_letter(l)?;
+            }
+            let now = win::volume_letters(&dev);
+            if !now.is_empty() {
+                return Err(format!("letters remain: {}", now.join(" ")));
+            }
+            Ok(())
+        })
+    }
+}
+
+/// `label`: rename a volume's filesystem label (SetVolumeLabelW). The rules are
+/// the filesystem's: NTFS takes 32 characters, FAT 11 without the DOS-reserved
+/// set. An empty label clears it.
+fn cmd_label(args: &[String]) -> Result<(), String> {
+    let (o, kv, disk, pnum) = attr_head(args, 3, "need <disk#> <partition#> <label>")?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let label = pos[2].clone();
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?;
+    let vols = win::volumes()?;
+    let v = win::find_volume(&vols, disk, p.start).ok_or("partition has no Windows volume: there is nothing to label")?;
+    let (old, fs) = win::volume_info(&v.dev).ok_or("the volume has no readable filesystem: cannot label it")?;
+    attr::check_label(&fs, &label)?;
+    let changed = label != old;
+    let plan = format!("label: disk {disk} partition #{pnum} ({fs}) \"{old}\" -> \"{label}\"");
+    let id = d.identity();
+    if json::enabled() {
+        json::emit(&json::attr_plan("label", disk, pnum, &p.id, &id, o.apply, changed, |f| {
+            f.str("old_label", &old).str("label", &label).str("fs", &fs).str("volume", &format!("{}\\", v.dev));
+        }));
+    } else {
+        println!("{plan}");
+        print!("{}", id.render("target"));
+    }
+    let dev = v.dev.clone();
+    attr_tail(&o, "label", &id, &plan, changed, move || {
+        win::set_volume_label(&dev, &label)?;
+        let now = win::volume_info(&dev).map(|(l, _)| l).unwrap_or_default();
+        if now != label {
+            return Err(format!("the label reads back as {now:?}"));
+        }
+        Ok(())
+    })
+}
+
+/// The shared guard of `set-type` / `set-attr` on a partition: the running
+/// Windows' own partition and a mid-move MOVING type are refused, boot
+/// machinery (ESP/MSR) and a recovery partition on the system disk need
+/// --force-system.
+fn check_attr_guard(disk: u32, pnum: u32, start: u64, cur: guid::Guid, o: &Opts, what: &str) -> Result<(), String> {
+    if cur == guid::MOVING {
+        return Err(format!("partition #{pnum} is marked MOVING: an earlier move is unfinished, use `resume`"));
+    }
+    let sys_part = win::system_partition() == Some((disk, start));
+    let sys_recovery = win::system_disk().ok() == Some(disk) && cur == guid::RECOVERY;
+    match attr::guard(cur, sys_part, sys_recovery) {
+        attr::Guard::Refuse => Err(format!("partition #{pnum} holds the running Windows: its {what} is never changed")),
+        attr::Guard::Force if !o.force_system => Err(format!(
+            "partition #{pnum} is {}: changing the {what} of boot machinery or the system's recovery partition needs --force-system",
+            cur.type_name()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// `set-type`: rewrite a partition's GPT type GUID in a single layout update
+/// (the same path `move` retags through, with the same read-back check).
+fn cmd_set_type(args: &[String]) -> Result<(), String> {
+    let (o, kv, disk, pnum) = attr_head(args, 2, "need <disk#> <partition#> --type <data|recovery|esp|msr|GUID>")?;
+    let new_t = match kv.iter().find(|(k, _)| k == "--type") {
+        Some((_, v)) => attr::parse_type(v).ok_or_else(|| format!("bad --type {v:?}"))?,
+        None => return Err("need --type <data|recovery|esp|msr|GUID>".into()),
+    };
+    if new_t == guid::MOVING {
+        return Err(format!("{} is reserved for partitions mid-move", guid::MOVING));
+    }
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?;
+    let cur = p.ptype;
+    check_attr_guard(disk, pnum, p.start, cur, &o, "type")?;
+    let changed = new_t != cur;
+    let plan = format!("set-type: disk {disk} partition #{pnum} {} ({cur}) -> {} ({new_t})", cur.type_name(), new_t.type_name());
+    let id = d.identity();
+    if json::enabled() {
+        json::emit(&json::attr_plan("set_type", disk, pnum, &p.id, &id, o.apply, changed, |f| {
+            f.str("from_type", &cur.to_string())
+                .str("to_type", &new_t.to_string())
+                .str("from_name", cur.type_name())
+                .str("to_name", new_t.type_name());
+        }));
+    } else {
+        println!("{plan}");
+        print!("{}", id.render("target"));
+    }
+    let (start, pid) = (p.start, p.id);
+    attr_tail(&o, "set_type", &id, &plan, changed, move || {
+        let dw = Disk::open(disk, true)?;
+        Dev::set_part(&dw, &pid, start, new_t)
+    })
+}
+
+/// `set-attr`: set or clear the GPT attribute bits a basic data partition knows
+/// (hidden / read-only / no-automount — bits 62/60/63). Every other bit is kept
+/// as it is, so a recovery partition's 0x8000000000000001 stays intact.
+fn cmd_set_attr(args: &[String]) -> Result<(), String> {
+    let (o, kv, disk, pnum) =
+        attr_head(args, 2, "need <disk#> <partition#> [--hidden on|off] [--read-only on|off] [--no-automount on|off]")?;
+    let mut changes: Vec<(&'static str, u64, bool)> = Vec::new();
+    for (k, flag, bit) in [
+        ("--hidden", "hidden", guid::ATTR_HIDDEN),
+        ("--read-only", "read_only", guid::ATTR_READ_ONLY),
+        ("--no-automount", "no_automount", guid::ATTR_NO_AUTOMOUNT),
+    ] {
+        if let Some((_, v)) = kv.iter().find(|(k2, _)| k2 == k) {
+            let on = attr::parse_on_off(v).ok_or_else(|| format!("bad {k} value {v:?} (want on|off)"))?;
+            changes.push((flag, bit, on));
+        }
+    }
+    if changes.is_empty() {
+        return Err("nothing to change: give at least one of --hidden/--read-only/--no-automount".into());
+    }
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?;
+    let cur_attrs = d.full_layout()?.parts.iter().find(|q| q.number == pnum).map(|q| q.attrs).unwrap_or(0);
+    check_attr_guard(disk, pnum, p.start, p.ptype, &o, "attributes")?;
+    let new_attrs = changes.iter().fold(cur_attrs, |a, (_, bit, on)| attr::set_bit(a, *bit, *on));
+    let changed = new_attrs != cur_attrs;
+    let desc = changes.iter().map(|(n, _, on)| format!("{n} {}", if *on { "on" } else { "off" })).collect::<Vec<_>>().join(", ");
+    let plan = format!("set-attr: disk {disk} partition #{pnum} attrs {cur_attrs:#018x} -> {new_attrs:#018x} ({desc})");
+    let id = d.identity();
+    if json::enabled() {
+        json::emit(&json::attr_plan("set_attr", disk, pnum, &p.id, &id, o.apply, changed, |f| {
+            f.str("from_attrs", &format!("{cur_attrs:#018x}"))
+                .str("to_attrs", &format!("{new_attrs:#018x}"))
+                .obj("changes", |c| {
+                    for (n, _, on) in &changes {
+                        c.bool(n, *on);
+                    }
+                });
+        }));
+    } else {
+        println!("{plan}");
+        print!("{}", id.render("target"));
+    }
+    let pid = p.id;
+    attr_tail(&o, "set_attr", &id, &plan, changed, move || {
+        let dw = Disk::open(disk, true)?;
+        dw.set_attrs(&pid, new_attrs)
+    })
+}
+
+/// An offset residue for `align-check` (KiB when it divides evenly, else bytes).
+fn off_str(v: u64) -> String {
+    if v >= MIB {
+        mib(v)
+    } else if v.is_multiple_of(1024) {
+        format!("{} KiB", v / 1024)
+    } else {
+        format!("{v} bytes")
+    }
+}
+
+/// `align-check`: report partitions whose start is off a 1 MiB boundary (and
+/// whether it is at least on a 4 KiB one), with the `move` that would fix each
+/// where the slide fits. Read-only.
+fn cmd_align_check(disk: u32) -> Result<(), String> {
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let aligns = attr::align_check(&l);
+    if json::enabled() {
+        json::emit(&json::align_doc(disk, d.sector_size, &aligns));
+        return Ok(());
+    }
+    println!("disk {disk}: {} bytes/sector", d.sector_size);
+    let mut bad = 0u32;
+    for a in &aligns {
+        if a.off_mib == 0 {
+            println!("  #{:<3} {:>12}   aligned", a.number, mib(a.start));
+            continue;
+        }
+        bad += 1;
+        let kib = if a.off_4k == 0 { ", still 4 KiB aligned".to_string() } else { format!(" and off 4 KiB by {}", off_str(a.off_4k)) };
+        println!("  #{:<3} {:>12}   off 1 MiB alignment by {}{}", a.number, mib(a.start), off_str(a.off_mib), kib);
+        match a.fix_to {
+            Some(f) => println!("        fix: partmove move {disk} {} --to {f}", a.number),
+            None => println!("        no free space beside it to slide into"),
+        }
+    }
+    if bad == 0 {
+        println!("all partitions are 1 MiB aligned");
+    } else {
+        println!("{bad} partition{} not 1 MiB aligned", if bad == 1 { " is" } else { "s are" });
     }
     Ok(())
 }

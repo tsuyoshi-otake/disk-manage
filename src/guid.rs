@@ -12,6 +12,21 @@ pub const MSR: Guid = Guid::from_str_const("e3c9e316-0b5c-4db8-817d-f92df00215ae
 /// GPT type used while a partition is mid-move. Not a real type; Windows will not mount it.
 pub const MOVING: Guid = Guid::from_str_const("7061726d-6f76-4500-8000-6d6f76696e67");
 
+// GPT partition attribute bits (winioctl.h GPT_ATTRIBUTE_* / GPT_BASIC_DATA_ATTRIBUTE_*).
+/// Bit 0: the partition is required for the platform to function (Windows keeps it mounted,
+/// and it cannot be lost — recovery/ESP/MSR entries carry it).
+pub const ATTR_PLATFORM_REQUIRED: u64 = 0x0000_0000_0000_0001;
+/// Bit 60: read-only.
+pub const ATTR_READ_ONLY: u64 = 0x1000_0000_0000_0000;
+/// Bit 61: shadow copy of a Storage Spaces snapshot partition.
+pub const ATTR_SHADOW_COPY: u64 = 0x2000_0000_0000_0000;
+/// Bit 62: hidden.
+pub const ATTR_HIDDEN: u64 = 0x4000_0000_0000_0000;
+/// Bit 63: never assign a drive letter.
+pub const ATTR_NO_AUTOMOUNT: u64 = 0x8000_0000_0000_0000;
+/// What a Windows recovery partition carries (0x8000000000000001).
+pub const ATTR_RECOVERY: u64 = ATTR_PLATFORM_REQUIRED | ATTR_NO_AUTOMOUNT;
+
 impl Guid {
     /// Parse the canonical text form (8-4-4-4-12 hex digits).
     pub fn parse(s: &str) -> Option<Guid> {

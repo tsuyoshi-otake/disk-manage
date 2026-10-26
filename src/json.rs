@@ -263,6 +263,9 @@ pub struct PartInfo {
     pub name: String,
     pub start: u64,
     pub length: u64,
+    /// GPT attribute bits (0 on MBR / unreadable), as a hex string
+    /// ("0x8000000000000001"): the bits above 2^53 would not survive a JS float
+    pub attrs: u64,
     /// BitLocker header seen; null when the first sector could not be read
     pub bitlocker: Option<bool>,
     /// the Windows volume covering the partition, when there is one
@@ -280,6 +283,7 @@ impl PartInfo {
             .str("id", &self.id.to_string())
             .num("start", self.start)
             .num("length", self.length)
+            .str("attrs", &format!("{:#018x}", self.attrs))
             .set("bitlocker", self.bitlocker.map_or(Val::Null, Val::Bool))
             .set("volume", self.volume.as_ref().map_or(Val::Null, |v| v.to_json()));
         Val::Obj(o.0)
@@ -689,6 +693,64 @@ pub fn format_progress(percent: u32) -> Obj {
     o
 }
 
+/// The `plan` event of the small write commands (`letter`, `label`, `set-type`,
+/// `set-attr`): a shared header, then `f` adds the command's own fields.
+/// `changed:false` means the request was already true on disk (a no-op run:
+/// nothing is written and no confirmation is asked).
+#[allow(clippy::too_many_arguments)]
+pub fn attr_plan(
+    op: &str,
+    disk: u32,
+    num: u32,
+    part_id: &Guid,
+    target: &DiskIdentity,
+    apply: bool,
+    changed: bool,
+    f: impl FnOnce(&mut Obj),
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", op)
+        .num("disk", disk as u64)
+        .num("partition", num as u64)
+        .str("part_id", &part_id.to_string())
+        .bool("changed", changed);
+    f(&mut o);
+    o.set("target", identity(target)).bool("apply", apply);
+    o
+}
+
+/// `{"event":"done","op":"…","seconds":…}` for the small write commands.
+pub fn attr_done(op: &str, seconds: u64) -> Obj {
+    let mut o = event("done");
+    o.str("op", op).num("seconds", seconds);
+    o
+}
+
+/// The `align-check` document: every partition's offset from a 1 MiB and a 4 KiB
+/// boundary, and the start a `partmove move` could slide it to when the slide fits.
+pub fn align_doc(disk: u32, sector_size: u32, a: &[crate::attr::Align]) -> Obj {
+    let mut o = doc();
+    o.num("disk", disk as u64)
+        .num("sector_size", sector_size as u64)
+        .num("misaligned", a.iter().filter(|x| x.off_mib != 0).count() as u64)
+        .arr(
+            "parts",
+            a.iter()
+                .map(|p| {
+                    let mut q = Obj::new();
+                    q.num("number", p.number as u64)
+                        .num("start", p.start)
+                        .num("length", p.length)
+                        .num("off_mib", p.off_mib)
+                        .num("off_4k", p.off_4k)
+                        .opt_num("fix_to", p.fix_to);
+                    Val::Obj(q.0)
+                })
+                .collect(),
+        );
+    o
+}
+
 /// The `journal` document when the file holds an interrupted `allocate`.
 pub fn alloc_journal_doc(j: &AllocJournal) -> Obj {
     let mut o = doc();
@@ -975,6 +1037,7 @@ mod tests {
             name: "EFI system partition".into(),
             start: 1 << 20,
             length: 100 << 20,
+            attrs: 0x8000_0000_0000_0001,
             bitlocker: Some(false),
             volume: Some(VolInfo {
                 path: r"\\?\Volume{1111-2222}\".into(),
@@ -1050,6 +1113,51 @@ mod tests {
         );
         let s = r.render();
         assert!(s.contains(r#","resume":true,"phase":"copy","done":5242880}"#), "{s}");
+    }
+
+    #[test]
+    fn attr_events() {
+        let o = attr_plan("set_attr", 4, 2, &Guid([5; 16]), &disk_id(), true, true, |f| {
+            f.str("from_attrs", "0x0000000000000000")
+                .str("to_attrs", "0x4000000000000000")
+                .obj("changes", |c| {
+                    c.bool("hidden", true);
+                });
+        });
+        let s = o.render();
+        for want in [
+            r#"{"event":"plan","op":"set_attr","disk":4,"partition":2,"part_id":"05050505-0505-0505-0505-050505050505","#,
+            r#""changed":true,"from_attrs":"0x0000000000000000","to_attrs":"0x4000000000000000","#,
+            r#""changes":{"hidden":true},"target":{"number":3,"#,
+        ] {
+            assert!(s.contains(want), "missing {want:?} in {s}");
+        }
+        assert!(s.ends_with(r#","apply":true}"#));
+        assert_eq!(attr_done("letter", 0).render(), r#"{"event":"done","op":"letter","seconds":0}"#);
+    }
+
+    #[test]
+    fn align_document() {
+        let parts = vec![
+            crate::attr::Align { number: 1, start: 1 << 20, length: 10 << 20, off_mib: 0, off_4k: 0, fix_to: None },
+            crate::attr::Align {
+                number: 2,
+                start: (100 << 20) + 512,
+                length: 20 << 20,
+                off_mib: 512,
+                off_4k: 512,
+                fix_to: Some(100 << 20),
+            },
+        ];
+        let s = align_doc(4, 512, &parts).render();
+        for want in [
+            r#"{"version":1,"disk":4,"sector_size":512,"misaligned":1,"parts":["#,
+            r#"{"number":1,"start":1048576,"length":10485760,"off_mib":0,"off_4k":0,"fix_to":null}"#,
+            r#"{"number":2,"start":104858112,"length":20971520,"off_mib":512,"off_4k":512,"fix_to":104857600}"#,
+        ] {
+            assert!(s.contains(want), "missing {want:?} in {s}");
+        }
+        assert!(s.ends_with("]}"));
     }
 
     #[test]
