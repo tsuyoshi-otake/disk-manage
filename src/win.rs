@@ -10,8 +10,8 @@ use std::path::Path;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers, GetDiskFreeSpaceExW,
-    GetLogicalDrives, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, MoveFileExW, ReadFile,
+    CreateFileW, DeleteVolumeMountPointW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers,
+    GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, MoveFileExW, ReadFile,
     SetFilePointerEx, SetVolumeMountPointW, WriteFile,
     FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
@@ -1368,9 +1368,22 @@ pub fn free_letters() -> Vec<char> {
     (b'A'..=b'Z').filter(|c| used & (1 << (c - b'A')) == 0).map(char::from).collect()
 }
 
-/// Mount the volume at `dev` (a \\?\Volume{guid} path) on a drive letter.
+/// Mount the volume at `dev` (a \\?\Volume{guid} path) on a drive letter. A volume
+/// takes one drive letter only (a second is refused with ERROR_DIR_NOT_EMPTY), and
+/// automount may already have given a fresh volume one: that letter is taken off first.
 pub fn assign_letter(dev: &str, letter: char) -> Result<(), String> {
-    let mount = wide(&format!("{}:\\", letter.to_ascii_uppercase()));
+    let want = format!("{}:", letter.to_ascii_uppercase());
+    let held = volume_letters(dev);
+    if held.iter().any(|l| l.eq_ignore_ascii_case(&want)) {
+        return Ok(());
+    }
+    for l in held {
+        let path = wide(&format!("{l}\\"));
+        if unsafe { DeleteVolumeMountPointW(path.as_ptr()) } == 0 {
+            return Err(last_err(&format!("remove letter {l} from {dev}")));
+        }
+    }
+    let mount = wide(&format!("{want}\\"));
     let name = wide(&format!("{}\\", dev.trim_end_matches('\\')));
     if unsafe { SetVolumeMountPointW(mount.as_ptr(), name.as_ptr()) } == 0 {
         return Err(last_err(&format!("assign {letter}: to {dev}")));

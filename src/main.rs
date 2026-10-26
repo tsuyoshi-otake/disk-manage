@@ -1627,10 +1627,13 @@ fn run_create(
         }
         partops::Letter::Auto => {
             // automount usually beats us to it; assign the first free letter only when
-            // nothing turned up (an unformatted volume gets one the same way)
+            // nothing turned up (an unformatted volume gets one the same way). Types whose
+            // GPT attributes say "no drive letter" (recovery) stay without one, and A:/B:
+            // are skipped like Windows does.
             if let Some(dev) = dev.as_deref()
+                && np.attrs & (1 << 63) == 0
                 && win::volume_letters(dev).is_empty()
-                && let Some(&c) = win::free_letters().first()
+                && let Some(&c) = win::free_letters().iter().find(|&&c| c >= 'C')
             {
                 win::assign_letter(dev, c)?;
                 runlog::note(&[format!("letter {c}: assigned")]);

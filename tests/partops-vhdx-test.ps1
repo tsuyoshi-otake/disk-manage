@@ -77,7 +77,8 @@ gpt attributes=0x8000000000000001
 "@
     $disk = New-TestDisk 'partops.vhdx' 4096 $init
     $esp = Get-Part $disk $EFI
-    $msr = Get-Part $disk $MSR
+    # `convert gpt` already made an MSR at the front: take the one created above
+    $msr = Get-Part $disk $MSR | Sort-Object Offset | Select-Object -Last 1
     $rec = Get-Part $disk $RECOVERY
     if (-not $esp -or -not $msr -or -not $rec) { throw "test layout incomplete: $((Get-Partition -DiskNumber $disk | ForEach-Object GptType) -join ' ')" }
 
@@ -138,6 +139,7 @@ gpt attributes=0x8000000000000001
     PM create $disk --size 256M --type recovery --fs none --offset $off --apply --yes --log $log
     $r2 = Get-Partition -DiskNumber $disk | Where-Object { $_.GptType -eq $RECOVERY -and $_.Offset -eq $off }
     if (-not $r2) { throw "recovery partition not at offset $off" }
+    if ($r2.DriveLetter -and $r2.DriveLetter -ne [char]0) { throw "recovery partition got letter $($r2.DriveLetter):" }
 
     Write-Host '--- refusals without --force-system'
     Assert-Refused 'pre-check failed' $disk 'delete', $disk, $esp.PartitionNumber, '--apply', '--yes'
@@ -154,7 +156,8 @@ gpt attributes=0x8000000000000001
     PM delete $disk $esp.PartitionNumber --force-system --apply --yes --log $log
     PM delete $disk $msr.PartitionNumber --force-system --apply --yes --log $log
     PM delete $disk $r2.PartitionNumber --force-system --apply --yes --log $log
-    if (@(Get-Partition -DiskNumber $disk).Count -ne 1 -or -not (Get-Part $disk $RECOVERY)) {
+    # left: the MSR `convert gpt` made and the original recovery partition
+    if (@(Get-Partition -DiskNumber $disk).Count -ne 2 -or -not (Get-Part $disk $RECOVERY)) {
         throw "unexpected survivors: $(Get-State $disk)"
     }
 
