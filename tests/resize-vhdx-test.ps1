@@ -1,7 +1,8 @@
 # End-to-end test of `partmove resize` on a throwaway VHDX:
 #   [TC (R:) 1500MB] [TREC 300MB recovery] [TD (S:) 1400MB] [TFAT 200MB fat32]
 #   shrink TD -> files/hashes + chkdsk -> extend back -> files/hashes + chkdsk;
-#   the same cycle on TC (a partition with a follower) and TREC (recovery type);
+#   the same cycle on TC (a partition with a follower); TREC (recovery type) is refused —
+#   Windows reports no shrink or extend room for a recovery partition;
 #   refusals: non-NTFS, MSR, no room after, below the shrink floor, misaligned,
 #   unknown partition, bad flag combinations — all leaving the disk unchanged.
 # Run elevated from the repo root after cargo build --release:
@@ -146,14 +147,10 @@ if ($r2.Size -ne $rPart.Size) { throw "TC is $($r2.Size) bytes, want $($rPart.Si
 Test-Hashes $before
 Test-Chkdsk 'R'
 
-# --- 4. TREC: a recovery-typed NTFS partition resizes like any other
-Write-Host '--- resize TREC -50M, then +50M'
-PM resize $disk $trec.PartitionNumber --by -50M --apply --yes --log $log
-$t2 = Get-Partition -DiskNumber $disk -PartitionNumber $trec.PartitionNumber
-if ($t2.Size -ne $trec.Size - 50MB) { throw "TREC is $($t2.Size) bytes, want $($trec.Size - 50MB)" }
-PM resize $disk $trec.PartitionNumber --by +50M --apply --yes --log $log
-$t2 = Get-Partition -DiskNumber $disk -PartitionNumber $trec.PartitionNumber
-if ($t2.Size -ne $trec.Size) { throw "TREC is $($t2.Size) bytes, want $($trec.Size)" }
+# --- 4. TREC: Windows reports SizeMin = SizeMax = Size for a recovery partition
+#     (Get-PartitionSupportedSize), so resize must refuse it on that check
+Write-Host '--- resize TREC -50M: refused on Windows'' own limits'
+Assert-Refused '縮小可能な量' $disk 'resize', $disk, $trec.PartitionNumber, '--by', '-50M', '--apply', '--yes'
 
 # --- 5. refusals: every one leaves the disk byte-for-byte the same
 Write-Host '--- refusals'
@@ -188,4 +185,5 @@ if ($jev[0].op -ne 'resize' -or -not ($jev[0].checks | Where-Object { $_.id -eq 
 }
 
 PM list $disk
-Write-Host "PASS: shrink/extend verified on data, recovery and middle partitions; refusals held"
+Write-Host "PASS: shrink/extend verified on data and middle partitions; recovery and the other refusals held"
+Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk" | Out-Null

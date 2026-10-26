@@ -2299,6 +2299,10 @@ fn cmd_resize(args: &[String]) -> Result<(), String> {
     if json::enabled() && o.apply && !confirm::yes() {
         return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
     }
+    // an unfinished move / allocate owns the layout until it is resumed
+    if o.journal.exists() {
+        return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+    }
     check_system_disk(disk, &o)?;
 
     let d = Disk::open(disk, false)?;
