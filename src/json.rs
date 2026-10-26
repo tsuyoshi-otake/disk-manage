@@ -639,6 +639,63 @@ pub fn create_plan(disk: u32, p: &crate::partops::CreatePlan, id: &Guid, apply: 
     o
 }
 
+/// The `plan` event of `partmove copy`: the source partition, the GPT entry the
+/// target will get (`part_id` is minted when the plan is made, so a dry run shows
+/// the exact write), the copy method the run will use, and the check list.
+/// `copy_bytes` is the live-bitmap estimate for a VSS copy (the real number comes
+/// from the snapshot's bitmap), the exact extent sum for a raw one.
+#[allow(clippy::too_many_arguments)]
+pub fn copy_plan(
+    src: &DiskIdentity,
+    dst: &DiskIdentity,
+    p: &crate::copy::CopyPlan,
+    new_id: &Guid,
+    vss: bool,
+    verify: bool,
+    method: &str,
+    method_kind: &str,
+    copy_bytes: Option<u64>,
+    left_out: &[String],
+    apply: bool,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "copy")
+        .num("src_disk", p.src_disk as u64)
+        .num("src_partition", p.src.number as u64)
+        .str("src_part_id", &p.src.id.to_string())
+        .str("kind", kind(&p.src.ptype))
+        .str("type_guid", &p.src.ptype.to_string())
+        .str("type_name", p.src.ptype.type_name())
+        .num("src_start", p.src.start)
+        .num("src_length", p.src.length)
+        .num("disk", p.dst_disk as u64)
+        .opt_num("partition", p.slot.map(u64::from))
+        .str("part_id", &new_id.to_string())
+        .opt_num("start", p.extent.map(|(s, _)| s))
+        .num("length", p.length)
+        .opt_num("requested", p.requested)
+        .bool("offset_fixed", p.fixed)
+        .str("letter", &p.letter.describe())
+        .bool("vss", vss)
+        .bool("verify", verify)
+        .str("method", method)
+        .str("method_kind", method_kind)
+        .opt_num("copy_bytes", copy_bytes)
+        .arr("left_out", left_out.iter().map(|s| Val::Str(s.clone())).collect())
+        .arr("checks", p.checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("source", identity(src))
+        .set("target", identity(dst));
+    o
+}
+
+/// `{"event":"done","op":"copy","seconds":…}` for copy runs.
+pub fn copy_done(seconds: u64) -> Obj {
+    let mut o = event("done");
+    o.str("op", "copy").num("seconds", seconds);
+    o
+}
+
 /// The `plan` event of `partmove delete`: the entry that will be removed and the check
 /// list whose failures refuse the write.
 pub fn delete_plan(disk: u32, p: &crate::engine::Part, checks: &[alloc::Check], apply: bool, target: &DiskIdentity) -> Obj {

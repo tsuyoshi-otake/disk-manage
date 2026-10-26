@@ -19,6 +19,9 @@ pub mod layout;
 /// `convert`: data-disk MBR <-> GPT conversion — parsing, type maps, refusal
 /// rules and the crash-safe write order
 pub mod convert;
+/// `copy`: one partition onto free space of another GPT disk — placement, size
+/// rules, refusals, and the copy-then-publish order (the GPT entry is the commit)
+pub mod copy;
 /// `create`/`delete`/`format`: free-extent search, the GPT entry to write, and the
 /// protection refusals (system partitions, pagefile, BitLocker)
 pub mod partops;

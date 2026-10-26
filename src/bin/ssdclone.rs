@@ -6,7 +6,7 @@
 //! - NTFS volumes are read from one VSS snapshot set (all frozen at the same instant, with the
 //!   VSS writers involved, see src/vss.rs) and only allocated clusters are copied; other
 //!   partitions (ESP, MSR) are copied raw. Files the snapshot does not freeze (VSS store, paging
-//!   files) are left out, see `unstable_files`.
+//!   files) are left out, see `win::unstable_files`.
 //! - the target GPT is rebuilt for the target's size (backup header at its end) and written
 //!   last; everything copied is read back and compared unless --no-verify.
 //! - --grow-c writes the partitions after C: at the end of a larger target instead (same
@@ -19,7 +19,6 @@ mod vss;
 
 use partmove::bitlocker;
 use partmove::clone::{self, Extent, NtfsGeom};
-use partmove::engine::Dev;
 use partmove::gpt;
 use partmove::support;
 use partmove::layout;
@@ -141,51 +140,6 @@ struct PartPlan {
     est: Option<u64>,
 }
 
-/// Files whose clusters a VSS snapshot does not freeze, so two reads through the snapshot can
-/// differ: VSS does not copy-on-write its own store (System Volume Information\
-/// *{3808876b-c176-4e48-b7ae-04046e6cc752}, which may also hold other volumes' stores), and
-/// Windows does not preserve paging-file contents in snapshots. None of them is copied. The VSS
-/// store and hiberfil.sys are zeroed on the target (no stale shadow copies, no stale resume
-/// image); the paging files are left as they are (Windows never reads old contents back).
-/// Returns (name, runs, zero on target).
-fn unstable_files(dev: &str) -> Result<Vec<(String, Vec<(u64, u64)>, bool)>, String> {
-    const VSS_STORE: &str = "{3808876b-c176-4e48-b7ae-04046e6cc752}";
-    let mut names: Vec<(String, bool)> =
-        vec![("pagefile.sys".into(), false), ("swapfile.sys".into(), false), ("hiberfil.sys".into(), true)];
-    let svi = format!("{dev}\\System Volume Information");
-    match std::fs::read_dir(&svi) {
-        Ok(dir) => {
-            for f in dir {
-                let f = f.map_err(|e| format!("{svi}: {e}"))?.file_name().to_string_lossy().to_string();
-                if f.to_ascii_lowercase().ends_with(VSS_STORE) {
-                    names.push((format!("System Volume Information\\{f}"), true));
-                }
-            }
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("{svi}: {e} (needs an elevated prompt, for SeBackupPrivilege)")),
-    }
-    let mut out = Vec::new();
-    for (name, zero) in names {
-        if let Some(runs) = win::file_runs(&format!("{dev}\\{name}"))? {
-            out.push((name, runs, zero));
-        }
-    }
-    Ok(out)
-}
-
-fn read_sector(d: &Disk, off: u64, len: u64) -> Result<Vec<u8>, String> {
-    let mut b = AlignedBuf::new(len as usize);
-    Dev::read_at(d, off, b.as_mut())?;
-    Ok(b.as_mut().to_vec())
-}
-
-fn write_aligned(d: &Disk, off: u64, data: &[u8]) -> Result<(), String> {
-    let mut b = AlignedBuf::new(data.len());
-    b.as_mut().copy_from_slice(data);
-    Dev::write_at(d, off, b.as_mut())
-}
-
 /// Without a snapshot set, a mounted NTFS volume gets a placeholder plan that names it in
 /// `volume`; with the set, it is planned from its snapshot.
 fn plan_partition(
@@ -214,7 +168,7 @@ fn plan_partition(
         volume: None,
         est: None,
     };
-    let boot = read_sector(src, offset, ss.max(512))?;
+    let boot = win::read_sector(src, offset, ss.max(512))?;
     let encrypted = bitlocker::is_encrypted(&boot);
     if encrypted && !o.decrypt {
         return Err(format!("partition #{} is BitLocker-encrypted", e.index + 1)); // see encrypted_partitions
@@ -227,7 +181,7 @@ fn plan_partition(
             // the state was already checked, but it could have changed since: re-check this volume
             let enc = bitlocker::Encrypted { partition: e.index + 1, volume: format!("{v}\\") };
             bitlocker::check_decryptable(&enc, &bde_state(v)?)?;
-            read_head(&RawVol::open(v)?, ss.max(512))?
+            win::read_start(&RawVol::open(v)?, ss.max(512))?
         }
         (None, true) => return Err(format!("partition #{} is BitLocker-encrypted and has no volume", e.index + 1)),
         (_, false) => boot,
@@ -252,7 +206,7 @@ fn plan_partition(
     };
     let dev = set.device(&volume).ok_or(format!("{volume}: not in the VSS snapshot set"))?;
     let snap = RawVol::open(dev)?;
-    if encrypted && NtfsGeom::parse(&read_head(&snap, ss.max(512))?) != Some(geom) {
+    if encrypted && NtfsGeom::parse(&win::read_start(&snap, ss.max(512))?) != Some(geom) {
         return Err(format!("{volume}: the snapshot does not read as the same plain NTFS volume"));
     }
     let (mut bitmap, clusters) = snap.bitmap()?;
@@ -261,7 +215,7 @@ fn plan_partition(
     }
     let mut zero_map = vec![0u8; bitmap.len()];
     let mut left_out = Vec::new();
-    for (name, runs, zero) in unstable_files(dev)? {
+    for (name, runs, zero) in win::unstable_files(dev)? {
         clone::mark_runs(&mut bitmap, clusters, &runs, false);
         if zero {
             clone::mark_runs(&mut zero_map, clusters, &runs, true);
@@ -318,44 +272,12 @@ fn estimate_vss(p: &mut PartPlan, volume: &str, geom: &NtfsGeom, len: u64) {
     if clusters > geom.clusters() || clusters * geom.cluster_size > len {
         return;
     }
-    for (name, runs, zero) in unstable_files(volume).unwrap_or_default() {
+    for (name, runs, zero) in win::unstable_files(volume).unwrap_or_default() {
         clone::mark_runs(&mut bitmap, clusters, &runs, false);
         let bytes = runs.iter().map(|r| r.1).sum::<u64>() * geom.cluster_size;
         p.left_out.push(format!("{name} {}{}", gib(bytes), if zero { " (zeroed)" } else { "" }));
     }
     p.est = Some(clone::runs_from_bitmap(&bitmap, clusters, geom.cluster_size, u64::MAX).iter().map(|r| r.1).sum());
-}
-
-/// Snapshot all `volumes` in one set and report the writers. A failed writer only means its data
-/// is crash-consistent (what the clone would be without writers, and what the application has to
-/// survive after a power cut anyway), so that is a warning unless `strict`.
-fn snapshot_set(volumes: &[String], strict: bool) -> Result<vss::SnapshotSet, String> {
-    let set = vss::SnapshotSet::create(volumes, vss::CONTEXT)?;
-    let failed: Vec<&vss::Writer> = set.writers.iter().filter(|w| !w.ok()).collect();
-    if json::enabled() {
-        json::emit(&json::vss_event(&set.id, volumes.len(), set.writers.len(), &failed.iter().map(ToString::to_string).collect::<Vec<_>>()));
-        for w in &failed {
-            json::warn(&format!("VSS writer {w}"));
-        }
-    } else {
-        println!(
-            "VSS snapshot set {{{}}}: {} volumes frozen at one instant, {} writers, {} failed",
-            set.id,
-            volumes.len(),
-            set.writers.len(),
-            failed.len()
-        );
-        for w in &failed {
-            eprintln!("{}: VSS writer {w}", if strict { "error" } else { "warning" });
-        }
-    }
-    if !failed.is_empty() {
-        if strict {
-            return Err("VSS writers failed (--strict-writers): snapshot set discarded".into());
-        }
-        json::warn("the data of the failed writers is copied crash-consistent, not application-consistent");
-    }
-    Ok(set)
 }
 
 /// --grow-c: the target layout with the partitions after C: moved to the target's end.
@@ -381,34 +303,6 @@ fn grow_layout(src_no: u32, hdr: &gpt::Header, entries: &[gpt::Entry], ss: u64, 
     Ok(placed)
 }
 
-/// The boot sectors of an NTFS volume that moved (the first sector, and the backup at the
-/// volume's end) still carry the source's start in "hidden sectors"; point them at the new one.
-fn fix_hidden_sectors(dst: &Disk, e: &gpt::Entry, ss: u64) -> Result<(), String> {
-    let start = e.first_lba * ss;
-    let Some(geom) = NtfsGeom::parse(&read_sector(dst, start, ss)?) else { return Ok(()) };
-    let mut at = vec![start, e.last_lba * ss];
-    let backup = start + geom.total_sectors * geom.bytes_per_sector;
-    if backup % ss == 0 && backup < e.last_lba * ss {
-        at.push(backup);
-    }
-    for off in at {
-        let mut s = read_sector(dst, off, ss)?;
-        if layout::set_hidden_sectors(&mut s, e.first_lba) {
-            write_aligned(dst, off, &s)?;
-            if read_sector(dst, off, ss)? != s {
-                return Err(format!("verify failed: boot sector at target offset {off}"));
-            }
-        }
-    }
-    Ok(())
-}
-
-fn read_head(r: &dyn clone::ReadAt, len: u64) -> Result<Vec<u8>, String> {
-    let mut b = AlignedBuf::new(len as usize);
-    r.read_at(0, b.as_mut())?;
-    Ok(b.as_mut().to_vec())
-}
-
 /// Conversion and lock state of the volume at a volume GUID path (Win32_EncryptableVolume).
 fn bde_state(guid_path: &str) -> Result<bitlocker::VolumeState, String> {
     let out = powershell(&format!(
@@ -430,7 +324,7 @@ fn encrypted_partitions(src: &Disk, entries: &[gpt::Entry], ss: u64) -> Result<V
     let mut out = Vec::new();
     for e in entries {
         let offset = e.first_lba * ss;
-        if !bitlocker::is_encrypted(&read_sector(src, offset, ss.max(512))?) {
+        if !bitlocker::is_encrypted(&win::read_sector(src, offset, ss.max(512))?) {
             continue;
         }
         // a drive root ("C:\"), not a folder mount point on some other volume
@@ -484,8 +378,8 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     let ss = src.sector_size as u64;
     support::check_sector_sizes(ss, dst.sector_size as u64)?;
 
-    let hdr = gpt::Header::parse(&read_sector(&src, ss, ss)?).map_err(|e| format!("source GPT: {e}"))?;
-    let raw_entries = read_sector(&src, hdr.entries_lba * ss, hdr.entries_bytes().div_ceil(ss) * ss)?;
+    let hdr = gpt::Header::parse(&win::read_sector(&src, ss, ss)?).map_err(|e| format!("source GPT: {e}"))?;
+    let raw_entries = win::read_sector(&src, hdr.entries_lba * ss, hdr.entries_bytes().div_ceil(ss) * ss)?;
     let entries = gpt::parse_entries(&raw_entries, &hdr).map_err(|e| format!("source GPT: {e}"))?;
     // where each partition goes on the target: where it is, unless --grow-c moves it
     let placed = if grow_c { grow_layout(src_no, &hdr, &entries, ss, dst.size / ss)? } else { entries.clone() };
@@ -545,7 +439,7 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
         json::emit(&plan_event(&src_id, &dst_id, &hdr.disk_guid, &o, &encrypted, &plans, &placed, ss, dst.size.saturating_sub(used_end)));
     }
     if apply && !volumes.is_empty() {
-        let s = set.insert(snapshot_set(&volumes, o.strict)?);
+        let s = set.insert(vss::snapshot_set(&volumes, o.strict)?);
         plans = entries.iter().map(|e| plan_partition(&src, e, ss, &o, Some(&*s))).collect::<Result<_, _>>()?;
     }
     for p in &mut plans {
@@ -597,8 +491,8 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     let total_lba = dst.size / ss;
     let head = hdr.first_usable.max(34) * ss;
     let tail_len = (1 + hdr.entries_bytes().div_ceil(ss)) * ss;
-    write_aligned(&dst, 0, &vec![0u8; head as usize])?;
-    write_aligned(&dst, (total_lba * ss) - tail_len, &vec![0u8; tail_len as usize])?;
+    win::write_aligned(&dst, 0, &vec![0u8; head as usize])?;
+    win::write_aligned(&dst, (total_lba * ss) - tail_len, &vec![0u8; tail_len as usize])?;
     dst.refresh();
 
     // 2. partition contents
@@ -639,8 +533,8 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
             done += clone::copy_extents(from, &dst, extents, buf.as_mut(), vbuf.as_mut(), verify, &mut |n| prog(base + n))?;
         }
         if let Some((off, data)) = &p.tail_fix {
-            write_aligned(&dst, *off, data)?;
-            if verify && read_sector(&dst, *off, data.len() as u64)? != *data {
+            win::write_aligned(&dst, *off, data)?;
+            if verify && win::read_sector(&dst, *off, data.len() as u64)? != *data {
                 return Err(format!("verify failed: {} bytes at target offset {off}", data.len()));
             }
         }
@@ -662,18 +556,18 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     }
     for (e, to) in entries.iter().zip(&placed) {
         if e.first_lba != to.first_lba {
-            fix_hidden_sectors(&dst, to, ss)?;
+            win::fix_hidden_sectors(&dst, to, ss)?;
         }
     }
 
     // 3. GPT (backup, primary, protective MBR), then check it reads back valid
     for (off, data) in &target_gpt {
-        write_aligned(&dst, *off, data)?;
+        win::write_aligned(&dst, *off, data)?;
     }
     dst.refresh();
-    let primary = gpt::Header::parse(&read_sector(&dst, ss, ss)?)?;
-    let backup = gpt::Header::parse(&read_sector(&dst, primary.alt_lba * ss, ss)?)?;
-    let back_entries = read_sector(&dst, backup.entries_lba * ss, hdr.entries_bytes().div_ceil(ss) * ss)?;
+    let primary = gpt::Header::parse(&win::read_sector(&dst, ss, ss)?)?;
+    let backup = gpt::Header::parse(&win::read_sector(&dst, primary.alt_lba * ss, ss)?)?;
+    let back_entries = win::read_sector(&dst, backup.entries_lba * ss, hdr.entries_bytes().div_ceil(ss) * ss)?;
     if gpt::parse_entries(&back_entries, &backup)? != placed || primary.disk_guid != hdr.disk_guid {
         return Err("target GPT read-back mismatch".into());
     }

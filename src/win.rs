@@ -749,6 +749,83 @@ impl partmove::clone::WriteAt for Disk {
     }
 }
 
+/// `len` bytes read from `d` at byte offset `off`, through an aligned buffer.
+pub fn read_sector(d: &Disk, off: u64, len: u64) -> Result<Vec<u8>, String> {
+    let mut b = AlignedBuf::new(len as usize);
+    Dev::read_at(d, off, b.as_mut())?;
+    Ok(b.as_mut().to_vec())
+}
+
+/// `data` written at `off`; the aligned copy is what FILE_FLAG_NO_BUFFERING needs.
+pub fn write_aligned(d: &Disk, off: u64, data: &[u8]) -> Result<(), String> {
+    let mut b = AlignedBuf::new(data.len());
+    b.as_mut().copy_from_slice(data);
+    Dev::write_at(d, off, b.as_mut())
+}
+
+/// The first `len` bytes of any clone::ReadAt (a disk or a VSS snapshot device).
+pub fn read_start(r: &dyn partmove::clone::ReadAt, len: u64) -> Result<Vec<u8>, String> {
+    let mut b = AlignedBuf::new(len as usize);
+    r.read_at(0, b.as_mut())?;
+    Ok(b.as_mut().to_vec())
+}
+
+/// The boot sectors of an NTFS volume that moved (the first sector, and the backup at the
+/// volume's end) still carry the source's start in "hidden sectors"; point them at the new one.
+pub fn fix_hidden_sectors(dst: &Disk, e: &partmove::gpt::Entry, ss: u64) -> Result<(), String> {
+    use partmove::{clone::NtfsGeom, layout};
+    let start = e.first_lba * ss;
+    let Some(geom) = NtfsGeom::parse(&read_sector(dst, start, ss)?) else { return Ok(()) };
+    let mut at = vec![start, e.last_lba * ss];
+    let backup = start + geom.total_sectors * geom.bytes_per_sector;
+    if backup % ss == 0 && backup < e.last_lba * ss {
+        at.push(backup);
+    }
+    for off in at {
+        let mut s = read_sector(dst, off, ss)?;
+        if layout::set_hidden_sectors(&mut s, e.first_lba) {
+            write_aligned(dst, off, &s)?;
+            if read_sector(dst, off, ss)? != s {
+                return Err(format!("verify failed: boot sector at target offset {off}"));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Files whose clusters a VSS snapshot does not freeze, so two reads through the snapshot can
+/// differ: VSS does not copy-on-write its own store (System Volume Information\
+/// *{3808876b-c176-4e48-b7ae-04046e6cc752}, which may also hold other volumes' stores), and
+/// Windows does not preserve paging-file contents in snapshots. None of them is copied. The VSS
+/// store and hiberfil.sys are zeroed on the target (no stale shadow copies, no stale resume
+/// image); the paging files are left as they are (Windows never reads old contents back).
+/// Returns (name, runs, zero on target).
+pub fn unstable_files(dev: &str) -> Result<Vec<(String, Vec<(u64, u64)>, bool)>, String> {
+    const VSS_STORE: &str = "{3808876b-c176-4e48-b7ae-04046e6cc752}";
+    let mut names: Vec<(String, bool)> =
+        vec![("pagefile.sys".into(), false), ("swapfile.sys".into(), false), ("hiberfil.sys".into(), true)];
+    let svi = format!("{dev}\\System Volume Information");
+    match std::fs::read_dir(&svi) {
+        Ok(dir) => {
+            for f in dir {
+                let f = f.map_err(|e| format!("{svi}: {e}"))?.file_name().to_string_lossy().to_string();
+                if f.to_ascii_lowercase().ends_with(VSS_STORE) {
+                    names.push((format!("System Volume Information\\{f}"), true));
+                }
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{svi}: {e} (needs an elevated prompt, for SeBackupPrivilege)")),
+    }
+    let mut out = Vec::new();
+    for (name, zero) in names {
+        if let Some(runs) = file_runs(&format!("{dev}\\{name}"))? {
+            out.push((name, runs, zero));
+        }
+    }
+    Ok(out)
+}
+
 /// The raw-sector access `convert` plans and writes through. The buffers are
 /// copied into an AlignedBuf because a FILE_FLAG_NO_BUFFERING handle requires
 /// sector-aligned memory; every call is a separate WRITE_THROUGH write, so the

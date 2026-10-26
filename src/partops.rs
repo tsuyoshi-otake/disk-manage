@@ -13,7 +13,7 @@ pub const ALIGN: u64 = 1 << 20;
 /// GPT partition entries per table (the size Windows writes).
 pub const MAX_SLOTS: u32 = 128;
 
-fn mib(v: u64) -> String {
+pub fn mib(v: u64) -> String {
     format!("{:.1} MiB", v as f64 / ALIGN as f64)
 }
 
@@ -315,8 +315,30 @@ pub fn create_plan(
 
     // the extent: an explicit --offset must be aligned and free; without one the
     // first-fit search picks the lowest extent that holds the partition
+    plan.extent = place(l, length, offset, &mut checks);
+
+    // a free GPT slot
+    plan.slot = first_free_slot(&l.parts);
+    if plan.slot.is_none() {
+        checks.push(Check::new(
+            "slot",
+            Status::Fail,
+            "GPT スロット",
+            format!("all {MAX_SLOTS} partition entries are in use"),
+        ));
+    }
+
+    plan.checks = checks;
+    plan
+}
+
+/// The extent a new partition gets: an explicit `offset` must be MiB-aligned, inside
+/// the usable range and free; without one the first-fit search picks the lowest
+/// extent that holds `length`. Adds the "fit" checks and returns the (start, end)
+/// chosen, or None with a Fail check. Shared by `create` and `copy`.
+pub fn place(l: &Layout, length: u64, offset: Option<u64>, checks: &mut Vec<Check>) -> Option<(u64, u64)> {
     let parts: Vec<(u64, u64)> = l.parts.iter().map(|p| (p.start, p.length)).collect();
-    plan.extent = match offset {
+    let extent = match offset {
         Some(o) if length == 0 => {
             let _ = o;
             None
@@ -376,7 +398,7 @@ pub fn create_plan(
             }
         },
     };
-    if let Some((o, _)) = plan.extent {
+    if let Some((o, _)) = extent {
         checks.push(Check::new(
             "fit",
             Status::Ok,
@@ -391,20 +413,7 @@ pub fn create_plan(
             ),
         ));
     }
-
-    // a free GPT slot
-    plan.slot = first_free_slot(&l.parts);
-    if plan.slot.is_none() {
-        checks.push(Check::new(
-            "slot",
-            Status::Fail,
-            "GPT スロット",
-            format!("all {MAX_SLOTS} partition entries are in use"),
-        ));
-    }
-
-    plan.checks = checks;
-    plan
+    extent
 }
 
 /// Which of the two destructive operations the checks are for (the messages differ).
