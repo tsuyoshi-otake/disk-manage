@@ -580,7 +580,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | **C: を広げる** (`allocate`、GUI) | — | ✅ 30 GiB | ✅ 19 GiB | VMware は WebView2 経由で実物の GUI を操作。実機は v0.3.2 で WinRE の手順が失敗し、v0.3.3 の再開で完了 |
 | C: を広げる (`allocate`、CLI) | — | ✅ 30 GiB | ✅ 20 GiB / USB 1 GiB | GUI は内部でこの CLI を呼ぶ。実機のログは「利用例」に掲載。USB はシステムディスク以外で縮小 → スライド ×2 → 拡張 |
 | 稼働中のシステムディスク上での移動 | — | ✅ | ✅ | C: を使いながら D: と回復パーティションをずらす |
-| パーティションの移動 (`partmove move`) | ✅ 512e / 4Kn | ✅ | ✅ USB | USB は SD カード上の 12 GiB を +2 GiB 移動。システムディスクでは `allocate` の一部として動作 |
+| パーティションの移動 (`partmove move`) | ✅ 512e / 4Kn | ✅ | ✅ USB | USB は SD カード上の 12 GiB を +2 GiB 移動。システムディスクでは `allocate` の一部として動作。NTFS の使用中クラスタだけのコピー (#31) は VHDX の move・クラッシュ再開・4Kn・allocate で確認 (300 MiB の空き NTFS は 11.1 MiB だけコピー) |
 | 途中で止まった作業の再開 (`resume`) | ✅ 強制終了 → 再開 | ✅ エラー → 再開 | ✅ エラー → 再開 | 電源断そのものはモデル検査と PBT で確認 |
 | 回復パーティションの移動と WinRE の再有効化 | — | ✅ | ✅ | VMware はセットアップ式の WinRE (v0.3.3 の修正) と `/setreimage` 式の両方 |
 | デュアルブート (移動した D: の Windows が起動) | — | ✅ Win10 | ✅ Win7 | 実機は 2 回の移動 (計 39 GiB) のあと、D: の Windows 7 がそのまま起動。BCD の修正は不要 |
