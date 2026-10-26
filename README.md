@@ -676,7 +676,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | BitLocker のまま移行 (`--decrypt`) | — | ✅ データ / OS | — | 実験的 |
 | VSS スナップショット | ✅ | ✅ | ✅ 読み取りのみ | 実機は X: (HDD) で `examples/vss_probe.rs` |
 | MBR ⇔ GPT 変換 (`convert`) | ✅ 512e / 4Kn | — | — | プライマリ + 論理 ×2 の往復、両方向の途中クラッシュ → 再実行で完了、ハッシュ + chkdsk。クラッシュ安全性と変換規則は PBT でも検証 (下記) |
-| パーティション/ディスクの消去 (`wipe`)、削除パーティションの復旧 (`recover`) | — | — | — | VHDX テスト (`tests\wipe-recover-vhdx-test.ps1`) は用意済み・未実施。消去範囲・検出・拒否ルールは PBT で検証 |
+| パーティション/ディスクの消去 (`wipe`)、削除パーティションの復旧 (`recover`) | ✅ | — | — | 削除した NTFS を速い/deep スキャンで検出 (信頼度 high・ラベル) → 新 GUID で復旧 → ハッシュ + chkdsk。パーティションの `wipe --verify --trim` (VHDX で TRIM 実行)、ディスク全体の wipe でテーブルも消滅。消去範囲・検出・拒否ルールは PBT でも検証 |
 | 4Kn ディスク | ✅ | — | — | |
 
 ## テストの種類

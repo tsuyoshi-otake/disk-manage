@@ -893,25 +893,39 @@ impl Disk {
             count
         };
         let slot = p.number as usize;
-        if slot == 0 || slot > (LAYOUT_BUF - HEAD) / ENTRY {
+        let max = (LAYOUT_BUF - HEAD) / ENTRY;
+        if slot == 0 || slot > max {
             return Err(format!("GPT slot {slot} is out of range"));
         }
-        if count < slot {
-            // Windows reports every GPT slot; if a driver reports only used entries,
-            // grow the buffer so the new partition still sits at index slot-1
-            let b = buf.as_mut_ptr() as *mut u8;
-            unsafe {
-                std::ptr::write_bytes(b.add(HEAD + count * ENTRY), 0, (slot - count) * ENTRY);
-                std::ptr::write_unaligned(b.add(4) as *mut u32, slot as u32);
+        // the layout array is not indexed by slot: Windows reports the used entries
+        // packed (a deleted #2 leaves [#1, #3]), so the new entry takes the first
+        // empty element, or one appended after the last
+        let idx = {
+            let (_, entries) = Self::split_layout(&mut buf, got);
+            let entries = &entries[..count];
+            if entries.iter().any(|e| e.PartitionLength != 0 && e.PartitionNumber as usize == slot) {
+                return Err(format!("GPT slot {slot} is in use"));
             }
-        }
-        let n = count.max(slot);
+            entries.iter().position(|e| e.PartitionLength == 0)
+        };
+        let idx = match idx {
+            Some(i) => i,
+            None => {
+                if count >= max {
+                    return Err("the layout buffer has no room for another entry".into());
+                }
+                let b = buf.as_mut_ptr() as *mut u8;
+                unsafe {
+                    std::ptr::write_bytes(b.add(HEAD + count * ENTRY), 0, ENTRY);
+                    std::ptr::write_unaligned(b.add(4) as *mut u32, (count + 1) as u32);
+                }
+                count
+            }
+        };
+        let n = count.max(idx + 1);
         let entries =
             unsafe { std::slice::from_raw_parts_mut((buf.as_mut_ptr() as *mut u8).add(HEAD) as *mut PARTITION_INFORMATION_EX, n) };
-        let e = &mut entries[slot - 1];
-        if e.PartitionLength != 0 {
-            return Err(format!("GPT slot {slot} is in use"));
-        }
+        let e = &mut entries[idx];
         *e = unsafe { std::mem::zeroed() };
         e.PartitionStyle = PARTITION_STYLE_GPT;
         e.StartingOffset = p.start as i64;
@@ -1202,20 +1216,23 @@ impl Disk {
         }
         const DEVICE_DSM_ACTION_TRIM: u32 = 1;
         const HDR: usize = std::mem::size_of::<DsmInput>();
+        // Size is the header's own size (28); the range array must sit 8-byte
+        // aligned after it, or the storage stack rejects the request
+        const RANGES: usize = HDR.next_multiple_of(8);
+        const RLEN: usize = std::mem::size_of::<DEVICE_DATA_SET_RANGE>();
         let h = DsmInput {
-            size: (HDR + std::mem::size_of::<DEVICE_DATA_SET_RANGE>()) as u32,
+            size: HDR as u32,
             action: DEVICE_DSM_ACTION_TRIM,
             flags: 0,
             param_off: 0,
             param_len: 0,
-            ranges_off: HDR as u32,
-            ranges_len: std::mem::size_of::<DEVICE_DATA_SET_RANGE>() as u32,
+            ranges_off: RANGES as u32,
+            ranges_len: RLEN as u32,
         };
         let r = DEVICE_DATA_SET_RANGE { StartingOffset: off as i64, LengthInBytes: len };
-        let mut input = [0u8; HDR + std::mem::size_of::<DEVICE_DATA_SET_RANGE>()];
+        let mut input = [0u8; RANGES + RLEN];
         input[..HDR].copy_from_slice(unsafe { std::slice::from_raw_parts(&h as *const _ as *const u8, HDR) });
-        input[HDR..]
-            .copy_from_slice(unsafe { std::slice::from_raw_parts(&r as *const _ as *const u8, std::mem::size_of_val(&r)) });
+        input[RANGES..].copy_from_slice(unsafe { std::slice::from_raw_parts(&r as *const _ as *const u8, RLEN) });
         self.h.ioctl(IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, &input, &mut [])?;
         Ok(())
     }

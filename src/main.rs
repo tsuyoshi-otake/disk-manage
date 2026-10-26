@@ -3319,6 +3319,25 @@ fn cmd_wipe(args: &[String]) -> Result<(), String> {
 // one candidate back as a basic-data GPT entry through create_partition. The
 // detection and validation are pure in src/recover.rs — what is here is the
 // gap walk, the block reads, and the apply.
+
+/// The disk as recover::inspect reads it: its probes ask for a few bytes at
+/// arbitrary offsets ("FILE" at an MFT record), which a raw disk handle
+/// refuses — so every read is widened to whole sectors and the slice cut out.
+struct SectorReads<'a>(&'a Disk);
+
+impl clone::ReadAt for SectorReads<'_> {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        let ss = self.0.sector_size as u64;
+        let lo = off / ss * ss;
+        let hi = (off + buf.len() as u64).div_ceil(ss) * ss;
+        let mut b = vec![0u8; (hi - lo) as usize];
+        Dev::read_at(self.0, lo, &mut b)?;
+        let skip = (off - lo) as usize;
+        buf.copy_from_slice(&b[skip..skip + buf.len()]);
+        Ok(())
+    }
+}
+
 fn cmd_recover(args: &[String]) -> Result<(), String> {
     let (o, kv) = parse_opts(args)?;
     let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
@@ -3371,7 +3390,7 @@ fn cmd_recover(args: &[String]) -> Result<(), String> {
                 for i in (0..n).step_by(ss as usize) {
                     let b = &buf.as_mut()[i..(i + ss as usize).min(n)];
                     if recover::looks_like(b).is_some()
-                        && let Some(c) = recover::inspect(&d, ss, pos + i as u64, d.size)
+                        && let Some(c) = recover::inspect(&SectorReads(&d), ss, pos + i as u64, d.size)
                     {
                         cands.push(c);
                     }
@@ -3386,7 +3405,7 @@ fn cmd_recover(args: &[String]) -> Result<(), String> {
                 let mut b = vec![0u8; ss as usize];
                 if Dev::read_at(&d, off, &mut b).is_ok()
                     && recover::looks_like(&b).is_some()
-                    && let Some(c) = recover::inspect(&d, ss, off, d.size)
+                    && let Some(c) = recover::inspect(&SectorReads(&d), ss, off, d.size)
                 {
                     cands.push(c);
                 }

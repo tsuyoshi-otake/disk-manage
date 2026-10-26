@@ -132,7 +132,7 @@ assign letter=$lb
     Start-Sleep -Seconds 2
     $rp = Get-Partition -DiskNumber $disk | Where-Object Offset -eq $pa.Offset
     if (-not $rp -or $rp.GptType -ne $BASIC -or $rp.Size -ne $pa.Size) { throw "restored partition wrong: $($rp | Format-List | Out-String)" }
-    if ($rp.UniqueId -eq $pa.UniqueId) { throw "the restored entry kept the old partition GUID" }
+    if (-not $rp.Guid -or $rp.Guid -eq $pa.Guid) { throw "the restored entry kept the old partition GUID ($($rp.Guid))" }
     if (-not $rp.DriveLetter -or $rp.DriveLetter -eq [char]0) { $rp | Set-Partition -NewDriveLetter $la }
     $rl = if ($rp.DriveLetter -and $rp.DriveLetter -ne [char]0) { [char]$rp.DriveLetter } else { $la }
 
@@ -156,13 +156,14 @@ assign letter=$lb
     if ($LASTEXITCODE -ne 0) { throw "wipe --apply -> $LASTEXITCODE" }
     $done = $jev | Where-Object event -eq 'done'
     if (-not $done.verified) { throw "--verify did not verify" }
+    if ($done.trim -ne 'done') { throw "--trim on a VHDX: $($done.trim), expected done" }
     Write-Host "    done: verified, trim = $($done.trim)"
     if (-not (Get-Partition -DiskNumber $disk -PartitionNumber $pb.PartitionNumber -ErrorAction SilentlyContinue)) {
         throw "the GPT entry vanished: a partition wipe must keep it"
     }
 
     Write-Host '--- wiped range reads back zero; recovered volume untouched'
-    foreach ($o in @($pb.Offset, $pb.Offset + 8MB, $pb.Offset + $pb.Size - 1MB)) {
+    foreach ($o in @($pb.Offset, ($pb.Offset + 8MB), ($pb.Offset + $pb.Size - 1MB))) {
         if (-not (Test-AllZero (Read-DiskBytes $disk $o 1MB))) { throw "non-zero bytes in the wiped range at $o" }
     }
     $boot = Read-DiskBytes $disk $rp.Offset 512
