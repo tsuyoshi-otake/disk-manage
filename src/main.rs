@@ -1549,7 +1549,14 @@ fn cmd_label(args: &[String]) -> Result<(), String> {
     let v = win::find_volume(&vols, disk, p.start).ok_or("partition has no Windows volume: there is nothing to label")?;
     let (old, fs) = win::volume_info(&v.dev).ok_or("the volume has no readable filesystem: cannot label it")?;
     attr::check_label(&fs, &label)?;
-    let changed = label != old;
+    // FAT/FAT32 store labels upper-cased (exFAT and NTFS keep the case): compare with
+    // what the volume will actually hold
+    let stored = if fs.eq_ignore_ascii_case("FAT") || fs.eq_ignore_ascii_case("FAT32") {
+        label.to_ascii_uppercase()
+    } else {
+        label.clone()
+    };
+    let changed = stored != old;
     let plan = format!("label: disk {disk} partition #{pnum} ({fs}) \"{old}\" -> \"{label}\"");
     let id = d.identity();
     if json::enabled() {
@@ -1564,7 +1571,7 @@ fn cmd_label(args: &[String]) -> Result<(), String> {
     attr_tail(&o, "label", &id, &plan, changed, move || {
         win::set_volume_label(&dev, &label)?;
         let now = win::volume_info(&dev).map(|(l, _)| l).unwrap_or_default();
-        if now != label {
+        if now != stored {
             return Err(format!("the label reads back as {now:?}"));
         }
         Ok(())

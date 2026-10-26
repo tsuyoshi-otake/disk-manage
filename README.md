@@ -510,6 +510,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | 事前チェックでの拒否 (ページファイルなど) | — | ✅ | ✅ | 理由と対処を GUI に表示 |
 | MBR・ダイナミックディスク・512 ↔ 4Kn の拒否 | ✅ | — | ✅ MBR | ディスクが無傷のことも確認。実機は MBR の SD カード (`move`、`ssdclone` の宛先) と HDD (`allocate`) |
 | パーティションの作成・削除・フォーマット | ✅ | — | — | NTFS・exFAT のフォーマット、マウント中の削除、ESP/MSR/回復の拒否と `--force-system` |
+| ドライブ文字・ラベル・タイプ・属性・アライメント確認 | ✅ | — | — | `letter`/`label`/`set-type`/`set-attr`/`align-check` と拒否 (起動中の Windows・MSR・MBR など)。FAT32 ラベルは大文字で保存される |
 | OS の移行 (`ssdclone`) → 複製だけで起動 | ✅ データボリューム | ✅ | ✅ USB 宛先 (データ) | 読み戻し照合、ハッシュ、`Repair-Volume`。実機は VHDX → SD カードの複製のみで、起動はまだ |
 | 移行しながら C: を広げる (`--grow-c`) | — | ✅ | — | |
 | BitLocker のまま移行 (`--decrypt`) | — | ✅ データ / OS | — | 実験的 |
