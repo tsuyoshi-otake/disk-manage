@@ -3695,8 +3695,19 @@ fn unmount_queue(disk: u32, part: u32) {
 /// first, then the image, then the BCD entry — a failure anywhere rolls the
 /// whole reservation back (preos_cleanup is idempotent).
 fn preos_reserve(j: &Journal, l: &engine::Layout, pnum: u32) -> Result<(), String> {
-    if preos_state_path().exists() {
-        return Err("a PreOS queue already exists: `partmove preos --status` shows it, `--cancel` removes it".into());
+    if let Some(st) = load_state()? {
+        // a queue PreOS finished successfully is history: clear it and go on.
+        // Anything else (queued, interrupted, failed) is the user's to look at
+        let done = mount_queue(&st).ok().is_some_and(|(dir, d, p)| {
+            let (_, _, result) = read_queue_dir(&dir);
+            unmount_queue(d, p);
+            result.is_some_and(|r| r.ok)
+        });
+        if !done {
+            return Err("a PreOS queue already exists: `partmove preos --status` shows it, `--cancel` removes it".into());
+        }
+        preos_cleanup(&st)?;
+        std::fs::remove_file(preos_state_path()).map_err(|e| format!("{}: {e}", preos_state_path().display()))?;
     }
     let q = preos::Journal::initial(
         j.disk,
@@ -3734,6 +3745,8 @@ fn preos_reserve(j: &Journal, l: &engine::Layout, pnum: u32) -> Result<(), Strin
         Err(e) => {
             if let Ok(Some(st)) = load_state() {
                 let _ = preos_cleanup(&st);
+                // a rolled-back reservation is no queue: the next one must not be refused
+                let _ = std::fs::remove_file(preos_state_path());
             }
             Err(e)
         }
@@ -4023,71 +4036,119 @@ fn copy_durable(src: &Path, dst: &Path) -> Result<(), String> {
     tmp.push(".tmp");
     let tmp = PathBuf::from(tmp);
     std::fs::copy(src, &tmp).map_err(|e| format!("copy {}: {e}", src.display()))?;
-    std::fs::File::open(&tmp)
+    // FlushFileBuffers needs a handle with write access
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&tmp)
         .and_then(|f| f.sync_all())
         .map_err(|e| format!("sync {}: {e}", tmp.display()))?;
     win::rename_durable(&tmp, dst)
 }
 
 /// Copy the local winre.wim, mount it with DISM, inject the static partmove.exe
-/// + the launch files, commit, and place it durably on the recovery partition —
-/// rebuilt every reservation (a stale image must never run an old queue).
+/// + the launch files, commit, and place it durably — on the recovery partition
+/// when it has room, else under %SystemDrive%\disk-manage (bootmgr loads the
+/// whole image into a ramdisk before the queue runs) — rebuilt every
+/// reservation (a stale image must never run an old queue).
 /// Returns (partition guid, partition disk GUID, byte offset, volume-relative path).
 fn preos_stage_wim() -> Result<(guid::Guid, guid::Guid, u64, String), String> {
-    let (disk, part) = win::winre_location()?.ok_or(
-        "no local Windows Recovery Environment: PreOS needs winre.wim. Create Windows PE media with the \
-         ADK instead (`copype amd64 <dir>` then `MakeWinPEMedia`), inject partmove.exe and the launch \
-         files by hand, and boot it once — v1 refuses reservations it cannot stage automatically",
-    )?;
-    let d = Disk::open(disk, false)?;
-    let l = d.layout()?;
-    let p = l.parts.iter().find(|p| p.number == part).ok_or("the WinRE partition vanished")?;
-    let mount = programdata_dir().join("preos-src");
-    let _ = std::fs::remove_dir_all(&mount);
-    std::fs::create_dir_all(&mount).map_err(|e| format!("{}: {e}", mount.display()))?;
-    let r = (|| -> Result<(guid::Guid, guid::Guid, u64, String), String> {
-        win::mount_dir(disk, part, &mount)?;
-        let r = (|| {
-            let src = mount.join(r"Windows\System32\Recovery\winre.wim");
+    let work = programdata_dir().join("preos-wim");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let staged = work.join("preos.wim");
+    let sysdrive = win::system_drive()?;
+    // the source: where reagentc says the enabled WinRE lives (on a recovery
+    // partition, \Recovery\WindowsRE), or the copy a disabled WinRE leaves in
+    // the running Windows
+    let re = win::winre_location()?;
+    match re {
+        Some((disk, part)) => {
+            let dir = win::winre_dir()?.unwrap_or_else(|| r"Recovery\WindowsRE".into());
+            with_part_mounted(disk, part, "preos-src", |m| {
+                std::fs::copy(m.join(&dir).join("winre.wim"), &staged)
+                    .map(|_| ())
+                    .map_err(|e| format!("copy {dir}\\winre.wim off the recovery partition: {e}"))
+            })?;
+        }
+        None => {
+            let src = PathBuf::from(format!(r"{sysdrive}\Windows\System32\Recovery\Winre.wim"));
             if !src.exists() {
-                return Err("winre.wim is not inside the recovery partition; create Windows PE media with \
-                            the ADK (copype + MakeWinPEMedia) as the manual fallback"
+                return Err("no local Windows Recovery Environment: PreOS needs winre.wim. Create Windows PE media \
+                            with the ADK instead (`copype amd64 <dir>` then `MakeWinPEMedia`), inject partmove.exe \
+                            and the launch files by hand, and boot it once — v1 refuses reservations it cannot \
+                            stage automatically"
                     .into());
             }
-            let work = programdata_dir().join("preos-wim");
-            let _ = std::fs::remove_dir_all(&work);
-            std::fs::create_dir_all(&work).map_err(|e| format!("{e}"))?;
-            let staged = work.join("preos.wim");
-            std::fs::copy(&src, &staged).map_err(|e| format!("copy winre.wim: {e}"))?;
-            let mnt = work.join("mnt");
-            std::fs::create_dir_all(&mnt).map_err(|e| format!("{e}"))?;
-            win::dism_mount(&staged, &mnt)?;
-            let inject = (|| -> Result<(), String> {
-                let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-                // WinPE has no VC++ runtime: the injected exe must be the
-                // static-CRT build, same as the release zip ships
-                std::fs::copy(&exe, mnt.join("partmove.exe")).map_err(|e| format!("inject partmove.exe: {e}"))?;
-                let sys32 = mnt.join(r"Windows\System32");
-                std::fs::write(sys32.join("winpeshl.ini"), "[LaunchApps]\r\nX:\\partmove.exe, preos-run\r\n")
-                    .map_err(|e| format!("winpeshl.ini: {e}"))?;
-                // the fallback launcher: if winpeshl.ini is ignored startnet.cmd
-                // runs instead, and a dead end still reboots back to Windows
-                std::fs::write(sys32.join("startnet.cmd"), "@echo off\r\nX:\\partmove.exe preos-run\r\nwpeutil reboot\r\n")
-                    .map_err(|e| format!("startnet.cmd: {e}"))?;
-                Ok(())
-            })();
-            // a failed injection must not leave a half-edited image mounted
-            let un = win::dism_unmount(&mnt, inject.is_ok());
-            inject.and(un)?;
-            let rel = PathBuf::from(r"Recovery\disk-manage");
-            std::fs::create_dir_all(mount.join(&rel)).map_err(|e| format!("{e}"))?;
-            let dst = mount.join(rel.join(preos::WIM_NAME));
-            copy_durable(&staged, &dst)?;
-            Ok((p.id, l.disk_guid, p.start, format!("\\{}", rel.join(preos::WIM_NAME).display())))
-        })();
+            std::fs::copy(&src, &staged).map_err(|e| format!("copy {}: {e}", src.display()))?;
+        }
+    }
+    let mnt = work.join("mnt");
+    std::fs::create_dir_all(&mnt).map_err(|e| format!("{e}"))?;
+    win::dism_mount(&staged, &mnt)?;
+    let inject = (|| -> Result<(), String> {
+        let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+        // WinPE has no VC++ runtime: the injected exe must be the
+        // static-CRT build, same as the release zip ships
+        std::fs::copy(&exe, mnt.join("partmove.exe")).map_err(|e| format!("inject partmove.exe: {e}"))?;
+        let sys32 = mnt.join(r"Windows\System32");
+        std::fs::write(sys32.join("winpeshl.ini"), "[LaunchApps]\r\nX:\\partmove.exe, preos-run\r\n")
+            .map_err(|e| format!("winpeshl.ini: {e}"))?;
+        // the fallback launcher: if winpeshl.ini is ignored startnet.cmd
+        // runs instead, and a dead end still reboots back to Windows
+        std::fs::write(sys32.join("startnet.cmd"), "@echo off\r\nX:\\partmove.exe preos-run\r\nwpeutil reboot\r\n")
+            .map_err(|e| format!("startnet.cmd: {e}"))?;
+        Ok(())
+    })();
+    // a failed injection must not leave a half-edited image mounted
+    let un = win::dism_unmount(&mnt, inject.is_ok());
+    inject.and(un)?;
+    let need = std::fs::metadata(&staged).map_err(|e| format!("{}: {e}", staged.display()))?.len() + 64 * MIB;
+    if let Some((disk, part)) = re {
+        let d = Disk::open(disk, false)?;
+        let l = d.layout()?;
+        let p = l.parts.iter().find(|p| p.number == part).ok_or("the WinRE partition vanished")?;
+        let rel = PathBuf::from(r"Recovery\disk-manage");
+        let placed = with_part_mounted(disk, part, "preos-dst", |m| {
+            // a recovery partition is often sized for winre.wim alone
+            if win::volume_space(&m.display().to_string()).is_none_or(|(_, free)| free < need) {
+                return Ok(false);
+            }
+            std::fs::create_dir_all(m.join(&rel)).map_err(|e| format!("{e}"))?;
+            copy_durable(&staged, &m.join(rel.join(preos::WIM_NAME)))?;
+            Ok(true)
+        })?;
+        if placed {
+            return Ok((p.id, l.disk_guid, p.start, format!("\\{}", rel.join(preos::WIM_NAME).display())));
+        }
+    }
+    // no room there: the Windows volume. A crash while the queue moves that
+    // volume itself cannot be resumed from it
+    let (disk, start) = win::system_partition().ok_or("cannot find the partition of the running Windows")?;
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l.parts.iter().find(|p| p.start == start).ok_or("the Windows partition is not in the layout")?;
+    let free = win::volume_space(&sysdrive).map_or(0, |(_, f)| f);
+    if free < need {
+        return Err(format!("no room for the PreOS image ({} MiB) on the recovery partition or {sysdrive}", need / MIB));
+    }
+    let rel = PathBuf::from("disk-manage");
+    let dir = PathBuf::from(format!("{sysdrive}\\")).join(&rel);
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    copy_durable(&staged, &dir.join(preos::WIM_NAME))?;
+    Ok((p.id, l.disk_guid, p.start, format!("\\{}", rel.join(preos::WIM_NAME).display())))
+}
+
+/// Run `f` with partition `part` of `disk` mounted at a scratch folder under
+/// ProgramData (`name`); the folder is unmounted and removed whatever `f` returns.
+fn with_part_mounted<T>(disk: u32, part: u32, name: &str, f: impl FnOnce(&Path) -> Result<T, String>) -> Result<T, String> {
+    let mount = programdata_dir().join(name);
+    let _ = std::fs::remove_dir_all(&mount);
+    std::fs::create_dir_all(&mount).map_err(|e| format!("{}: {e}", mount.display()))?;
+    let r = win::mount_dir(disk, part, &mount).and_then(|()| {
+        let r = f(&mount);
         let _ = win::unmount_dir(disk, part, &mount);
         r
-    })();
+    });
     let _ = std::fs::remove_dir_all(&mount);
     r
 }

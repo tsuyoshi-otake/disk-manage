@@ -48,6 +48,13 @@ function Exec([string]$exe) {
     if ($LASTEXITCODE -ne 0) { throw "$exe $args failed (exit $LASTEXITCODE)" }
 }
 function Test-Running { [bool]((& $vmrun -T ws list) -match [regex]::Escape($vmx)) }
+# the attached test VHD's disk number — never anything else: every diskpart
+# `select disk` below goes through it
+function Get-VhdDisk {
+    $d = Get-DiskImage $vhd | Get-Disk
+    if ($d.BusType -ne 'File Backed Virtual' -or $d.Location -ne $vhd) { throw "disk $($d.Number) is not $vhd" }
+    $d.Number
+}
 
 $unattend = @'
 <?xml version="1.0" encoding="utf-8"?>
@@ -127,7 +134,7 @@ function Build {
 
     Write-Host "creating a $SourceGB GB fixed VHD (zero-filled: takes a few minutes)"
     Invoke-DP "create vdisk file=`"$vhd`" maximum=$($SourceGB * 1024) type=fixed`nattach vdisk`nconvert gpt"
-    $n = (Get-DiskImage $vhd | Get-Disk).Number
+    $n = Get-VhdDisk
     $msr = Get-Partition -DiskNumber $n | Where-Object GptType -eq '{e3c9e316-0b5c-4db8-817d-f92df00215ae}'
     # free tail of ~4 GiB after Data: the moves slide into it
     $cMB = $SourceGB * 1024 - 260 - 16 - 1024 - 2048 - 4096 - 8
@@ -161,7 +168,7 @@ assign letter=$($L.Data)
 }
 
 function Provision {
-    $n = (Get-DiskImage $vhd | Get-Disk).Number
+    $n = Get-VhdDisk
     $w = "$($L.Win):"
     Exec bcdboot.exe "$w\Windows" /s "$($L.Esp):" /f UEFI
     # WinRE on its own partition — partmove's PreOS staging derives its image from it
@@ -228,7 +235,7 @@ function Payload {
     Build-Guest
     Invoke-DP "select vdisk file=`"$vhd`"`nattach vdisk"
     try {
-        $n = (Get-DiskImage $vhd | Get-Disk).Number
+        $n = Get-VhdDisk
         $win = Get-Partition -DiskNumber $n | Where-Object GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' |
             Sort-Object Size -Descending | Select-Object -First 1
         if (-not $win.DriveLetter) {
@@ -237,6 +244,8 @@ function Payload {
             $win = Get-Partition -DiskNumber $n -PartitionNumber $win.PartitionNumber
         }
         Copy-Item -Force $exe, "$PSScriptRoot\preos-guest.ps1" "$($win.DriveLetter):\ssdtest\"
+        # a re-test starts the guest's phases over
+        Set-Content -Encoding ascii "$($win.DriveLetter):\ssdtest\mode" 'queue-run-1'
         Write-Host "refreshed $($win.DriveLetter):\ssdtest"
     } finally { Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk" }
 }

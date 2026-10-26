@@ -11,7 +11,8 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DeleteVolumeMountPointW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers,
-    GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, MoveFileExW, ReadFile,
+    GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
+    GetVolumePathNamesForVolumeNameW, MoveFileExW, ReadFile,
     SetFilePointerEx, SetVolumeLabelW, SetVolumeMountPointW, WriteFile,
     FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
@@ -1044,6 +1045,35 @@ pub fn rename_durable(from: &Path, to: &Path) -> Result<(), String> {
     if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH) } == 0 {
         return Err(last_err(&format!("rename {}", from.display())));
     }
+    // MOVEFILE_WRITE_THROUGH only waits for a copy+delete move; a same-volume
+    // rename leaves the directory entry in the cache. FAT (the ESP that holds a
+    // PreOS journal) ignores a flush of a non-root directory, so flush the whole
+    // volume: a power cut otherwise rolls the journal back by seconds of chunks,
+    // and an overlapping move resumed from there re-reads sources it already
+    // overwrote (seen in the PreOS power-loss test)
+    flush_volume_of(to)
+}
+
+/// FlushFileBuffers on the volume that holds `path` (a drive letter or a
+/// folder mount point): every cached file and metadata write of that volume
+/// reaches the disk. Needs an elevated process.
+pub fn flush_volume_of(path: &Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    let p: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut root = [0u16; 1024];
+    if unsafe { GetVolumePathNameW(p.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return Err(last_err(&format!("volume of {}", path.display())));
+    }
+    let mut name = [0u16; 64];
+    if unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32) } == 0 {
+        return Err(last_err(&format!("volume name of {}", wide_string(&root))));
+    }
+    // \\?\Volume{guid}\ names the root directory; without the slash, the volume
+    let dev = wide_string(&name);
+    let h = Handle::open(dev.trim_end_matches('\\'), true, 0)?;
+    if unsafe { FlushFileBuffers(h.0) } == 0 {
+        return Err(last_err(&format!("flush {}", wide_string(&root))));
+    }
     Ok(())
 }
 
@@ -1521,6 +1551,30 @@ fn find_winre_path(out: &str) -> Option<(u32, u32)> {
     None
 }
 
+/// The folder of the WinRE image on its partition, from `reagentc /info` (the
+/// rest of the `...\partitionM\Recovery\WindowsRE` path, original case, no
+/// leading backslash); None when no location line is present.
+pub fn winre_dir() -> Result<Option<String>, String> {
+    Ok(find_winre_dir(&reagentc(&["/info"])?))
+}
+
+fn find_winre_dir(out: &str) -> Option<String> {
+    for line in out.lines() {
+        let l = line.to_ascii_lowercase();
+        let Some(h) = l.find("harddisk") else { continue };
+        let Some(p) = l[h..].find("\\partition") else { continue };
+        let at = h + p + "\\partition".len();
+        let (_, n) = take_num(&l[at..]);
+        if n == 0 {
+            continue;
+        }
+        // to_ascii_lowercase keeps byte offsets, so `at + n` indexes `line` too
+        let dir = line[at + n..].trim().trim_matches('\\');
+        return (!dir.is_empty()).then(|| dir.to_string());
+    }
+    None
+}
+
 fn take_num(s: &str) -> (u32, usize) {
     let n = s.bytes().take_while(|b| b.is_ascii_digit()).count();
     match s[..n].parse::<u32>() {
@@ -1844,4 +1898,27 @@ pub fn volume_device(disk: u32, start: u64) -> Result<Option<String>, String> {
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn winre_info_location() {
+        let out = concat!(
+            "Windows Recovery Environment (Windows RE) and system reset configuration\r\n",
+            "Information:\r\n\r\n    Windows RE status:         Enabled\r\n",
+            r"    Windows RE location:       \\?\GLOBALROOT\device\harddisk0\partition4\Recovery\WindowsRE",
+            "\r\n    Boot Configuration Data (BCD) identifier: 1b0c8e1a-0000\r\n"
+        );
+        assert_eq!(find_winre_path(out), Some((0, 4)));
+        assert_eq!(find_winre_dir(out).as_deref(), Some(r"Recovery\WindowsRE"));
+        let off = "    Windows RE status:         Disabled\r\n    Windows RE location:\r\n";
+        assert_eq!(find_winre_path(off), None);
+        assert_eq!(find_winre_dir(off), None);
+        let bare = concat!(r"Windows RE の場所: \\?\GLOBALROOT\device\HardDisk1\Partition12", "\r\n");
+        assert_eq!(find_winre_path(bare), Some((1, 12)));
+        assert_eq!(find_winre_dir(bare), None);
+    }
 }

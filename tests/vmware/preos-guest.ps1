@@ -50,7 +50,9 @@ function DataPart {
 }
 function Hashes([string]$root) {
     $sha = [Security.Cryptography.SHA256]::Create()
+    # Windows rewrites System Volume Information on its own between boots
     Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.FullName -notmatch '\\System Volume Information\\' } |
         Sort-Object FullName | ForEach-Object {
             $f = [IO.File]::OpenRead($_.FullName)
             try { $h = [BitConverter]::ToString($sha.ComputeHash($f)) -replace '-' } finally { $f.Close() }
@@ -63,7 +65,11 @@ function CheckMoved([int64]$offset, [int64]$by, [string]$why) {
     $letter = "$($dp.Part.DriveLetter):"
     $now = Hashes $letter
     $was = Import-Csv "$dir\hashes.csv"
-    if (($now | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n" -ne ($was | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n") {
+    # -join and -ne share a precedence level: join each side on its own
+    $a = ($now | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+    $b = ($was | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+    if ($a -ne $b) {
+        Show (Compare-Object @($was | ForEach-Object { "$($_.Path)=$($_.Hash)" }) @($now | ForEach-Object { "$($_.Path)=$($_.Hash)" }))
         Fail "$why : moved partition's contents changed"
     }
     Say "$why : Data at $($dp.Part.Offset) (+$by), $($now.Count) files intact"
@@ -85,6 +91,8 @@ Show (Get-Partition | Sort-Object DiskNumber, Offset | Format-Table DiskNumber, 
 
 switch ($mode) {
     'queue-run-1' {
+        # a re-run after a failed one may find that run's queue: start clean
+        if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
         $dp = DataPart
         Set-Content "$dir\moved-offset.txt" $dp.Part.Offset
         Hashes "$($dp.Part.DriveLetter):" | Export-Csv -NoTypeInformation "$dir\hashes.csv"
