@@ -42,13 +42,14 @@ export function callout(kind, ic, title, body) {
 }
 
 // Proportional partition bar. segments: [{kind,start,length,part?,label,sub}]
-export function diskBar(disk, { selected, onPick, after = false } = {}) {
+export function diskBar(disk, { selected, selFree, onPick, after = false } = {}) {
   const segs = segmentsOf(disk);
   const bar = h('div', { class: 'pbar', role: 'list' });
   for (const s of segs) {
     const w = Math.max(3, (s.length / (disk.usable_end - disk.usable_start)) * 100);
+    const sel = s.part ? selected === s.part.number : s.kind === 'free' && selFree === s.start;
     const seg = h('div', {
-      class: `seg k-${s.kind}${s.part && selected === s.part.number ? ' sel' : ''}${s.moved ? ' moved' : ''}${w < 5 ? ' tiny' : ''}`,
+      class: `seg k-${s.kind}${sel ? ' sel' : ''}${s.moved ? ' moved' : ''}${w < 5 ? ' tiny' : ''}`,
       style: `flex-grow:${Math.round(w * 1000)}`,
       role: 'listitem', tabindex: s.part ? '0' : '-1',
       'data-test': s.part ? `seg-part-${s.part.number}` : 'seg-free',
@@ -56,10 +57,10 @@ export function diskBar(disk, { selected, onPick, after = false } = {}) {
       h('div', { class: 'seg-t' }, s.label),
       h('div', { class: 'seg-s' }, s.sub));
     if (onPick) {
-      seg.addEventListener('click', () => onPick(s.part ?? 'free', seg));
+      seg.addEventListener('click', () => onPick(s.part ?? 'free', seg, s));
       seg.addEventListener('mouseenter', () => guide.show(s.part ? guide.forPartition(disk, s.part) : guide.forPartition(disk, 'free')));
       seg.addEventListener('mouseleave', () => guide.show());
-      seg.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') onPick(s.part ?? 'free', seg); });
+      seg.addEventListener('keydown', (e) => { if (e.key === 'Enter' || e.key === ' ') onPick(s.part ?? 'free', seg, s); });
     }
     bar.append(seg);
   }
@@ -92,6 +93,11 @@ export function segmentsOf(disk, override) {
   const tail = (disk.usable_end ?? 0) - cur;
   if (tail >= MiB) segs.push({ kind: 'free', start: cur, length: tail, label: '空き', sub: fmtBytes(tail) });
   return segs;
+}
+
+// The free segments as (start, length) extents — the same gaps create/copy can use.
+export function freeExtents(disk) {
+  return segmentsOf(disk).filter((s) => s.kind === 'free').map((s) => ({ start: s.start, length: s.length }));
 }
 
 export function partTable(disk, { selected, onPick, movable } = {}) {
@@ -227,6 +233,49 @@ export function confirmDialog({ disk, warnText, onOk, onCancel }) {
   function close() { overlay.remove(); onCancel?.(); }
   document.body.append(overlay);
   setTimeout(() => input.focus(), 30);
+}
+
+// Whole-disk wipe needs more than the usual serial token — it destroys the
+// partition table itself. Type the disk number AND the serial suffix the CLI's
+// confirm gate asks for.
+export function confirmDiskDialog({ disk, onOk, onCancel }) {
+  const token = confirmToken(disk);
+  const numInput = h('input', { class: 'cf-input', autocomplete: 'off', spellcheck: 'false', 'data-test': 'confirm-num', placeholder: String(disk.number) });
+  const tokInput = h('input', { class: 'cf-input', autocomplete: 'off', spellcheck: 'false', 'data-test': 'confirm-input', placeholder: token.kind === 'serial' ? '末尾 4 文字' : `容量 (${token.unit})` });
+  const msg = h('div', { class: 'cf-msg' });
+  const overlay = h('div', { class: 'overlay' },
+    h('div', { class: 'dialog', role: 'dialog' },
+      h('div', { class: 'dlg-t' }, icon('shield', 18), S.confirm.diskWipeTitle),
+      h('div', { class: 'cf-disk' },
+        h('div', { class: 'cf-dn' }, `ディスク ${disk.number}`),
+        h('div', { class: 'cf-dm' }, disk.model),
+        h('div', { class: 'cf-meta' }, `${fmtBytes(disk.size)} · ${disk.bus} · S/N ${disk.serial?.trim() || 'なし'}`)),
+      callout('danger', 'warn', S.confirm.diskWipeBody),
+      h('div', { class: 'cf-p' }, S.confirm.diskWipeQ),
+      h('div', { class: 'cf-p' }, '1. ', S.confirm.diskNumPrompt(disk.number)),
+      numInput,
+      h('div', { class: 'cf-p' }, '2. ',
+        token.kind === 'serial' ? S.confirm.serialPrompt : S.confirm.sizePrompt,
+        ' ', h('span', { class: 'cf-hint' }, `${S.confirm.hint} ${token.text}`)),
+      tokInput, msg,
+      h('div', { class: 'dlg-b' },
+        btn(S.common.cancel, { onclick: close, test: 'confirm-cancel' }),
+        btn(S.common.run, { kind: 'danger', onclick: tryOk, test: 'confirm-ok' }))));
+  function tryOk() {
+    if (numInput.value.trim() !== String(disk.number)) {
+      msg.textContent = S.confirm.mismatch; numInput.classList.add('bad'); return;
+    }
+    if (tokenMatches(token, tokInput.value)) { close(); onOk(); }
+    else { msg.textContent = S.confirm.mismatch; tokInput.classList.add('bad'); }
+  }
+  for (const input of [numInput, tokInput]) {
+    input.addEventListener('keydown', (e) => { if (e.key === 'Enter') tryOk(); });
+    input.addEventListener('input', () => { msg.textContent = ''; input.classList.remove('bad'); });
+  }
+  overlay.addEventListener('mousedown', (e) => { if (e.target === overlay) close(); });
+  function close() { overlay.remove(); onCancel?.(); }
+  document.body.append(overlay);
+  setTimeout(() => numInput.focus(), 30);
 }
 
 // A plain OK/cancel dialog (no typed token): for remedies that change a Windows

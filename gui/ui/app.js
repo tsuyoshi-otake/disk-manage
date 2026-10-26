@@ -1,21 +1,25 @@
 // App shell: title bar, left nav, guide panel, hash router, run-event reducer.
 import { S } from './strings.js';
 import { icon, iconHtml, logo } from './icons.js';
-import { h, chip, btn, callout } from './components.js';
+import { h, chip, btn, callout, segmentsOf } from './components.js';
 import * as guide from './guide.js';
 import { invoke, listen, isMock } from './backend.js';
 import { homeScreen, resumeScreen, logsScreen } from './screens.js';
 import { cloneScreen, moveScreen, runScreen, doneScreen, placementIntervals, movable } from './wizards.js';
 import { allocScreen, stepLabel } from './alloc.js';
+import { createScreen, deleteScreen, formatScreen, resizeScreen, copyScreen, convertScreen, wipeScreen, recoverScreen } from './ops.js';
 import { DISKS as _mockDisks, frozenEvents, frozenDone, setJournal } from './mock.js';
 
 const state = {
   info: null,
   disks: null, disksError: null, disksAt: null, systemDisk: -1,
-  journal: null, sel: null,
+  journal: null, sel: null, align: {},
   clone: { source: null, target: null, opts: {}, plan: null },
   move: { disk: null, part: null, to: null, plan: null },
   alloc: { disk: null, target: null, donor: null, size: null, plan: null, probe: null },
+  // the per-partition/disk flows opened from the action bar (#11-#18)
+  create: null, delete: null, format: null, resize: null,
+  copy: null, convert: null, wipe: null, recover: null,
   run: null,
 };
 
@@ -69,7 +73,9 @@ function parseHash() {
   return { path, mods };
 }
 
-const KNOWN = new Set(['home', 'clone', 'move', 'alloc', 'resume', 'logs']);
+const MiB = 1 << 20;
+const KNOWN = new Set(['home', 'clone', 'move', 'alloc', 'resume', 'logs',
+  'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover']);
 
 function render() {
   const { path, mods } = parseHash();
@@ -97,6 +103,17 @@ function render() {
     if (sub === 'run') el = runScreen(ensureRun('resume'));
     else if (sub === 'done') el = doneScreen(ensureDone('resume'));
     else el = resumeScreen(ctx);
+  } else if (['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe'].includes(root)) {
+    ensureOpState(root);
+    if (sub === 'run') el = runScreen(ensureRun(root));
+    else if (sub === 'done') el = doneScreen(ensureDone(root));
+    else el = OP_SCREENS[root](ctx);
+  } else if (root === 'recover') {
+    ensureOpState('recover');
+    if (sub === 'run') el = runScreen(ensureRun('recover'));
+    else if (sub === 'done') el = doneScreen(ensureDone('recover'));
+    else if (sub === 'scan' && mods.has('frozen') && isMock) { ensureRun('recscan'); el = recoverScreen(ctx); }
+    else el = recoverScreen(ctx);
   } else if (root === 'logs') {
     el = logsScreen(ctx);
   } else {
@@ -111,6 +128,43 @@ function render() {
     if (d) {
       import('./wizards.js').then((w) => w.askConfirm(ctx, d, root === 'clone' ? S.confirm.cloneWarn : S.confirm.moveWarn, () => {}));
     }
+  }
+}
+
+const OP_SCREENS = {
+  create: createScreen, delete: deleteScreen, format: formatScreen, resize: resizeScreen,
+  copy: copyScreen, convert: convertScreen, wipe: wipeScreen, recover: recoverScreen,
+};
+
+// direct navigation (screenshots, reload): fabricate a sane default selection
+function ensureOpState(root) {
+  const disks = state.disks ?? [];
+  const sys = disks.find((d) => d.system);
+  const dataDisk = disks.find((d) => !d.system && d.style === 'gpt' && !d.error) ?? disks[0];
+  const firstPart = (d) => (d?.partitions ?? []).find((p) => p.kind === 'basic' && p.volume);
+  const freeSeg = (d) => segmentsOf(d ?? {}).find((s) => s.kind === 'free');
+  const st = state[root];
+  if (st != null && st.disk != null) return;
+  if (root === 'create') {
+    const d = disks.find((x) => x.style === 'gpt' && freeSeg(x)) ?? dataDisk;
+    const seg = freeSeg(d) ?? { start: 0, length: 1 << 30 };
+    state.create = { disk: d?.number, seg: { start: seg.start, length: seg.length }, size: null, ptype: 'data', fs: 'ntfs', label: '', letter: 'auto', plan: null };
+  } else if (root === 'delete' || root === 'format' || root === 'wipe') {
+    const p = firstPart(dataDisk);
+    if (root === 'delete') state.delete = { disk: dataDisk?.number, partition: p?.number ?? 1, plan: null };
+    else if (root === 'format') state.format = { disk: dataDisk?.number, partition: p?.number ?? 1, fs: null, label: '', full: false, plan: null };
+    else state.wipe = { disk: dataDisk?.number, partition: p?.number ?? 1, verify: true, trim: false, plan: null };
+  } else if (root === 'resize') {
+    const p = firstPart(sys) ?? firstPart(dataDisk);
+    state.resize = { disk: p ? (sys?.partitions.includes(p) ? sys.number : dataDisk?.number) : dataDisk?.number, partition: p?.number ?? 5, size: null, bounds: null, boundsKey: null, plan: null };
+  } else if (root === 'copy') {
+    const p = firstPart(sys) ?? firstPart(dataDisk);
+    state.copy = { disk: sys?.partitions.includes(p) ? sys.number : dataDisk?.number, partition: p?.number ?? 5, srcLen: p?.length, dst: dataDisk?.number, size: null, grow: false, letter: 'none', plan: null };
+  } else if (root === 'convert') {
+    const d = disks.find((x) => !x.system && x.style === 'mbr' && !x.error) ?? dataDisk;
+    state.convert = { disk: d?.number, to: d?.style === 'gpt' ? 'mbr' : 'gpt', plan: null };
+  } else if (root === 'recover') {
+    state.recover = { disk: dataDisk?.number, deep: false, candidates: null, scanned: false, pick: null, plan: null };
   }
 }
 
@@ -213,14 +267,28 @@ function handleRunEvent(ev) {
       r.stepText = `VSS スナップショットを作成中 (ボリューム ${ev.volumes}、ライター ${ev.writers})`;
       break;
     case 'step': {
-      const pt = r.parts.find((p) => p.index === ev.n);
-      if (pt) pt.state = ev.state === 'done' ? 'done' : 'active';
+      if (ev.total == null) {
+        // create/delete/convert/wipe/recover: a named stage, no byte counter
+        const pt = { index: `s-${ev.name}`, step: true, label: ev.name, total: 0, done: 0, state: ev.state === 'done' ? 'done' : 'active' };
+        const prev = r.parts.findIndex((p) => p.index === pt.index);
+        if (prev >= 0) r.parts[prev] = pt; else r.parts.push(pt);
+      } else {
+        const pt = r.parts.find((p) => p.index === ev.n);
+        if (pt) pt.state = ev.state === 'done' ? 'done' : 'active';
+      }
       const dnum = r.plan?.disk ?? state.journal?.disk;
       const dd = state.disks?.find((x) => x.number === dnum);
       const s = (r.plan?.steps ?? []).find((x) => x.n === ev.n);
-      r.stepText = s ? `${ev.n}/${ev.of}: ${stepLabel(s, dd)}` : `ステップ ${ev.n}/${ev.of}`;
+      r.stepText = ev.name ? ev.name : s ? `${ev.n}/${ev.of}: ${stepLabel(s, dd)}` : `ステップ ${ev.n}/${ev.of}`;
       break;
     }
+    case 'candidates':
+      if (r.kind === 'recscan' && state.recover) {
+        state.recover.candidates = ev.candidates ?? [];
+        state.recover.scanned = true;
+      }
+      r.stepText = '候補を一覧しました';
+      break;
     case 'warning':
       r.stepText = ev.message ?? r.stepText;
       break;
@@ -241,11 +309,14 @@ function handleRunEvent(ev) {
         r.stepText = `パーティション #${ev.partition} をコピーしています`;
       } else {
         const pt = r.parts[0];
-        if (pt) { pt.done = ev.done; pt.state = 'active'; }
+        if (pt) { pt.done = ev.done; pt.total = ev.total ?? pt.total; pt.state = 'active'; }
         r.overall.done = ev.done ?? r.overall.done;
         r.overall.total = ev.total ?? r.overall.total;
         r.rate = ev.rate ?? r.rate;
-        r.stepText = 'データをコピーしています';
+        // wipe/verify/scan/format/write share the progress event via `phase`
+        r.stepText = ev.phase && ev.phase !== 'copy'
+          ? { wipe: S.run.phaseWipe, verify: S.run.phaseVerify, scan: S.run.phaseScan, format: S.run.phaseFormat, write: '書き込んでいます' }[ev.phase] ?? '処理しています'
+          : 'データをコピーしています';
       }
       break;
     case 'partition_done': {
@@ -275,12 +346,14 @@ function handleRunExit(ev) {
   r.stderr = ev.stderr;
   const failed = r.error || (r.exit != null && r.exit !== 0 && !r.cancelled);
   if (failed || r.cancelled) { rerenderIfRun(); return; }
-  ctx.go(r.kind === 'clone' ? 'clone/done' : r.kind === 'move' ? 'move/done' : r.kind === 'alloc' ? 'alloc/done' : 'resume/done');
+  if (r.kind === 'recscan') { state.run = null; ctx.go('recover/pick'); return; }
+  ctx.go(r.kind === 'resume' ? 'resume/done' : `${r.kind}/done`);
 }
 
 function rerenderIfRun() {
   const root = ctx.route.split('/')[0];
-  if (['clone', 'move', 'alloc', 'resume'].includes(root)) render();
+  if (['clone', 'move', 'alloc', 'resume',
+    'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover'].includes(root)) render();
 }
 
 // ---------- shell ----------
@@ -294,7 +367,7 @@ const NAV = [
   { key: 'logs', route: 'logs', ic: 'logs', label: () => S.nav.logs, g: '実行ログのフォルダを開きます。' },
 ];
 const PLANNED = [
-  [11, 'plus'], [12, 'resize'], [13, 'resize'], [14, 'boot'], [15, 'tag'], [16, 'swap'], [17, 'merge'], [18, 'wipe'],
+  [14, 'boot'], [17, 'merge'],
 ];
 
 function buildShell() {
@@ -387,6 +460,28 @@ async function applyMockMods(mods, path) {
       inner: null,
     });
     try { state.journal = await invoke('journal_status'); } catch { state.journal = null; }
+  }
+  if (mods.has('misalign')) window.__MOCK_MISALIGN__ = true;
+  if (mods.has('nocand')) window.__MOCK_NOCAND__ = true;
+  // op-flow defaults so preview routes (create/plan, wipe/run…) show a real state
+  const opRoots = ['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover'];
+  const opRoot = opRoots.find((k) => path.startsWith(`${k}/`));
+  if (opRoot) {
+    ensureOpState(opRoot);
+    if (state.create && state.create.size == null) state.create.size = Math.min(20 * (1 << 30), state.create.seg?.length ?? 20 * (1 << 30));
+    if (state.resize && state.resize.size == null) {
+      const d = state.disks.find((x) => x.number === state.resize.disk);
+      const p = (d?.partitions ?? []).find((x) => x.number === state.resize.partition);
+      if (p) state.resize.size = Math.floor((p.length * 0.7) / MiB) * MiB;
+    }
+    if (state.recover && path.startsWith('recover/pick')) {
+      state.recover.candidates = window.__MOCK_NOCAND__ ? [] : [
+        { n: 1, fs: 'ntfs', start: 17825792, length: 734003200, label: 'DATA', via_backup: false, confidence: 'high', notes: ['backup boot sector', '$MFT', '$MFTMirr'] },
+        { n: 2, fs: 'exfat', start: 107480088576, length: 32212254720, label: null, via_backup: true, confidence: 'low', notes: ['backup boot sector only'] },
+      ];
+      state.recover.scanned = true;
+      if (state.recover.pick == null && state.recover.candidates.length) state.recover.pick = 1;
+    }
   }
   const a = state.alloc;
   if (a.disk == null || a.target == null) {

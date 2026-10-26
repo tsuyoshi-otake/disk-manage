@@ -3,16 +3,43 @@ import { S } from './strings.js';
 import { icon } from './icons.js';
 import { fmtBytes, fmtMiB, pct } from './fmt.js';
 import * as guide from './guide.js';
-import { h, chip, btn, callout, diskBar, partTable, confirmDialog, pageHeader } from './components.js';
+import { h, chip, btn, callout, diskBar, partTable, confirmDialog, pageHeader, freeExtents, segmentsOf } from './components.js';
 import { invoke } from './backend.js';
 import { askConfirm, movable } from './wizards.js';
 import { stepLabel } from './alloc.js';
+import { propsDialog, copyTargets } from './ops.js';
+
+const MiB = 1 << 20;
 
 // mirror of alloc.js's growable(): an NTFS volume with a later NTFS sibling it
 // can take space from. Kept small — the wizard re-checks everything anyway.
 function growable(d, p) {
   const ntfs = (q) => q.kind === 'basic' && q.volume?.fs === 'NTFS';
   return ntfs(p) && (d.partitions ?? []).some((q) => q.start >= p.start + p.length && ntfs(q));
+}
+
+// GUI-side mirrors of the CLI's certain refusals; the plan stays the authority.
+function resizable(d, p) {
+  if (d.style !== 'gpt') return S.home.noMbr;
+  if (p.kind === 'moving') return S.home.noMoving;
+  if (p.kind !== 'basic' && p.kind !== 'recovery') return S.home.noKindOp;
+  if (p.bitlocker) return S.home.noBitlockerOp;
+  if (p.volume?.fs !== 'NTFS') return 'NTFS ボリュームだけが対象です';
+  return null;
+}
+function destructible(d, p) {
+  if (d.style !== 'gpt') return S.home.noMbr;
+  if (p.kind === 'moving') return S.home.noMoving;
+  if (d.system && (p.volume?.letters ?? []).includes('C:')) return S.home.noSystemPart;
+  if (d.system && p.kind === 'efi') return S.home.noSystemPart;
+  return null;
+}
+function copyable(ctx, d, p) {
+  if (d.style !== 'gpt') return S.home.noMbr;
+  if (p.kind === 'moving') return S.home.noMoving;
+  if (p.bitlocker) return S.home.noBitlockerOp;
+  const st = { disk: d.number, partition: p.number, srcLen: p.length, size: null };
+  return copyTargets(ctx, st).some((t) => t.ok) ? null : S.home.noCopyDst;
 }
 
 export function homeScreen(ctx) {
@@ -43,9 +70,34 @@ export function homeScreen(ctx) {
   }
   for (const d of st.disks) {
     wrap.append(diskCard(ctx, d));
+    fetchAlign(ctx, d);
   }
   if (st.sel) wrap.append(actionBar(ctx));
   return wrap;
+}
+
+// align-check is read-only; results land in state.align and show as a chip
+function fetchAlign(ctx, d) {
+  if (d.error || d.style !== 'gpt') return;
+  st_align(ctx)[d.number] ??= 'pending';
+  if (st_align(ctx)[d.number] !== 'pending') return;
+  invoke('align_check', { disk: d.number })
+    .then((doc) => { ctx.state.align[d.number] = doc; if (ctx.route === 'home') ctx.rerender(); })
+    .catch(() => { ctx.state.align[d.number] = null; });
+}
+function st_align(ctx) {
+  return (ctx.state.align ??= {});
+}
+function alignChip(ctx, d) {
+  const doc = ctx.state.align?.[d.number];
+  if (!doc || doc === 'pending' || !doc.misaligned) return null;
+  return chip(S.home.alignBad(doc.misaligned), 'warn');
+}
+function alignTitle(ctx, d) {
+  const doc = ctx.state.align?.[d.number];
+  if (!doc || doc === 'pending' || !doc.misaligned) return '';
+  const bad = (doc.parts ?? []).filter((x) => x.off_mib !== 0);
+  return S.home.alignTip(bad.map((x) => `#${x.number}`).join(', '));
 }
 
 function diskCard(ctx, d) {
@@ -60,7 +112,7 @@ function diskCard(ctx, d) {
   ];
   const card = h('div', {
     class: 'dcard-home',
-    onmouseenter: () => guide.show(guide.forDisk(d)),
+    onmouseenter: () => guide.show(guide.forDisk(d) + alignTitle(ctx, d)),
     onmouseleave: () => guide.show(),
   },
     h('div', { class: 'dc-head' },
@@ -71,25 +123,66 @@ function diskCard(ctx, d) {
         h('span', {}, fmtBytes(d.size)),
         d.bus ? chip(d.bus, 'bus') : null,
         chip((d.style ?? 'unknown').toUpperCase(), d.style === 'gpt' ? 'ok' : 'warn'),
+        alignChip(ctx, d),
         badges)),
     d.error
       ? callout('warn', 'warn', S.home.errorTitle, d.error)
       : h('div', {},
           diskBar(d, {
-            selected: st.sel?.disk === d.number ? st.sel.part : null,
-            onPick: (p) => pick(ctx, d, p),
+            selected: st.sel?.disk === d.number && st.sel.part !== 'free' ? st.sel.part : null,
+            selFree: st.sel?.disk === d.number && st.sel.part === 'free' ? st.sel.seg?.start : null,
+            onPick: (p, el, seg) => pick(ctx, d, p, seg),
           }),
           partTable(d, {
-            selected: st.sel?.disk === d.number ? st.sel.part : null,
+            selected: st.sel?.disk === d.number && st.sel.part !== 'free' ? st.sel.part : null,
             onPick: (p) => pick(ctx, d, p),
-          })));
+          }),
+          diskActions(ctx, d)));
   return card;
 }
 
-function pick(ctx, d, p) {
+// per-disk operations (#16 convert, #18 wipe/recover, #11 create on free space)
+function diskActions(ctx, d) {
+  const free = freeExtents(d);
+  const biggest = free.reduce((a, e) => Math.max(a, e.length), 0);
+  const noFree = d.style !== 'gpt' || !free.length || biggest < MiB;
+  const convTo = d.style === 'gpt' ? 'mbr' : 'gpt';
+  return h('div', { class: 'dacts' },
+    btn(S.home.diskCreate, {
+      kind: 'ghost sm', ic: 'plus', test: `dact-create-${d.number}`,
+      disabled: noFree, title: noFree ? S.home.noFree : '',
+      onclick: () => {
+        const seg = free.reduce((a, e) => (e.length > a.length ? e : a), free[0]);
+        ctx.state.create = { disk: d.number, seg: { start: seg.start, length: seg.length }, size: null, ptype: 'data', fs: 'ntfs', label: '', letter: 'auto', plan: null };
+        ctx.go('create/options');
+      },
+    }),
+    btn(d.style === 'gpt' ? S.home.diskConvertM : S.home.diskConvertG, {
+      kind: 'ghost sm', ic: 'swap', test: `dact-convert-${d.number}`,
+      disabled: d.system || d.error || (d.style !== 'gpt' && d.style !== 'mbr'),
+      title: d.system ? S.home.noSystemDiskOp : d.style !== 'gpt' && d.style !== 'mbr' ? '不明な形式のディスクです' : '',
+      onclick: () => { ctx.state.convert = { disk: d.number, to: convTo, plan: null }; ctx.go('convert/plan'); },
+    }),
+    btn(S.home.diskRecover, {
+      kind: 'ghost sm', ic: 'refresh', test: `dact-recover-${d.number}`,
+      disabled: d.error || d.style !== 'gpt',
+      title: d.style !== 'gpt' ? S.home.noMbr : '',
+      onclick: () => { ctx.state.recover = { disk: d.number, deep: false, candidates: null, scanned: false, pick: null, plan: null }; ctx.go('recover/scan'); },
+    }),
+    btn(S.home.diskWipe, {
+      kind: 'ghost sm', ic: 'wipe', test: `dact-wipe-${d.number}`,
+      disabled: !!d.system || !!d.error, title: d.system ? S.home.noSystemDiskOp : '',
+      onclick: () => { ctx.state.wipe = { disk: d.number, partition: null, verify: true, trim: false, plan: null }; ctx.go('wipe/options'); },
+    }));
+}
+
+function pick(ctx, d, p, seg) {
   const st = ctx.state;
-  if (!p || p === 'free') {
+  if (!p) {
     st.sel = null;
+  } else if (p === 'free') {
+    st.sel = { disk: d.number, part: 'free', seg: { start: seg.start, length: seg.length } };
+    guide.stick(guide.forPartition(d, 'free'));
   } else {
     st.sel = { disk: d.number, part: p.number };
     guide.stick(guide.forPartition(d, p));
@@ -100,10 +193,31 @@ function pick(ctx, d, p) {
 function actionBar(ctx) {
   const st = ctx.state;
   const d = st.disks.find((x) => x.number === st.sel.disk);
+  if (!d) return h('span');
+  // a free-space segment: create lives here (#11)
+  if (st.sel.part === 'free') {
+    const seg = st.sel.seg;
+    const ok = d.style === 'gpt' && seg.length >= MiB;
+    return h('div', { class: 'actbar' },
+      h('div', { class: 'act-sel' }, S.home.selFree(d.number, fmtBytes(seg.length))),
+      h('div', { class: 'act-btns' },
+        btn(S.home.actCreate, {
+          ic: 'plus', kind: 'primary', test: 'act-create',
+          disabled: !ok, title: ok ? '' : S.home.noFree,
+          onclick: () => {
+            ctx.state.create = { disk: d.number, seg, size: null, ptype: 'data', fs: 'ntfs', label: '', letter: 'auto', plan: null };
+            ctx.go('create/options');
+          },
+        })));
+  }
   const p = (d?.partitions ?? []).find((x) => x.number === st.sel.part);
   if (!d || !p) return h('span');
   const mv = movable(d, p);
   const moveReason = { sysvol: S.move.sysvol, moving: S.move.moving, novol: S.move.noVolume, kind: S.move.noKind }[mv] ?? null;
+  const resizeWhy = resizable(d, p);
+  const delWhy = destructible(d, p);
+  const copyWhy = copyable(ctx, d, p);
+  const propsWhy = d.style !== 'gpt' ? S.home.noMbr : p.kind === 'moving' ? S.home.noMoving : null;
   const label = `#${p.number} ${p.volume?.letters?.[0] ?? p.type_name} (${fmtBytes(p.length)})`;
   return h('div', { class: 'actbar' },
     h('div', { class: 'act-sel' }, '選択中: ', h('b', {}, `ディスク ${d.number} ${label}`)),
@@ -113,10 +227,40 @@ function actionBar(ctx) {
         disabled: !growable(d, p), title: growable(d, p) ? '' : '後ろに縮小できる NTFS ボリュームがありません',
         onclick: () => { ctx.state.alloc = { disk: d.number, target: p.number, donor: null, size: null, plan: null, probe: null }; ctx.go('alloc/donor'); },
       }),
+      btn(S.home.actResize, {
+        ic: 'resize', test: 'act-resize',
+        disabled: !!resizeWhy, title: resizeWhy ?? '',
+        onclick: () => { ctx.state.resize = { disk: d.number, partition: p.number, size: null, bounds: null, boundsKey: null, plan: null }; ctx.go('resize/size'); },
+      }),
       btn(S.home.actionMove, {
         ic: 'move', test: 'act-move',
         disabled: mv !== true, title: moveReason ?? '',
         onclick: () => { ctx.state.move = { disk: d.number, part: p.number, to: null, opts: {}, plan: null }; ctx.go('move/position'); },
+      }),
+      btn(S.home.actCopyP, {
+        ic: 'copy', test: 'act-copy',
+        disabled: !!copyWhy, title: copyWhy ?? '',
+        onclick: () => { ctx.state.copy = { disk: d.number, partition: p.number, srcLen: p.length, dst: null, size: null, grow: false, letter: 'none', plan: null }; ctx.go('copy/target'); },
+      }),
+      btn(S.home.actFormat, {
+        ic: 'format', test: 'act-format',
+        disabled: !!delWhy, title: delWhy ?? '',
+        onclick: () => { ctx.state.format = { disk: d.number, partition: p.number, fs: null, label: '', full: false, plan: null }; ctx.go('format/options'); },
+      }),
+      btn(S.home.actDelete, {
+        ic: 'trash', test: 'act-delete',
+        disabled: !!delWhy, title: delWhy ?? '',
+        onclick: () => { ctx.state.delete = { disk: d.number, partition: p.number, plan: null }; ctx.go('delete/plan'); },
+      }),
+      btn(S.home.actWipe, {
+        ic: 'wipe', test: 'act-wipe',
+        disabled: !!delWhy, title: delWhy ?? '',
+        onclick: () => { ctx.state.wipe = { disk: d.number, partition: p.number, verify: true, trim: false, plan: null }; ctx.go('wipe/options'); },
+      }),
+      btn(S.home.actProps, {
+        ic: 'tag', test: 'act-props',
+        disabled: !!propsWhy, title: propsWhy ?? '',
+        onclick: () => propsDialog(ctx, d, p),
       }),
       btn(S.home.actionClone, {
         ic: 'migrate', test: 'act-clone',

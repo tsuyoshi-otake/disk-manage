@@ -14,14 +14,27 @@ export const ALLOC_STEPS = [
   S.step.allocPlan, S.step.allocRun, S.step.allocDone,
 ];
 
+// steps + run/done positions per run kind; the op flows take theirs from S.op
+const KIND_INFO = {
+  clone: { steps: CLONE_STEPS, run: 4, done: 5 },
+  move: { steps: MOVE_STEPS, run: 4, done: 5 },
+  alloc: { steps: ALLOC_STEPS, run: 5, done: 6 },
+  resume: { steps: RESUME_STEPS, run: 1, done: 2 },
+};
+for (const [k, o] of Object.entries(S.op ?? {})) {
+  KIND_INFO[k] = { steps: o.steps, run: o.steps.length - 2, done: o.steps.length - 1 };
+}
+// the recover scan is shown inside step 0 of the recover flow
+KIND_INFO.recscan = { steps: S.op.recover.steps, run: 0, done: 3 };
+
 function stepsFor(kind) {
-  return kind === 'clone' ? CLONE_STEPS : kind === 'resume' ? RESUME_STEPS : kind === 'alloc' ? ALLOC_STEPS : MOVE_STEPS;
+  return KIND_INFO[kind]?.steps ?? MOVE_STEPS;
 }
 function runStepIdx(kind) {
-  return kind === 'resume' ? 1 : kind === 'alloc' ? 5 : 4;
+  return KIND_INFO[kind]?.run ?? 4;
 }
 function doneStepIdx(kind) {
-  return kind === 'resume' ? 2 : kind === 'alloc' ? 6 : 5;
+  return KIND_INFO[kind]?.done ?? 5;
 }
 
 export function wizFrame(ctx, steps, current, { title, why, safe, content, foot }) {
@@ -523,6 +536,14 @@ function movePlan(ctx, st) {
 
 // ============================ RUN / DONE ==================================
 
+// per-kind texts for the run screen (clone/move/alloc keep their bespoke copy)
+function runText(ctx, kind) {
+  if (kind === 'clone') return { runTitle: S.clone.runTitle, why: S.clone.runWhy, powerBody: S.clone.powerBody, cancelBody: S.clone.cancelBody };
+  if (kind === 'alloc') return { runTitle: S.alloc.runTitle, why: S.alloc.planSafe, powerBody: S.alloc.powerBody, cancelBody: S.alloc.cancelBody };
+  if (S.op?.[kind]) return { runTitle: S.op[kind].runTitle, why: '', powerBody: S.op[kind].powerBody, cancelBody: S.op[kind].cancelBody };
+  return { runTitle: S.move.runTitle, why: S.move.planSafe1, powerBody: S.move.powerBody, cancelBody: S.move.cancelBody };
+}
+
 export function runScreen(ctx, st) {
   const run = ctx.state.run;
   if (!run) return h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.run.waiting);
@@ -530,8 +551,7 @@ export function runScreen(ctx, st) {
   const ov = pct(run.overall.done, run.overall.total);
   const remaining = run.rate ? (run.overall.total - run.overall.done) / run.rate : null;
   const isClone = run.kind === 'clone';
-  const powerBody = isClone ? S.clone.powerBody : run.kind === 'alloc' ? S.alloc.powerBody : S.move.powerBody;
-  const cancelBody = isClone ? S.clone.cancelBody : run.kind === 'alloc' ? S.alloc.cancelBody : S.move.cancelBody;
+  const { runTitle, why: runWhy, powerBody, cancelBody } = runText(ctx, run.kind);
   guide.stick(
     guide.section('実行中の状態', guide.list([
       powerBody,
@@ -549,10 +569,9 @@ export function runScreen(ctx, st) {
       pt.total ? h('div', { class: 'rp-by' }, `${fmtBytes(pt.done)} / ${fmtBytes(pt.total)}`) : null)));
 
   const failed = run.error || (run.exit != null && run.exit !== 0 && !run.cancelled);
-  const runTitle = isClone ? S.clone.runTitle : run.kind === 'alloc' ? S.alloc.runTitle : S.move.runTitle;
   return wizFrame(ctx, kindSteps, runStepIdx(run.kind), {
     title: failed ? S.run.failedTitle : run.cancelled ? S.run.cancelled : run.done ? '仕上げをしています' : runTitle,
-    why: failed || run.cancelled ? '' : (isClone ? S.clone.runWhy : run.kind === 'alloc' ? S.alloc.planSafe : S.move.planSafe1),
+    why: failed || run.cancelled ? '' : runWhy,
     content: h('div', { class: 'run' },
       failed ? callout('danger', 'error', S.run.failedTitle, run.error ?? `終了コード ${run.exit}${run.stderr ? ` — ${run.stderr}` : ''}`) : null,
       run.cancelled ? callout('warn', 'warn', S.run.cancelled, cancelBody) : null,
@@ -571,7 +590,7 @@ export function runScreen(ctx, st) {
       rows,
       callout('info', 'power', S.clone.powerTitle, powerBody)),
     foot: failed || run.cancelled
-      ? [btn('計画へ戻る', { ic: 'arrowL', onclick: () => ctx.go(run.kind === 'clone' ? 'clone/plan' : run.kind === 'alloc' ? 'alloc/plan' : 'move/plan') }), btn('ディスク一覧へ', { kind: 'primary', onclick: () => ctx.go('home') })]
+      ? [btn('計画へ戻る', { ic: 'arrowL', onclick: () => ctx.go(run.kind === 'resume' ? 'resume' : run.kind === 'recover' ? 'recover/pick' : `${run.kind}/plan`) }), btn('ディスク一覧へ', { kind: 'primary', onclick: () => ctx.go('home') })]
       : [h('span', { class: 'run-note' }, cancelBody),
          btn(S.run.cancelRun, { kind: 'danger-ghost', ic: 'cancel', test: 'run-cancel', onclick: () => { ctx.cancelRun(); } })],
   });
@@ -589,13 +608,24 @@ export function doneScreen(ctx, st) {
     guide.section('完了', 'すべての処理が終わりました。下のチェックリストに沿って進めてください。', 'check')
   );
   const isAlloc = run?.kind === 'alloc';
-  const items = isClone ? [S.clone.next1, S.clone.next2] : isAlloc ? [S.alloc.next1, S.alloc.next2] : [];
+  const op = S.op?.[run?.kind];
+  // op flows pick their next-steps text from S.op (wipe/convert have variants)
+  const opItems = op ? [
+    op.next1,
+    run?.kind === 'wipe' ? (ctx.state.wipe?.partition == null ? op.nextDisk1 : op.nextPart1) : op.next2,
+    run?.kind === 'convert' ? (ctx.state.convert?.to === 'gpt' ? op.next2G : op.next2M) : null,
+  ] : [];
+  const items = isClone ? [S.clone.next1, S.clone.next2] : isAlloc ? [S.alloc.next1, S.alloc.next2] : opItems;
   const extend = isClone && done?.extend_c;
   const movedNote = isClone && done?.moved;
-  const isMove = !isClone && !isAlloc;
+  const isMove = !isClone && !isAlloc && !op;
   const isResume = run?.kind === 'resume';
-  const doneTitle = isAlloc ? S.alloc.doneTitle : isMove ? S.move.doneTitle : S.clone.doneTitle;
-  const doneWhy = isAlloc ? S.alloc.doneWhy : isMove ? S.move.doneWhy : S.clone.doneWhy;
+  const doneTitle = isAlloc ? S.alloc.doneTitle : isMove ? S.move.doneTitle
+    : run?.kind === 'convert' ? (ctx.state.convert?.to === 'gpt' ? op.doneTitleG : op.doneTitleM)
+    : op ? op.doneTitle : S.clone.doneTitle;
+  const doneWhy = isAlloc ? S.alloc.doneWhy : isMove ? S.move.doneWhy
+    : run?.kind === 'convert' ? (ctx.state.convert?.to === 'gpt' ? op.doneWhyG : op.doneWhyM)
+    : op ? op.doneWhy : S.clone.doneWhy;
   return wizFrame(ctx, stepsFor(run?.kind ?? 'clone'), doneStepIdx(run?.kind ?? 'clone'), {
     title: doneTitle,
     why: doneWhy,

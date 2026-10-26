@@ -600,3 +600,17 @@ b, strong { font-weight: 600; }
 .ck-act { display: flex; align-items: center; flex-wrap: wrap; gap: 10px; margin-top: 8px; }
 .ck-msg { font-size: 12.5px; color: var(--ink-2); }
 .ck-msg.bad { color: var(--danger); }
+
+/* per-disk action row (create / convert / recover / wipe) */
+.dacts { display: flex; gap: 6px; flex-wrap: wrap; margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.dacts .btn { padding: 4px 9px; font-size: 12px; }
+.seg.k-free.sel { outline: 2.5px solid var(--accent); outline-offset: 1.5px; background: color-mix(in srgb, var(--accent) 14%, var(--free-hatch)); }
+
+/* properties dialog (#15) */
+.prp-sec { margin-top: 14px; }
+.prp-sec > .prp-h { font-size: 12.5px; font-weight: 600; color: var(--ink-2); margin-bottom: 6px; }
+.prp-row { display: flex; align-items: center; gap: 8px; margin: 5px 0; flex-wrap: wrap; }
+.prp-row .prp-r { min-width: 0; }
+.prp-row .prp-c { display: flex; gap: 6px; align-items: center; }
+.prp-row select, .prp-row input[type=text] { font: inherit; padding: 4px 8px; }
+.prp-chg { color: var(--accent); font-weight: 600; }

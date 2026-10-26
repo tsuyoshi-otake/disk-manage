@@ -15,6 +15,15 @@ $routes = @(
   'move/disk', 'move/part', 'move/position', 'move/plan', 'move/run:frozen', 'move/done',
   'alloc/target', 'alloc/donor', 'alloc/size', 'alloc/checks', 'alloc/checks:pffail', 'alloc/checks:blockers', 'alloc/plan', 'alloc/run:frozen', 'alloc/done',
   'resume', 'resume:journal', 'resume:ajournal', 'resume/run:frozen',
+  'create/options', 'create/plan', 'create/run:frozen', 'create/done',
+  'delete/plan', 'delete/run:frozen', 'delete/done',
+  'format/options', 'format/plan', 'format/run:frozen', 'format/done',
+  'resize/size', 'resize/size:blockers', 'resize/plan', 'resize/run:frozen', 'resize/done',
+  'copy/target', 'copy/options', 'copy/plan', 'copy/run:frozen', 'copy/done',
+  'convert/plan', 'convert/run:frozen', 'convert/done',
+  'wipe/options', 'wipe/plan', 'wipe/run:frozen', 'wipe/done',
+  'recover/scan', 'recover/scan:frozen', 'recover/pick', 'recover/pick:nocand', 'recover/plan', 'recover/run:frozen', 'recover/done',
+  'home:misalign',
   'logs'
 )
 foreach ($theme in 'light', 'dark') {
