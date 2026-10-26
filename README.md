@@ -585,7 +585,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | 移行しながら C: を広げる (`--grow-c`) | — | ✅ | — | |
 | BitLocker のまま移行 (`--decrypt`) | — | ✅ データ / OS | — | 実験的 |
 | VSS スナップショット | ✅ | ✅ | ✅ 読み取りのみ | 実機は X: (HDD) で `examples/vss_probe.rs` |
-| MBR ⇔ GPT 変換 (`convert`) | — | — | — | 結合テストは `tests/convert-vhdx-test.ps1` (未実施)。クラッシュ安全性と変換規則は PBT で検証済み (下記) |
+| MBR ⇔ GPT 変換 (`convert`) | ✅ 512e / 4Kn | — | — | プライマリ + 論理 ×2 の往復、両方向の途中クラッシュ → 再実行で完了、ハッシュ + chkdsk。クラッシュ安全性と変換規則は PBT でも検証 (下記) |
 | 4Kn ディスク | ✅ | — | — | |
 
 ## テストの種類
