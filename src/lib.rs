@@ -28,6 +28,12 @@ pub mod partops;
 /// `resize`: shrink/extend one partition in place — direction, the extend
 /// ceiling, and the host-fact checks (NTFS, BitLocker, the Windows shrink floor)
 pub mod resize;
+/// `wipe`: zero-fill loops with `--verify` readback, and the whole-disk refusals
+/// (the partition refusals are partops' protection matrix)
+pub mod wipe;
+/// `recover`: deleted-partition candidates in unallocated space — boot-sector
+/// detection, BPB/MFT validation, and the restore-time checks
+pub mod recover;
 /// destination identity + typed confirmation before `--apply` writes, and the run log
 pub mod confirm;
 pub mod runlog;

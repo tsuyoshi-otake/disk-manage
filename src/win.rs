@@ -1160,6 +1160,66 @@ impl Disk {
         Some(u32::from_le_bytes(out[20..24].try_into().unwrap()))
     }
 
+    /// TrimEnabled of the device (StorageDeviceTrimProperty -> DEVICE_TRIM_DESCRIPTOR);
+    /// None when the device does not answer the query. `wipe --trim` reports rather
+    /// than aborts on a None/false.
+    pub fn trim_supported(&self) -> Option<bool> {
+        use windows_sys::Win32::System::Ioctl::{
+            PropertyStandardQuery, StorageDeviceTrimProperty, IOCTL_STORAGE_QUERY_PROPERTY, STORAGE_PROPERTY_QUERY,
+        };
+        let q = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceTrimProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        let input = unsafe { std::slice::from_raw_parts(&q as *const _ as *const u8, std::mem::size_of_val(&q)) };
+        let mut out = vec![0u8; std::mem::size_of::<windows_sys::Win32::System::Ioctl::DEVICE_TRIM_DESCRIPTOR>()];
+        let n = self.h.ioctl(IOCTL_STORAGE_QUERY_PROPERTY, input, &mut out).ok()?;
+        if n < 9 {
+            return None;
+        }
+        // Version, Size, then the BOOLEAN flag
+        Some(out[8] != 0)
+    }
+
+    /// DeviceDsmAction_Trim over [off, off+len) on the disk handle (disk-level DSM —
+    /// a volume handle would scope the ranges differently). The input is
+    /// DEVICE_DATA_MANAGEMENT_SET_ACTION + one DEVICE_DATA_SET_RANGE, declared by
+    /// hand because windows-sys carries the ioctl but not the header.
+    pub fn trim(&self, off: u64, len: u64) -> Result<(), String> {
+        use windows_sys::Win32::System::Ioctl::{DEVICE_DATA_SET_RANGE, IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES};
+        // ntddstor.h DEVICE_DATA_MANAGEMENT_SET_ACTION: the ranges' byte offset is
+        // measured from the start of the whole input buffer
+        #[repr(C)]
+        struct DsmInput {
+            size: u32,
+            action: u32,
+            flags: u32,
+            param_off: u32,
+            param_len: u32,
+            ranges_off: u32,
+            ranges_len: u32,
+        }
+        const DEVICE_DSM_ACTION_TRIM: u32 = 1;
+        const HDR: usize = std::mem::size_of::<DsmInput>();
+        let h = DsmInput {
+            size: (HDR + std::mem::size_of::<DEVICE_DATA_SET_RANGE>()) as u32,
+            action: DEVICE_DSM_ACTION_TRIM,
+            flags: 0,
+            param_off: 0,
+            param_len: 0,
+            ranges_off: HDR as u32,
+            ranges_len: std::mem::size_of::<DEVICE_DATA_SET_RANGE>() as u32,
+        };
+        let r = DEVICE_DATA_SET_RANGE { StartingOffset: off as i64, LengthInBytes: len };
+        let mut input = [0u8; HDR + std::mem::size_of::<DEVICE_DATA_SET_RANGE>()];
+        input[..HDR].copy_from_slice(unsafe { std::slice::from_raw_parts(&h as *const _ as *const u8, HDR) });
+        input[HDR..]
+            .copy_from_slice(unsafe { std::slice::from_raw_parts(&r as *const _ as *const u8, std::mem::size_of_val(&r)) });
+        self.h.ioctl(IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES, &input, &mut [])?;
+        Ok(())
+    }
+
     /// Who this disk is and what is on it, for the confirmation before a write and the run log.
     /// Best effort: what cannot be read stays empty (with no serial, the prompt asks for the
     /// size instead).

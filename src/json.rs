@@ -751,6 +751,122 @@ pub fn format_progress(percent: u32) -> Obj {
     o
 }
 
+/// The `plan` event of `partmove wipe`: the byte range to zero — a partition's
+/// (its GPT entry stays) or, without `partition`, the whole disk's, table
+/// included — plus the --verify/--trim flags and the refusal checklist.
+#[allow(clippy::too_many_arguments)]
+pub fn wipe_plan(
+    disk: u32,
+    part: Option<&crate::engine::Part>,
+    start: u64,
+    length: u64,
+    verify: bool,
+    trim: bool,
+    checks: &[alloc::Check],
+    apply: bool,
+    target: &DiskIdentity,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "wipe")
+        .num("disk", disk as u64)
+        .opt_num("partition", part.map(|p| p.number as u64));
+    if let Some(p) = part {
+        o.str("part_id", &p.id.to_string())
+            .str("kind", kind(&p.ptype))
+            .str("type_name", p.ptype.type_name());
+    }
+    o.num("start", start)
+        .num("length", length)
+        .bool("verify", verify)
+        .bool("trim", trim)
+        .arr("checks", checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("target", identity(target));
+    o
+}
+
+/// `{"event":"progress","phase":"wipe"|"verify"|"scan","done":…,"total":…,"rate":…}`.
+/// `scan` is the recover pass over unallocated space (`total` = gap bytes, the
+/// fast pass covers them in MiB-sized steps).
+pub fn phased_progress(phase: &str, done: u64, total: u64, rate: u64) -> Obj {
+    let mut o = event("progress");
+    o.str("phase", phase).num("done", done).num("total", total).num("rate", rate);
+    o
+}
+
+/// `{"event":"done","op":"wipe","seconds":…,"verified":…,"trim":…}`; `trim` is
+/// null without --trim, else "done" | "unsupported" | "failed" (a failure also
+/// sends a warning event).
+pub fn wipe_done(seconds: u64, verified: bool, trim: Option<&str>) -> Obj {
+    let mut o = event("done");
+    o.str("op", "wipe")
+        .num("seconds", seconds)
+        .bool("verified", verified)
+        .opt_str("trim", trim);
+    o
+}
+
+/// One recovered-partition candidate inside `candidates` and the recover `plan`.
+fn recover_candidate_json(n: u64, c: &crate::recover::Candidate) -> Val {
+    let mut o = Obj::new();
+    o.num("n", n)
+        .str("fs", c.fs.name())
+        .num("start", c.start)
+        .num("length", c.length)
+        .opt_str("label", c.label.as_deref())
+        .bool("via_backup", c.via_backup)
+        .str(
+            "confidence",
+            match c.confidence {
+                crate::recover::Confidence::High => "high",
+                crate::recover::Confidence::Low => "low",
+            },
+        )
+        .arr("notes", c.notes.iter().map(|s| Val::Str(s.clone())).collect());
+    Val::Obj(o.0)
+}
+
+/// `{"event":"candidates","disk":N,"deep":B,"scanned":S,"candidates":[…]}` — the
+/// recover scan result, emitted after every scan; `n` numbers what --pick uses.
+pub fn recover_candidates(disk: u32, deep: bool, scanned: u64, cands: &[crate::recover::Candidate]) -> Obj {
+    let mut o = event("candidates");
+    o.num("disk", disk as u64)
+        .bool("deep", deep)
+        .num("scanned", scanned)
+        .arr(
+            "candidates",
+            cands.iter().enumerate().map(|(i, c)| recover_candidate_json(i as u64 + 1, c)).collect(),
+        );
+    o
+}
+
+/// The `plan` event of `recover --apply --pick`: the candidate, the GPT slot it
+/// takes (basic data, a fresh unique GUID), and the restore checks.
+#[allow(clippy::too_many_arguments)]
+pub fn recover_plan(
+    disk: u32,
+    pick: u64,
+    c: &crate::recover::Candidate,
+    slot: Option<u32>,
+    part_id: &Guid,
+    checks: &[alloc::Check],
+    apply: bool,
+    target: &DiskIdentity,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "recover")
+        .num("disk", disk as u64)
+        .num("pick", pick)
+        .set("candidate", recover_candidate_json(pick, c))
+        .opt_num("partition", slot.map(u64::from))
+        .str("kind", "basic")
+        .str("part_id", &part_id.to_string())
+        .arr("checks", checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("target", identity(target));
+    o
+}
+
 /// The `plan` event of the small write commands (`letter`, `label`, `set-type`,
 /// `set-attr`): a shared header, then `f` adds the command's own fields.
 /// `changed:false` means the request was already true on disk (a no-op run:
