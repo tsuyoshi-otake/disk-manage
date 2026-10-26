@@ -307,6 +307,33 @@ pub async fn fix_pagefile(state: State<'_, AppState>, letters: Vec<String>) -> R
         .map_err(|e| e.to_string())?
 }
 
+/// Remedy for the shrink-blocker hibernation check: delete the running
+/// Windows' hiberfil.sys (`partmove hibernate --off --apply`). Disables
+/// hibernation and fast startup, effective at once — no reboot needed.
+#[tauri::command]
+pub async fn fix_hibernation(state: State<'_, AppState>) -> Result<Value, String> {
+    if running(&state) {
+        return Err("ほかの操作を実行中です".into());
+    }
+    tauri::async_runtime::spawn_blocking(|| run_oneshot("partmove.exe", cli::hibernate_off_args()))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// Remedy for the shrink-blocker shadow-storage check: delete every shadow copy
+/// (restore point) stored on `volume` (`partmove shadows --delete … --apply`).
+/// Destructive — the frontend makes the user confirm that explicitly first.
+#[tauri::command]
+pub async fn delete_shadows(state: State<'_, AppState>, volume: String) -> Result<Value, String> {
+    if running(&state) {
+        return Err("ほかの操作を実行中です".into());
+    }
+    let args = cli::shadows_delete_args(&volume)?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
 /// Seconds between 「今すぐ再起動」 and the restart: time to save work elsewhere or
 /// to take it back with `cancel_reboot`.
 pub const REBOOT_DELAY_S: u32 = 60;

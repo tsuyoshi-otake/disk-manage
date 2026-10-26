@@ -13,7 +13,7 @@ $routes = @(
   'clone/source', 'clone/target', 'clone/options', 'clone/plan', 'clone/plan:confirm',
   'clone/run:frozen', 'clone/done',
   'move/disk', 'move/part', 'move/position', 'move/plan', 'move/run:frozen', 'move/done',
-  'alloc/target', 'alloc/donor', 'alloc/size', 'alloc/checks', 'alloc/checks:pffail', 'alloc/plan', 'alloc/run:frozen', 'alloc/done',
+  'alloc/target', 'alloc/donor', 'alloc/size', 'alloc/checks', 'alloc/checks:pffail', 'alloc/checks:blockers', 'alloc/plan', 'alloc/run:frozen', 'alloc/done',
   'resume', 'resume:journal', 'resume:ajournal', 'resume/run:frozen',
   'logs'
 )

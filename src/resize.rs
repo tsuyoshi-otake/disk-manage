@@ -10,6 +10,7 @@
 //! single write: no journal, nothing to resume.
 
 use crate::alloc::{Check, Status};
+use crate::blockers;
 use crate::engine::{Layout, Part};
 use crate::guid::{self, Guid};
 
@@ -215,6 +216,9 @@ pub struct Host {
     pub supported: Option<Result<(u64, u64), String>>,
     /// hibernation on the volume's drive letters (only asked when shrinking)
     pub hibernation: Hibernation,
+    /// the shrink-blocker diagnosis: filled only when the request is below
+    /// Windows' floor — which immovable things hold it up (issue #13 stage A)
+    pub blockers: Option<blockers::Facts>,
 }
 
 /// The checks that need host facts. `force` is --force-system: it downgrades
@@ -272,23 +276,31 @@ pub fn host_checks(p: &Plan, h: &Host, force: bool) -> Vec<Check> {
                     "縮小可能な量",
                     format!("{} available, {} requested", mib(p.old_len - *min), mib(p.old_len - p.new_len)),
                 )),
-                Some(Ok((min, _))) => v.push(
-                    Check::new(
-                        "shrink",
-                        Status::Fail,
-                        "縮小可能な量",
-                        format!(
-                            "#{} を Windows が縮められるのは {} までです (要求 {})。ボリュームの後ろのほうに移動できないファイルがあるためです",
-                            p.num,
-                            gib(*min),
-                            gib(p.new_len)
-                        ),
-                    )
-                    .fix(format!(
-                        "サイズを {} 以上にしてください。ページファイル・休止状態 (powercfg /h off)・システムの復元ポイントなど、移動できないファイルを減らすと縮められる量が増えることがあります",
-                        gib(min.div_ceil(ALIGN) * ALIGN)
-                    )),
-                ),
+                Some(Ok((min, _))) => {
+                    v.push(
+                        Check::new(
+                            "shrink",
+                            Status::Fail,
+                            "縮小可能な量",
+                            format!(
+                                "#{} をオンラインで縮められるのは {} までです (要求 {})。ボリュームの後ろのほうに移動できないファイルがあるためです",
+                                p.num,
+                                gib(*min),
+                                gib(p.new_len)
+                            ),
+                        )
+                        .fix(format!(
+                            "サイズを {} 以上にしてください。{}",
+                            gib(min.div_ceil(ALIGN) * ALIGN),
+                            blockers::REMEDY_HINT
+                        )),
+                    );
+                    // which immovable things hold the floor (pagefile, hiberfil,
+                    // shadow storage) — collected by the CLI, diagnosed by blockers.rs
+                    if let Some(f) = &h.blockers {
+                        v.extend(blockers::checks(f));
+                    }
+                }
                 Some(Err(e)) => v.push(Check::new(
                     "shrink",
                     Status::Fail,

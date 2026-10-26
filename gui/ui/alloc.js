@@ -273,6 +273,35 @@ function remedy(ctx, action, onFixed) {
         },
       }),
     });
+  } else if (action.kind === 'hibernate_off') {
+    b = btn(S.alloc.hibBtn, {
+      kind: 'primary', cls: 'sm', ic: 'power', test: 'remedy-hibernate',
+      onclick: () => simpleDialog({
+        title: S.alloc.hibTitle, ic: 'power', body: S.alloc.hibBody, warn: S.alloc.hibWarn, okLabel: S.alloc.hibOk,
+        onOk: () => {
+          b.disabled = true;
+          msg.className = 'ck-msg'; msg.textContent = S.common.loading;
+          invoke('fix_hibernation')
+            .then(() => { msg.textContent = S.alloc.hibDone; onFixed(); })
+            .catch((e) => { b.disabled = false; fail(e); });
+        },
+      }),
+    });
+  } else if (action.kind === 'shadows_delete') {
+    b = btn(S.alloc.shBtn, {
+      kind: 'danger', cls: 'sm', ic: 'trash', test: 'remedy-shadows',
+      onclick: () => simpleDialog({
+        title: S.alloc.shTitle, ic: 'trash', body: S.alloc.shBody, warn: S.alloc.shWarn,
+        okLabel: S.alloc.shOk, okKind: 'danger',
+        onOk: () => {
+          b.disabled = true;
+          msg.className = 'ck-msg'; msg.textContent = S.common.loading;
+          invoke('delete_shadows', { volume: action.volume })
+            .then(() => { msg.textContent = S.alloc.shDone; onFixed(); })
+            .catch((e) => { b.disabled = false; fail(e); });
+        },
+      }),
+    });
   } else if (action.kind === 'reboot') {
     b = btn(S.alloc.rebootBtn, {
       kind: 'danger', cls: 'sm', ic: 'power', test: 'remedy-reboot',

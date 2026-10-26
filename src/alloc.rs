@@ -101,13 +101,19 @@ impl Check {
     }
 }
 
-/// A fix the user can apply from the GUI, named in the check's JSON as ction.
+/// A fix the user can apply from the GUI, named in the check's JSON as action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Action {
     /// partmove pagefile --off <letters> --apply: move the pagefile off these drives
     PagefileOff(Vec<String>),
     /// restart Windows (a changed pagefile setting takes effect at boot)
     Reboot,
+    /// partmove hibernate --off --apply: delete the running Windows' hiberfil.sys
+    /// via CallNtPowerInformation(SystemReserveHiberFile); no reboot, no shell-out
+    HibernateOff,
+    /// partmove shadows --delete <volume> --apply: delete the shadow copies
+    /// (restore points) whose diff area lives on the volume — destroys them
+    DeleteShadows(String),
 }
 
 /// What a pure-geometry plan knows. Host-dependent checks (pagefile, shrinkable

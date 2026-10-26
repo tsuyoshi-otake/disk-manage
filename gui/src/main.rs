@@ -23,6 +23,8 @@ fn main() {
             backend::cancel_run,
             backend::open_logs,
             backend::fix_pagefile,
+            backend::fix_hibernation,
+            backend::delete_shadows,
             backend::reboot,
             backend::cancel_reboot,
             backend::force_exit,

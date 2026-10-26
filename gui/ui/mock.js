@@ -177,20 +177,29 @@ function allocPlan({ disk: dnum, from, to, size }) {
   // size screen must cope (the real value on a VHDX was 1495003136).
   const room = Math.floor(((dnr.volume?.free ?? 0) - GiB) / MiB) * MiB + 12345;
   const need = Math.max(0, size - free); // what the gaps cannot provide falls to the donor
-  const over = need > room;
+  // `#alloc/...:blockers` pretends Windows' online floor was hit even for a
+  // small request, so the blocker diagnosis rows (issue #13 stage A) are
+  // visible in the preview
+  const demoBlockers = window.__MOCK_BLOCKERS__ === true;
+  const over = need > room || demoBlockers;
   const locked = moved.filter((p) => p.bitlocker).map((p) => `#${p.number}`);
   const checks = [
     { id: 'size', status: 'ok', name: 'サイズ', detail: `${fmtMiBLocal(size)}`, fix: '' },
     { id: 'parts', status: 'ok', name: 'パーティション', detail: `#${to} <- #${from}`, fix: '' },
     { id: 'movable', status: 'ok', name: '移動するパーティション', detail: moved.length ? moved.map((p) => `#${p.number}`).join(', ') : 'nothing moves', fix: '' },
-    ...(need > 0
-      ? [{ id: 'shrink', status: over ? 'fail' : 'ok', name: '縮小可能量', detail: over ? `${fmtMiBLocal(need)} は最大 ${fmtMiBLocal(room)} を超えています` : `${fmtMiBLocal(room)} available, ${fmtMiBLocal(need)} requested`, fix: over ? `サイズを ${fmtMiBLocal(room + free)} 以下にしてください` : '' }]
+    ...(need > 0 || demoBlockers
+      ? [{ id: 'shrink', status: over ? 'fail' : 'ok', name: '縮小可能量', detail: over ? `${fmtMiBLocal(Math.max(need, room + GiB))} は最大 ${fmtMiBLocal(room)} を超えています` : `${fmtMiBLocal(room)} available, ${fmtMiBLocal(need)} requested`, fix: over ? `サイズを ${fmtMiBLocal(room + free)} 以下にしてください。${REMEDY_HINT}` : '' }]
       : []),
     { id: 'bitlocker', status: locked.length ? 'fail' : 'ok', name: 'BitLocker', detail: locked.length ? `${locked.join(', ')} で有効です` : 'not present on moved partitions', fix: locked.length ? '移動するボリュームの BitLocker を解除してください' : '' },
     { id: 'system', status: 'ok', name: '実行中の Windows', detail: 'not moved', fix: '' },
     pagefileCheck(d, moved.find((p) => (p.volume?.letters ?? []).length > 0)),
     { id: 'winre', status: 'ok', name: 'WinRE', detail: winre ? `#${winre.number} — 実行中は一時的に無効化します` : 'not on moved partitions', fix: '' },
   ];
+  // the CLI appends the blocker diagnosis right after the failed shrink check
+  if (over) {
+    const at = checks.findIndex((c) => c.id === 'shrink');
+    checks.splice(at + 1, 0, ...blockerChecks(dnr));
+  }
   // the real CLI emits the plan, then an error event; the backend hands the GUI the
   // plan with that message in `blocked`
   const failed = checks.find((c) => c.status === 'fail');
@@ -223,6 +232,55 @@ function pagefileCheck(d, mp) {
   }
 }
 function fmtMiBLocal(b) { return `${Math.round(b / MiB)} MiB`; }
+
+// the fix text the CLI puts on the failed shrink check, shared by allocate/resize
+const REMEDY_HINT = '下の一覧の移動できないものを取り除くと、縮められる量が増えることがあります (取り除いたらもう一度チェックします)';
+
+// The online-shrink blocker diagnosis the CLI appends to a failed shrink check
+// (issue #13 stage A). `#alloc/...:blockers` pretends the donor's volume hosts
+// hiberfil + shadow storage so both remedies show; each fix clears its row on
+// the next plan fetch, mirroring the real re-measure. In reality the
+// hibernate_off button only appears on the running Windows' own volume — the
+// mock puts it on the donor so the remedy is visible.
+let blockerState = null;
+function blockers() {
+  blockerState ??= { hiberfil: true, shadows: true };
+  const on = window.__MOCK_BLOCKERS__ === true;
+  return { hiberfil: on && blockerState.hiberfil, shadows: on && blockerState.shadows };
+}
+function blockerChecks(dnr) {
+  const b = blockers();
+  const l = dnr.volume?.letters?.[0] ?? 'D:';
+  const vol = (dnr.volume?.path ?? '\\\\?\\Volume{?}\\').replace(/\\+$/, '');
+  const rows = [];
+  const pf = pagefileState();
+  if (pf === 'configured')
+    rows.push({ id: 'blocker_pagefile', status: 'fail', name: 'ページファイル',
+      detail: `${l} にページファイル (次の起動からここに作られます)。開かれているページファイルは移動できず、縮小を止めています`,
+      fix: `ページファイルを C: へ移して Windows を再起動してください (GUI では下のボタン、コマンドでは partmove pagefile --off ${l} --apply)`,
+      action: { kind: 'pagefile_off', letters: [l] } });
+  else if (pf === 'pending')
+    rows.push({ id: 'blocker_pagefile', status: 'fail', name: 'ページファイル',
+      detail: `${l} に使用中のページファイルがあります。設定からは外れていますが再起動するまでは残り、移動できないファイルとして縮小を止めています`,
+      fix: 'Windows を再起動してから、もう一度チェックしてください', action: { kind: 'reboot' } });
+  if (b.hiberfil)
+    rows.push({ id: 'blocker_hibernation', status: 'fail', name: '休止状態ファイル',
+      detail: `${l}\\hiberfil.sys (8.00 GiB) は実行中の Windows の休止状態用ファイルで、縮小を止めています`,
+      fix: '休止状態を無効にして hiberfil.sys を削除してください (高速スタートアップも無効になります。GUI では下のボタン、コマンドでは partmove hibernate --off --apply)',
+      action: { kind: 'hibernate_off' } });
+  if (b.shadows)
+    rows.push({ id: 'blocker_shadow', status: 'fail', name: '復元ポイント (シャドウ コピー)',
+      detail: 'このボリュームにシステムの復元ポイントの記憶域があります (3 個、使用中 5.00 GiB / 上限 16.00 GiB)。記憶域のファイルは移動できません',
+      fix: `このボリュームの復元ポイントをすべて削除してください — 削除した復元ポイントは元に戻せません (GUI では下のボタン、コマンドでは partmove shadows --delete ${l} --apply)`,
+      action: { kind: 'shadows_delete', volume: vol } });
+  if (!rows.length)
+    rows.push({ id: 'blocker_other', status: 'warn', name: '移動できないファイル',
+      detail: 'ページファイル・休止状態・復元ポイントのどれも見つかりませんでした。NTFS のメタデータ (MFT・$LogFile など) やそのほかの移動できないファイルが縮小を止めています',
+      fix: 'どのファイルが残っているかは特定できません。要求サイズを上げて試してください (オフラインでのさらなる縮小は今後対応予定です)' });
+  rows.push({ id: 'shrink_offline', status: 'warn', name: 'オフラインでの縮小',
+    detail: '移動できないファイルの先まで縮めるには NTFS を直接操作するオフライン処理が要ります。今後対応予定です (issue #13 後半)', fix: '' });
+  return rows;
+}
 
 function allocEvents(plan) {
   const evs = [{ event: 'plan', ...plan, apply: true }];
@@ -328,6 +386,14 @@ export function invoke(cmd, a = {}) {
       if (pagefileState() !== 'configured') return err(`no pagefile is configured on ${(a.letters ?? []).join(', ')}: nothing to change (restart Windows to release the one in use)`);
       pfState = 'pending';
       return P({ version: 1, system: 'C:', active: ['D:\\pagefile.sys'], configured: ['D:\\pagefile.sys 0 0'], after: ['C:\\pagefile.sys 0 0'], applied: true, reboot_required: true });
+    case 'fix_hibernation':
+      if (!blockers().hiberfil) return err('hibernate: hibernation is already off');
+      blockers(); blockerState.hiberfil = false;
+      return P({ version: 1, system: 'C:', path: 'C:\\hiberfil.sys', exists: true, size: 8589934592, applied: true });
+    case 'delete_shadows':
+      if (!blockers().shadows) return err(`no shadow storage found on ${a.volume ?? '?'}`);
+      blockers(); blockerState.shadows = false;
+      return P({ version: 1, volumes: [{ volume: a.volume, letters: ['D:'], snapshots: 0, used: 0, allocated: 0, maximum: 0 }], applied: true, deleted: 3 });
     case 'reboot':
       // the preview cannot restart anything: pretend Windows came back up
       pfState = 'clear';
