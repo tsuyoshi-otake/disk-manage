@@ -277,8 +277,8 @@ pub enum Step {
     FixHidden,
     /// the GPT entry lands: the partition exists from this write on
     Publish,
-    /// NTFS only, when the partition is bigger than the source: extend the
-    /// filesystem to it (Resize-Partition)
+    /// NTFS only, when the copy is bigger than the source: Publish wrote the entry
+    /// at the source length, Resize-Partition grows partition + filesystem
     ExtendFs,
 }
 

@@ -61,7 +61,9 @@ function Get-Hashes([string]$root) {
 
 try {
     # two free drive letters: the source volume (so it is mounted -> VSS) and --letter
-    $free = [char[]]([int][char]'E'..[int][char]'Z') | Where-Object { -not (Test-Path "${_}:\") }
+    # GetLogicalDrives also lists stale DOS-device links a dead volume left behind
+    $used = [IO.Directory]::GetLogicalDrives() | ForEach-Object { $_[0] }
+    $free = [char[]]([int][char]'M'..[int][char]'Z') | Where-Object { $_ -notin $used }
     if ($free.Count -lt 2) { throw "need two free drive letters" }
     $srcLetter = [char]$free[0]; $copyLetter = [char]$free[1]
 

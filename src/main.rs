@@ -3047,11 +3047,13 @@ fn cmd_copy(args: &[String]) -> Result<(), String> {
         }
     }
 
-    // Publish: the commit point — the GPT entry lands only now
+    // Publish: the commit point — the GPT entry lands only now. A grown copy is
+    // published at the source length first: Resize-Partition then grows the
+    // partition and the NTFS together (it refuses a partition already that size)
     let np = win::NewPart {
         number: e.index + 1,
         start: e.first_lba * ss,
-        length: plan.length,
+        length: if plan.grow_fs() { plan.src.length } else { plan.length },
         ptype: e.ptype,
         id: e.id,
         attrs: e.attrs,
@@ -3064,18 +3066,18 @@ fn cmd_copy(args: &[String]) -> Result<(), String> {
         let dev = win::wait_volume(dst_disk, np.start)?
             .ok_or("partition written, but Windows never surfaced its volume (extend the NTFS / assign the letter later)")?;
         if plan.grow_fs() {
-            // the copied NTFS still says the source's size; Resize-Partition grows
-            // it to the new partition and rewrites the boot sector's total sectors
-            win::resize_partition(dst_disk, np.number, np.length)?;
+            // published at the source length; Resize-Partition grows the partition
+            // and the copied NTFS (boot sector total sectors) to the planned length
+            win::resize_partition(dst_disk, np.number, plan.length)?;
             let b = win::read_sector(&dst_w, np.start, ss.max(512))?;
             let g = NtfsGeom::parse(&b).ok_or("partition written, but the copied NTFS does not read back")?;
-            if g.total_sectors * g.bytes_per_sector + g.bytes_per_sector < np.length {
+            if g.total_sectors * g.bytes_per_sector + g.bytes_per_sector < plan.length {
                 return Err(format!(
                     "partition written, but the NTFS did not extend (extend it later: Resize-Partition -DiskNumber {dst_disk} -PartitionNumber {})",
                     np.number
                 ));
             }
-            runlog::note(&[format!("extended NTFS to {} bytes", np.length)]);
+            runlog::note(&[format!("extended NTFS to {} bytes", plan.length)]);
         }
         if let partops::Letter::At(c) = plan.letter {
             win::assign_letter(&dev, c)?;
