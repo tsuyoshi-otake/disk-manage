@@ -420,20 +420,20 @@ ssdclone clone 0 N --decrypt --apply
 ## 機能ごとのテスト状況
 
 ✅ = 確認済み、— = 未確認。VHDX はホストに接続した仮想ディスク、VMware は仮想マシンの中で稼働中の
-Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 GB のシステムディスク) です。
+Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 GB のシステムディスクと、USB カードリーダーの 32 GB SD カード) です。
 
 | 機能 / 項目 | VHDX | VMware | 実機 | 備考 |
 |---|---|---|---|---|
 | **C: を広げる** (`allocate`、GUI) | — | ✅ 30 GiB | ✅ 19 GiB | VMware は WebView2 経由で実物の GUI を操作。実機は v0.3.2 で WinRE の手順が失敗し、v0.3.3 の再開で完了 |
-| C: を広げる (`allocate`、CLI) | — | ✅ 30 GiB | ✅ 20 GiB | GUI は内部でこの CLI を呼ぶ。実機のログは「利用例」に掲載 |
+| C: を広げる (`allocate`、CLI) | — | ✅ 30 GiB | ✅ 20 GiB / USB 1 GiB | GUI は内部でこの CLI を呼ぶ。実機のログは「利用例」に掲載。USB はシステムディスク以外で縮小 → スライド ×2 → 拡張 |
 | 稼働中のシステムディスク上での移動 | — | ✅ | ✅ | C: を使いながら D: と回復パーティションをずらす |
-| パーティションの移動 (`partmove move`) | ✅ 512e / 4Kn | ✅ | — | 実機では `allocate` の一部として動作 |
+| パーティションの移動 (`partmove move`) | ✅ 512e / 4Kn | ✅ | ✅ USB | USB は SD カード上の 12 GiB を +2 GiB 移動。システムディスクでは `allocate` の一部として動作 |
 | 途中で止まった作業の再開 (`resume`) | ✅ 強制終了 → 再開 | ✅ エラー → 再開 | ✅ エラー → 再開 | 電源断そのものはモデル検査と PBT で確認 |
 | 回復パーティションの移動と WinRE の再有効化 | — | ✅ | ✅ | VMware はセットアップ式の WinRE (v0.3.3 の修正) と `/setreimage` 式の両方 |
 | デュアルブート (移動した D: の Windows が起動) | — | ✅ Win10 | ✅ Win7 | 実機は 2 回の移動 (計 39 GiB) のあと、D: の Windows 7 がそのまま起動。BCD の修正は不要 |
 | ページファイルを C: へ移す (GUI のボタン、再起動、取り消し) | — | ✅ | ✅ | C: の空きが足りないときの拒否は VMware で確認 |
 | 事前チェックでの拒否 (ページファイルなど) | — | ✅ | ✅ | 理由と対処を GUI に表示 |
-| MBR・ダイナミックディスク・512 ↔ 4Kn の拒否 | ✅ | — | — | ディスクが無傷のことも確認 |
+| MBR・ダイナミックディスク・512 ↔ 4Kn の拒否 | ✅ | — | ✅ MBR | ディスクが無傷のことも確認。実機は MBR の SD カード (`move`、`ssdclone` の宛先) と HDD (`allocate`) |
 | OS の移行 (`ssdclone`) → 複製だけで起動 | ✅ データボリューム | ✅ | — | 読み戻し照合、ハッシュ、`Repair-Volume` |
 | 移行しながら C: を広げる (`--grow-c`) | — | ✅ | — | |
 | BitLocker のまま移行 (`--decrypt`) | — | ✅ データ / OS | — | 実験的 |
@@ -516,6 +516,19 @@ v0.3.2 はそこへ `/setreimage` して「指定されたパスに有効なイ�
    `Repair-Volume -Scan` は C:, D: とも NoErrorsFound。ログは「利用例: コマンドラインで…」に掲載。
 5. 2 回の移動で D: は元の位置から 39 GiB 後ろへずれたが、ブートメニューから D: の Windows 7 がそのまま
    起動した。BCD はパーティションを GUID で指しており、partmove は GUID を変えずに移動するため、修正は不要。
+
+実機 USB (2026-10-26): PASS。USB カードリーダー (Generic- Multi-Card、リムーバブル) の 32 GB SDHC カード。
+1. MBR のままのカードへの `move` と HDD (X:) への `allocate` は「MBR disks are not supported」、カードを
+   `ssdclone` の宛先にすると「wipe it first」で拒否し、何も書かないことを確認。
+2. `diskpart` の `clean` + `convert gpt` (リムーバブルでは `Clear-Disk` / `Set-Disk` が Not Supported) のあと、
+   `TC 8 GiB | 回復タイプ 600 MiB | (空き 2 GiB) | TD 12 GiB` を作り、ランダムなファイル 278 個を書いてハッシュを記録。
+3. `partmove move 2 3 --by +2G --apply`: 2769 秒 (約 4.4 MiB/s、カードの書き込み速度)。ハッシュ 278/278 一致、chkdsk 異常なし。
+4. `partmove allocate 2 --from 3 --to 1 --size 1G --apply` (TD 縮小 → TD と回復を右へ → TC 拡張): 2553 秒。
+   ハッシュ 278/278 一致、chkdsk 異常なし、TC 8 → 9 GiB、TD 12 → 11 GiB。
+5. リムーバブルメディアには VSS が使えないため、`Repair-Volume -Scan` は「A snapshot error occurred」で失敗する。
+   検証は読み取り専用の `chkdsk` で行った。
+この検証で見つけた改善点: 既存の空きを使わずにスライドする (#30)、空き領域までコピーする (#31)、
+2 つ目以降の移動で転送速度の表示が低すぎる (#32 で修正)。
 
 VMware テストの前提: VMware Workstation 15.5 以降 (Hyper-V 有効のホストでは WHP 経由で動く)、
 Windows 11 評価版 ISO (`-Iso`)、`-Dir` (既定 `X:\Virtual Machines\ssdclone-test`) に約 60 GB。
