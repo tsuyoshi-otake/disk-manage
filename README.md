@@ -27,6 +27,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 |---|---|---|
 | **C: を広げる** | `C: | 回復 | D:` のように C: の後ろに別のパーティションがあっても、D: の空きを C: へ回す。間の回復パーティションと D: を後ろへずらし、WinRE も移動先で有効に戻す | 空き領域の割り当て / パーティションのサイズ変更・移動 |
 | **パーティションを移動** | パーティションをデータごと同じディスク上の別の位置へスライドする (GUID はそのままなので BCD も無修正) | パーティションの移動 |
+| **作成・削除・フォーマット** | 空き領域に GPT パーティションを作ってフォーマット・ドライブ文字の割り当てまで行う、パーティションを消す、ファイルシステムを上書きする (CLI のみ) | パーティションの作成 / 削除 / フォーマット |
 | **OS を SSD/HDD に移行** | 起動中の Windows のシステムディスクを VSS スナップショットから別のディスクへ複製し、そのまま起動できるようにする。複製先を大きくするなら C: を広げて複製 (`--grow-c`)。BitLocker を掛けたままの複製も可能 (実験的) | OS の移行 / ディスクのクローン |
 | **ページファイルの移動** | D: のページファイルが縮小を邪魔するとき、C: へ移して再起動するところまで GUI のボタンで行う | — |
 | **中断した作業を再開** | すべての手順を 1 本のジャーナルに記録し、電源断やエラーで止まっても続きから再開する | — |
@@ -44,8 +45,8 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 - 正しさは TLA+ のモデル検査、プロパティベーステスト、VHDX と VMware の仮想マシンでの通し試験で確かめている
   (下記「検証」)。
 
-まだできないこと (GUI の「今後追加予定」): パーティションの作成・削除・フォーマット、単独での縮小・拡張、
-動かせないファイルがある場合の起動時実行 / WinPE ブートメディア、ドライブ文字・ラベル・属性の変更、
+まだできないこと (GUI の「今後追加予定」): 単独での縮小・拡張、動かせないファイルがある場合の起動時実行 /
+WinPE ブートメディア、ドライブ文字・ラベル・属性の変更、
 MBR ⇔ GPT 変換、パーティションのコピー・結合・分割、ディスクの消去。これらは今のところ Windows 標準の
 「ディスクの管理」や市販ソフトを使ってください。
 
@@ -271,6 +272,33 @@ partmove allocate <disk#> --from <part#> --to <part#> --size <n> [--journal <fil
   v0.3.3 を入れて `resume` (GUI の「再開」) すれば続きから完走する)
 - `--json` で計画・各ステップ・進捗を機械可読で出力する (GUI が使う。[docs/json-protocol.md](docs/json-protocol.md))
 
+## create / delete / format (作成・削除・フォーマット)
+
+GPT ディスクの空き領域にパーティションを作る、既存のパーティションを消す、
+ファイルシステムを上書きするコマンド (CLI のみ):
+
+```
+partmove create <disk#> --size <n> [--offset <o>] [--type data|esp|msr|recovery] [--fs ntfs|fat32|exfat|none] [--label <l>] [--letter <X>|--no-letter] [--apply] ...
+partmove delete <disk#> <part#> [--force-system] [--apply] ...
+partmove format <disk#> <part#> --fs ntfs|fat32|exfat [--label <l>] [--full] [--force-system] [--apply] ...
+```
+
+- 3 つとも他のコマンドと同じく、`--apply` がない限り何を書くかを表示するだけ (dry run)。
+  `--apply` は宛先のシリアル確認と実行ログに従う
+- `create`: `--offset` 省略なら `--size` (MiB に切り上げ) が入る一番手前の空き領域を選ぶ。
+  位置・長さは必ず 1 MiB 単位。`--type` は GPT タイプ、`--fs` 省略時は NTFS
+  (ESP なら FAT32、MSR なら none)。`--letter` でドライブ文字を指定、`--no-letter` で
+  割り当てない (GPT の属性にも記録される)。ベーシック GPT 以外 (MBR・ダイナミック・
+  Storage Spaces) は他と同じく拒否
+- `delete`: マウント中のボリュームは先にロックして dismount してから GPT エントリを消す
+- `format`: パーティション上のボリュームを FMIFS の `FormatEx` でフォーマットする
+  (format.com や diskpart は使わない)。`--full` で完全フォーマット (既定はクイック)
+- `delete`/`format` は ESP・MSR・回復パーティション、ページファイルや BitLocker のある
+  パーティションを `--force-system` なしでは拒否する。ただし**動作中の Windows 自身の
+  パーティションと、その Windows が起動した ESP はフラグを付けても絶対に触らない**
+- これら 3 つは 1 回のパーティションテーブル書き換えで終わるのでジャーナルは書かない
+  (クラッシュしても resume の対象ではなく、エントリだけ残る可能性はある)
+
 ## 安全設計
 
 | 仕組み | 理由 |
@@ -440,6 +468,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | ページファイルを C: へ移す (GUI のボタン、再起動、取り消し) | — | ✅ | ✅ | C: の空きが足りないときの拒否は VMware で確認 |
 | 事前チェックでの拒否 (ページファイルなど) | — | ✅ | ✅ | 理由と対処を GUI に表示 |
 | MBR・ダイナミックディスク・512 ↔ 4Kn の拒否 | ✅ | — | ✅ MBR | ディスクが無傷のことも確認。実機は MBR の SD カード (`move`、`ssdclone` の宛先) と HDD (`allocate`) |
+| パーティションの作成・削除・フォーマット | — | — | — | `tests/partops-vhdx-test.ps1` を用意 (まだ未実施) |
 | OS の移行 (`ssdclone`) → 複製だけで起動 | ✅ データボリューム | ✅ | ✅ USB 宛先 (データ) | 読み戻し照合、ハッシュ、`Repair-Volume`。実機は VHDX → SD カードの複製のみで、起動はまだ |
 | 移行しながら C: を広げる (`--grow-c`) | — | ✅ | — | |
 | BitLocker のまま移行 (`--decrypt`) | — | ✅ データ / OS | — | 実験的 |
@@ -461,6 +490,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (ssdclone) | `tests/clone-vhdx-test.ps1`: partmove のテスト VHDX (マウント中、VSS 経由) を 5 GB の空 VHDX へ複製 → 元を外して複製をオンライン → 全ファイルのハッシュ照合 + chkdsk (512e → 512e と 4Kn → 4Kn で確認済み) | 管理者 pwsh で `pwsh -File tests\clone-vhdx-test.ps1 [-Dir <作業フォルダ>]` (vhdx-test と同じフォルダ) |
 | VHDX (拒否) | `tests/refuse-vhdx-test.ps1`: MBR ディスク、512 ↔ 4Kn の複製、ダイナミックディスクを両ツールが `--apply` でも拒否し、ディスクが無傷 (ジャーナルも残さない) ことを確認 | 管理者 pwsh で `pwsh -File tests\refuse-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (allocate、空きあり) | `tests/alloc-gap-vhdx-test.ps1`: C、回復、空き 512 MiB、D の順に並べ、空きで足りる 256 MiB (回復だけ移動、D は無傷) と足りない 512 MiB (D を 256 MiB 縮小) の 2 回。計画の手順、配置、ハッシュ、chkdsk を確認 | 管理者 pwsh で `pwsh -File tests\alloc-gap-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
+| VHDX (作成/削除/フォーマット) | `tests/partops-vhdx-test.ps1`: ESP/MSR/回復のある 4 GB VHDX で、作成 → NTFS フォーマット → ファイルのハッシュ照合 → exFAT へ再フォーマット → マウント中の削除、作成の `--json` 計画、`--fs none --no-letter`、`--type recovery --offset`、保護パーティションの拒否と `--force-system` での解除まで確認 | 管理者 pwsh で `pwsh -File tests\partops-vhdx-test.ps1 [-Dir <作業フォルダ>]` (まだ未実施) |
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
 | VSS (ホスト) | `examples/vss_probe.rs`: 指定したボリュームを 1 つのスナップショットセットに入れ、ライターの状態を表示し、スナップショットデバイスからビットマップとブートセクタを読む (ライブのボリュームと比較)。`--file` でそのファイルがスナップショットにあるか、`--autorecovery` で自動回復ありの場合と比べられる。`--hold` 中に強制終了すれば、VSS がスナップショットを消すことを確認できる | 管理者で `cargo run --release --example vss_probe -- X: [<ボリューム>...] [--autorecovery] [--file <パス>] [--hold <秒>]` |
 
@@ -565,6 +595,8 @@ src/
   win.rs                       Win32 (ディスク/ボリューム IOCTL、特権)
   vss.rs                       VSS リクエスター (IVssBackupComponents: スナップショットセット、ライター)
   alloc.rs                     partmove allocate の複合ステップ計画・ジャーナル・再開
+  partops.rs                   create/delete/format の計画 (空き領域検索・GPT エントリ・保護拒否。Win32 非依存)
+  fmt.rs                       fmifs.dll FormatEx のバインド (フォーマット処理本体。format.com/diskpart は使わない)
   json.rs                      --json のイベント出力 (docs/json-protocol.md)
   pagefile.rs                  ページファイル設定 (PagingFiles) の判定と partmove pagefile --off の変更内容
   main.rs                      partmove CLI
@@ -588,7 +620,7 @@ tests/                         PBT (Rust) と VHDX / VMware の結合テスト (
 - **プルリクエスト:** 小さな修正はそのまま、大きな変更は先に Issue で方針を相談してください。
   `cargo test --release` が通ること、ディスクに書き込む処理を変えたら VHDX / VMware のテスト
   (上記「検証」) で確かめたことを書き添えてください。
-- **手伝ってほしいこと:** 「まだできないこと」に挙げた機能 (パーティションの作成・削除、
+- **手伝ってほしいこと:** 「まだできないこと」に挙げた機能 (単独での縮小・拡張、
   MBR ⇔ GPT 変換、WinPE ブートメディアなど)、コード署名 ([#8](../../issues/8))、
   Windows 10・NVMe (RST / VMD)・4Kn の物理ディスクでの検証、英語版の README と GUI。
 

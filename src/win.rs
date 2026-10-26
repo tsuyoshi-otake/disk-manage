@@ -11,7 +11,8 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers, GetDiskFreeSpaceExW,
-    GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, MoveFileExW, ReadFile, SetFilePointerEx, WriteFile,
+    GetLogicalDrives, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, MoveFileExW, ReadFile,
+    SetFilePointerEx, SetVolumeMountPointW, WriteFile,
     FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
 };
@@ -683,6 +684,133 @@ impl Disk {
     }
 }
 
+/// A new GPT partition as `create` writes it.
+pub struct NewPart {
+    /// 1-based GPT slot
+    pub number: u32,
+    /// byte offset
+    pub start: u64,
+    /// bytes
+    pub length: u64,
+    pub ptype: Guid,
+    /// the partition's unique id, minted when the plan was made (the plan text and the
+    /// JSON event show exactly the entry that is written)
+    pub id: Guid,
+    /// GPT attributes
+    pub attrs: u64,
+}
+
+impl Disk {
+    /// Fill GPT slot `p.number` with a new partition, through the same whole-table
+    /// SET_DRIVE_LAYOUT_EX write as `set_part` (every entry marked rewrite, the target
+    /// slot filled in), then re-read the table to prove the entry landed.
+    pub fn create_partition(&self, p: &NewPart) -> Result<(), String> {
+        let (mut buf, got) = self.raw_layout()?;
+        let count = {
+            let (head, entries) = Self::split_layout(&mut buf, got);
+            let count = head.map(|h| h.count).unwrap_or(0);
+            if count > entries.len() {
+                return Err("layout holds more partitions than the buffer".into());
+            }
+            for e in entries.iter_mut() {
+                e.RewritePartition = 1;
+            }
+            count
+        };
+        let slot = p.number as usize;
+        if slot == 0 || slot > (LAYOUT_BUF - HEAD) / ENTRY {
+            return Err(format!("GPT slot {slot} is out of range"));
+        }
+        if count < slot {
+            // Windows reports every GPT slot; if a driver reports only used entries,
+            // grow the buffer so the new partition still sits at index slot-1
+            let b = buf.as_mut_ptr() as *mut u8;
+            unsafe {
+                std::ptr::write_bytes(b.add(HEAD + count * ENTRY), 0, (slot - count) * ENTRY);
+                std::ptr::write_unaligned(b.add(4) as *mut u32, slot as u32);
+            }
+        }
+        let n = count.max(slot);
+        let entries =
+            unsafe { std::slice::from_raw_parts_mut((buf.as_mut_ptr() as *mut u8).add(HEAD) as *mut PARTITION_INFORMATION_EX, n) };
+        let e = &mut entries[slot - 1];
+        if e.PartitionLength != 0 {
+            return Err(format!("GPT slot {slot} is in use"));
+        }
+        *e = unsafe { std::mem::zeroed() };
+        e.PartitionStyle = PARTITION_STYLE_GPT;
+        e.StartingOffset = p.start as i64;
+        e.PartitionLength = p.length as i64;
+        e.PartitionNumber = p.number;
+        e.RewritePartition = 1;
+        let g = unsafe { &mut e.Anonymous.Gpt };
+        g.PartitionType = guid_to_win(p.ptype);
+        g.PartitionId = guid_to_win(p.id);
+        g.Attributes = p.attrs;
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, HEAD + n * ENTRY) };
+        self.h.ioctl(IOCTL_DISK_SET_DRIVE_LAYOUT_EX, bytes, &mut [])?;
+        if unsafe { FlushFileBuffers(self.h.0) } == 0 {
+            return Err(last_err("flush after layout change"));
+        }
+        let _ = self.h.ioctl(IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+        let (mut buf, got) = self.raw_layout()?;
+        let (_, entries) = Self::split_layout(&mut buf, got);
+        let e = entries
+            .iter()
+            .find(|e| e.PartitionLength > 0 && guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionId }) == p.id)
+            .ok_or("new partition vanished from the table after layout update")?;
+        if e.StartingOffset as u64 != p.start
+            || e.PartitionLength as u64 != p.length
+            || guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionType }) != p.ptype
+        {
+            return Err("layout update did not stick".into());
+        }
+        Ok(())
+    }
+
+    /// Free the GPT slot holding partition `id`: its entry goes back in the table write
+    /// with a zeroed body (PartitionLength 0 clears it). The volume on it must already
+    /// be locked and dismounted (`lock_volume`) or the layout write is refused.
+    pub fn delete_partition(&self, id: &Guid) -> Result<(), String> {
+        let (mut buf, got) = self.raw_layout()?;
+        let (head, entries) = Self::split_layout(&mut buf, got);
+        let count = head.map(|h| h.count).unwrap_or(0);
+        if count > entries.len() {
+            return Err("layout holds more partitions than the buffer".into());
+        }
+        let mut found = false;
+        for e in entries.iter_mut() {
+            e.RewritePartition = 1;
+            if e.PartitionLength > 0 && guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionId }) == *id {
+                // an entry is deleted by rewriting it as an empty one: zero it, keep the
+                // slot's style/number coherent, and put the rewrite flag back — without
+                // it the ioctl keeps the on-disk entry and the delete silently no-ops
+                let number = e.PartitionNumber;
+                *e = unsafe { std::mem::zeroed() };
+                e.PartitionStyle = PARTITION_STYLE_GPT;
+                e.PartitionNumber = number;
+                e.RewritePartition = 1;
+                found = true;
+            }
+        }
+        if !found {
+            return Err(format!("partition {id} not in layout"));
+        }
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, HEAD + count * ENTRY) };
+        self.h.ioctl(IOCTL_DISK_SET_DRIVE_LAYOUT_EX, bytes, &mut [])?;
+        if unsafe { FlushFileBuffers(self.h.0) } == 0 {
+            return Err(last_err("flush after layout change"));
+        }
+        let _ = self.h.ioctl(IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+        let (mut buf, got) = self.raw_layout()?;
+        let (_, entries) = Self::split_layout(&mut buf, got);
+        if entries.iter().any(|e| guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionId }) == *id) {
+            return Err("partition is still in the table after the delete".into());
+        }
+        Ok(())
+    }
+}
+
 impl Disk {
     /// Partition style and the types of the (non-empty) partitions, as Windows reports them.
     fn kinds(style: u32, entries: &[PARTITION_INFORMATION_EX]) -> (Style, Vec<PartType>) {
@@ -1194,4 +1322,58 @@ fn stage_winre(disk: u32, part: u32, wim: &Path) -> Result<(), String> {
         wim = q(wim),
     ))
     .map(|_| ())
+}
+
+/// Get-Partition's IsSystem (the ESP the running Windows booted from on this disk) and
+/// IsBoot (the partition it runs from) — the two flags delete/format refuse on sight.
+pub fn partition_flags(disk: u32, part: u32) -> Result<(bool, bool), String> {
+    let out = powershell(&format!(
+        "$p = Get-Partition -DiskNumber {disk} -PartitionNumber {part} -ErrorAction Stop; \
+         \"{{0}} {{1}}\" -f [int]$p.IsSystem,[int]$p.IsBoot"
+    ))?;
+    let mut it = out.split_whitespace();
+    match (it.next(), it.next()) {
+        (Some(s), Some(b)) => Ok((s == "1", b == "1")),
+        _ => Err(format!("Get-Partition returned {out:?}")),
+    }
+}
+
+/// A fresh GUID (CoCreateGuid), for a new partition's unique id.
+pub fn new_guid() -> Result<Guid, String> {
+    use windows_sys::Win32::System::Com::CoCreateGuid;
+    let mut g = windows_sys::core::GUID { data1: 0, data2: 0, data3: 0, data4: [0; 8] };
+    let r = unsafe { CoCreateGuid(&mut g) };
+    if r < 0 {
+        return Err(format!("CoCreateGuid failed (HRESULT {r:#x})"));
+    }
+    Ok(guid_from_win(&g))
+}
+
+/// The volume GUID path covering disk/offset once Windows surfaces it; partition arrival
+/// after a layout write is asynchronous (PNP), so poll for a while. Ok(None) means no
+/// volume appeared — expected for types that get no volume (MSR), so it is not an error.
+pub fn wait_volume(disk: u32, start: u64) -> Result<Option<String>, String> {
+    for _ in 0..40 {
+        if let Some(v) = volume_at(disk, start)? {
+            return Ok(Some(v));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    Ok(None)
+}
+
+/// Drive letters not in use anywhere (the GetLogicalDrives bitmask).
+pub fn free_letters() -> Vec<char> {
+    let used = unsafe { GetLogicalDrives() };
+    (b'A'..=b'Z').filter(|c| used & (1 << (c - b'A')) == 0).map(char::from).collect()
+}
+
+/// Mount the volume at `dev` (a \\?\Volume{guid} path) on a drive letter.
+pub fn assign_letter(dev: &str, letter: char) -> Result<(), String> {
+    let mount = wide(&format!("{}:\\", letter.to_ascii_uppercase()));
+    let name = wide(&format!("{}\\", dev.trim_end_matches('\\')));
+    if unsafe { SetVolumeMountPointW(mount.as_ptr(), name.as_ptr()) } == 0 {
+        return Err(last_err(&format!("assign {letter}: to {dev}")));
+    }
+    Ok(())
 }

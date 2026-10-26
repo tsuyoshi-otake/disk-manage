@@ -23,6 +23,9 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     target. One journal text file covers every step plus the in-flight inner move journal,
     so resume after a crash mid-move works. All step GUIDs are validated against the
     current disk before any real op runs.
+  - `partops.rs`: `partmove create`/`delete`/`format` planning — the first-fit free-extent
+    search, the GPT entry a create writes, and the protection refusals (ESP/MSR/recovery,
+    pagefile, BitLocker; never the running Windows' partition or its boot ESP).
   - `pagefile.rs`: PagingFiles entries: which moved drives hold a pagefile (configured vs
     reboot pending) and what `partmove pagefile --off` writes. Allocate's pagefile check
     carries an `action` (pagefile_off / reboot) that the GUI offers as a button. Never run
@@ -38,6 +41,8 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     and the run log.
 - `src/win.rs`: every Win32 call (disk/volume IOCTLs, volume bitmap, retrieval pointers,
   SeBackupPrivilege). It is covered only by the VHDX/VMware tests.
+- `src/fmt.rs` (partmove binary): the fmifs.dll `FormatEx` raw-dylib binding — the format
+  engine itself (format.com/diskpart/PowerShell are never shelled out to).
 - `src/vss.rs`: the VSS requester (IVssBackupComponents through raw vtables, vssapi.dll via
   raw-dylib): one snapshot set for all volumes, writers involved. `examples/vss_probe.rs` drives
   it on the host.
@@ -98,6 +103,7 @@ Elevated pwsh 7, from the repo root:
 pwsh -File tests\vhdx-test.ps1 [-CrashTest] [-SectorSize 4096]   # partmove on a 4 GB VHDX (-CrashTest: --crash-after 7, exit 99, resume)
 pwsh -File tests\clone-vhdx-test.ps1          # ssdclone test.vhdx -> clone.vhdx, same sector size (run vhdx-test first)
 pwsh -File tests\refuse-vhdx-test.ps1         # MBR / 512<->4Kn / dynamic disks refused with --apply, disks unchanged
+pwsh -File tests\partops-vhdx-test.ps1        # create -> format -> files+hashes -> delete + ESP/MSR/recovery refusals on a 4 GB VHDX
 pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
 ```
 The VMware test needs the Windows 11 eval ISO at `X:\Download\win11eval\` and VMware Workstation
