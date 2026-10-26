@@ -434,7 +434,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | ページファイルを C: へ移す (GUI のボタン、再起動、取り消し) | — | ✅ | ✅ | C: の空きが足りないときの拒否は VMware で確認 |
 | 事前チェックでの拒否 (ページファイルなど) | — | ✅ | ✅ | 理由と対処を GUI に表示 |
 | MBR・ダイナミックディスク・512 ↔ 4Kn の拒否 | ✅ | — | ✅ MBR | ディスクが無傷のことも確認。実機は MBR の SD カード (`move`、`ssdclone` の宛先) と HDD (`allocate`) |
-| OS の移行 (`ssdclone`) → 複製だけで起動 | ✅ データボリューム | ✅ | — | 読み戻し照合、ハッシュ、`Repair-Volume` |
+| OS の移行 (`ssdclone`) → 複製だけで起動 | ✅ データボリューム | ✅ | ✅ USB 宛先 (データ) | 読み戻し照合、ハッシュ、`Repair-Volume`。実機は VHDX → SD カードの複製のみで、起動はまだ |
 | 移行しながら C: を広げる (`--grow-c`) | — | ✅ | — | |
 | BitLocker のまま移行 (`--decrypt`) | — | ✅ データ / OS | — | 実験的 |
 | VSS スナップショット | ✅ | ✅ | ✅ 読み取りのみ | 実機は X: (HDD) で `examples/vss_probe.rs` |
@@ -527,6 +527,11 @@ v0.3.2 はそこへ `/setreimage` して「指定されたパスに有効なイ�
    ハッシュ 278/278 一致、chkdsk 異常なし、TC 8 → 9 GiB、TD 12 → 11 GiB。
 5. リムーバブルメディアには VSS が使えないため、`Repair-Volume -Scan` は「A snapshot error occurred」で失敗する。
    検証は読み取り専用の `chkdsk` で行った。
+6. `ssdclone clone <VHDX> 2 --apply` (4 GiB の `MSR | C | 回復 | D` をマウントしたまま VSS 経由でカードへ): 125 秒、
+   読み戻し照合込み。元を外したあともカードは OfflineReason=Collision のまま残り、`diskpart` の `online disk` は
+   リムーバブルで失敗したが `Set-Disk -IsOffline $false` でオンラインにできた。ハッシュ一致、3 ボリュームとも chkdsk 異常なし。
+   `--grow-c` は複製元が稼働中の Windows でないと拒否する (仕様どおり、何も書かない)。
+7. 最後にカードを元の状態 (MBR、NTFS 1 つ) に戻した。
 この検証で見つけた改善点: 既存の空きを使わずにスライドする (#30)、空き領域までコピーする (#31)、
 2 つ目以降の移動で転送速度の表示が低すぎる (#32 で修正)。
 
