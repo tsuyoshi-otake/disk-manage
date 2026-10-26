@@ -19,7 +19,7 @@ mod win;
 use partmove::alloc::{self, AllocJournal, AllocStore};
 use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::support::{self, PartType, Style};
-use partmove::{attr, bitlocker, confirm, guid, json, pagefile, partops, resize, runlog};
+use partmove::{attr, bitlocker, confirm, convert, guid, json, pagefile, partops, resize, runlog};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -98,6 +98,7 @@ fn main() {
         Some("move") => cmd_move(&args[1..]),
         Some("allocate") => cmd_allocate(&args[1..]),
         Some("create") => cmd_create(&args[1..]),
+        Some("convert") => cmd_convert(&args[1..]),
         Some("delete") => cmd_delete(&args[1..]),
         Some("format") => cmd_format(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
@@ -125,6 +126,7 @@ fn main() {
                  [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) \
                  [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove convert <disk#> --to gpt|mbr [--apply] [--json] [--yes] [--log <file>]\n  \
                  partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove letter <disk#> <partition#> (--set <X> | --remove) \
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
@@ -150,11 +152,14 @@ fn main() {
                  The running Windows' letter and pagefile drives cannot be removed.\n\
                  set-type / set-attr edit the GPT entry: ESP, MSR and the system disk's recovery \
                  partitions need --force-system; the running Windows' own partition and a MOVING one are \
-                 never changed. MBR disks are refused everywhere (GPT only).\n\
+                 never changed. These refuse MBR disks (GPT only).\n\
                  resize shrinks or extends one NTFS partition in place (filesystem and GPT entry \
                  together): shrink down to Windows' floor of immovable files, extend only into the \
                  free space directly after — to grow a partition by taking space from a later one, \
                  use allocate. Sizes stay 1 MiB aligned.\n\
+                 convert switches a data disk between MBR and GPT without touching partition data \
+                 (every partition keeps its byte range); re-running it finishes a crashed \
+                 conversion. The disk that runs Windows is refused, always.\n\
                  pagefile lists the pagefiles; --off takes them off a drive (a system-managed one goes on the \
                  system drive if none is left), effective after a restart.\n\
                  --json gives machine output (docs/json-protocol.md); with --apply it requires --yes.\n\
@@ -1918,6 +1923,247 @@ fn part_status(
         }
     }
     (st, extra)
+}
+
+// ---- convert ----
+// `partmove convert <disk#> --to gpt|mbr`: switch a data disk's partition-table
+// style without touching partition contents. The parsing, type maps, refusal
+// rules and the crash-safe write order are pure in src/convert.rs; what is here
+// is argument parsing, the host facts a pure plan cannot see (Windows' own
+// partition numbering, Get-Partition's system flags, BitLocker, pagefile), the
+// dry-run output, and the apply. There is no journal and no `resume` path —
+// the disk itself records where the conversion got to, so re-running `convert`
+// after a crash re-derives the plan and finishes it.
+
+/// `convert <disk#> --to gpt|mbr`.
+fn cmd_convert(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    if pos.len() != 1 {
+        return Err("need <disk#> --to gpt|mbr".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let to = convert::Target::parse(get("--to").ok_or("need --to gpt|mbr")?).ok_or("--to must be gpt or mbr")?;
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    // data disks only: the system disk is refused outright — converting the
+    // disk that runs Windows (mbr2gpt / bcdboot) is a later step
+    if o.allow_system_disk {
+        return Err("convert never touches the system disk; --allow-system-disk is not accepted".into());
+    }
+    if win::system_disk()? == disk {
+        return Err(format!("disk {disk} holds the running Windows; convert is for data disks only"));
+    }
+
+    let d = Disk::open(disk, false)?;
+    let mut mint = || win::new_guid();
+    let mut plan = convert::plan(&d, disk, to, &mut mint)?;
+    convert_host_checks(&d, &mut plan)?;
+    let id = d.identity();
+    let plan_line = convert::describe(disk, &plan);
+    if json::enabled() {
+        json::emit(&json::convert_plan(disk, &plan, d.sector_size as u64, o.apply, &id));
+    } else {
+        println!("{plan_line}");
+        print!("{}", convert::plan_lines(&plan, d.sector_size as u64));
+        print_checks(&plan.checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    if plan.already && plan.writes.is_empty() {
+        // e.g. `-> gpt` on a disk that already is one
+        if json::enabled() {
+            json::emit(&json::alloc_done(0));
+        } else {
+            println!("nothing to do");
+        }
+        return Ok(());
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], std::slice::from_ref(&plan_line))?;
+    drop(d);
+    run_convert(disk, &plan, &o)
+}
+
+/// The checks only the host can answer for `convert`: renumber the plan to the
+/// partition numbers Windows reports, refuse the partitions the running
+/// Windows flagged (its boot ESP or its own volume), flag BitLocker volumes
+/// (contents convert byte-for-byte), and refuse a pagefile on a volume the
+/// style flip re-enumerates. Unknowns fail closed, like part_status.
+fn convert_host_checks(d: &Disk, plan: &mut convert::Plan) -> Result<(), String> {
+    use alloc::{Check, Status};
+    let ss = d.sector_size as u64;
+    let l = d.full_layout()?;
+    for p in plan.parts.iter_mut().chain(plan.dropped.iter_mut()) {
+        match l
+            .parts
+            .iter()
+            .find(|r| r.start == p.start_lba * ss && r.length == p.len_lba * ss)
+        {
+            Some(r) => p.number = r.number,
+            None => {
+                return Err(format!(
+                    "partition at sector {} is not in Windows' partition list",
+                    p.start_lba
+                ));
+            }
+        }
+    }
+    for p in plan.parts.iter().chain(plan.dropped.iter()) {
+        match win::partition_flags(d.number, p.number) {
+            Ok((true, _)) => plan.checks.push(Check::new(
+                "esp",
+                Status::Fail,
+                "使用中の ESP",
+                format!("partition #{} is the ESP this Windows booted from", p.number),
+            )),
+            Ok((_, true)) => plan.checks.push(Check::new(
+                "windows",
+                Status::Fail,
+                "実行中の Windows",
+                format!("partition #{} holds the running Windows", p.number),
+            )),
+            Ok(_) => {}
+            Err(e) => plan.checks.push(Check::new(
+                "flags",
+                Status::Fail,
+                "パーティションの属性",
+                format!("Get-Partition で属性を取得できませんでした ({e})"),
+            )),
+        }
+    }
+    let locked: Vec<String> = plan
+        .parts
+        .iter()
+        .filter(|p| {
+            let mut b = [0u8; 512];
+            Dev::read_at(d, p.start_lba * ss, &mut b)
+                .map(|_| bitlocker::is_encrypted(&b))
+                .unwrap_or(false)
+        })
+        .map(|p| format!("#{}", p.number))
+        .collect();
+    if !locked.is_empty() {
+        plan.checks.push(Check::new(
+            "bitlocker",
+            Status::Warn,
+            "BitLocker",
+            format!(
+                "{} は BitLocker ボリュームです。内容はバイト単位でそのまま変換されますが、ボリューム ID が変わるためドライブ文字が変わることがあります",
+                locked.join(", ")
+            ),
+        ));
+    }
+    // a pagefile on a volume this disk carries: the volumes are re-enumerated
+    // by the style flip, and an in-use pagefile must not hold one open
+    let vols = win::volumes()?;
+    let letters: Vec<String> = plan
+        .parts
+        .iter()
+        .filter_map(|p| win::find_volume(&vols, d.number, p.start_lba * ss))
+        .flat_map(|v| win::volume_letters(&v.dev))
+        .map(|l| l.to_ascii_uppercase())
+        .collect();
+    match win::pagefile_state() {
+        Ok((active, configured)) => match pagefile::classify(&active, &configured, &letters) {
+            pagefile::State::Clear => {}
+            pagefile::State::Configured(ls) | pagefile::State::RebootPending(ls) => plan.checks.push(Check::new(
+                "pagefile",
+                Status::Fail,
+                "ページファイル",
+                format!(
+                    "{} にページファイルが設定されています。使用中のページファイルを持つボリュームがあるディスクは変換できません",
+                    ls.join(", ")
+                ),
+            )),
+        },
+        Err(e) => plan.checks.push(Check::new(
+            "pagefile",
+            Status::Warn,
+            "ページファイル",
+            format!("ページファイルの設定を読めませんでした ({e})"),
+        )),
+    }
+    Ok(())
+}
+
+/// Apply a convert plan: the sector writes in plan order, then
+/// IOCTL_DISK_UPDATE_PROPERTIES and a layout re-read to prove Windows now sees
+/// the new style and every partition landed as planned. The table is written
+/// through raw sector I/O rather than IOCTL_DISK_SET_DRIVE_LAYOUT_EX on purpose:
+/// the ioctl can change entries but cannot express what the crash-safe order
+/// needs — the protective MBR, the backup GPT, a chosen disk GUID / MBR
+/// signature, and a commit point that is exactly one sector.
+fn run_convert(disk: u32, plan: &convert::Plan, o: &Opts) -> Result<(), String> {
+    let d = Disk::open(disk, true)?;
+    let t0 = std::time::Instant::now();
+    convert::apply(&d, &plan.writes, o.crash_after, &mut |done, total| {
+        if json::enabled() {
+            json::emit(&json::convert_progress(done, total));
+        }
+    })?;
+    if !json::enabled() {
+        eprintln!("wrote {} sectors; verifying", plan.writes.len());
+    }
+    d.refresh();
+    verify_convert(&d, plan)?;
+    runlog::note(&[format!("{} finished; verified through Windows", convert::describe(disk, plan))]);
+    done(t0);
+    Ok(())
+}
+
+/// Re-read the layout through Windows and compare it to the plan: the style
+/// must be the target's and every partition must sit where the plan put it.
+fn verify_convert(d: &Disk, plan: &convert::Plan) -> Result<(), String> {
+    let ss = d.sector_size as u64;
+    let want = match plan.to {
+        convert::Target::Gpt => PARTITION_STYLE_GPT,
+        convert::Target::Mbr => PARTITION_STYLE_MBR,
+    };
+    // the new style and the new partition objects enumerate asynchronously
+    // after UPDATE_PROPERTIES — wait for both before comparing
+    let mut l = d.full_layout()?;
+    for _ in 0..30 {
+        if l.style as i32 == want && l.parts.len() == plan.parts.len() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        l = d.full_layout()?;
+    }
+    if l.style as i32 != want {
+        return Err("Windows still shows the old partition style after the rewrite".into());
+    }
+    for p in &plan.parts {
+        let Some(r) = l
+            .parts
+            .iter()
+            .find(|r| r.start == p.start_lba * ss && r.length == p.len_lba * ss)
+        else {
+            return Err(format!("partition #{} did not come back after the conversion", p.number));
+        };
+        let wrong = match plan.to {
+            convert::Target::Gpt => r.ptype != p.gpt_type,
+            convert::Target::Mbr => r.mbr_type != p.mbr_type,
+        };
+        if wrong {
+            return Err(format!("partition #{} came back with the wrong type", p.number));
+        }
+    }
+    if l.parts.len() != plan.parts.len() {
+        return Err(format!(
+            "Windows reports {} partitions after the conversion, expected {}",
+            l.parts.len(),
+            plan.parts.len()
+        ));
+    }
+    Ok(())
 }
 
 fn cmd_create(args: &[String]) -> Result<(), String> {
