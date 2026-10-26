@@ -103,7 +103,8 @@ fn main() {
                  partmove pagefile [--off <drive>]... [--apply] [--json] [--yes] [--log <file>]\n\
                  sizes: bytes or with K/M/G/T suffix (binary). Dry run unless --apply.\n\
                  allocate takes --size bytes of free space off --from and gives them to --to \
-                 (Windows shrinks and extends, partmove slides the partitions in between).\n\
+                 (unallocated space in between counts first; Windows shrinks and extends, \
+                 partmove slides the partitions that still have to move).\n\
                  pagefile lists the pagefiles; --off takes them off a drive (a system-managed one goes on the \
                  system drive if none is left), effective after a restart.\n\
                  --json gives machine output (docs/json-protocol.md); with --apply it requires --yes.\n\
@@ -551,9 +552,10 @@ fn cmd_move(args: &[String]) -> Result<(), String> {
     run(j, &o)
 }
 
-/// `allocate`: take --size bytes off --from, slide every partition in between right
-/// by that much, and give the space to --to. The pure step list + journal live in
-/// src/alloc.rs; this command adds the host-only checks and the Win32 work.
+/// `allocate`: take --size bytes off --from — minus what the unallocated gaps in
+/// between already provide — slide the partitions that still have to move, and
+/// give the space to --to. The pure step list + journal live in src/alloc.rs;
+/// this command adds the host-only checks and the Win32 work.
 fn cmd_allocate(args: &[String]) -> Result<(), String> {
     let (o, kv) = parse_opts(args)?;
     let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
@@ -583,7 +585,7 @@ fn cmd_allocate(args: &[String]) -> Result<(), String> {
     let d = Disk::open(disk, false)?;
     let l = d.layout()?;
     let vols = win::volumes()?;
-    let (winre, winre_err) = winre_for(disk, &l, donor, target);
+    let (winre, winre_err) = winre_for(disk, &l, donor, target, size);
     let mut p = alloc::plan(&l, donor, target, size, winre);
     if let Some(e) = winre_err {
         p.checks.push(
@@ -625,15 +627,16 @@ fn cmd_allocate(args: &[String]) -> Result<(), String> {
     run_alloc(p.journal(disk), &o)
 }
 
-/// The partition number of the running Windows' WinRE when it is inside the move
-/// span on the system disk (for plan()'s disable/enable bracket). Second value is
-/// a refusal reason when a moving recovery partition's WinRE status is unknown.
-fn winre_for(disk: u32, l: &engine::Layout, donor: u32, target: u32) -> (Option<u32>, Option<String>) {
+/// The partition number of the running Windows' WinRE when it actually moves on
+/// the system disk (for plan()'s disable/enable bracket). Second value is a
+/// refusal reason when a moving recovery partition's WinRE status is unknown.
+fn winre_for(disk: u32, l: &engine::Layout, donor: u32, target: u32, size: u64) -> (Option<u32>, Option<String>) {
     let (a, b) = match (l.find_num(target), l.find_num(donor)) {
         (Some(a), Some(b)) if a.start < b.start => (a, b),
         _ => return (None, None),
     };
-    let recovery_moves = l.parts.iter().any(|p| p.start > a.start && p.start <= b.start && p.ptype == guid::RECOVERY);
+    // only a recovery partition that actually moves can be the live WinRE
+    let recovery_moves = alloc::slide(l, a, b, size).0.iter().any(|(p, s)| *s > 0 && p.ptype == guid::RECOVERY);
     if !recovery_moves {
         return (None, None);
     }
@@ -662,8 +665,16 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
     let letters = |num: u32| vol(num).map(|v| win::volume_letters(&v.dev)).unwrap_or_default();
     let fs = |num: u32| vol(num).and_then(|v| win::volume_info(&v.dev)).map(|(_, fs)| fs);
 
+    // what the donor actually has to release: 0 when the gaps cover the request
+    // (no shrink step, so the donor needs no resizable volume at all)
+    let shrink_amt = p.size.saturating_sub(p.free);
     // donor must shrink and target must extend: both need a mounted NTFS volume
-    for (num, id, name) in [(p.donor, "donor_fs", "縮小側"), (p.target, "target_fs", "拡張側")] {
+    let fs_list = if shrink_amt > 0 {
+        vec![(p.donor, "donor_fs", "縮小側"), (p.target, "target_fs", "拡張側")]
+    } else {
+        vec![(p.target, "target_fs", "拡張側")]
+    };
+    for (num, id, name) in fs_list {
         let f = fs(num);
         if f.as_deref() == Some("NTFS") {
             p.checks.push(Check::new(id, Status::Ok, format!("{name}のファイルシステム"), format!("#{num}: NTFS")));
@@ -847,16 +858,20 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
         }
     }
 
-    // how far Windows will shrink the donor (immovable files included)
+    // how far Windows will shrink the donor (immovable files included); its
+    // verdict only gates the plan when the gaps cannot cover the request, but
+    // the room itself still caps how large --size could be (room + free)
     match win::partition_supported_size(d.number, p.donor) {
         Ok((min, _max)) => {
             let room = part(p.donor).length.saturating_sub(min);
-            if p.size <= room {
+            if shrink_amt == 0 {
+                // the gaps cover it: the donor stays untouched whatever room says
+            } else if shrink_amt <= room {
                 p.checks.push(Check::new(
                     "shrink",
                     Status::Ok,
                     "縮小可能な量",
-                    format!("{} available, {} requested", mib(room), mib(p.size)),
+                    format!("{} available, {} requested", mib(room), mib(shrink_amt)),
                 ));
             } else {
                 // the pagefile is one of the immovable files that cap the shrink
@@ -867,35 +882,37 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                         Status::Fail,
                         "縮小可能な量",
                         format!(
-                            "#{} を Windows が縮められるのは {} までです ({} を指定)。ボリュームの後ろのほうに移動できないファイルがあるためです",
+                            "#{} を Windows が縮められるのは {} までです (空きを引いてなお {} 必要)。ボリュームの後ろのほうに移動できないファイルがあるためです",
                             p.donor,
                             gib(room),
-                            gib(p.size)
+                            gib(shrink_amt)
                         ),
                     )
                     .fix(if pagefile_blocks {
                         format!(
                             "サイズを {} 以下にしてください。ページファイルは移動できないファイルの代表なので、先にページファイルを移して再起動すると、縮められる量が増えることがあります",
-                            gib(room)
+                            gib(room + p.free)
                         )
                     } else {
                         format!(
                             "サイズを {} 以下にしてください。休止状態 (powercfg /h off)・システムの復元ポイントなど、移動できないファイルを減らすと増えることがあります",
-                            gib(room)
+                            gib(room + p.free)
                         )
                     }),
                 );
             }
-            Some(room)
+            Some(room + p.free)
         }
         Err(e) => {
-            p.checks.push(Check::new(
-                "shrink",
-                Status::Fail,
-                "縮小可能な量",
-                format!("#{} を縮められる量を Windows から取得できませんでした ({e})", p.donor),
-            ));
-            None
+            if shrink_amt > 0 {
+                p.checks.push(Check::new(
+                    "shrink",
+                    Status::Fail,
+                    "縮小可能な量",
+                    format!("#{} を縮められる量を Windows から取得できませんでした ({e})", p.donor),
+                ));
+            }
+            (p.free > 0).then_some(p.free)
         }
     }
 }
@@ -940,7 +957,20 @@ fn step_desc(s: &alloc::Step) -> String {
 }
 
 fn print_alloc_plan(p: &alloc::Plan, max_size: Option<u64>) {
-    println!("plan: take {} off #{}, give to #{}", gib(p.size), p.donor, p.target);
+    let taken = p.size.saturating_sub(p.free);
+    if p.free > 0 && taken > 0 {
+        println!(
+            "plan: take {} off #{} plus {} of unallocated space between the partitions, give {} to #{}",
+            mib(taken), p.donor, mib(p.free), mib(p.size), p.target
+        );
+    } else if p.free > 0 {
+        println!(
+            "plan: use {} of unallocated space between the partitions, give {} to #{} (#{} stays untouched)",
+            mib(p.free.min(p.size)), mib(p.size), p.target, p.donor
+        );
+    } else {
+        println!("plan: take {} off #{}, give to #{}", gib(p.size), p.donor, p.target);
+    }
     for c in &p.checks {
         let mark = match c.status {
             alloc::Status::Ok => "ok",
@@ -950,7 +980,11 @@ fn print_alloc_plan(p: &alloc::Plan, max_size: Option<u64>) {
         println!("  [{mark}] {}: {}{}{}", c.name, c.detail, if c.fix.is_empty() { "" } else { " — " }, c.fix);
     }
     if let Some(m) = max_size {
-        println!("  the donor can release at most {}", gib(m));
+        if p.free > 0 {
+            println!("  the request can be at most {} ({} already unallocated, the rest off the donor)", gib(m), mib(p.free));
+        } else {
+            println!("  the donor can release at most {}", gib(m));
+        }
     }
     for (i, s) in p.steps.iter().enumerate() {
         println!("  {:>2}. {}", i + 1, step_desc(s));
@@ -1029,19 +1063,26 @@ fn resume_alloc(j: AllocJournal, o: &Opts) -> Result<(), String> {
     check_system_disk(j.disk, o)?;
     let d = Disk::open(j.disk, false)?;
     let id = d.identity();
-    let find = |want: &str| {
-        j.steps
-            .iter()
-            .find_map(|s| if s.kind() == want { Some(s.num()) } else { None })
-            .unwrap_or(0)
-    };
+    let l = d.layout()?;
+    // display labels come from the GUIDs, not the step list: a plan whose gaps
+    // covered the request has no shrink step to find the donor by
+    let num_of = |g| l.parts.iter().find(|p| p.id == g).map(|p| p.number).unwrap_or(0);
+    let shrunk: u64 = j
+        .steps
+        .iter()
+        .find_map(|s| match s {
+            alloc::Step::Shrink { from_len, new_len, .. } => Some(from_len - new_len),
+            _ => None,
+        })
+        .unwrap_or(0);
     let plan = alloc::Plan {
         disk_guid: j.disk_guid,
         size: j.size,
-        target: find("extend"),
-        donor: find("shrink"),
+        target: num_of(j.target),
+        donor: num_of(j.donor),
         target_id: j.target,
         donor_id: j.donor,
+        free: j.size.saturating_sub(shrunk),
         steps: j.steps.clone(),
         moves: j
             .steps

@@ -179,16 +179,21 @@ With `--apply --yes`:
 
 ## `partmove allocate … --json`
 
-`partmove allocate <disk#> --from <part#> --to <part#> --size <n>` takes `size` bytes of
-free space off partition `--from`, slides every partition between `--to` and `--from`
-right by `size` (each move is the same journaled engine as `partmove move`), and extends
-partition `--to` into the freed space. Shrink/extend are `Resize-Partition` calls; a
-moving live-WinRE recovery partition gets `reagentc /disable` … `/enable` brackets.
+`partmove allocate <disk#> --from <part#> --to <part#> --size <n>` makes `size` bytes
+of room right after partition `--to` and gives them to it. Existing unallocated gaps
+between `--to` and `--from` are used first (each gap floored to a whole MiB, so every
+shift stays MiB-aligned); only what the gaps cannot provide comes off the donor.
+Each partition between them slides right by its own remaining share — a partition
+whose share is 0 does not move and gets no `move` step — and the donor shrinks by its
+own share only, so when the gaps cover the request there is no `shrink` step at all
+(each move is the same journaled engine as `partmove move`). Shrink/extend are
+`Resize-Partition` calls; a moving live-WinRE recovery partition gets
+`reagentc /disable` … `/enable` brackets.
 
 JSON Lines. A dry run:
 
 ```json
-{"event":"plan","disk":4,"from":4,"to":2,"size":32212254720,
+{"event":"plan","disk":4,"from":4,"to":2,"size":32212254720,"free":0,
  "steps":[
    {"n":1,"kind":"winre_disable","partition":3},
    {"n":2,"kind":"shrink","partition":4,"from_length":171798691840,"new_length":139586437120},
@@ -211,11 +216,15 @@ JSON Lines. A dry run:
 
 - `plan` event:
   - `from`/`to` are partition **numbers** (`--from`/`--to`), `size` bytes.
+  - `free`: bytes of unallocated space inside the (target, donor) span the plan can
+    use, every gap floored to a whole MiB. The donor releases
+    `size - min(size, free)`; that difference is 0 iff there is no `shrink` step.
   - `steps[]`: the ordered composite steps. `kind` is `winre_disable`, `shrink`, `move`,
     `winre_enable` or `extend`; `partition` the partition number the step acts on
     (numbers are display labels — execution re-resolves by GUID, stored in the journal).
     `shrink`/`extend` steps carry `from_length`/`new_length`; `move` steps carry `type`
     (the partition's real type GUID), `kind_name`, `from`/`to` byte offsets and `length`.
+    `shrink` is absent when the gaps cover the request; `to - from` differs per `move`.
   - `checks[]`: every pre-check, worst-first ordering is **not** guaranteed — read them
     all. `status` is `ok` | `warn` | `fail`; `name`/`fix` are Japanese UI strings, and so
     is `detail` (the reason) for every `warn`/`fail` the host checks raise (some `ok`
@@ -227,9 +236,12 @@ JSON Lines. A dry run:
     pagefile stays in use until Windows restarts). `id` values: `size`, `parts`, `donor_fs`, `target_fs`,
     `bitlocker`, `system`, `pagefile`, `pagefile_sys`, `swapfile`, `hibernation`,
     `shrink`, `winre`, `type`, `donor_room`.
-  - `moves`: partition numbers that physically move (donor + anything between).
-  - `max_size`: how many bytes `Get-PartitionSupportedSize` says the donor can release;
-    null when it could not be queried (which also means a `fail` check exists).
+  - `moves`: partition numbers that physically move — only those whose shift is
+    nonzero (the donor is absent when the gaps cover the request).
+  - `max_size`: how much the request could be — the donor's shrinkable room per
+    `Get-PartitionSupportedSize` plus `free`. When the room query fails it is just
+    `free` (or null when that is 0 too); a failed query is only a `fail` check
+    when the plan would actually shrink the donor.
   - `target`/`apply`/`resume`: as in `move`'s plan event. `resume` adds
     `"resume":true,"done_steps":N`.
   - When no `--apply`, `dry_run` follows as usual.

@@ -100,8 +100,8 @@ function allocDonor(ctx, st) {
   guide.stick(
     guide.section('空きの出どころ', guide.list([
       '対象より後ろにある NTFS ボリュームだけ選べます。',
-      '選んだパーティションは縮小され、データごと後ろへずらされます。',
-      '間にあるパーティション (回復など) もいっしょにずれます。',
+      '間に未割り当ての空きがあれば先に使い、足りない分だけ選んだパーティションを縮めます。',
+      '間にあるパーティション (回復など) も必要な分だけずれます。',
       '別の Windows が入っていても GUID が変わらないのでブートは維持されます。',
     ]), 'info')
   );
@@ -164,7 +164,7 @@ function allocSize(ctx, st) {
   if (!d || !tgt || !dnr) return allocTarget(ctx, st);
   guide.stick(
     guide.section('いくつ移せるか', guide.list([
-      `「最大」は #${dnr.number} がいま Windows に報告している縮小可能量です。`,
+      `「最大」は #${dnr.number} がいま Windows に報告している縮小可能量と、間にある未割り当て領域の合計です。`,
       'ページファイルなどが置かれていると最大は小さくなります。',
       '移した容量は対象のパーティションへそのまま足されます。',
     ]), 'info')
@@ -201,7 +201,9 @@ function allocSize(ctx, st) {
     if (st.size == null || st.size > max || st.size % MiB !== 0) st.size = def;
     num.value = Math.max(1, Math.round(st.size / GiB));
     slider.value = st.size;
-    sum.innerHTML = `<b>${fmtBytes(st.size)}</b> を #${dnr.number} ${dnr.volume?.letters?.[0] ?? ''} から #${tgt.number} ${tgt.volume?.letters?.[0] ?? ''} へ移します`;
+    const gapUsed = Math.min(st.size, st.probe?.free ?? 0);
+    sum.innerHTML = `<b>${fmtBytes(st.size)}</b> を #${dnr.number} ${dnr.volume?.letters?.[0] ?? ''} から #${tgt.number} ${tgt.volume?.letters?.[0] ?? ''} へ移します` +
+      (gapUsed > 0 ? ` (${S.alloc.planFree(fmtBytes(gapUsed))})` : '');
     probeLine.replaceChildren(h('span', { class: 'pos-range' }, `${S.alloc.sizeMax}: ${fmtBytes(max)} — ${S.alloc.sizeWhyMax}`));
     nextBtn.disabled = !(st.size >= MiB && st.size <= max && st.size % MiB === 0);
     nextBtn.title = nextBtn.disabled ? '1 MiB 以上・最大以下にしてください' : '';
@@ -368,13 +370,15 @@ export function stepLabel(s, d) {
 }
 
 function allocAfterLayout(d, plan) {
-  // apply the plan's geometry locally for the after diagram
+  // apply the plan's geometry locally for the after diagram: each move carries
+  // its own destination (existing gaps mean the shifts differ per partition),
+  // and a partition with no step stays exactly where it is
   const parts = (d.partitions ?? []).map((p) => {
     const ext = plan.steps.find((s) => s.kind === 'extend' && s.partition === p.number);
     if (ext) return { ...p, length: ext.new_length };
     const mv = plan.steps.find((s) => s.kind === 'move' && s.partition === p.number);
     const sh = plan.steps.find((s) => s.kind === 'shrink' && s.partition === p.number);
-    if (mv || sh) return { ...p, start: mv ? mv.to : p.start + plan.size, length: sh ? sh.new_length : p.length, moved: true };
+    if (mv || sh) return { ...p, start: mv ? mv.to : p.start, length: sh ? sh.new_length : p.length, moved: true };
     return p;
   });
   return parts;
@@ -398,6 +402,9 @@ function allocPlan(ctx, st) {
     const before = pseudoDisk(d, d.usable_start, d.usable_end, d.partitions);
     const after = pseudoDisk(d, d.usable_start, d.usable_end, allocAfterLayout(d, plan));
     const list = h('ol', { class: 'plan-list' }, (plan.steps ?? []).map((s) => h('li', {}, stepLabel(s, d))));
+    const freeNote = (plan.free ?? 0) > 0
+      ? h('div', { class: 'dim-note' }, S.alloc.planFree(fmtBytes(Math.min(plan.size, plan.free))))
+      : null;
     body.replaceChildren(
       h('div', { class: 'plan-lbl' }, `${S.clone.before} — ${S.common.diskN(d.number)}`),
       diskBar(before, {}),
@@ -405,7 +412,7 @@ function allocPlan(ctx, st) {
       h('div', { class: 'plan-lbl' }, `${S.clone.after} — ${S.common.diskN(d.number)}`),
       diskBar(after, {}),
       h('div', { class: 'plan-cols' },
-        h('div', {}, h('h3', { class: 'plan-h' }, '実行されること'), list),
+        h('div', {}, h('h3', { class: 'plan-h' }, '実行されること'), freeNote, list),
         h('div', {},
           callout('safe', 'shield', S.alloc.planSafe),
           callout('info', 'info', S.alloc.planBoot))));
