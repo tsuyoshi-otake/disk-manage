@@ -671,9 +671,10 @@ fn lock_volumes_overlapping(
         if !exts.iter().any(|&(d, off, x)| d == disk && off < start + len && off + x > start) {
             continue;
         }
-        // the volume that covers the whole range can yield its allocation bitmap, but
-        // only while locked and still mounted — the dismount right after ends that
-        let covers = exts.iter().any(|&(d, off, x)| d == disk && off <= start && off + x >= start + len);
+        // the volume that is exactly the range can yield its allocation bitmap (cluster 0
+        // at `start`), but only while locked and still mounted — the dismount right after
+        // ends that
+        let covers = exts.len() == 1 && exts[0] == (disk, start, len);
         let h = Handle::open(&dev, true, 0)?;
         h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut [])
             .map_err(|e| format!("cannot lock {dev} (files open? pagefile?): {e}"))?;

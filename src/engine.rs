@@ -396,9 +396,12 @@ pub fn run<D: Dev, S: JournalStore>(
         // copied yet (Hide journals always carry done = 0), and a partition that was not
         // yet retyped may have been remounted and written since the journal was saved.
         // With the bitmap unreadable — the partition is already MOVING — the list the
-        // journal stored (or a full copy) stands.
+        // journal stored (or a full copy) stands. Unreadable on a partition not yet
+        // retyped, the stored list may be stale: copy everything.
         if let Some((bm, clusters)) = &bitmap {
             j.extents = read_extents(d, j.old_start, j.length, bm, *clusters)?;
+        } else if p.ptype != guid::MOVING {
+            j.extents = None;
         }
         store.save(&j)?;
         if p.ptype != guid::MOVING {

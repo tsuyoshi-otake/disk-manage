@@ -370,8 +370,19 @@ impl World {
             None => {
                 let mut j = self.plan().expect("fresh plan must succeed");
                 // a copy list the journal already decided: the bitmap is unreadable
-                // (MemDev reports none), so the engine must keep exactly this list
+                // (MemDev reports none), so the engine must keep exactly this list.
+                // That only happens once the partition is retyped (before it, an
+                // unreadable bitmap means the list may be stale and everything is
+                // copied), so start from the crash right after the MOVING retype.
                 j.extents = self.geo().extents.clone();
+                if j.extents.is_some() {
+                    for p in self.dev.layout.borrow_mut().parts.iter_mut() {
+                        if p.start == j.old_start {
+                            p.ptype = guid::MOVING;
+                        }
+                    }
+                    *self.journal.borrow_mut() = Some(j.to_text());
+                }
                 j
             }
         };
@@ -824,6 +835,21 @@ fn no_extents_means_a_full_copy() {
     assert!(w.done());
     w.check();
     // a full copy wrote the whole partition (plus the two NTFS fixes)
+    assert!(w.dev.written.get() >= w.geo().bytes());
+}
+
+#[test]
+fn stale_list_without_bitmap_copies_everything() {
+    // a Hide journal saved with a copy list, then a crash before the retype: Windows may
+    // have remounted and written the volume since, so with no bitmap readable now the
+    // old list must not be trusted
+    let w = World::new(&simple_geo(true));
+    let mut j = w.plan().unwrap();
+    j.extents = Some(vec![(0, 512)]);
+    let mut store = MemStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
+    engine::run(&w.dev, &mut store, j, None, &mut |_, _| {}).unwrap();
+    assert!(w.done());
+    w.check();
     assert!(w.dev.written.get() >= w.geo().bytes());
 }
 
