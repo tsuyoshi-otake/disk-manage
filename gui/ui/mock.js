@@ -137,11 +137,13 @@ function clonePlan({ source, target, opts = {} }) {
   });
 }
 
-// Mirror of `partmove allocate`'s plan: donor shrinks by `size`, the donor and
-// every partition between it and the target slide right by `size`, the target
-// extends into the freed gap. WinRE is bracketed when the running WinRE image
-// sits on a moved recovery partition (mocked as: any recovery partition moves
-// on the system disk).
+// Mirror of `partmove allocate`'s plan: existing gaps between the target and the
+// donor (each floored to a whole MiB) are used first; each partition in the span
+// slides right by `size` minus the gaps before it, the donor shrinks by only what
+// the gaps could not provide — nothing shrinks when they cover the request — and
+// the target extends into the freed gap. WinRE is bracketed when the running
+// WinRE image sits on a moved recovery partition (mocked as: any recovery
+// partition that actually moves is on the system disk).
 function allocPlan({ disk: dnum, from, to, size }) {
   const d = disk(dnum);
   if (!d) return err(`disk ${dnum} not found`);
@@ -150,51 +152,67 @@ function allocPlan({ disk: dnum, from, to, size }) {
   if (!tgt) return err(`partition ${to} not found`);
   if (!dnr) return err(`partition ${from} not found`);
   if (!(dnr.start >= tgt.start + tgt.length)) return err('the donor is before the target on the disk');
-  const between = d.partitions.filter((p) => p.start >= tgt.start + tgt.length && p.start < dnr.start);
-  const moved = [dnr, ...between.sort((a, b) => b.start - a.start)];
+  // slide(): the span (target.start, donor.start] sorted by start; each entry gets
+  // `size` minus the floored gaps accumulated before it (its own gap included)
+  const span = d.partitions.filter((p) => p.start > tgt.start && p.start <= dnr.start).sort((a, b) => a.start - b.start);
+  let prevEnd = tgt.start + tgt.length, free = 0;
+  const shifts = span.map((p) => {
+    free += Math.floor(Math.max(0, p.start - prevEnd) / MiB) * MiB;
+    prevEnd = p.start + p.length;
+    return { p, shift: Math.max(0, size - free) };
+  });
+  const donorShift = shifts.find((s) => s.p === dnr)?.shift ?? 0;
+  const movers = shifts.filter((s) => s.shift > 0).reverse(); // move order: rightmost first
+  const moved = movers.map((s) => s.p);
   const winre = moved.find((p) => p.kind === 'recovery' && d.system);
   const steps = [];
   const add = (kind, partition, extra = {}) => steps.push({ n: steps.length + 1, kind, partition, ...extra });
   if (winre) add('winre_disable', winre.number);
-  add('shrink', dnr.number, { from_length: dnr.length, new_length: dnr.length - size });
-  for (const p of moved) add('move', p.number, { kind_name: p.kind, type: p.type_guid, from: p.start, to: p.start + size, length: p.number === dnr.number ? dnr.length - size : p.length });
+  if (donorShift > 0) add('shrink', dnr.number, { from_length: dnr.length, new_length: dnr.length - donorShift });
+  for (const { p, shift } of movers)
+    add('move', p.number, { kind_name: p.kind, type: p.type_guid, from: p.start, to: p.start + shift, length: p === dnr ? dnr.length - donorShift : p.length });
   if (winre) add('winre_enable', winre.number);
   add('extend', tgt.number, { from_length: tgt.length, new_length: tgt.length + size });
   // deliberately not MiB-aligned: Get-PartitionSupportedSize returns raw bytes and the
   // size screen must cope (the real value on a VHDX was 1495003136).
-  const max = Math.floor(((dnr.volume?.free ?? 0) - GiB) / MiB) * MiB + 12345;
-  const over = size > max;
+  const room = Math.floor(((dnr.volume?.free ?? 0) - GiB) / MiB) * MiB + 12345;
+  const need = Math.max(0, size - free); // what the gaps cannot provide falls to the donor
+  const over = need > room;
   const locked = moved.filter((p) => p.bitlocker).map((p) => `#${p.number}`);
   const checks = [
     { id: 'size', status: 'ok', name: 'サイズ', detail: `${fmtMiBLocal(size)}`, fix: '' },
     { id: 'parts', status: 'ok', name: 'パーティション', detail: `#${to} <- #${from}`, fix: '' },
-    { id: 'movable', status: 'ok', name: '移動するパーティション', detail: moved.map((p) => `#${p.number}`).join(', '), fix: '' },
-    { id: 'shrink', status: over ? 'fail' : 'ok', name: '縮小可能量', detail: over ? `${fmtMiBLocal(size)} は最大 ${fmtMiBLocal(max)} を超えています` : fmtMiBLocal(max), fix: over ? '移す容量を最大以下にしてください' : '' },
+    { id: 'movable', status: 'ok', name: '移動するパーティション', detail: moved.length ? moved.map((p) => `#${p.number}`).join(', ') : 'nothing moves', fix: '' },
+    ...(need > 0
+      ? [{ id: 'shrink', status: over ? 'fail' : 'ok', name: '縮小可能量', detail: over ? `${fmtMiBLocal(need)} は最大 ${fmtMiBLocal(room)} を超えています` : `${fmtMiBLocal(room)} available, ${fmtMiBLocal(need)} requested`, fix: over ? `サイズを ${fmtMiBLocal(room + free)} 以下にしてください` : '' }]
+      : []),
     { id: 'bitlocker', status: locked.length ? 'fail' : 'ok', name: 'BitLocker', detail: locked.length ? `${locked.join(', ')} で有効です` : 'not present on moved partitions', fix: locked.length ? '移動するボリュームの BitLocker を解除してください' : '' },
     { id: 'system', status: 'ok', name: '実行中の Windows', detail: 'not moved', fix: '' },
-    pagefileCheck(d, dnr),
+    pagefileCheck(d, moved.find((p) => (p.volume?.letters ?? []).length > 0)),
     { id: 'winre', status: 'ok', name: 'WinRE', detail: winre ? `#${winre.number} — 実行中は一時的に無効化します` : 'not on moved partitions', fix: '' },
   ];
   // the real CLI emits the plan, then an error event; the backend hands the GUI the
   // plan with that message in `blocked`
   const failed = checks.find((c) => c.status === 'fail');
   return P({
-    event: 'plan', disk: dnum, from, to, size, steps, checks,
-    moves: moved.map((p) => p.number), max_size: max,
+    event: 'plan', disk: dnum, from, to, size, free, steps, checks,
+    moves: moved.map((p) => p.number), max_size: room + free,
     target: { number: d.number, model: d.model, serial: d.serial, size: d.size, bus: d.bus },
     apply: false,
     ...(failed ? { blocked: `pre-check failed: ${failed.name} — ${failed.detail}` } : {}),
   });
 }
 
-// the pagefile on the donor as `partmove allocate` reports it: 'configured' (remedy:
-// pagefile_off) → after fix_pagefile 'pending' (remedy: reboot) → after reboot 'clear'.
-// `#alloc:pffail` starts in 'configured'.
+// the pagefile on a moved volume as `partmove allocate` reports it: 'configured'
+// (remedy: pagefile_off) → after fix_pagefile 'pending' (remedy: reboot) → after
+// reboot 'clear'. `#alloc:pffail` starts in 'configured'.
 let pfState = null;
 function pagefileState() { return pfState ?? (window.__MOCK_PFFAIL__ ? 'configured' : 'clear'); }
-function pagefileCheck(d, dnr) {
-  const l = dnr.volume?.letters?.[0] ?? 'D:';
-  const where = `#${dnr.number} (${l})`;
+function pagefileCheck(d, mp) {
+  // no volume moves → the pagefile cannot block anything (mirrors the CLI)
+  if (!mp) return { id: 'pagefile', status: 'ok', name: 'ページファイル', detail: 'not on moved volumes', fix: '', action: null };
+  const l = mp.volume?.letters?.[0] ?? 'D:';
+  const where = `#${mp.number} (${l})`;
   switch (pagefileState()) {
     case 'configured':
       return { id: 'pagefile', status: 'fail', name: 'ページファイル', detail: `${where} に Windows のページファイル (pagefile.sys) が設定されています。使用中のページファイルはボリュームをロックできないため、このパーティションは動かせません`, fix: `ページファイルを C: へ移して Windows を再起動してください (GUI では下のボタン、コマンドでは partmove pagefile --off ${l} --apply)`, action: { kind: 'pagefile_off', letters: [l] } };
@@ -336,7 +354,7 @@ export function invoke(cmd, a = {}) {
       const j = journalState;
       if (!j.exists) return err('no journal found');
       if (j.kind === 'alloc') {
-        const plan = { event: 'plan', disk: j.disk, size: j.size, steps: j.steps, checks: [], moves: [], apply: true, resume: true, done_steps: j.done_steps, target: disk(j.disk) };
+        const plan = { event: 'plan', disk: j.disk, size: j.size, free: 0, steps: j.steps, checks: [], moves: [], apply: true, resume: true, done_steps: j.done_steps, target: disk(j.disk) };
         simulate('alloc', allocEvents(plan).map((e) => e.event === 'plan' ? { ...e, resume: true, done_steps: j.done_steps } : e), 10000);
         at(10600, () => setJournal({ version: 1, exists: false }));
         return P(null);
@@ -397,7 +415,7 @@ export function frozenEvents(kind) {
     const moveTotal = (dnrLen - size) + recLen;
     const mv3done = Math.round((dnrLen - size) * 0.62);
     return [
-      { event: 'plan', disk: 0, from: 5, to: 3, size, steps, checks: [], moves: [5, 4], max_size: 300 * GiB, apply: true, target: { number: 0, model: 'KIOXIA EXCERIA PLUS G3 SSD 1TB', serial: '51KB3F0A9PKT', size: 1000204886016, bus: 'NVMe' } },
+      { event: 'plan', disk: 0, from: 5, to: 3, size, free: 0, steps, checks: [], moves: [5, 4], max_size: 300 * GiB, apply: true, target: { number: 0, model: 'KIOXIA EXCERIA PLUS G3 SSD 1TB', serial: '51KB3F0A9PKT', size: 1000204886016, bus: 'NVMe' } },
       { event: 'step', n: 1, of: 6, kind: 'winre_disable', partition: 4, state: 'done' },
       { event: 'step', n: 2, of: 6, kind: 'shrink', partition: 5, state: 'done' },
       { event: 'step', n: 3, of: 6, kind: 'move', partition: 5, state: 'start' },

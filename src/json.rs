@@ -560,6 +560,7 @@ pub fn alloc_plan(disk: u32, p: &alloc::Plan, max_size: Option<u64>, target: &Di
         .num("from", p.donor as u64)
         .num("to", p.target as u64)
         .num("size", p.size)
+        .num("free", p.free)
         .arr(
             "steps",
             p.steps.iter().enumerate().map(|(i, s)| alloc_step_json(i as u64 + 1, s)).collect(),

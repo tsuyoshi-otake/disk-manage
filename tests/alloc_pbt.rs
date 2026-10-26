@@ -2,16 +2,20 @@
 //! in-memory disk with crash injection — the analogue of tests/pbt.rs for the
 //! multi-step operation.
 //!
-//! Layout: lead | target | in-between | donor (+ slack). `allocate` shrinks the
-//! donor, slides donor and in-between right by `size`, extends the target.
-//! Random crash / resume / bogus-resume sequences are checked after every step:
+//! Layout: lead | target | (gap | in-between)* | gap | donor (+ slack). `allocate`
+//! slides each candidate right by `size` minus the floored-MiB gaps before it
+//! (candidates with shift 0 stay put), shrinks the donor by its own shift only,
+//! extends the target. Random crash / resume / bogus-resume sequences are
+//! checked after every step:
 //!
-//! - bytes outside the affected span never change;
+//! - bytes outside the affected span never change, and no two partitions ever
+//!   overlap;
 //! - every partition that is not MOVING holds its full data where the GPT points;
 //! - a MOVING partition always comes with an embedded engine journal (`inner`),
 //!   and its copied/pending regions match that journal;
 //! - the durable steps never change once written; `done` never exceeds them;
-//! - donor/target lengths only ever hold pre- or post-resize values;
+//! - every move distance is a whole MiB; donor/target lengths only ever hold
+//!   pre- or post-resize values;
 //! - when the journal is gone the final layout is exactly the plan's.
 //!
 //! The bogus-resume transition crafts a wrong journal in memory (the real file
@@ -50,11 +54,12 @@ fn id(n: u8) -> Guid {
 #[derive(Clone, Debug)]
 struct Geo {
     len_t: u64, // target, bytes
-    len_x: u64, // in-between, bytes
-    len_d: u64, // donor, bytes (> size)
     size: u64,  // bytes reallocated (MiB multiple)
-    xtype: Guid,
-    winre: bool, // in-between is the running Windows' WinRE
+    /// in-between partitions, in start order: (length, raw gap before it, type)
+    mids: Vec<(u64, u64, Guid)>,
+    donor_gap: u64, // raw gap before the donor
+    len_d: u64,     // donor, bytes (> size)
+    winre: Option<u32>, // number of the running Windows' WinRE partition, when one
     ntfs: bool,
     seed: u64,
 }
@@ -64,14 +69,48 @@ impl Geo {
     fn t_start(&self) -> u64 {
         LEAD
     }
-    fn x_start(&self) -> u64 {
-        LEAD + self.len_t
+    /// candidate partition numbers in start order: the mids then the donor
+    fn cand_nums(&self) -> Vec<u32> {
+        (3..3 + self.mids.len() as u32 + 1).collect()
+    }
+    fn donor_num(&self) -> u32 {
+        3 + self.mids.len() as u32
+    }
+    /// the floored-to-MiB gap before each candidate, in start order
+    fn gaps(&self) -> Vec<u64> {
+        self.mids.iter().map(|m| m.1 / MIB * MIB).chain([self.donor_gap / MIB * MIB]).collect()
+    }
+    fn free(&self) -> u64 {
+        self.gaps().iter().sum()
+    }
+    /// candidate i's shift: `size` minus the floored gaps up to and including
+    /// the one before it, clamped at 0 (the planner's formula)
+    fn shift(&self, i: usize) -> u64 {
+        self.size.saturating_sub(self.gaps()[..=i].iter().sum())
+    }
+    fn donor_shift(&self) -> u64 {
+        self.shift(self.mids.len())
+    }
+    /// original starts of the candidates, in start order
+    fn cand_starts(&self) -> Vec<u64> {
+        let mut v = Vec::with_capacity(self.mids.len() + 1);
+        let mut at = LEAD + self.len_t;
+        for &(len, gap, _) in &self.mids {
+            at += gap;
+            v.push(at);
+            at += len;
+        }
+        v.push(at + self.donor_gap);
+        v
+    }
+    fn span_start(&self) -> u64 {
+        LEAD + self.len_t // the target's end: nothing before it ever changes
     }
     fn d_start(&self) -> u64 {
-        LEAD + self.len_t + self.len_x
+        *self.cand_starts().last().unwrap()
     }
     fn d_end(&self) -> u64 {
-        LEAD + self.len_t + self.len_x + self.len_d
+        self.d_start() + self.len_d
     }
     fn disk_size(&self) -> u64 {
         self.d_end() + MIB
@@ -259,12 +298,20 @@ impl World {
     fn new(g: &Geo) -> World {
         let rng = Cell::new(g.seed);
         let disk: Vec<u8> = (0..g.disk_size()).map(|_| xorshift(&rng) as u8).collect();
-        let parts = vec![
+        let mut parts = vec![
             Part { number: 1, start: 0, length: LEAD, ptype: guid::EFI, id: id(1) },
             Part { number: 2, start: g.t_start(), length: g.len_t, ptype: guid::BASIC_DATA, id: id(2) },
-            Part { number: 3, start: g.x_start(), length: g.len_x, ptype: g.xtype, id: id(3) },
-            Part { number: 4, start: g.d_start(), length: g.len_d, ptype: guid::BASIC_DATA, id: id(4) },
         ];
+        for (i, (&(len, _, ty), &start)) in g.mids.iter().zip(g.cand_starts().iter()).enumerate() {
+            parts.push(Part { number: 3 + i as u32, start, length: len, ptype: ty, id: id(3 + i as u8) });
+        }
+        parts.push(Part {
+            number: g.donor_num(),
+            start: g.d_start(),
+            length: g.len_d,
+            ptype: guid::BASIC_DATA,
+            id: id(g.donor_num() as u8),
+        });
         let mut disk = disk;
         if g.ntfs {
             for p in &parts {
@@ -287,8 +334,22 @@ impl World {
             usable_end: g.disk_size(),
             parts: parts.clone(),
         };
-        let expected_steps = alloc::plan(&layout, 4, 2, g.size, g.winre.then_some(3)).steps;
-        assert!(!expected_steps.is_empty(), "fixture geometry must always plan");
+        let p = alloc::plan(&layout, g.donor_num(), 2, g.size, g.winre);
+        assert!(p.ok(), "fixture geometry must always plan: {:?}", p.checks);
+        let expected_steps = p.steps;
+        assert!(!expected_steps.is_empty());
+        assert_eq!(p.free, g.free(), "plan.free");
+        // every candidate's shift is a whole MiB and matches the model; a
+        // zero-shift candidate gets no move step at all
+        for (i, num) in g.cand_nums().iter().enumerate() {
+            let s = g.shift(i);
+            assert_eq!(s % MIB, 0);
+            let step_shift = expected_steps.iter().find_map(|st| match st {
+                Step::Move { num: n, from, to, .. } if n == num => Some(to - from),
+                _ => None,
+            });
+            assert_eq!(step_shift.unwrap_or(0), s, "candidate #{num} shift");
+        }
         let fault = Fault { budget: Rc::new(Cell::new(None)), rng: Rc::new(Cell::new(g.seed ^ 0x9e37)) };
         World {
             dev: MemDev { ss: Geo::SS, data: RefCell::new(disk.clone()), layout: Rc::new(RefCell::new(layout)), fault },
@@ -316,9 +377,11 @@ impl World {
         match num {
             1 => (0, LEAD),
             2 => (g.t_start(), g.len_t + g.size),
-            3 => (g.x_start() + g.size, g.len_x),
-            4 => (g.d_start() + g.size, g.len_d - g.size),
-            _ => unreachable!(),
+            n if n == g.donor_num() => (g.d_start() + g.donor_shift(), g.len_d - g.donor_shift()),
+            n => {
+                let i = (n - 3) as usize;
+                (g.cand_starts()[i] + g.shift(i), g.mids[i].0)
+            }
         }
     }
 
@@ -327,9 +390,14 @@ impl World {
             return false;
         }
         let l = self.layout();
-        for (num, ty) in [(1u32, guid::EFI), (2, guid::BASIC_DATA), (3, self.geo.xtype), (4, guid::BASIC_DATA)] {
-            let p = l.parts.iter().find(|p| p.number == num).unwrap();
-            let (start, len) = self.final_part(num);
+        for p in &l.parts {
+            let ty = match p.number {
+                1 => guid::EFI,
+                2 => guid::BASIC_DATA,
+                n if n == self.geo.donor_num() => guid::BASIC_DATA,
+                n => self.geo.mids[(n - 3) as usize].2,
+            };
+            let (start, len) = self.final_part(p.number);
             if p.start != start || p.length != len || p.ptype != ty {
                 return false;
             }
@@ -345,7 +413,7 @@ impl World {
         let saved = self.journal.borrow().clone();
         let j = match saved {
             Some(t) => AllocJournal::from_text(&t).expect("journal must always parse"),
-            None => alloc::plan(&self.layout(), 4, 2, self.geo.size, self.geo.winre.then_some(3)).journal(DISK),
+            None => alloc::plan(&self.layout(), self.geo.donor_num(), 2, self.geo.size, self.geo.winre).journal(DISK),
         };
         self.dev.fault.budget.set(budget);
         let mut store = MemAllocStore { text: self.journal.clone(), fault: self.dev.fault.clone() };
@@ -392,13 +460,20 @@ impl World {
     fn check(&self) {
         let g = &self.geo;
         let disk = self.dev.data.borrow();
-        // 1. bytes outside [first moved start, donor old end) never change
-        let lo = g.x_start() as usize;
+        // 1. bytes outside [target end, donor old end) never change
+        let lo = g.span_start() as usize;
         let hi = g.d_end() as usize;
         assert!(disk[..lo] == self.orig_disk[..lo], "bytes before the moved span changed");
         assert!(disk[hi..] == self.orig_disk[hi..], "bytes after the donor changed");
 
         let l = self.layout();
+        // no two partitions overlap at any reachable state (right-to-left order
+        // and shift_i - shift_{i+1} <= gap_i make this hold by construction)
+        let mut sorted = l.parts.clone();
+        sorted.sort_by_key(|p| p.start);
+        for w in sorted.windows(2) {
+            assert!(w[0].start + w[0].length <= w[1].start, "partitions #{} and #{} overlap", w[0].number, w[1].number);
+        }
         let journal = self.journal.borrow().clone();
         let j = journal.as_deref().map(|t| AllocJournal::from_text(t).expect("journal parses"));
 
@@ -460,17 +535,20 @@ impl World {
         }
 
         // 4. resize sanity: donor and target lengths only ever hold the
-        //    pre- or post-resize values (resize_step's idempotence relies on it)
-        let dlen = self.part(4).length;
-        assert!(dlen == g.len_d || dlen == g.len_d - g.size, "donor length {dlen}");
+        //    pre- or post-resize values (resize_step's idempotence relies on it);
+        //    in-betweens never change length
+        let dlen = self.part(g.donor_num()).length;
+        assert!(dlen == g.len_d || dlen == g.len_d - g.donor_shift(), "donor length {dlen}");
         let tlen = self.part(2).length;
         assert!(tlen == g.len_t || tlen == g.len_t + g.size, "target length {tlen}");
-        assert_eq!(self.part(3).length, g.len_x);
+        for (i, &(len, _, _)) in g.mids.iter().enumerate() {
+            assert_eq!(self.part(3 + i as u32).length, len);
+        }
 
         // 5. when finished, everything is exactly where the plan wanted it
         if self.done() {
-            for num in 1..=4u32 {
-                let p = self.part(num);
+            for p in &l.parts {
+                let num = p.number;
                 let (_, len) = self.final_part(num);
                 let keep = len.min(self.orig_parts.iter().find(|o| o.number == num).unwrap().length);
                 assert!(self.part_bytes(p.start, keep, &disk) == self.orig_bytes(num, keep), "#{num} content wrong");
@@ -493,9 +571,8 @@ impl World {
                     }
                 }
             }
-            if g.winre {
-                assert!(self.winre_on.get(), "WinRE left disabled");
-            }
+            // a bracketed WinRE is re-enabled; one that never moved was never touched
+            assert!(self.winre_on.get(), "WinRE left disabled");
         }
     }
 }
@@ -528,28 +605,37 @@ impl ReferenceStateMachine for Model {
     type Transition = T;
 
     fn init_state() -> BoxedStrategy<RefState> {
+        // gaps: whole MiB, or sector-aligned but non-MiB (a sub-MiB tail of a
+        // gap cannot be used: shifts must stay MiB-aligned)
+        let gap = prop_oneof![(0u64..4).prop_map(|m| m * MIB), (0u64..12288).prop_map(|s| s * 512)];
+        let mid = (1u64..8, gap.clone(), prop_oneof![Just(guid::RECOVERY), Just(guid::BASIC_DATA)]);
         (
-            2u64..8,                                       // len_t, MiB
-            1u64..8,                                       // len_x, MiB
-            1u64..6,                                       // size, MiB
-            1u64..9,                                       // donor headroom above size, MiB
-            prop_oneof![Just(guid::RECOVERY), Just(guid::BASIC_DATA)],
-            any::<bool>(),
-            any::<bool>(),
-            any::<u64>(),
+            2u64..8,   // len_t, MiB
+            1u64..6,   // size, MiB
+            prop::collection::vec(mid, 0..=2),
+            gap,       // the donor's gap
+            1u64..9,   // donor headroom above size, MiB
+            any::<u64>(), // WinRE selector
+            any::<bool>(), // WinRE present?
+            any::<bool>(), // NTFS signatures
+            any::<u64>(),  // data seed
         )
-            .prop_map(|(lt, lx, size, headroom, xtype, winre, ntfs, seed)| RefState {
-                geo: Geo {
-                    len_t: lt * MIB,
-                    len_x: lx * MIB,
-                    len_d: (size + headroom) * MIB,
-                    size: size * MIB,
-                    xtype,
-                    winre,
-                    ntfs,
-                    seed,
-                },
-                finished: false,
+            .prop_map(|(lt, size, mids, donor_gap, headroom, wsel, has_winre, ntfs, seed)| {
+                let n = mids.len() as u32;
+                RefState {
+                    geo: Geo {
+                        len_t: lt * MIB,
+                        size: size * MIB,
+                        mids: mids.into_iter().map(|(l, g, t)| (l * MIB, g, t)).collect(),
+                        donor_gap,
+                        len_d: (size + headroom) * MIB,
+                        // any candidate — mid or donor — can be the live WinRE
+                        winre: if has_winre { Some(3 + wsel as u32 % (n + 1)) } else { None },
+                        ntfs,
+                        seed,
+                    },
+                    finished: false,
+                }
             })
             .boxed()
     }
@@ -650,7 +736,7 @@ impl StateMachineTest for World {
                 // mid-operation the on-disk state is strange (shrunk donor, MOVING
                 // types); planning over it must at least not panic. The CLI refuses
                 // earlier on journal-file-exists, which this level does not model.
-                let _ = alloc::plan(&w.layout(), 4, 2, w.geo.size, w.geo.winre.then_some(3));
+                let _ = alloc::plan(&w.layout(), w.geo.donor_num(), 2, w.geo.size, w.geo.winre);
             }
         }
         w
@@ -680,16 +766,20 @@ proptest! {
     /// The composite journal text round-trips through any legal state.
     #[test]
     fn alloc_journal_text_roundtrip(
-        lt in 2u64..8, lx in 1u64..8, size in 1u64..5, headroom in 1u64..6,
+        lt in 2u64..8, size in 1u64..5, headroom in 1u64..6,
+        g0 in 0u64..4, len_x in 1u64..8, donor_gap in 0u64..4,
         xtype in prop_oneof![Just(guid::RECOVERY), Just(guid::BASIC_DATA)],
         winre in any::<bool>(), done_frac in 0usize..=100, inner in any::<bool>(),
     ) {
         let g = Geo {
-            len_t: lt * MIB, len_x: lx * MIB, len_d: (size + headroom) * MIB,
-            size: size * MIB, xtype, winre, ntfs: false, seed: 1,
+            len_t: lt * MIB, size: size * MIB,
+            mids: vec![(len_x * MIB, g0 * MIB, xtype)],
+            donor_gap: donor_gap * MIB,
+            len_d: (size + headroom) * MIB,
+            winre: winre.then_some(3), ntfs: false, seed: 1,
         };
         let w = World::new(&g);
-        let mut j = alloc::plan(&w.layout(), 4, 2, g.size, g.winre.then_some(3)).journal(DISK);
+        let mut j = alloc::plan(&w.layout(), g.donor_num(), 2, g.size, g.winre).journal(DISK);
         j.done = j.steps.len() * done_frac / 100;
         if inner {
             if let Some(Step::Move { part, orig_type, from, to, length, .. }) = j.steps.get(j.done).cloned() {

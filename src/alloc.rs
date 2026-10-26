@@ -1,14 +1,18 @@
 //! The `allocate` composite: grow partition A by taking N bytes from partition B.
 //!
 //! Steps, in order: optionally reagentc /disable (when the running Windows' WinRE
-//! partition must move), shrink B's NTFS+partition by N (delegated to Windows),
-//! move B and every partition between A and B right by N (the journaled engine),
-//! optionally reagentc /enable, extend A into the free space that landed after it
-//! (delegated to Windows). Each step boundary is durable in the composite journal;
+//! partition must move), shrink B's NTFS+partition by what the gaps cannot cover
+//! (delegated to Windows), move B and the partitions between A and B right by
+//! however much is still needed at each one (the journaled engine), optionally
+//! reagentc /enable, extend A into the free space that landed after it
+//! (delegated to Windows). Unallocated gaps inside the span are consumed first —
+//! each floored to a whole MiB — so a partition that already has enough room
+//! behind it does not move at all, and B shrinks only by what the gaps cannot
+//! provide. Each step boundary is durable in the composite journal;
 //! a crash anywhere resumes. While a move runs, that move's engine journal rides
 //! inside the composite journal (one durable file, no write-ordering hazard).
 
-use crate::engine::{self, Dev, Journal, JournalStore, Layout};
+use crate::engine::{self, Dev, Journal, JournalStore, Layout, Part};
 use crate::guid::{self, Guid};
 use std::fmt::Write as _;
 
@@ -21,10 +25,10 @@ pub enum Step {
     /// reagentc /disable before the running Windows' WinRE partition moves; its
     /// image is staged back into C:\Windows\System32\Recovery.
     WinreDisable { num: u32, part: Guid },
-    /// Resize-Partition the donor down to `new_len` (`from_len` - size).
+    /// Resize-Partition the donor down to `new_len` (`from_len` - what it releases).
     Shrink { num: u32, part: Guid, from_len: u64, new_len: u64 },
-    /// partmove right by `size`: partition `part` from `from` to `to`, `length`
-    /// bytes, original GPT type `orig_type`.
+    /// partmove right by `to` - `from`: partition `part` from `from` to `to`,
+    /// `length` bytes, original GPT type `orig_type`.
     Move { num: u32, part: Guid, orig_type: Guid, from: u64, to: u64, length: u64 },
     /// Resize-Partition the target up to `new_len` (`from_len` + size).
     Extend { num: u32, part: Guid, from_len: u64, new_len: u64 },
@@ -121,8 +125,13 @@ pub struct Plan {
     pub steps: Vec<Step>,
     /// numbers of every partition that moves (donor + in-betweens), in move order
     pub moves: Vec<u32>,
-    /// partition numbers strictly between target and donor, for volume checks
+    /// partition numbers strictly between target and donor (the span inside
+    /// which the plan rearranges; which of them move is `moves`)
     pub between: Vec<u32>,
+    /// unallocated bytes between the target's end and the donor's start the
+    /// plan draws on before shrinking the donor, each gap floored to a whole
+    /// MiB; the donor releases `size - min(size, free)`
+    pub free: u64,
     pub checks: Vec<Check>,
 }
 
@@ -146,6 +155,30 @@ impl Plan {
     }
 }
 
+/// The partitions with start in (a.start, b.start], sorted by start, each paired
+/// with how far it must slide right to free `size` after a: g_i is the gap after
+/// partition i (g0 sits between a's end and the first), counted floored to a
+/// whole MiB so every shift is a MiB multiple and partitions keep their
+/// alignment; shift_i = size - (g0 + ... + g_{i-1}), clamped at 0. Shifts are
+/// non-increasing left to right and shift_i - shift_{i+1} <= g_i, so moving
+/// right-to-left never overlaps; shift 0 means the gaps behind the partition
+/// already cover the request and it stays put. The second return value is the
+/// total floored gap space the plan consumes before shrinking the donor.
+pub fn slide<'a>(l: &'a Layout, a: &'a Part, b: &'a Part, size: u64) -> (Vec<(&'a Part, u64)>, u64) {
+    let mut mv: Vec<&Part> = l.parts.iter().filter(|p| p.start > a.start && p.start <= b.start).collect();
+    mv.sort_by_key(|p| p.start);
+    let mut out = Vec::with_capacity(mv.len());
+    let mut prev_end = a.start + a.length;
+    let mut free = 0u64;
+    for p in mv {
+        let gap = p.start.saturating_sub(prev_end) / MIB * MIB;
+        free = free.saturating_add(gap);
+        out.push((p, size.saturating_sub(free)));
+        prev_end = p.start + p.length;
+    }
+    (out, free)
+}
+
 /// Plan the composite. `winre` is the partition number of the running Windows'
 /// WinRE partition when reagentc knows one, so the step list can bracket its move
 /// with /disable and /enable. Pure: all refusals surface as failed checks.
@@ -164,6 +197,7 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
         steps: Vec::new(),
         moves: Vec::new(),
         between: Vec::new(),
+        free: 0,
         checks: Vec::new(),
     };
 
@@ -214,16 +248,16 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
         }
     }
 
-    // every partition with start in (a.start, b.start] must move right by `size`
-    let mut mv: Vec<&crate::engine::Part> = l
-        .parts
-        .iter()
-        .filter(|p| p.start > a.start && p.start <= b.start)
-        .collect();
-    mv.sort_by_key(|p| p.start);
-    plan.between = mv.iter().filter(|p| p.id != b.id).map(|p| p.number).collect();
+    // every partition with start in (a.start, b.start] slides right by its own
+    // shift: what `size` still needs after the floored gaps before it
+    let (mv, free) = slide(l, a, b, size);
+    plan.free = free;
+    plan.between = mv.iter().filter(|p| p.0.id != b.id).map(|p| p.0.number).collect();
+    let donor_shift = mv.last().map_or(0, |&(_, s)| s);
+    // only partitions with a nonzero shift move or count for movable checks
+    let moving: Vec<&Part> = mv.iter().filter(|&&(_, s)| s > 0).map(|&(p, _)| p).collect();
     let mut blocked = String::new();
-    for p in &mv {
+    for p in &moving {
         plan.moves.push(p.number);
         let movable = p.ptype == guid::BASIC_DATA || p.ptype == guid::RECOVERY;
         if !movable {
@@ -234,7 +268,7 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
         }
     }
     if blocked.is_empty() {
-        let what: Vec<String> = mv.iter().map(|p| format!("#{}", p.number)).collect();
+        let what: Vec<String> = moving.iter().map(|p| format!("#{}", p.number)).collect();
         checks.push(Check::new("movable", Status::Ok, "移動するパーティション", what.join(", ")));
     } else {
         checks.push(
@@ -244,7 +278,7 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
     }
     plan.moves.sort_unstable_by(|x, y| y.cmp(x)); // move order: nearest the disk end first
 
-    let donor_len_ok = size_ok && b.length > size;
+    let donor_len_ok = size_ok && b.length > donor_shift;
     if !donor_len_ok && size_ok {
         checks.push(
             Check::new("donor_len", Status::Fail, "縮小側の容量", format!("the donor is {} bytes, smaller than the request", b.length)),
@@ -254,27 +288,33 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
     if size_ok && donor_len_ok && checks.iter().all(|c| c.status != Status::Fail) {
         // WinRE is disabled before anything touches its partition and re-enabled
         // after the moves, so a stranded mid-move state is never the live WinRE.
-        if let Some(wp) = winre.and_then(|w| mv.iter().find(|p| p.number == w)) {
+        if let Some(wp) = winre.and_then(|w| moving.iter().find(|p| p.number == w)) {
             steps.push(Step::WinreDisable { num: wp.number, part: wp.id });
         }
-        steps.push(Step::Shrink {
-            num: b.number,
-            part: b.id,
-            from_len: b.length,
-            new_len: b.length - size,
-        });
-        for p in mv.iter().rev() {
-            let length = if p.id == b.id { b.length - size } else { p.length };
+        // no Shrink at all when the gaps already cover the request
+        if donor_shift > 0 {
+            steps.push(Step::Shrink {
+                num: b.number,
+                part: b.id,
+                from_len: b.length,
+                new_len: b.length - donor_shift,
+            });
+        }
+        for &(p, shift) in mv.iter().rev() {
+            if shift == 0 {
+                continue;
+            }
+            let length = if p.id == b.id { b.length - donor_shift } else { p.length };
             steps.push(Step::Move {
                 num: p.number,
                 part: p.id,
                 orig_type: p.ptype,
                 from: p.start,
-                to: p.start + size,
+                to: p.start + shift,
                 length,
             });
         }
-        if let Some(wp) = winre.and_then(|w| mv.iter().find(|p| p.number == w)) {
+        if let Some(wp) = winre.and_then(|w| moving.iter().find(|p| p.number == w)) {
             steps.push(Step::WinreEnable { num: wp.number, part: wp.id });
         }
         steps.push(Step::Extend {
@@ -676,6 +716,114 @@ mod tests {
         // a WinRE partition that does not move adds no steps
         let p2 = plan(&layout(), 4, 2, 20 * MIB, Some(1));
         assert_eq!(p2.steps.len(), 4);
+    }
+
+    /// The issue's example: #1 8 GiB, #2 recovery 600 MiB, a 2 GiB gap, #3 12
+    /// GiB; allocating 1 GiB moves only the recovery partition, no shrink.
+    #[test]
+    fn plan_uses_existing_gap() {
+        let gib = 1024 * MIB;
+        let l = Layout {
+            disk_guid: g(0),
+            usable_start: 0,
+            usable_end: 40 * gib,
+            parts: vec![
+                part(1, 0, 8 * gib, guid::BASIC_DATA),
+                part(2, 8 * gib, 600 * MIB, guid::RECOVERY),
+                part(3, 10 * gib + 600 * MIB, 12 * gib, guid::BASIC_DATA),
+            ],
+        };
+        let p = plan(&l, 3, 1, gib, None);
+        assert!(p.ok(), "{:?}", p.checks);
+        assert_eq!(p.free, 2 * gib);
+        let kinds: Vec<&str> = p.steps.iter().map(|s| s.kind()).collect();
+        assert_eq!(kinds, ["move", "extend"]);
+        match &p.steps[0] {
+            Step::Move { num, from, to, length, .. } => {
+                assert_eq!((*num, *from, *to, *length), (2, 8 * gib, 9 * gib, 600 * MIB));
+            }
+            s => panic!("{s:?}"),
+        }
+        match &p.steps[1] {
+            Step::Extend { num, new_len, .. } => assert_eq!((*num, *new_len), (1, 9 * gib)),
+            s => panic!("{s:?}"),
+        }
+        assert_eq!(p.moves, vec![2]);
+        assert_eq!(p.between, vec![2]);
+    }
+
+    /// The gap right after the target covers the whole request: nothing moves.
+    #[test]
+    fn plan_extend_only_when_gap_covers() {
+        let l = Layout {
+            disk_guid: g(0),
+            usable_start: 0,
+            usable_end: 1000 * MIB,
+            parts: vec![
+                part(1, 0, 10 * MIB, guid::BASIC_DATA),
+                part(2, 30 * MIB, 10 * MIB, guid::BASIC_DATA),
+                part(3, 40 * MIB, 10 * MIB, guid::BASIC_DATA),
+            ],
+        };
+        let p = plan(&l, 3, 1, 10 * MIB, None);
+        assert!(p.ok(), "{:?}", p.checks);
+        assert_eq!(p.free, 20 * MIB);
+        assert!(p.moves.is_empty());
+        let kinds: Vec<&str> = p.steps.iter().map(|s| s.kind()).collect();
+        assert_eq!(kinds, ["extend"]);
+    }
+
+    /// A sub-MiB remainder of a gap cannot be used: 2.5 MiB counts as 2, so the
+    /// donor still releases 1 MiB.
+    #[test]
+    fn plan_floors_gaps_to_mib() {
+        let l = Layout {
+            disk_guid: g(0),
+            usable_start: 0,
+            usable_end: 1000 * MIB,
+            parts: vec![
+                part(1, 0, 10 * MIB, guid::BASIC_DATA),
+                part(2, 10 * MIB, 10 * MIB, guid::BASIC_DATA),
+                part(3, 45 * MIB / 2, 20 * MIB, guid::BASIC_DATA), // starts at 22.5 MiB
+            ],
+        };
+        let p = plan(&l, 3, 1, 3 * MIB, None);
+        assert!(p.ok(), "{:?}", p.checks);
+        assert_eq!(p.free, 2 * MIB);
+        match &p.steps[0] {
+            Step::Shrink { new_len, .. } => assert_eq!(*new_len, 19 * MIB),
+            s => panic!("{s:?}"),
+        }
+    }
+
+    /// g0=2, g1=8 MiB: #2 slides 8, the EFI partition and the donor stay put, so
+    /// the unmovable type is no refusal and there is no shrink.
+    #[test]
+    fn plan_unmovable_nonmover_is_not_checked() {
+        let l = Layout {
+            disk_guid: g(0),
+            usable_start: 0,
+            usable_end: 1000 * MIB,
+            parts: vec![
+                part(1, 0, 10 * MIB, guid::BASIC_DATA),
+                part(2, 12 * MIB, 10 * MIB, guid::BASIC_DATA),
+                part(3, 30 * MIB, 5 * MIB, guid::EFI),
+                part(4, 40 * MIB, 10 * MIB, guid::BASIC_DATA),
+            ],
+        };
+        let p = plan(&l, 4, 1, 10 * MIB, None);
+        assert!(p.ok(), "{:?}", p.checks);
+        assert_eq!(p.free, 15 * MIB);
+        assert_eq!(p.moves, vec![2]);
+        let kinds: Vec<&str> = p.steps.iter().map(|s| s.kind()).collect();
+        assert_eq!(kinds, ["move", "extend"]);
+        match &p.steps[0] {
+            Step::Move { num, to, .. } => assert_eq!((*num, *to), (2, 20 * MIB)),
+            s => panic!("{s:?}"),
+        }
+        // a WinRE partition that stays put inside the span gets no bracket either
+        let p2 = plan(&l, 4, 1, 10 * MIB, Some(3));
+        assert_eq!(p2.steps.len(), 2);
     }
 
     #[test]
