@@ -609,6 +609,86 @@ pub fn alloc_done(seconds: u64) -> Obj {
     o
 }
 
+/// The `plan` event of `partmove create`: the GPT entry that will be written (`part_id`
+/// is minted when the plan is made, so a dry run shows the exact write), the filesystem
+/// and letter the volume gets, and the check list.
+pub fn create_plan(disk: u32, p: &crate::partops::CreatePlan, id: &Guid, apply: bool, target: &DiskIdentity) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "create")
+        .num("disk", disk as u64)
+        .opt_num("partition", p.slot.map(u64::from))
+        .str("kind", kind(&p.ptype.guid()))
+        .str("type_guid", &p.ptype.guid().to_string())
+        .str("type_name", p.ptype.guid().type_name())
+        .str("part_id", &id.to_string())
+        .opt_num("start", p.extent.map(|(s, _)| s))
+        .num("length", p.length)
+        .num("requested", p.requested)
+        .bool("offset_fixed", p.fixed)
+        .str("fs", p.fs.name())
+        .opt_str("label", p.label.as_deref())
+        .str("letter", &p.letter.describe())
+        .arr("checks", p.checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("target", identity(target));
+    o
+}
+
+/// The `plan` event of `partmove delete`: the entry that will be removed and the check
+/// list whose failures refuse the write.
+pub fn delete_plan(disk: u32, p: &crate::engine::Part, checks: &[alloc::Check], apply: bool, target: &DiskIdentity) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "delete")
+        .num("disk", disk as u64)
+        .num("partition", p.number as u64)
+        .str("part_id", &p.id.to_string())
+        .str("kind", kind(&p.ptype))
+        .str("type_name", p.ptype.type_name())
+        .num("start", p.start)
+        .num("length", p.length)
+        .arr("checks", checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("target", identity(target));
+    o
+}
+
+/// The `plan` event of `partmove format`: the volume's partition, the filesystem that
+/// will be written onto it, and the same protection checks as delete.
+#[allow(clippy::too_many_arguments)]
+pub fn format_plan(
+    disk: u32,
+    p: &crate::engine::Part,
+    fs: &str,
+    label: Option<&str>,
+    quick: bool,
+    checks: &[alloc::Check],
+    apply: bool,
+    target: &DiskIdentity,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "format")
+        .num("disk", disk as u64)
+        .num("partition", p.number as u64)
+        .str("part_id", &p.id.to_string())
+        .str("kind", kind(&p.ptype))
+        .num("start", p.start)
+        .num("length", p.length)
+        .str("fs", fs)
+        .opt_str("label", label)
+        .bool("quick", quick)
+        .arr("checks", checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("target", identity(target));
+    o
+}
+
+/// `{"event":"progress","phase":"format","done":…,"total":100}` while FormatEx runs.
+pub fn format_progress(percent: u32) -> Obj {
+    let mut o = event("progress");
+    o.str("phase", "format").num("done", percent as u64).num("total", 100);
+    o
+}
+
 /// The `journal` document when the file holds an interrupted `allocate`.
 pub fn alloc_journal_doc(j: &AllocJournal) -> Obj {
     let mut o = doc();

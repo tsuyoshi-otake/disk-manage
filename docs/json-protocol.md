@@ -256,6 +256,79 @@ JSON Lines. A dry run:
   `resume` picks it up from the same `--journal` file. A crash with the durable record
   already pointing at the failed step is still resumable.
 
+## `partmove create … --json`
+
+`partmove create <disk#> --size <n> [--offset <o>] [--type data|esp|msr|recovery]
+[--fs ntfs|fat32|exfat|none] [--label <l>] [--letter <X>|--no-letter]`: a new GPT
+partition in free space, formatted and lettered as asked. JSON Lines. A dry run:
+
+```json
+{"event":"plan","op":"create","disk":4,"partition":3,"kind":"basic",
+ "type_guid":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7","type_name":"data",
+ "part_id":"a1b2c3d4-…","start":1048576,"length":2147483648,"requested":2000000000,
+ "offset_fixed":false,"fs":"ntfs","label":"scratch","letter":"auto",
+ "checks":[{"id":"size","status":"ok","name":"サイズ","detail":"2048.0 MiB","fix":"","action":null},…],
+ "apply":false,
+ "target":{"number":4,"model":"Msft Virtual Disk","…":"…"}}
+{"event":"dry_run"}
+```
+
+- `op` distinguishes this `plan` event from `move`'s/`allocate`'s: `create` | `delete` |
+  `format`.
+- `partition`: the GPT slot (1-based) the new partition gets — the lowest free one; null
+  when the table is full. `part_id` is the partition GUID minted when the plan was made —
+  the exact value an `--apply` writes, shown already in the dry run.
+- `start`: byte offset (null when no extent fits). `length` is `--size` rounded up to a
+  whole MiB; `requested` is `--size` as given. `offset_fixed`: the extent came from
+  `--offset` (then `start` is exactly it) rather than the first free fit.
+- `fs` (`ntfs`|`fat32`|`exfat`|`none`), `label` (null when absent), `letter`
+  (`"auto"`, `"none"`, or e.g. `"R:"`). `--no-letter` also shows in the entry's GPT
+  attributes on disk.
+- `checks[]`: same shape as `allocate`'s. `id` values: `size`, `type`, `label`, `letter`,
+  `fit`, `slot`. A `fail` refuses after `plan`; `warn` continues (e.g. ESP as NTFS).
+- With `--apply`: `plan`, `progress` (`phase:"format"`, `done`/`total` 0–100 percent,
+  only when a filesystem is written), then `{"event":"done","seconds":…}`.
+  `create` itself is one layout write; there is no journal and nothing to resume — a
+  crash may leave the entry without a filesystem or letter, which `format`/drive-letter
+  tools can finish.
+
+## `partmove delete <disk#> <part#> --json`
+
+Removes the GPT entry (a mounted volume is locked + dismounted first). JSON Lines:
+
+```json
+{"event":"plan","op":"delete","disk":4,"partition":3,"part_id":"a1b2c3d4-…",
+ "kind":"basic","type_name":"data","start":1048576,"length":2147483648,
+ "checks":[{"id":"volume","status":"ok","name":"ボリューム",
+   "detail":"マウント中のボリュームをロックして dismount します","fix":"","action":null}],
+ "apply":false,"target":{…}}
+{"event":"dry_run"}
+```
+
+- `checks[]` are the protection checks; `id` values: `windows` (the partition holds the
+  running Windows — never deleted), `boot_esp` (the ESP this Windows booted from — never),
+  `moving` (a torn partmove move — never), `esp`, `msr`, `recovery`, `bitlocker`,
+  `pagefile` (all refused unless `--force-system`, then `warn`), `volume` (`ok` when the
+  run will dismount a mounted volume), `flags` (Get-Partition unreadable — fails closed).
+- With `--apply --yes`: `plan`, then `{"event":"done","seconds":…}`.
+
+## `partmove format <disk#> <part#> --json`
+
+`partmove format <disk#> <part#> --fs ntfs|fat32|exfat [--label <l>] [--full]
+[--force-system]`: rewrites the filesystem on the partition's volume with FMIFS
+`FormatEx` (quick unless `--full`). The partition itself (offset, length, GUIDs) is
+untouched. Same protection checks as `delete` plus `volume` — `fail` when the partition
+has no volume to format (e.g. an MSR).
+
+```json
+{"event":"plan","op":"format","disk":4,"partition":3,"part_id":"a1b2c3d4-…",
+ "kind":"basic","start":1048576,"length":2147483648,"fs":"exfat","label":null,
+ "quick":true,"checks":[…],"apply":false,"target":{…}}
+{"event":"dry_run"}
+```
+
+With `--apply`: `plan`, `progress` (`phase:"format"`, percent), `done`.
+
 ## `partmove pagefile [--off <drive>]… [--apply] --json`
 
 Where the running Windows keeps its pagefiles, and with `--off` the change that takes them
@@ -369,3 +442,5 @@ an existing warning/error would:
 9. `partitions`/`free` are populated on MBR disks too (GUI home screen lists them);
    `usable_start`/`usable_end` stay null there.
 10. `checks[].action` on the `allocate` plan and the whole `partmove pagefile` section.
+11. `op` on `plan` events and the whole `create`/`delete`/`format` sections; the
+    `progress` phase `format` (percent, not bytes) is new to those.

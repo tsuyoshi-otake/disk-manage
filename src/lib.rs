@@ -12,6 +12,9 @@ pub mod guid;
 pub mod pagefile;
 pub mod support;
 pub mod layout;
+/// `create`/`delete`/`format`: free-extent search, the GPT entry to write, and the
+/// protection refusals (system partitions, pagefile, BitLocker)
+pub mod partops;
 /// destination identity + typed confirmation before `--apply` writes, and the run log
 pub mod confirm;
 pub mod runlog;

@@ -13,12 +13,13 @@
 //! - copy chunk size never exceeds the move distance, so re-copying the chunk that was in flight
 //!   when interrupted is idempotent; progress is journaled after every chunk (`resume`)
 
+mod fmt;
 mod win;
 
 use partmove::alloc::{self, AllocJournal, AllocStore};
 use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::support::{self, PartType, Style};
-use partmove::{bitlocker, confirm, guid, json, pagefile, runlog};
+use partmove::{bitlocker, confirm, guid, json, pagefile, partops, runlog};
 use std::path::{Path, PathBuf};
 use std::process::exit;
 use win::Disk;
@@ -71,6 +72,8 @@ impl AllocStore for FileAllocJournal<'_> {
 struct Opts {
     apply: bool,
     allow_system_disk: bool,
+    /// delete/format on a protected partition (ESP, MSR, recovery, pagefile, BitLocker)
+    force_system: bool,
     journal: PathBuf,
     crash_after: Option<u64>,
     crash_chunks: Option<u64>,
@@ -89,6 +92,9 @@ fn main() {
         Some("journal") => cmd_journal(&args[1..]),
         Some("move") => cmd_move(&args[1..]),
         Some("allocate") => cmd_allocate(&args[1..]),
+        Some("create") => cmd_create(&args[1..]),
+        Some("delete") => cmd_delete(&args[1..]),
+        Some("format") => cmd_format(&args[1..]),
         Some("resume") => cmd_resume(&args[1..]),
         Some("pagefile") => cmd_pagefile(&args[1..]),
         _ => {
@@ -99,12 +105,24 @@ fn main() {
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove allocate <disk#> --from <part#> --to <part#> --size <n> \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove create <disk#> --size <n> [--offset <o>] [--type data|esp|msr|recovery] \
+                 [--fs ntfs|fat32|exfat|none] [--label <l>] [--letter <X>|--no-letter] \
+                 [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove delete <disk#> <part#> [--force-system] \
+                 [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove format <disk#> <part#> --fs ntfs|fat32|exfat [--label <l>] [--full] \
+                 [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove pagefile [--off <drive>]... [--apply] [--json] [--yes] [--log <file>]\n\
                  sizes: bytes or with K/M/G/T suffix (binary). Dry run unless --apply.\n\
                  allocate takes --size bytes of free space off --from and gives them to --to \
                  (unallocated space in between counts first; Windows shrinks and extends, \
                  partmove slides the partitions that still have to move).\n\
+                 create makes a GPT partition in free space (the lowest extent of --size, or --offset; \
+                 everything stays 1 MiB aligned) and formats it unless --fs none.\n\
+                 delete/format refuse ESP, MSR and recovery partitions, a partition with a pagefile \
+                 or BitLocker, unless --force-system — and never the running Windows' own partition \
+                 or the ESP it booted from. format is a quick format unless --full.\n\
                  pagefile lists the pagefiles; --off takes them off a drive (a system-managed one goes on the \
                  system drive if none is left), effective after a restart.\n\
                  --json gives machine output (docs/json-protocol.md); with --apply it requires --yes.\n\
@@ -160,6 +178,7 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
     let mut o = Opts {
         apply: false,
         allow_system_disk: false,
+        force_system: false,
         journal: PathBuf::from("partmove.journal"),
         crash_after: None,
         crash_chunks: None,
@@ -170,7 +189,12 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
         match args[i].as_str() {
             "--apply" => o.apply = true,
             "--allow-system-disk" => o.allow_system_disk = true,
-            k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--crash-after" | "--crash-chunks") => {
+            "--force-system" => o.force_system = true,
+            // valueless per-command flags ride along in kv as (flag, "")
+            k @ ("--no-letter" | "--quick" | "--full") => kv.push((k.to_string(), String::new())),
+            k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
+            | "--crash-after" | "--crash-chunks") =>
+            {
                 let v = args.get(i + 1).ok_or(format!("{k} needs a value"))?.clone();
                 match k {
                     "--journal" => o.journal = PathBuf::from(v),
@@ -1294,5 +1318,502 @@ fn run(j: Journal, o: &Opts) -> Result<(), String> {
         eprintln!();
         println!("done: partition now at {}", mib(new_start));
     }
+    Ok(())
+}
+
+// ---- create / delete / format ----
+// The planning (free-extent search, the GPT entry to write, and the protection
+// refusals) is pure in src/partops.rs; what is here is argument parsing, the host
+// facts a pure plan cannot see (volumes, system flags, pagefile, BitLocker), the
+// dry-run output, and the apply — one layout write per command, no journal: unlike
+// a move there is no multi-second copy to interrupt.
+
+fn dry_run() {
+    if json::enabled() {
+        json::emit(&json::dry_run());
+    } else {
+        println!("dry run: nothing written (add --apply)");
+    }
+}
+
+fn done(t0: std::time::Instant) {
+    if json::enabled() {
+        json::emit(&json::alloc_done(t0.elapsed().as_secs()));
+    } else {
+        println!("done in {}s", t0.elapsed().as_secs());
+    }
+}
+
+/// The first failing check as the command's error, like cmd_allocate's refusal.
+fn first_fail(checks: &[alloc::Check]) -> Option<String> {
+    checks
+        .iter()
+        .find(|c| c.status == alloc::Status::Fail)
+        .map(|c| format!("pre-check failed: {} — {}", c.name, c.detail))
+}
+
+fn print_checks(checks: &[alloc::Check]) {
+    for c in checks {
+        let mark = match c.status {
+            alloc::Status::Ok => "ok",
+            alloc::Status::Warn => "!!",
+            alloc::Status::Fail => "XX",
+        };
+        println!(
+            "  [{mark}] {}: {}{}{}",
+            c.name,
+            c.detail,
+            if c.fix.is_empty() { "" } else { " — " },
+            c.fix
+        );
+    }
+}
+
+/// The path FormatEx takes for a volume: its letter when one is mounted, else the
+/// \\?\Volume{guid} name itself (a fresh volume may have no letter yet).
+fn fmt_root(dev: &str) -> String {
+    match win::volume_letters(dev).first() {
+        Some(l) => l.clone(),
+        None => dev.trim_end_matches('\\').to_string(),
+    }
+}
+
+/// The FormatEx progress callback for text and --json output.
+fn fmt_progress() -> impl FnMut(u32) {
+    let mut last = u32::MAX;
+    move |pct| {
+        if pct == last {
+            return;
+        }
+        last = pct;
+        if json::enabled() {
+            json::emit(&json::format_progress(pct));
+        } else {
+            eprint!("\rformat {pct:>3}%   ");
+        }
+    }
+}
+
+/// Everything the OS knows about the partition `delete`/`format` must refuse or
+/// dismount: where the running Windows is, Get-Partition's system flags, the volume
+/// covering it, the BitLocker signature on its first sector, and the pagefile state of
+/// its letters. Unknowns fail closed — an unreadable flag is a failing check, not a
+/// skipped one.
+fn part_status(
+    d: &Disk,
+    p: &engine::Part,
+    vols: &[win::Volume],
+) -> (partops::PartStatus, Vec<alloc::Check>) {
+    use alloc::{Check, Status};
+    let mut st = partops::PartStatus::default();
+    let mut extra = Vec::new();
+    match win::system_partition() {
+        Some((disk, start)) => st.running_windows = disk == d.number && start == p.start,
+        None if win::system_disk().ok() == Some(d.number) => extra.push(Check::new(
+            "windows",
+            Status::Fail,
+            "実行中の Windows",
+            "実行中の Windows 自身のパーティションを特定できませんでした",
+        )),
+        None => {}
+    }
+    match win::partition_flags(d.number, p.number) {
+        Ok((system, boot)) => {
+            st.system_esp = system;
+            st.boot = boot;
+        }
+        Err(e) => extra.push(Check::new(
+            "flags",
+            Status::Fail,
+            "パーティションの属性",
+            format!("Get-Partition で属性を取得できませんでした ({e})"),
+        )),
+    }
+    let vol = win::find_volume(vols, d.number, p.start);
+    st.mounted = vol.is_some();
+    let mut b = [0u8; 512];
+    // fail closed: an unreadable first sector could be a BitLocker volume
+    match Dev::read_at(d, p.start, &mut b) {
+        Ok(_) => st.bitlocker = bitlocker::is_encrypted(&b),
+        Err(e) => extra.push(Check::new(
+            "bitlocker",
+            Status::Fail,
+            "BitLocker",
+            format!("先頭セクタを読めず BitLocker の有無を確認できませんでした ({e})"),
+        )),
+    }
+    if let Some(v) = vol {
+        let letters: Vec<String> = win::volume_letters(&v.dev)
+            .iter()
+            .map(|l| l.to_ascii_uppercase())
+            .collect();
+        if !letters.is_empty() {
+            match win::pagefile_state() {
+                Ok((active, configured)) => {
+                    st.pagefile = match pagefile::classify(&active, &configured, &letters) {
+                        pagefile::State::Clear => partops::Pf::None,
+                        pagefile::State::Configured(_) => partops::Pf::Configured,
+                        pagefile::State::RebootPending(_) => partops::Pf::Active,
+                    };
+                }
+                // a pagefile blocks the volume lock, not the check: an unreadable state
+                // is a warning — the lock attempt reports the real refusal if one is there
+                Err(e) => extra.push(Check::new(
+                    "pagefile",
+                    Status::Warn,
+                    "ページファイル",
+                    format!("ページファイルの設定を読めませんでした ({e})"),
+                )),
+            }
+        }
+    }
+    (st, extra)
+}
+
+fn cmd_create(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv
+        .iter()
+        .filter(|(k, _)| k.is_empty())
+        .map(|(_, v)| v)
+        .collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    let has = |k: &str| kv.iter().any(|(key, _)| key == k);
+    if pos.len() != 1 {
+        return Err("need <disk#> --size <n>".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let size = {
+        let v = get("--size").ok_or("need --size <n>")?;
+        let s = parse_size(v).ok_or("bad --size")?;
+        if s <= 0 {
+            return Err("bad --size".into());
+        }
+        s as u64
+    };
+    let offset = match get("--offset") {
+        Some(v) => Some(parse_size(v).filter(|v| *v >= 0).ok_or("bad --offset")? as u64),
+        None => None,
+    };
+    let ptype = match get("--type") {
+        Some(t) => partops::NewType::parse(t).ok_or("bad --type (want data|esp|msr|recovery)")?,
+        None => partops::NewType::Data,
+    };
+    let fs = match get("--fs") {
+        Some(f) => partops::Fs::parse(f).ok_or("bad --fs (want ntfs|fat32|exfat|none)")?,
+        None => match ptype {
+            partops::NewType::Esp => partops::Fs::Fat32,
+            partops::NewType::Msr => partops::Fs::None,
+            _ => partops::Fs::Ntfs,
+        },
+    };
+    let label = get("--label").map(str::to_string);
+    let letter = match (get("--letter"), has("--no-letter")) {
+        (Some(_), true) => return Err("give only one of --letter / --no-letter".into()),
+        (Some(v), false) => {
+            let l = pagefile::parse_letter(v).ok_or("bad --letter (want e.g. --letter R)")?;
+            partops::Letter::At(l.chars().next().unwrap())
+        }
+        (None, true) => partops::Letter::No,
+        (None, false) => partops::Letter::Auto,
+    };
+    if let partops::Letter::At(c) = letter
+        && !win::free_letters().contains(&c.to_ascii_uppercase())
+    {
+        return Err(format!("{c}: is in use by another volume"));
+    }
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    check_system_disk(disk, &o)?;
+
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let plan = partops::create_plan(&l, size, offset, ptype, fs, label.as_deref(), letter);
+    // minted now so the dry run shows the exact entry the apply would write
+    let pid = win::new_guid()?;
+    let id = d.identity();
+    let plan_line = format!(
+        "create disk {disk}: partition #{} {}, {} at {}, fs {}, label {}, letter {}",
+        plan.slot
+            .map(|s| s.to_string())
+            .unwrap_or_else(|| "?".into()),
+        plan.ptype.name(),
+        mib(plan.length),
+        plan.extent
+            .map(|(s, _)| mib(s))
+            .unwrap_or_else(|| "?".into()),
+        plan.fs.name(),
+        plan.label.as_deref().unwrap_or("(none)"),
+        plan.letter.describe()
+    );
+    if json::enabled() {
+        json::emit(&json::create_plan(disk, &plan, &pid, o.apply, &id));
+    } else {
+        println!("{plan_line}");
+        println!("      id {pid}");
+        print_checks(&plan.checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], &[plan_line])?;
+    drop(d);
+    run_create(disk, &plan, &pid, id.removable)
+}
+
+/// Apply a create plan: write the GPT slot, wait for the volume Windows surfaces,
+/// format it when the plan wants a filesystem, and sort out its drive letter.
+fn run_create(
+    disk: u32,
+    plan: &partops::CreatePlan,
+    pid: &guid::Guid,
+    removable: bool,
+) -> Result<(), String> {
+    let d = Disk::open(disk, true)?;
+    let e = plan
+        .entry(d.sector_size(), *pid)
+        .ok_or("plan has no extent")?;
+    let np = win::NewPart {
+        number: plan.slot.ok_or("plan has no slot")?,
+        start: e.first_lba * d.sector_size(),
+        length: plan.length,
+        ptype: e.ptype,
+        id: e.id,
+        attrs: e.attrs,
+    };
+    let t0 = std::time::Instant::now();
+    d.create_partition(&np)?;
+    runlog::note(&[format!(
+        "created partition #{}: {} {} bytes at {}",
+        np.number, np.ptype, np.length, np.start
+    )]);
+
+    // partition arrival is asynchronous; MSR never gets a volume at all
+    let dev = if plan.ptype.holds_fs() {
+        win::wait_volume(disk, np.start)?
+    } else {
+        None
+    };
+    if let Some(name) = plan.fs.format_name() {
+        let dev = dev
+            .as_deref()
+            .ok_or("partition created, but Windows never surfaced its volume")?;
+        fmt::format(
+            &fmt_root(dev),
+            name,
+            plan.label.as_deref(),
+            true,
+            removable,
+            fmt_progress(),
+        )?;
+        if !json::enabled() {
+            eprintln!();
+        }
+        runlog::note(&[format!("formatted {name}")]);
+    }
+    match plan.letter {
+        partops::Letter::At(c) => {
+            let dev = dev
+                .as_deref()
+                .ok_or("partition created, but Windows never surfaced its volume")?;
+            win::assign_letter(dev, c)?;
+            runlog::note(&[format!("letter {c}: assigned")]);
+        }
+        partops::Letter::Auto => {
+            // automount usually beats us to it; assign the first free letter only when
+            // nothing turned up (an unformatted volume gets one the same way). Types whose
+            // GPT attributes say "no drive letter" (recovery) stay without one, and A:/B:
+            // are skipped like Windows does.
+            if let Some(dev) = dev.as_deref()
+                && np.attrs & (1 << 63) == 0
+                && win::volume_letters(dev).is_empty()
+                && let Some(&c) = win::free_letters().iter().find(|&&c| c >= 'C')
+            {
+                win::assign_letter(dev, c)?;
+                runlog::note(&[format!("letter {c}: assigned")]);
+            }
+        }
+        partops::Letter::No => {}
+    }
+    done(t0);
+    Ok(())
+}
+
+fn cmd_delete(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv
+        .iter()
+        .filter(|(k, _)| k.is_empty())
+        .map(|(_, v)| v)
+        .collect();
+    if pos.len() != 2 {
+        return Err("need <disk#> <part#>".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    check_system_disk(disk, &o)?;
+
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l
+        .find_num(pnum)
+        .ok_or(format!("partition {pnum} not found"))?
+        .clone();
+    let vols = win::volumes()?;
+    let (st, mut checks) = part_status(&d, &p, &vols);
+    checks.extend(partops::protect_checks(
+        partops::Op::Delete,
+        &p.ptype,
+        &st,
+        o.force_system,
+    ));
+    let id = d.identity();
+    let plan_line = format!(
+        "delete disk {disk}: partition #{pnum} ({}, {} at {})",
+        p.ptype.type_name(),
+        mib(p.length),
+        mib(p.start)
+    );
+    if json::enabled() {
+        json::emit(&json::delete_plan(disk, &p, &checks, o.apply, &id));
+    } else {
+        println!("{plan_line}");
+        print_checks(&checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate(
+        "partmove",
+        &[("target", &id)],
+        std::slice::from_ref(&plan_line),
+    )?;
+    drop(d);
+    let t0 = std::time::Instant::now();
+    let d = Disk::open(disk, true)?;
+    if st.mounted {
+        // the volume has to go down before its GPT entry; the handles lock_volume
+        // stashes on the Disk keep it down through the write
+        d.lock_volume(p.start, p.length)?;
+    }
+    d.delete_partition(&p.id)?;
+    runlog::note(&[plan_line]);
+    done(t0);
+    Ok(())
+}
+
+fn cmd_format(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv
+        .iter()
+        .filter(|(k, _)| k.is_empty())
+        .map(|(_, v)| v)
+        .collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    let has = |k: &str| kv.iter().any(|(key, _)| key == k);
+    if pos.len() != 2 {
+        return Err("need <disk#> <part#> --fs ntfs|fat32|exfat".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    let fs = match get("--fs") {
+        Some(f) => partops::Fs::parse(f).ok_or("bad --fs (want ntfs|fat32|exfat)")?,
+        None => return Err("need --fs ntfs|fat32|exfat".into()),
+    };
+    if fs == partops::Fs::None {
+        return Err("format needs a filesystem; 'none' is only for create".into());
+    }
+    let label = get("--label").map(str::to_string);
+    let quick = match (has("--quick"), has("--full")) {
+        (true, true) => return Err("give only one of --quick / --full".into()),
+        (_, full) => !full,
+    };
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    check_system_disk(disk, &o)?;
+
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l
+        .find_num(pnum)
+        .ok_or(format!("partition {pnum} not found"))?
+        .clone();
+    let vols = win::volumes()?;
+    let (st, mut checks) = part_status(&d, &p, &vols);
+    checks.extend(partops::protect_checks(
+        partops::Op::Format,
+        &p.ptype,
+        &st,
+        o.force_system,
+    ));
+    let vol = win::find_volume(&vols, disk, p.start).map(|v| v.dev.clone());
+    let id = d.identity();
+    let plan_line = format!(
+        "format disk {disk}: partition #{pnum} ({}, {} at {}) -> {}{}",
+        p.ptype.type_name(),
+        mib(p.length),
+        mib(p.start),
+        fs.name(),
+        if quick { " quick" } else { " full" }
+    );
+    if json::enabled() {
+        json::emit(&json::format_plan(
+            disk,
+            &p,
+            fs.name(),
+            label.as_deref(),
+            quick,
+            &checks,
+            o.apply,
+            &id,
+        ));
+    } else {
+        println!("{plan_line}");
+        print_checks(&checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate(
+        "partmove",
+        &[("target", &id)],
+        std::slice::from_ref(&plan_line),
+    )?;
+    drop(d);
+    let vol = vol.ok_or("the partition's volume is gone")?;
+    let t0 = std::time::Instant::now();
+    fmt::format(
+        &fmt_root(&vol),
+        fs.format_name().unwrap(),
+        label.as_deref(),
+        quick,
+        id.removable,
+        fmt_progress(),
+    )?;
+    if !json::enabled() {
+        eprintln!();
+    }
+    runlog::note(&[plan_line]);
+    done(t0);
     Ok(())
 }
