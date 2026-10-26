@@ -36,6 +36,16 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     reboot pending) and what `partmove pagefile --off` writes. Allocate's pagefile check
     carries an `action` (pagefile_off / reboot) that the GUI offers as a button. Never run
     `partmove pagefile --apply` on the dev host: it changes the host's virtual memory setting.
+  - `wipe.rs`: `partmove wipe` — the zero-fill and read-back verify loops plus the
+    whole-disk refusals (the running Windows' disk is a Fail no flag downgrades).
+    A partition wipe shares delete's refusal matrix via `partops::Op::Wipe` and
+    never writes outside its range, so a crash leaves the GPT entry intact; a
+    whole-disk wipe writes front to back so the table is gone first.
+  - `recover.rs`: `partmove recover` — deleted-partition candidates in unallocated
+    space only: boot-sector detection and BPB/backup/$MFT/exFAT-checksum
+    validation, confidence and labels, and the restore checks (inside the usable
+    area, sector aligned, no overlap, free slot). The restore itself is a plain
+    `create_partition` (basic data, fresh GUID) in main.rs.
   - `guid.rs`: GUIDs, including the `MOVING` type GUID.
   - `gpt.rs`: parse and build GPT.
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
@@ -69,6 +79,11 @@ partmove:
 - the type is set to `MOVING` before copying, and start + type are restored in a single
   `IOCTL_DISK_SET_DRIVE_LAYOUT_EX`;
 - resume checks the journal against the disk GUID, partition GUID, position, length and type.
+- a partition `wipe` writes only inside its byte range (the table survives a crash by
+  construction); a whole-disk `wipe` is refused on the running Windows' disk
+  unconditionally — no flag, not even --force-system/--allow-system-disk, downgrades it;
+- `recover` only ever inspects unallocated space — existing partitions' bytes are never
+  read — and writes nothing without `--apply --pick`;
 
 both tools:
 - `--apply` shows the target's identity and needs its token typed (last 4 serial characters, or
@@ -114,6 +129,7 @@ pwsh -File tests\clone-vhdx-test.ps1          # ssdclone test.vhdx -> clone.vhdx
 pwsh -File tests\refuse-vhdx-test.ps1         # MBR / 512<->4Kn / dynamic disks refused with --apply, disks unchanged
 pwsh -File tests\partops-vhdx-test.ps1        # create -> format -> files+hashes -> delete + ESP/MSR/recovery refusals on a 4 GB VHDX
 pwsh -File tests\convert-vhdx-test.ps1        # MBR (primary + 2 logicals) -> GPT -> MBR round trip, hashes+chkdsk, --crash-after mid-write, re-run finishes
+pwsh -File tests\wipe-recover-vhdx-test.ps1   # 2 NTFS parts + files -> delete one -> recover --apply --pick -> hashes+chkdsk; wipe --verify the other + whole-disk wipe
 pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
 ```
 The VMware test needs the Windows 11 eval ISO at `X:\Download\win11eval\` and VMware Workstation

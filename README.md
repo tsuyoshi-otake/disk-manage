@@ -448,6 +448,53 @@ partmove convert <disk#> --to gpt|mbr [--apply] [--yes] [--log <file>] [--json]
 - ボリューム ID が変わるためドライブ文字は変わることがある。BitLocker ボリュームの
   内容はそのまま引き継がれるが、計画時に警告を出す
 
+## wipe / recover (消去・削除パーティションの復旧)
+
+パーティションやディスク全体をゼロで埋めてデータを消す `wipe` と、削除した
+パーティションを空き領域の中から見つけて GPT エントリを書き戻す `recover`
+(CLI のみ):
+
+```
+partmove wipe <disk#> [<part#>] [--trim] [--verify] [--force-system] [--apply] ...
+partmove recover <disk#> [--deep] [--apply --pick <n>] ...
+```
+
+- `wipe`: パーティション番号を付けるとそのパーティションのバイト範囲だけをゼロで
+  埋める (GPT エントリは残る)。省略するとディスク全域 — パーティションテーブル
+  ごと消える。`--apply` は他と同じシリアル確認 + 実行ログ
+- 拒否ルールはパーティション消去も `delete`/`format` と同じ (ESP・MSR・回復・
+  BitLocker は `--force-system` で解除。動作中の Windows のパーティションとその
+  ESP はフラグを付けても触らない)。**ディスク全体の消去は、動作中の Windows が
+  あるディスクではどのフラグを付けても拒否** — OS ごと消える操作なので
+  `--allow-system-disk` も `--force-system` も効かない
+- どちらの消去でも、範囲に重なるボリュームは先にロックして dismount したまま最後
+  まで保持する (使用中でロックできないボリューム — ページファイルがあるボリューム
+  など — があれば書き込む前に拒否)
+- `--verify`: 消した範囲を全セクタ読み戻して 0 であることを確認する
+- `--trim`: ゼロ埋めのあと、デバイスが `StorageDeviceTrimProperty` で TRIM 対応を
+  答えたときだけ DSM TRIM (`IOCTL_STORAGE_MANAGE_DATA_SET_ATTRIBUTES` の
+  `DeviceDsmAction_Trim`) を範囲に発行する。非対応や失敗は表示するだけで、消去
+  自体は成功とする (ゼロ埋めが本体)
+- 途中で落ちてもパーティションテーブルは壊れない: パーティション消去は自分の範囲
+  しか書かず、ディスク全体消去は先頭から順に書くのでテーブルは真っ先に消える。
+  ジャーナルは書かない (冪等なので再実行すればよい)
+- `recover`: 削除したパーティションを探す読み取り専用スキャン (既存パーティション
+  の内側は絶対に読まない)。NTFS (末尾のバックアップブートセクタから見つけるもの
+  含む)・FAT32・exFAT のブートセクタを、まず 1 MiB 境界だけ探し、`--deep` で
+  空き領域の全セクタを調べる。BPB の照合、NTFS のバックアップブートセクタ一致と
+  $MFT/$MFTMirr のレコード署名まで確認した候補を `high`、そうでないものを `low`
+  の信頼度で、読めたラベル・位置・サイズとともに表示する
+- `recover --apply --pick <n>`: 選んだ候補を GPT のベーシックデータパーティション
+  として (新しい一意 GUID で) 書き戻す。既存パーティションと重なる候補は必ず拒否。
+  `--apply` がなければ何も書かない
+- ATA Secure Erase / NVMe Format による消去は**実装していない**: USB ブリッジ経由
+  ではたいてい届かず (ブリッジが ATA/NVMe のパススルーを通さないか握り潰す)、
+  デバイスが frozen state のときコマンド自体を拒否され、誤ればドライブを文鎮化
+  しかねない。全セクタを確実に上書きできるゼロ埋め + TRIM がこのツールの安全側
+  の選択 (Secure Erase は SECURITY SEND/RECEIVE 系の
+  `IOCTL_ATA_PASS_THROUGH`、NVMe Format は `IOCTL_STORAGE_PROTOCOL_COMMAND`
+  経由になる)
+
 ## 安全設計
 
 | 仕組み | 理由 |
@@ -629,6 +676,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | BitLocker のまま移行 (`--decrypt`) | — | ✅ データ / OS | — | 実験的 |
 | VSS スナップショット | ✅ | ✅ | ✅ 読み取りのみ | 実機は X: (HDD) で `examples/vss_probe.rs` |
 | MBR ⇔ GPT 変換 (`convert`) | ✅ 512e / 4Kn | — | — | プライマリ + 論理 ×2 の往復、両方向の途中クラッシュ → 再実行で完了、ハッシュ + chkdsk。クラッシュ安全性と変換規則は PBT でも検証 (下記) |
+| パーティション/ディスクの消去 (`wipe`)、削除パーティションの復旧 (`recover`) | ✅ | — | — | 削除した NTFS を速い/deep スキャンで検出 (信頼度 high・ラベル) → 新 GUID で復旧 → ハッシュ + chkdsk。パーティションの `wipe --verify --trim` (VHDX で TRIM 実行)、ディスク全体の wipe でテーブルも消滅。消去範囲・検出・拒否ルールは PBT でも検証 |
 | 4Kn ディスク | ✅ | — | — | |
 
 ## テストの種類
@@ -653,6 +701,8 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (convert) | `tests/convert-vhdx-test.ps1`: プライマリ + 論理 ×2 の MBR VHDX にファイルとハッシュを記録 → `convert gpt` → ハッシュ照合 + chkdsk → `convert mbr` (並列 3 個 → 3 プライマリ) → ハッシュ照合 + chkdsk。さらに両方向の途中クラッシュ → 取り外し/再接続で読めることを確認 → 再実行で完了、システムディスクの拒否 | 管理者 pwsh で `pwsh -File tests\convert-vhdx-test.ps1 [-SectorSize 4096] [-Dir <作業フォルダ>]` |
 | PBT (`copy`) | `tests/copy_pbt.rs`: first-fit 配置・`--offset`・サイズ規則 (小さい `--size` の拒否、大きい `--size` の grow フラグ)・拒否 (元=先、BitLocker、MOVING、MSR+`--letter`、空きなし)・新エントリが新 GUID + 元のタイプ/属性を持ち文字なしなら no_automount が立つ・ステップ列が「コピー → 検証 → GPT 書き込み」の順で、クラッシュが半途のパーティションを残さないこと (コミット点は GPT 書き込み 1 回) | `cargo test --release` |
 | VHDX (`copy`) | `tests/copy-vhdx-test.ps1`: ファイル + ハッシュを持つ NTFS VHDX のパーティションを、2 台目の VHDX へ同サイズでコピー → マウントしてハッシュ照合 + chkdsk。次に `+1 GiB` の `--size` 付きでコピー → 新 GUID・拡張されたボリューム・ハッシュ照合 + chkdsk。拒否 (元=先・BitLocker なし確認) も確認 | 管理者 pwsh で `pwsh -File tests\copy-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
+| PBT (wipe/recover) | `tests/wipe_pbt.rs`: ゼロ埋めが指定範囲をちょうど覆い範囲外は一切書かない (書き込み記録で検査)、`--verify` が任意位置の非ゼロを検出、crash-after で途中停止、システムディスクはフラグの有無に関わらず拒否。`tests/recover_pbt.rs`: スキャン位置が速いパスでは MiB 境界のみ・deep では全セクタのみ空き範囲内、合成 NTFS/FAT32/exFAT (ブートセクタ・バックアップ・$MFT・ラベル) の検出と信頼度、ジオメトリ破損では high にならないこと、重なり・位置外れ・スロット満杯の拒否 | `cargo test --release` |
+| VHDX (wipe/recover) | `tests/wipe-recover-vhdx-test.ps1`: NTFS ×2 とファイル/ハッシュの VHDX で、片方を delete → recover が検出 (速い/deep 両方、生きているパーティションの内側には候補なし) → `--apply --pick` で GPT エントリを新 GUID で再作成 → マウント → ハッシュ + chkdsk → もう片方を `wipe --verify --trim` → 範囲はゼロで復旧側は無傷 → 最後にディスク全体を wipe してテーブルも消滅 | 管理者 pwsh で `pwsh -File tests\wipe-recover-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
 | VSS (ホスト) | `examples/vss_probe.rs`: 指定したボリュームを 1 つのスナップショットセットに入れ、ライターの状態を表示し、スナップショットデバイスからビットマップとブートセクタを読む (ライブのボリュームと比較)。`--file` でそのファイルがスナップショットにあるか、`--autorecovery` で自動回復ありの場合と比べられる。`--hold` 中に強制終了すれば、VSS がスナップショットを消すことを確認できる | 管理者で `cargo run --release --example vss_probe -- X: [<ボリューム>...] [--autorecovery] [--file <パス>] [--hold <秒>]` |
 

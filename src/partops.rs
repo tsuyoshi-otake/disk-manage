@@ -416,11 +416,12 @@ pub fn place(l: &Layout, length: u64, offset: Option<u64>, checks: &mut Vec<Chec
     extent
 }
 
-/// Which of the two destructive operations the checks are for (the messages differ).
+/// Which of the destructive operations the checks are for (the messages differ).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Op {
     Delete,
     Format,
+    Wipe,
 }
 
 /// How an in-use pagefile on the partition's volume shows up.
@@ -461,6 +462,7 @@ pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec
     let act = match op {
         Op::Delete => "削除",
         Op::Format => "フォーマット",
+        Op::Wipe => "消去",
     };
     let mut v = Vec::new();
     let flag = |id: &'static str, name: &str, detail: String| -> Check {
@@ -543,7 +545,7 @@ pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec
             "ボリューム",
             format!("パーティションにボリュームが見つかりません。{act}するボリュームがありません"),
         )),
-        (Op::Delete, true) => v.push(Check::new(
+        (Op::Delete | Op::Wipe, true) => v.push(Check::new(
             "volume",
             Status::Ok,
             "ボリューム",

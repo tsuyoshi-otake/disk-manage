@@ -21,7 +21,7 @@ use partmove::alloc::{self, AllocJournal, AllocStore};
 use partmove::clone::{self, Extent, NtfsGeom};
 use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::support::{self, PartType, Style};
-use partmove::{attr, bitlocker, confirm, convert, copy, guid, json, pagefile, partops, resize, runlog};
+use partmove::{attr, bitlocker, confirm, convert, copy, guid, json, pagefile, partops, recover, resize, runlog, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -104,6 +104,8 @@ fn main() {
         Some("convert") => cmd_convert(&args[1..]),
         Some("delete") => cmd_delete(&args[1..]),
         Some("format") => cmd_format(&args[1..]),
+        Some("wipe") => cmd_wipe(&args[1..]),
+        Some("recover") => cmd_recover(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("resume") => cmd_resume(&args[1..]),
         Some("letter") => cmd_letter(&args[1..]),
@@ -130,6 +132,10 @@ fn main() {
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove format <disk#> <part#> --fs ntfs|fat32|exfat [--label <l>] [--full] \
                  [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove wipe <disk#> [<part#>] [--trim] [--verify] \
+                 [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove recover <disk#> [--deep] [--apply --pick <n>] \
+                 [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) \
                  [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove convert <disk#> --to gpt|mbr [--apply] [--json] [--yes] [--log <file>]\n  \
@@ -156,6 +162,14 @@ fn main() {
                  delete/format refuse ESP, MSR and recovery partitions, a partition with a pagefile \
                  or BitLocker, unless --force-system — and never the running Windows' own partition \
                  or the ESP it booted from. format is a quick format unless --full.\n\
+                 wipe zero-fills a partition's byte range (its GPT entry stays; wipe follows \
+                 delete's refusal rules) or, without <part#>, the whole disk including its table — \
+                 never the running Windows' disk, whatever the flags. --verify reads every byte \
+                 back, --trim issues a device TRIM when the device reports support (unsupported is \
+                 reported, not fatal).\n\
+                 recover scans unallocated space for deleted NTFS/FAT32/exFAT partitions — 1 MiB-aligned \
+                 offsets first, every sector with --deep; never inside existing partitions, never \
+                 writing unless --apply --pick recreates a candidate as a basic-data GPT entry.\n\
                  align-check reports partitions off a 1 MiB / 4 KiB boundary and the move that \
                  would align each (read-only).\n\
                  letter --set makes its letter the volume's only one; --remove drops all of them. \
@@ -240,11 +254,11 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             "--force-system" => o.force_system = true,
             "--remove" => o.remove = true,
             // valueless per-command flags ride along in kv as (flag, "")
-            k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers") => {
+            k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers" | "--trim" | "--verify" | "--deep") => {
                 kv.push((k.to_string(), String::new()))
             }
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
-            | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount") =>
+            | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount" | "--pick") =>
             {
                 let v = args.get(i + 1).ok_or(format!("{k} needs a value"))?.clone();
                 match k {
@@ -1896,6 +1910,31 @@ fn fmt_progress() -> impl FnMut(u32) {
     }
 }
 
+/// The byte-progress callback of wipe/verify/scan: throttled JSON events in
+/// --json mode, a stderr percentage line otherwise (progress lines are English).
+fn phase_progress(phase: &'static str) -> impl FnMut(u64, u64) {
+    let t0 = std::time::Instant::now();
+    let mut last_pct = u64::MAX;
+    let mut last_emit = std::time::Instant::now();
+    move |done: u64, total: u64| {
+        if json::enabled() {
+            // ~4/s, plus one at 100% (the move engine's throttle)
+            if done == total || last_emit.elapsed().as_millis() >= 250 {
+                last_emit = std::time::Instant::now();
+                let rate = (done as f64 / t0.elapsed().as_secs_f64().max(0.001)) as u64;
+                json::emit(&json::phased_progress(phase, done, total, rate));
+            }
+        } else {
+            let pct = done * 100 / total.max(1);
+            if pct != last_pct {
+                last_pct = pct;
+                let rate = done as f64 / MIB as f64 / t0.elapsed().as_secs_f64().max(0.001);
+                eprint!("\r{phase} {pct:>3}%  {}  {rate:.0} MiB/s   ", mib(done));
+            }
+        }
+    }
+}
+
 /// Everything the OS knows about the partition `delete`/`format` must refuse or
 /// dismount: where the running Windows is, Get-Partition's system flags, the volume
 /// covering it, the BitLocker signature on its first sector, and the pagefile state of
@@ -3092,3 +3131,375 @@ fn cmd_copy(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+// ---- wipe ----
+// `wipe <disk#> [<part#>] [--trim] [--verify]`: zero-fill one partition's byte
+// range — its GPT entry stays, the table is never written, so a crash mid-wipe
+// cannot damage it — or, without <part#>, the whole disk, table included (the
+// zero-fill writes front to back, so a whole-disk wipe destroys the table first:
+// a crash must not leave a valid table above half-wiped partitions). Wiping is
+// idempotent, so it carries no journal — a crashed run is simply run again.
+fn cmd_wipe(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let has = |k: &str| kv.iter().any(|(key, _)| key == k);
+    if pos.is_empty() || pos.len() > 2 {
+        return Err("need <disk#> [<part#>] [--trim] [--verify]".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: Option<u32> = pos
+        .get(1)
+        .map(|v| v.parse::<u32>().map_err(|_| "bad partition number"))
+        .transpose()?;
+    let (trim_flag, verify_flag) = (has("--trim"), has("--verify"));
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    if o.journal.exists() {
+        return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+    }
+    if pnum.is_some() {
+        // partition wipes follow delete's --allow-system-disk rule; a whole-disk
+        // wipe is refused on the system disk unconditionally — the disk_checks
+        // "windows" entry is a Fail no flag downgrades, so it never reaches here
+        check_system_disk(disk, &o)?;
+    }
+    let d = Disk::open(disk, false)?;
+    let vols = win::volumes()?;
+    let mut checks = Vec::new();
+    let (part, start, length) = match pnum {
+        Some(n) => {
+            let p = d.layout()?.find_num(n).ok_or(format!("partition {n} not found"))?.clone();
+            let (st, mut c) = part_status(&d, &p, &vols);
+            c.extend(partops::protect_checks(partops::Op::Wipe, &p.ptype, &st, o.force_system));
+            checks.append(&mut c);
+            (Some(p.clone()), p.start, p.length)
+        }
+        None => {
+            // the whole disk: every volume on it is locked+dismounted first (a
+            // live pagefile cannot be), the BitLocker signatures are counted,
+            // and the system disk is refused outright
+            let system = win::system_disk()? == disk;
+            let on_disk: Vec<&win::Volume> = vols.iter().filter(|v| v.extents.iter().any(|&(dd, _, _)| dd == disk)).collect();
+            let letters: Vec<String> = on_disk
+                .iter()
+                .flat_map(|v| win::volume_letters(&v.dev))
+                .map(|l| l.to_ascii_uppercase())
+                .collect();
+            let (pagefiles, pf_err) = match win::pagefile_state() {
+                Ok((active, configured)) => {
+                    let pf: Vec<String> = active.iter().chain(&configured).filter_map(|e| pagefile::letter(e)).collect();
+                    (letters.iter().filter(|l| pf.contains(l)).cloned().collect(), None)
+                }
+                // a pagefile blocks the volume lock, not the check: warn and let the
+                // lock attempt report the real refusal if one is there
+                Err(e) => (Vec::new(), Some(e)),
+            };
+            let (mut bitlocked, mut unreadable) = (0usize, 0usize);
+            if let Ok(fl) = d.full_layout() {
+                for p in &fl.parts {
+                    let mut b = [0u8; 512];
+                    match partmove::clone::ReadAt::read_at(&d, p.start, &mut b) {
+                        Ok(()) if bitlocker::is_encrypted(&b) => bitlocked += 1,
+                        Err(_) => unreadable += 1,
+                        _ => {}
+                    }
+                }
+            }
+            checks.extend(wipe::disk_checks(system, on_disk.len(), &pagefiles, bitlocked, o.force_system));
+            if let Some(e) = pf_err {
+                checks.push(alloc::Check::new(
+                    "pagefile",
+                    alloc::Status::Warn,
+                    "ページファイル",
+                    format!("ページファイルの設定を読めませんでした ({e})"),
+                ));
+            }
+            if unreadable > 0 {
+                checks.push(alloc::Check::new(
+                    "bitlocker",
+                    alloc::Status::Warn,
+                    "BitLocker",
+                    format!("{unreadable} 個のパーティションの先頭セクタを読めず BitLocker の有無を確認できませんでした"),
+                ));
+            }
+            (None, 0, d.size)
+        }
+    };
+    let id = d.identity();
+    let plan_line = match &part {
+        Some(p) => format!(
+            "wipe disk {disk}: partition #{} ({}, {} at {}){}{}",
+            p.number,
+            p.ptype.type_name(),
+            mib(p.length),
+            mib(p.start),
+            if verify_flag { " +verify" } else { "" },
+            if trim_flag { " +trim" } else { "" }
+        ),
+        None => format!(
+            "wipe disk {disk}: whole disk ({} — every byte, partition table included){}{}",
+            gib(length),
+            if verify_flag { " +verify" } else { "" },
+            if trim_flag { " +trim" } else { "" }
+        ),
+    };
+    if json::enabled() {
+        json::emit(&json::wipe_plan(disk, part.as_ref(), start, length, verify_flag, trim_flag, &checks, o.apply, &id));
+    } else {
+        println!("{plan_line}");
+        print_checks(&checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], std::slice::from_ref(&plan_line))?;
+    drop(d);
+    let d = Disk::open(disk, true)?;
+    // every volume overlapping the wiped range is locked and dismounted for the
+    // whole operation — the handles lock_volume stashes on the Disk hold them
+    // through the writes, the verify pass and the TRIM
+    d.lock_volume(start, length)?;
+    let t0 = std::time::Instant::now();
+    let mut zeros = d.buffer(engine::MAX_CHUNK as usize);
+    wipe::run(&d, start, length, zeros.as_mut(), o.crash_after, &mut phase_progress("wipe"))?;
+    if verify_flag {
+        if !json::enabled() {
+            eprintln!();
+        }
+        let mut buf = d.buffer(engine::MAX_CHUNK as usize);
+        wipe::verify(&d, start, length, buf.as_mut(), &mut phase_progress("verify"))?;
+    }
+    // --trim is best effort by design: the zero-fill already did the data
+    // destruction; a device that answers "no TRIM" (or a failed DSM) is reported
+    // and the wipe still counts as done
+    let trim_state = if !trim_flag {
+        None
+    } else {
+        Some(match d.trim_supported() {
+            Some(true) => match d.trim(start, length) {
+                Ok(()) => "done",
+                Err(e) => {
+                    json::warn(&format!("trim failed: {e}"));
+                    "failed"
+                }
+            },
+            _ => {
+                json::warn("trim: the device does not report TRIM support, skipping");
+                "unsupported"
+            }
+        })
+    };
+    if !json::enabled() && trim_state == Some("done") {
+        eprintln!("\ntrim issued");
+    }
+    if part.is_none() {
+        // the table reads as cleared only after Windows re-enumerates the disk
+        d.refresh();
+    }
+    if !json::enabled() {
+        eprintln!();
+    }
+    runlog::note(&[plan_line]);
+    if json::enabled() {
+        json::emit(&json::wipe_done(t0.elapsed().as_secs(), verify_flag, trim_state));
+    } else {
+        println!("done in {}s", t0.elapsed().as_secs());
+    }
+    Ok(())
+}
+
+// ---- recover ----
+// `recover <disk#> [--deep] [--apply --pick <n>]`: a read-only scan of the
+// disk's free space for deleted NTFS/FAT32/exFAT volumes; --apply --pick writes
+// one candidate back as a basic-data GPT entry through create_partition. The
+// detection and validation are pure in src/recover.rs — what is here is the
+// gap walk, the block reads, and the apply.
+
+/// The disk as recover::inspect reads it: its probes ask for a few bytes at
+/// arbitrary offsets ("FILE" at an MFT record), which a raw disk handle
+/// refuses — so every read is widened to whole sectors and the slice cut out.
+struct SectorReads<'a>(&'a Disk);
+
+impl clone::ReadAt for SectorReads<'_> {
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        let ss = self.0.sector_size as u64;
+        let lo = off / ss * ss;
+        let hi = (off + buf.len() as u64).div_ceil(ss) * ss;
+        let mut b = vec![0u8; (hi - lo) as usize];
+        Dev::read_at(self.0, lo, &mut b)?;
+        let skip = (off - lo) as usize;
+        buf.copy_from_slice(&b[skip..skip + buf.len()]);
+        Ok(())
+    }
+}
+
+fn cmd_recover(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    let has = |k: &str| kv.iter().any(|(key, _)| key == k);
+    if pos.len() != 1 {
+        return Err("need <disk#> [--deep] [--apply --pick <n>]".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let deep = has("--deep");
+    let pick = get("--pick").map(|v| v.parse::<u64>().map_err(|_| "bad --pick")).transpose()?;
+    match (o.apply, pick) {
+        (true, None) => return Err("--apply needs --pick <n>".into()),
+        (false, Some(_)) => return Err("--pick only goes with --apply".into()),
+        _ => {}
+    }
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    if o.apply {
+        if o.journal.exists() {
+            return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+        }
+        // the scan is read-only on any disk; writing an entry follows create's rule
+        check_system_disk(disk, &o)?;
+    }
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let ss = d.sector_size();
+    let parts: Vec<(u64, u64)> = l.parts.iter().map(|p| (p.start, p.length)).collect();
+    // candidates only ever come out of unallocated space — existing partitions'
+    // bytes are never even looked at
+    let gaps = json::free_gaps(l.usable_start, l.usable_end, &parts, ss);
+    let total: u64 = gaps.iter().map(|g| g.1).sum();
+    if !json::enabled() {
+        println!("disk {disk}: scanning {} of unallocated space{}", gib(total), if deep { " (deep)" } else { "" });
+    }
+    let mut cands = Vec::new();
+    let mut scanned = 0u64;
+    let mut progress = phase_progress("scan");
+    for &(gs, glen) in &gaps {
+        if deep {
+            // block-wise read of the whole gap, one signature test per sector
+            let mut buf = d.buffer(engine::MAX_CHUNK as usize);
+            let mut pos = gs;
+            let end = gs + glen;
+            while pos < end {
+                let n = ((end - pos).min(engine::MAX_CHUNK)) as usize;
+                Dev::read_at(&d, pos, &mut buf.as_mut()[..n])?;
+                for i in (0..n).step_by(ss as usize) {
+                    let b = &buf.as_mut()[i..(i + ss as usize).min(n)];
+                    if recover::looks_like(b).is_some()
+                        && let Some(c) = recover::inspect(&SectorReads(&d), ss, pos + i as u64, d.size)
+                    {
+                        cands.push(c);
+                    }
+                }
+                pos += n as u64;
+                scanned += n as u64;
+                progress(scanned, total);
+            }
+        } else {
+            let mut covered = 0u64;
+            for off in recover::scan_positions(gs, glen, ss, false) {
+                let mut b = vec![0u8; ss as usize];
+                if Dev::read_at(&d, off, &mut b).is_ok()
+                    && recover::looks_like(&b).is_some()
+                    && let Some(c) = recover::inspect(&SectorReads(&d), ss, off, d.size)
+                {
+                    cands.push(c);
+                }
+                covered = covered.max((off + ss - gs).min(glen));
+                progress(scanned + covered, total);
+            }
+            scanned += covered;
+        }
+    }
+    let cands = recover::dedup(cands);
+    if !json::enabled() {
+        eprintln!();
+    }
+    if json::enabled() {
+        json::emit(&json::recover_candidates(disk, deep, scanned, &cands));
+    } else if cands.is_empty() {
+        println!("no deleted partitions found{}", if deep { "" } else { " (try --deep for a full sector scan)" });
+    } else {
+        for (i, c) in cands.iter().enumerate() {
+            let conf = match c.confidence {
+                recover::Confidence::High => "high",
+                recover::Confidence::Low => "low",
+            };
+            println!(
+                "  #{}  {:<5}  {} at {}  {}  {}{}",
+                i + 1,
+                c.fs.name(),
+                mib(c.length),
+                mib(c.start),
+                c.label.as_deref().unwrap_or("-"),
+                conf,
+                if c.via_backup { "  (via backup boot sector)" } else { "" }
+            );
+            if !c.notes.is_empty() {
+                println!("        {}", c.notes.join(", "));
+            }
+        }
+    }
+    if !o.apply {
+        if json::enabled() {
+            json::emit(&json::dry_run());
+        } else {
+            println!("read-only scan; nothing written (restore one with --apply --pick <n>)");
+        }
+        return Ok(());
+    }
+    let pick = pick.unwrap();
+    let Some(c) = pick.checked_sub(1).and_then(|i| cands.get(i as usize)) else {
+        return Err(format!("--pick {pick}: {} candidate(s) found", cands.len()));
+    };
+    let checks = recover::restore_checks(&l, ss, c);
+    let slot = partops::first_free_slot(&l.parts);
+    // minted at plan time so the plan shows the exact entry that will be written
+    let pid = win::new_guid()?;
+    let id = d.identity();
+    let plan_line = format!(
+        "recover disk {disk}: candidate #{pick} ({} {} at {}) -> GPT slot {}",
+        c.fs.name(),
+        mib(c.length),
+        mib(c.start),
+        slot.map(|s| s.to_string()).unwrap_or_else(|| "?".into())
+    );
+    if json::enabled() {
+        json::emit(&json::recover_plan(disk, pick, c, slot, &pid, &checks, o.apply, &id));
+    } else {
+        println!("{plan_line}");
+        print_checks(&checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&checks) {
+        return Err(e);
+    }
+    // unreachable while restore_checks has a slot check; fail closed anyway
+    let slot = slot.ok_or("no free GPT slot")?;
+    confirm::gate("partmove", &[("target", &id)], std::slice::from_ref(&plan_line))?;
+    drop(d);
+    let t0 = std::time::Instant::now();
+    let d = Disk::open(disk, true)?;
+    // a fresh unique GUID on a basic-data entry: create_partition re-reads the
+    // table and writes the whole layout, so a table that changed since the plan
+    // errors out rather than clobbering the wrong slot
+    d.create_partition(&win::NewPart {
+        number: slot,
+        start: c.start,
+        length: c.length,
+        ptype: guid::BASIC_DATA,
+        id: pid,
+        attrs: 0,
+    })?;
+    runlog::note(&[plan_line]);
+    if json::enabled() {
+        json::emit(&json::attr_done("recover", t0.elapsed().as_secs()));
+    } else {
+        println!("done in {}s", t0.elapsed().as_secs());
+    }
+    Ok(())
+}

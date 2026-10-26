@@ -396,6 +396,83 @@ has no volume to format (e.g. an MSR).
 
 With `--apply`: `plan`, `progress` (`phase:"format"`, percent), `done`.
 
+## `partmove wipe <disk#> [<part#>] [--trim] [--verify] --json`
+
+Zero-fills one partition's byte range (its GPT entry stays) or, without `<part#>`,
+the whole disk including the partition table. A partition wipe shares `delete`'s
+protection checks; a whole-disk wipe always fails on the disk that runs Windows —
+no flag downgrades that — and locks + dismounts every mounted volume first, like
+`delete`. JSON Lines. A partition dry run:
+
+```json
+{"event":"plan","op":"wipe","disk":4,"partition":3,
+ "part_id":"a1b2c3d4-…","kind":"basic","type_name":"data",
+ "start":1048576,"length":2147483648,"verify":true,"trim":false,
+ "checks":[{"id":"volume","status":"ok","name":"ボリューム",
+   "detail":"マウント中のボリュームをロックして dismount します","fix":"","action":null}],
+ "apply":false,"target":{…}}
+{"event":"dry_run"}
+```
+
+- `op` is `wipe`. `partition`/`part_id`/`kind`/`type_name` appear only on a
+  partition wipe; a whole-disk plan has none of them — `start` is 0 and `length`
+  the disk's full size.
+- `verify`/`trim` mirror the flags.
+- `checks[]`: same shape as `allocate`'s. A partition wipe carries `delete`'s ids
+  (`windows`, `boot_esp`, `moving`, `esp`, `msr`, `recovery`, `bitlocker`,
+  `pagefile`, `volume`, `flags`). A whole-disk wipe instead carries `windows`
+  (the disk runs Windows — `fail`; no flag downgrades it), `volume` (`ok` while
+  volumes will be locked + dismounted — a volume that cannot be locked fails the
+  apply), `pagefile` and `bitlocker` (both `warn` under `--force-system`).
+- With `--apply --yes`: `plan`, `progress` events `phase:"wipe"` (`done`/`total`
+  bytes zeroed, `rate`), then `phase:"verify"` when `--verify` reads the range
+  back, then `{"event":"done","op":"wipe","seconds":…,"verified":…,"trim":…}`.
+  `trim` is null without `--trim`, else `"done"` | `"unsupported"` | `"failed"`;
+  an unsupported or failed TRIM never fails the wipe and a failure also sends a
+  `warning`.
+- The volumes overlapping the range are locked + dismounted for the whole
+  write/verify/trim. There is no journal and nothing to resume: a wipe is
+  idempotent, and a crash mid-wipe leaves the partition table valid (a partition
+  wipe writes only inside its range; a whole-disk wipe writes front to back, so
+  the table is already gone before partition data is).
+
+## `partmove recover <disk#> [--deep] [--apply --pick <n>] --json`
+
+Scans the disk's unallocated space — never inside existing partitions — for
+deleted NTFS/FAT32/exFAT volumes and reports candidates with a confidence.
+Read-only without `--apply`; `--pick` writes one candidate back as a basic-data
+GPT entry with a fresh unique GUID (through the same path `create` uses).
+JSON Lines:
+
+```json
+{"event":"progress","phase":"scan","done":1048576,"total":3145728000,"rate":268435456}
+{"event":"candidates","disk":4,"deep":false,"scanned":3145728000,
+ "candidates":[{"n":1,"fs":"ntfs","start":17825792,"length":734003200,
+   "label":"DATA","via_backup":false,"confidence":"high",
+   "notes":["backup boot sector","$MFT","$MFTMirr"]}]}
+{"event":"dry_run"}
+```
+
+- `progress` phase `scan`: `done`/`total` are bytes of unallocated space covered;
+  the fast pass tests 1 MiB-aligned offsets only, so `done` moves in MiB steps
+  (the every-sector `--deep` pass moves in read blocks).
+- `candidates` is emitted once per scan. Each candidate: `n` (the `--pick`
+  number), `fs` (`ntfs` | `fat32` | `exfat`), `start`/`length` (the byte range a
+  restore would give it — NTFS's includes the volume's last-sector boot-sector
+  copy), `label` (null when unreadable), `via_backup` (the hit was a backup boot
+  sector and the volume's real start was derived from it), `confidence` (`high`
+  when every check the filesystem offers passed — the other boot-sector copy
+  matching, and for NTFS the $MFT/$MFTMirr record signatures — else `low`),
+  `notes` (the deeper checks that passed).
+- Without `--apply`, `dry_run` closes the stream; the scan never writes.
+- With `--apply --pick <n>`: `plan` (`op:"recover"`, `pick`, `candidate` — the
+  same shape as above, `partition` — the GPT slot it gets, null when the table
+  is full — `kind:"basic"`, the minted `part_id`, `checks`, `apply`, `target`),
+  then `{"event":"done","op":"recover","seconds":…}`. `checks[]` ids: `fit`
+  (the range inside the usable area and sector-aligned — `fail`), `overlap` (an
+  existing partition in the way — `fail`), `slot` (a free GPT entry — `fail`).
+  Overlaps are always refused.
+
 ## `partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) --json`
 
 Shrinks or extends one NTFS partition in place — a single `Resize-Partition`,
@@ -670,3 +747,5 @@ an existing warning/error would:
 15. The whole `partmove copy` section. Like `ssdclone`, its `plan` is emitted
     before any VSS snapshot exists, so `copy_bytes`/`left_out` of a `vss` method
     are live-bitmap estimates even with `--apply`.
+16. The whole `wipe` / `recover` sections; the `progress` phases `wipe`,
+    `verify` and `scan` are new, as is the `candidates` event.
