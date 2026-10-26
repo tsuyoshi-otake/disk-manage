@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GE
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DeleteVolumeMountPointW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers,
     GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeInformationW, GetVolumePathNamesForVolumeNameW, MoveFileExW, ReadFile,
-    SetFilePointerEx, SetVolumeMountPointW, WriteFile,
+    SetFilePointerEx, SetVolumeLabelW, SetVolumeMountPointW, WriteFile,
     FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
 };
@@ -281,6 +281,66 @@ impl Disk {
         Ok((buf, got))
     }
 
+    /// One GPT entry rewrite in a single layout update: `edit` mutates the
+    /// matching entry inside the layout buffer; after the write the table is
+    /// read back and `check` must accept the entry on disk. Shared by
+    /// `Dev::set_part` and `set_attrs`.
+    fn update_gpt_entry(
+        &self,
+        id: &Guid,
+        edit: impl Fn(&mut PARTITION_INFORMATION_EX),
+        check: impl Fn(&PARTITION_INFORMATION_EX) -> bool,
+    ) -> Result<(), String> {
+        let (mut buf, got) = self.raw_layout()?;
+        let (head, entries) = Self::split_layout(&mut buf, got);
+        let count = head.map(|h| h.count).unwrap_or(0);
+        if count > entries.len() {
+            // SET_DRIVE_LAYOUT replaces the whole table: a truncated buffer would
+            // silently delete the partitions it does not mention
+            return Err("layout holds more partitions than the buffer".into());
+        }
+        let mut found = false;
+        for e in entries.iter_mut() {
+            e.RewritePartition = 1;
+            if e.PartitionLength > 0 && guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionId }) == *id {
+                edit(e);
+                found = true;
+            }
+        }
+        if !found {
+            return Err(format!("partition {id} not in layout"));
+        }
+        let size = HEAD + count * ENTRY;
+        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, size) };
+        self.h.ioctl(IOCTL_DISK_SET_DRIVE_LAYOUT_EX, bytes, &mut [])?;
+        if unsafe { FlushFileBuffers(self.h.0) } == 0 {
+            return Err(last_err("flush after layout change"));
+        }
+        let _ = self.h.ioctl(IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
+        // read the table back: the entry on disk must really carry the change
+        let (mut buf, got) = self.raw_layout()?;
+        let (_, entries) = Self::split_layout(&mut buf, got);
+        let e = entries
+            .iter()
+            .find(|e| e.PartitionLength > 0 && guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionId }) == *id)
+            .ok_or("partition vanished from the table after layout update")?;
+        if !check(e) {
+            return Err("layout update did not stick".into());
+        }
+        Ok(())
+    }
+
+    /// One GPT entry's attribute bits, through the same layout-write path as `set_part`.
+    pub fn set_attrs(&self, id: &Guid, attrs: u64) -> Result<(), String> {
+        self.update_gpt_entry(
+            id,
+            |e| {
+                e.Anonymous.Gpt.Attributes = attrs;
+            },
+            |e| unsafe { e.Anonymous.Gpt.Attributes } == attrs,
+        )
+    }
+
     /// The disk's partition style (0=MBR, 1=GPT, 2=RAW) and the (offset, length) of every
     /// non-empty partition entry, whatever the style. For the "is the target really
     /// empty" check: a Linux or Storage Spaces disk has no Windows volumes yet is not empty.
@@ -364,44 +424,14 @@ impl Dev for Disk {
     }
 
     fn set_part(&self, id: &Guid, start: u64, ptype: Guid) -> Result<(), String> {
-        let (mut buf, got) = self.raw_layout()?;
-        let (head, entries) = Self::split_layout(&mut buf, got);
-        let count = head.map(|h| h.count).unwrap_or(0);
-        if count > entries.len() {
-            // SET_DRIVE_LAYOUT replaces the whole table: a truncated buffer would
-            // silently delete the partitions it does not mention
-            return Err("layout holds more partitions than the buffer".into());
-        }
-        let mut found = false;
-        for e in entries.iter_mut() {
-            e.RewritePartition = 1;
-            if e.PartitionLength > 0 && guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionId }) == *id {
+        self.update_gpt_entry(
+            id,
+            |e| {
                 e.StartingOffset = start as i64;
                 e.Anonymous.Gpt.PartitionType = guid_to_win(ptype);
-                found = true;
-            }
-        }
-        if !found {
-            return Err(format!("partition {id} not in layout"));
-        }
-        let size = HEAD + count * ENTRY;
-        let bytes = unsafe { std::slice::from_raw_parts(buf.as_ptr() as *const u8, size) };
-        self.h.ioctl(IOCTL_DISK_SET_DRIVE_LAYOUT_EX, bytes, &mut [])?;
-        if unsafe { FlushFileBuffers(self.h.0) } == 0 {
-            return Err(last_err("flush after layout change"));
-        }
-        let _ = self.h.ioctl(IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);
-        // read the table back: the entry on disk must really carry the new start + type
-        let (mut buf, got) = self.raw_layout()?;
-        let (_, entries) = Self::split_layout(&mut buf, got);
-        let e = entries
-            .iter()
-            .find(|e| e.PartitionLength > 0 && guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionId }) == *id)
-            .ok_or("partition vanished from the table after layout update")?;
-        if e.StartingOffset as u64 != start || guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionType }) != ptype {
-            return Err("layout update did not stick".into());
-        }
-        Ok(())
+            },
+            |e| e.StartingOffset as u64 == start && guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionType }) == ptype,
+        )
     }
 
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
@@ -566,6 +596,37 @@ pub fn volume_space(dev: &str) -> Option<(u64, u64)> {
     let (mut _avail, mut total, mut free) = (0u64, 0u64, 0u64);
     let ok = unsafe { GetDiskFreeSpaceExW(root.as_ptr(), &mut _avail, &mut total, &mut free) };
     (ok != 0).then_some((total, free))
+}
+
+/// SetVolumeMountPointW: mount the volume `dev` (\\?\Volume{guid}) at `letter`
+/// ("X:"). Adds to the volume's mount points; it does not remove any.
+pub fn mount_volume(dev: &str, letter: &str) -> Result<(), String> {
+    let root = wide(&format!("{letter}\\"));
+    let vol = wide(&format!("{}\\", dev.trim_end_matches('\\')));
+    if unsafe { SetVolumeMountPointW(root.as_ptr(), vol.as_ptr()) } == 0 {
+        return Err(last_err(&format!("mount {dev} at {letter}")));
+    }
+    Ok(())
+}
+
+/// DeleteVolumeMountPointW on `X:\`: the letter goes away, the volume stays.
+pub fn unmount_letter(letter: &str) -> Result<(), String> {
+    let root = wide(&format!("{letter}\\"));
+    if unsafe { DeleteVolumeMountPointW(root.as_ptr()) } == 0 {
+        return Err(last_err(&format!("remove {letter}")));
+    }
+    Ok(())
+}
+
+/// SetVolumeLabelW on the volume `dev` (\\?\Volume{guid}); an empty label clears it.
+pub fn set_volume_label(dev: &str, label: &str) -> Result<(), String> {
+    let root = wide(&format!("{}\\", dev.trim_end_matches('\\')));
+    let wname = wide(label);
+    let ptr = if label.is_empty() { null() } else { wname.as_ptr() };
+    if unsafe { SetVolumeLabelW(root.as_ptr(), ptr) } == 0 {
+        return Err(last_err(&format!("label {dev}")));
+    }
+    Ok(())
 }
 
 /// Mount points (drive letters) of the volume covering disk/offset, for display.
