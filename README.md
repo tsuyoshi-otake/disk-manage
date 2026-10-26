@@ -28,6 +28,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 | **C: を広げる** | `C: | 回復 | D:` のように C: の後ろに別のパーティションがあっても、D: の空きを C: へ回す。間の回復パーティションと D: を後ろへずらし、WinRE も移動先で有効に戻す | 空き領域の割り当て / パーティションのサイズ変更・移動 |
 | **パーティションを移動** | パーティションをデータごと同じディスク上の別の位置へスライドする (GUID はそのままなので BCD も無修正) | パーティションの移動 |
 | **作成・削除・フォーマット** | 空き領域に GPT パーティションを作ってフォーマット・ドライブ文字の割り当てまで行う、パーティションを消す、ファイルシステムを上書きする (CLI のみ) | パーティションの作成 / 削除 / フォーマット |
+| **パーティションの縮小・拡張** | NTFS パーティションをその場で縮小・拡張する。ファイルシステムと GPT エントリをいっしょに変え、拡張は直後の空き領域に限る (CLI のみ) | パーティションのサイズ変更 |
 | **OS を SSD/HDD に移行** | 起動中の Windows のシステムディスクを VSS スナップショットから別のディスクへ複製し、そのまま起動できるようにする。複製先を大きくするなら C: を広げて複製 (`--grow-c`)。BitLocker を掛けたままの複製も可能 (実験的) | OS の移行 / ディスクのクローン |
 | **ページファイルの移動** | D: のページファイルが縮小を邪魔するとき、C: へ移して再起動するところまで GUI のボタンで行う | — |
 | **中断した作業を再開** | すべての手順を 1 本のジャーナルに記録し、電源断やエラーで止まっても続きから再開する | — |
@@ -47,7 +48,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 - 正しさは TLA+ のモデル検査、プロパティベーステスト、VHDX と VMware の仮想マシンでの通し試験で確かめている
   (下記「検証」)。
 
-まだできないこと (GUI の「今後追加予定」): 単独での縮小・拡張、動かせないファイルがある場合の起動時実行 /
+まだできないこと (GUI の「今後追加予定」): 動かせないファイルがある場合の起動時実行 /
 WinPE ブートメディア、MBR パーティションの属性変更 (タイプ ID・アクティブフラグ)、
 MBR ⇔ GPT 変換、パーティションのコピー・結合・分割、ディスクの消去。これらは今のところ Windows 標準の
 「ディスクの管理」や市販ソフトを使ってください。
@@ -339,6 +340,35 @@ partmove align-check <disk#>
   コマンドを隣の空きが許す範囲で提示する (自動では動かさない)
 - `list` の表示も充実させた: ドライブ文字・ファイルシステム・ラベル・使用/空き容量・属性名
   (例 `attrs:required,no_automount`)・BitLocker を、Windows が答えられる範囲で併記する
+## resize (パーティションの縮小・拡張)
+
+1 つの NTFS パーティションをその場で縮小・拡張するコマンド (CLI のみ)。ファイルシステムと
+GPT エントリは Windows の `Resize-Partition` が一緒に変える (`allocate` の縮小・拡張
+ステップと同じ仕組み):
+
+```
+partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) [--force-system] [--apply] ...
+```
+
+- `--size` は変更後のサイズ、`--by` は増減 (`+` で拡張、`-` で縮小)。サイズは必ず 1 MiB 単位
+- 縮小: `Get-PartitionSupportedSize` が答える下限 (移動できないファイルによる) より
+  小さくは拒否する
+- 拡張: パーティションの直後にある空き領域にしか広げない。直後が別のパーティションの
+  ときは拒否し、`partmove allocate` (後ろのパーティションから容量を移す) を案内する。
+  ファイルシステムは新しいパーティションサイズいっぱいまで広がる
+- dry run には現在のサイズ・下限・上限 (直後の空き) と計画を表示する。`--apply` は
+  他と同じシリアル確認 + 実行ログ
+- 対象は NTFS ボリュームを持つパーティション (ベーシック・回復タイプ)。ただし回復パーティションは
+  Windows (`Get-PartitionSupportedSize`) が縮小も拡張も許さないため、実際には拒否される。ESP/MSR や
+  他のファイルシステムは拒否、BitLocker のパーティションも `--force-system` なしでは拒否。
+  稼働中の Windows のパーティション (C:) も、`--allow-system-disk` 付きで Windows が
+  許す範囲ならオンラインのまま縮小・拡張できる (C: の拡張は `allocate` や
+  `ssdclone --grow-c` のあとの仕上げとしてそのまま使える)
+- 縮小対象のボリュームに別の Windows の休止イメージがあるときも拒否する (縮小は
+  ファイルシステムのデータを動かすので、休止中の Windows が再開すると壊れる)
+- 「Y から容量を取って X を広げる」は `resize` ではなく `allocate` を使う
+- 1 回の `Resize-Partition` で終わるのでジャーナルは書かない。`--apply` のあとで
+  GPT の長さを読み戻して確かめる
 
 ## 安全設計
 
@@ -367,12 +397,13 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--str
 3. シャットダウンして SSD を入れ替え、起動
 4. 増えた容量を使う:
    - `--grow-c` 付きで複製した場合、増えた容量は C の直後に未割り当てとして空いている。
+     `partmove resize <disk#> <C: の番号> --by +<n>G --allow-system-disk --apply` で広げるか、
      管理者 PowerShell で C を広げる (diskpart なら `select volume C` → `extend`):
      ```
      Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax
      ```
-   - 付けずに複製した場合、増えた容量は末尾に未割り当てとして残る。D を `extend`、または
-     `partmove` で回復/D を後ろへスライドしてから C を `extend`
+   - 付けずに複製した場合、増えた容量は末尾に未割り当てとして残る。D を `partmove resize` で
+     拡張するか、`partmove` で回復/D を後ろへスライドしてから C を拡張
 
 ## --grow-c
 
@@ -393,7 +424,8 @@ ssdclone clone <src disk#> <dst disk#> [--apply] [--no-vss] [--no-verify] [--str
 - 元ディスクが起動中の Windows のディスクのときだけ使える (C をそこから特定する)
 
 C 自体は ssdclone では広げず、入れ替えて起動した後に Windows 標準の拡張 (`Resize-Partition`
-/ diskpart `extend`) で広げる。起動中のボリュームをパーティション表と NTFS ごと拡張する処理は
+/ diskpart `extend` / `partmove resize` — どれも中身は同じ `Resize-Partition`) で広げる。
+起動中のボリュームをパーティション表と NTFS ごと拡張する処理は
 Windows 自身のものが最も確実で、同じことを自前で実装しても得るものがない。複製時にオフラインで
 NTFS のメタデータ ($Bitmap、ブートセクタ等) を書き換える方式は、誤ればシステムボリュームを壊し、
 しかも読み戻し照合では検出できないので採らない。
@@ -511,6 +543,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | MBR・ダイナミックディスク・512 ↔ 4Kn の拒否 | ✅ | — | ✅ MBR | ディスクが無傷のことも確認。実機は MBR の SD カード (`move`、`ssdclone` の宛先) と HDD (`allocate`) |
 | パーティションの作成・削除・フォーマット | ✅ | — | — | NTFS・exFAT のフォーマット、マウント中の削除、ESP/MSR/回復の拒否と `--force-system` |
 | ドライブ文字・ラベル・タイプ・属性・アライメント確認 | ✅ | — | — | `letter`/`label`/`set-type`/`set-attr`/`align-check` と拒否 (起動中の Windows・MSR・MBR など)。FAT32 ラベルは大文字で保存される |
+| パーティションの縮小・拡張 (`resize`) | ✅ | — | — | データパーティションの縮小・拡張、回復パーティション (Windows が縮められない)・非 NTFS などの拒否 |
 | OS の移行 (`ssdclone`) → 複製だけで起動 | ✅ データボリューム | ✅ | ✅ USB 宛先 (データ) | 読み戻し照合、ハッシュ、`Repair-Volume`。実機は VHDX → SD カードの複製のみで、起動はまだ |
 | 移行しながら C: を広げる (`--grow-c`) | — | ✅ | — | |
 | BitLocker のまま移行 (`--decrypt`) | — | ✅ データ / OS | — | 実験的 |
@@ -534,6 +567,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (allocate、空きあり) | `tests/alloc-gap-vhdx-test.ps1`: C、回復、空き 512 MiB、D の順に並べ、空きで足りる 256 MiB (回復だけ移動、D は無傷) と足りない 512 MiB (D を 256 MiB 縮小) の 2 回。計画の手順、配置、ハッシュ、chkdsk を確認 | 管理者 pwsh で `pwsh -File tests\alloc-gap-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (作成/削除/フォーマット) | `tests/partops-vhdx-test.ps1`: ESP/MSR/回復のある 4 GB VHDX で、作成 → NTFS フォーマット → ファイルのハッシュ照合 → exFAT へ再フォーマット → マウント中の削除、作成の `--json` 計画、`--fs none --no-letter`、`--type recovery --offset`、保護パーティションの拒否と `--force-system` での解除まで確認 | 管理者 pwsh で `pwsh -File tests\partops-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (属性) | `tests/attr-vhdx-test.ps1`: データ/MSR/回復/FAT32/アライメントずれの各パーティションを持つ VHDX で、`letter`/`label`/`set-type`/`set-attr`/`align-check` の dry run・適用・Windows 側からの読み戻し (Get-Partition / Get-Volume) と、保護パーティション・MOVING・不正ラベル・使用中文字・MBR・システムディスク・ジャーナル中の拒否を確認 | 管理者 pwsh で `pwsh -File tests\attr-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
+| VHDX (resize) | `tests/resize-vhdx-test.ps1`: `[TC (R:)] [TREC 回復] [TD (S:)] [TFAT fat32]` の 4 GB VHDX で、TD・TC を縮小 → ハッシュ照合 + chkdsk → 拡張 → ハッシュ照合 + chkdsk。回復パーティション (TREC) は Windows が縮められない (SizeMin = SizeMax) ため拒否されることを確認。非 NTFS・MSR・直後に空きのない拡張・下限以下の縮小・MiB 揃いでないサイズ・フラグ不備の拒否を、ディスクが無傷のまま確認 | 管理者 pwsh で `pwsh -File tests\resize-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
 | VSS (ホスト) | `examples/vss_probe.rs`: 指定したボリュームを 1 つのスナップショットセットに入れ、ライターの状態を表示し、スナップショットデバイスからビットマップとブートセクタを読む (ライブのボリュームと比較)。`--file` でそのファイルがスナップショットにあるか、`--autorecovery` で自動回復ありの場合と比べられる。`--hold` 中に強制終了すれば、VSS がスナップショットを消すことを確認できる | 管理者で `cargo run --release --example vss_probe -- X: [<ボリューム>...] [--autorecovery] [--file <パス>] [--hold <秒>]` |
 
@@ -639,6 +673,7 @@ src/
   vss.rs                       VSS リクエスター (IVssBackupComponents: スナップショットセット、ライター)
   alloc.rs                     partmove allocate の複合ステップ計画・ジャーナル・再開
   partops.rs                   create/delete/format の計画 (空き領域検索・GPT エントリ・保護拒否。Win32 非依存)
+  resize.rs                    resize の計画 (方向・拡張上限・各種拒否。Win32 非依存)
   fmt.rs                       fmifs.dll FormatEx のバインド (フォーマット処理本体。format.com/diskpart は使わない)
   attr.rs                      letter/label/set-type/set-attr/align-check の検証と拒否ルール (Win32 非依存)
   json.rs                      --json のイベント出力 (docs/json-protocol.md)
@@ -664,8 +699,8 @@ tests/                         PBT (Rust) と VHDX / VMware の結合テスト (
 - **プルリクエスト:** 小さな修正はそのまま、大きな変更は先に Issue で方針を相談してください。
   `cargo test --release` が通ること、ディスクに書き込む処理を変えたら VHDX / VMware のテスト
   (上記「検証」) で確かめたことを書き添えてください。
-- **手伝ってほしいこと:** 「まだできないこと」に挙げた機能 (単独での縮小・拡張、
-  MBR ⇔ GPT 変換、WinPE ブートメディアなど)、コード署名 ([#8](../../issues/8))、
+- **手伝ってほしいこと:** 「まだできないこと」に挙げた機能 (MBR ⇔ GPT 変換、
+  WinPE ブートメディアなど)、コード署名 ([#8](../../issues/8))、
   Windows 10・NVMe (RST / VMD)・4Kn の物理ディスクでの検証、英語版の README と GUI。
 
 # ライセンス

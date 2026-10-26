@@ -336,6 +336,50 @@ has no volume to format (e.g. an MSR).
 
 With `--apply`: `plan`, `progress` (`phase:"format"`, percent), `done`.
 
+## `partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) --json`
+
+Shrinks or extends one NTFS partition in place — a single `Resize-Partition`,
+the same op `allocate`'s `shrink`/`extend` steps use, so the filesystem and the
+GPT entry change together. An extend only reaches into the free space directly
+after the partition (to grow it by taking space from a later partition, use
+`allocate`). `new_length` must be a whole number of MiB. JSON Lines. A dry run:
+
+```json
+{"event":"plan","op":"resize","disk":4,"partition":3,"part_id":"a1b2c3d4-…",
+ "kind":"basic","type_name":"data","start":1048576,"length":1468006400,
+ "direction":"shrink","new_length":838860800,"min_length":314572800,
+ "max_length":1468006400,"free_after":0,
+ "checks":[{"id":"size","status":"ok","name":"サイズ","detail":"800.0 MiB","fix":"","action":null},…],
+ "apply":false,"target":{…}}
+{"event":"dry_run"}
+```
+
+- `direction`: `shrink` | `extend`; null when the request changes nothing (the
+  `size` check fails with "already that size").
+- `length`: the current partition length; `new_length`: the requested one
+  (`--size` as given, or `length` + `--by`).
+- `min_length`: `Get-PartitionSupportedSize`'s `SizeMin` — the shrink floor set
+  by immovable files; null when the query was not made or failed (a non-NTFS
+  partition has no answer).
+- `max_length`: the effective extend ceiling — `length` plus `free_after` (the
+  free bytes directly after the partition, up to the next partition's start or
+  the usable end), tightened further when `Get-PartitionSupportedSize` reports a
+  lower `SizeMax`. `free_after` is always the geometric gap, whatever the
+  direction.
+- `checks[]`: same shape as `allocate`'s. `id` values: `size` (MiB alignment or
+  a no-change request), `part` (exists; basic-data or recovery type — ESP, MSR
+  and MOVING refuse), `room` (extend only: fits the free space after), `fs`
+  (the volume is NTFS), `bitlocker` (the FVE signature; `warn` under
+  `--force-system`, `fail` when the first sector cannot be read), `shrink`
+  (shrink only: `new_length` ≥ `SizeMin`; `fail` when the floor cannot be read),
+  `extend` (extend only: `new_length` ≤ `SizeMax`; `warn` when the query itself
+  failed — the geometric `max_length` still stands), `hibernation` (shrink
+  only: a live hibernation image on the volume fails closed, like `allocate`).
+- With `--apply --yes`: `plan`, then `{"event":"done","seconds":…}` — one
+  `Resize-Partition`, so no journal and nothing to resume. A retried `--apply`
+  that finds the partition already at `new_length` is a no-op success; the
+  partition's length is read back and verified after the call.
+
 ## `partmove pagefile [--off <drive>]… [--apply] --json`
 
 Where the running Windows keeps its pagefiles, and with `--off` the change that takes them
@@ -487,7 +531,7 @@ an existing warning/error would:
 9. `partitions`/`free` are populated on MBR disks too (GUI home screen lists them);
    `usable_start`/`usable_end` stay null there.
 10. `checks[].action` on the `allocate` plan and the whole `partmove pagefile` section.
-11. `op` on `plan` events and the whole `create`/`delete`/`format` sections; the
+11. `op` on `plan` events and the whole `create`/`delete`/`format`/`resize` sections; the
     `progress` phase `format` (percent, not bytes) is new to those.
 12. `attrs` on each partition object (GPT attribute bits as a hex string — additive, no
     field removed), and the whole `align-check` / `letter` / `label` / `set-type` /

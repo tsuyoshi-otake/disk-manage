@@ -19,7 +19,7 @@ mod win;
 use partmove::alloc::{self, AllocJournal, AllocStore};
 use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::support::{self, PartType, Style};
-use partmove::{attr, bitlocker, confirm, guid, json, pagefile, partops, runlog};
+use partmove::{attr, bitlocker, confirm, guid, json, pagefile, partops, resize, runlog};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -100,6 +100,7 @@ fn main() {
         Some("create") => cmd_create(&args[1..]),
         Some("delete") => cmd_delete(&args[1..]),
         Some("format") => cmd_format(&args[1..]),
+        Some("resize") => cmd_resize(&args[1..]),
         Some("resume") => cmd_resume(&args[1..]),
         Some("letter") => cmd_letter(&args[1..]),
         Some("label") => cmd_label(&args[1..]),
@@ -121,6 +122,8 @@ fn main() {
                  partmove delete <disk#> <part#> [--force-system] \
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove format <disk#> <part#> --fs ntfs|fat32|exfat [--label <l>] [--full] \
+                 [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) \
                  [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove letter <disk#> <partition#> (--set <X> | --remove) \
@@ -148,6 +151,10 @@ fn main() {
                  set-type / set-attr edit the GPT entry: ESP, MSR and the system disk's recovery \
                  partitions need --force-system; the running Windows' own partition and a MOVING one are \
                  never changed. MBR disks are refused everywhere (GPT only).\n\
+                 resize shrinks or extends one NTFS partition in place (filesystem and GPT entry \
+                 together): shrink down to Windows' floor of immovable files, extend only into the \
+                 free space directly after — to grow a partition by taking space from a later one, \
+                 use allocate. Sizes stay 1 MiB aligned.\n\
                  pagefile lists the pagefiles; --off takes them off a drive (a system-managed one goes on the \
                  system drive if none is left), effective after a restart.\n\
                  --json gives machine output (docs/json-protocol.md); with --apply it requires --yes.\n\
@@ -2255,6 +2262,148 @@ fn cmd_format(args: &[String]) -> Result<(), String> {
     )?;
     if !json::enabled() {
         eprintln!();
+    }
+    runlog::note(&[plan_line]);
+    done(t0);
+    Ok(())
+}
+
+/// `resize`: shrink or extend one NTFS partition in place. The plan is pure in
+/// src/resize.rs; here are the host facts it cannot see (filesystem, BitLocker,
+/// Windows' own shrink floor, hibernation), the limits in the dry run, and the
+/// apply — a single Resize-Partition, the same op allocate's shrink/extend
+/// steps use, which rewrites the GPT entry and the filesystem in one call.
+/// One write, so no journal.
+fn cmd_resize(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv
+        .iter()
+        .filter(|(k, _)| k.is_empty())
+        .map(|(_, v)| v)
+        .collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    if pos.len() != 2 {
+        return Err(
+            "need <disk#> <part#> (--size <n> | --by <+n|-n>); to grow a partition by taking space from a later one, use allocate"
+                .into(),
+        );
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    // Ok = absolute --size, Err = signed --by delta
+    let req = match (get("--size"), get("--by")) {
+        (Some(v), None) => parse_size(v).filter(|v| *v >= 0).map(|v| Ok(v as u64)).ok_or("bad --size")?,
+        (None, Some(v)) => parse_size(v).map(Err).ok_or("bad --by")?,
+        _ => return Err("give exactly one of --size / --by".into()),
+    };
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    // an unfinished move / allocate owns the layout until it is resumed
+    if o.journal.exists() {
+        return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+    }
+    check_system_disk(disk, &o)?;
+
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l
+        .find_num(pnum)
+        .ok_or(format!("partition {pnum} not found"))?
+        .clone();
+    let new_len = match req {
+        Ok(v) => v,
+        Err(by) => p.length.checked_add_signed(by).ok_or("--by out of range")?,
+    };
+    let mut plan = resize::plan(&l, pnum, new_len);
+
+    // host facts: the volume's filesystem, the first-sector BitLocker
+    // signature, Windows' own floor/ceiling, hibernation when shrinking a
+    // lettered volume (a shrink rearranges file data; an extend does not)
+    let vols = win::volumes()?;
+    let vol = win::find_volume(&vols, disk, p.start);
+    let fs = vol.and_then(|v| win::volume_info(&v.dev)).map(|(_, fs)| fs);
+    let bitlocker = {
+        let mut b = [0u8; 512];
+        Dev::read_at(&d, p.start, &mut b).map(|_| bitlocker::is_encrypted(&b))
+    };
+    let supported = match (fs.as_deref(), plan.dir) {
+        (Some("NTFS"), Some(_)) => Some(win::partition_supported_size(disk, pnum)),
+        _ => None,
+    };
+    let mut hibernation = resize::Hibernation::Clear;
+    if plan.dir == Some(resize::Dir::Shrink)
+        && let Some(v) = vol
+    {
+        for letter in win::volume_letters(&v.dev) {
+            match win::hibernation_active(&letter) {
+                Ok(Some(true)) => {
+                    hibernation = resize::Hibernation::Live(letter);
+                    break;
+                }
+                Ok(_) => {}
+                Err(_) => {
+                    hibernation = resize::Hibernation::Unreadable(letter);
+                    break;
+                }
+            }
+        }
+    }
+    let host = resize::Host { fs, bitlocker, supported, hibernation };
+    plan.checks.extend(resize::host_checks(&plan, &host, o.force_system));
+
+    let (min_len, max_len) = match &host.supported {
+        Some(Ok((min, max))) => (Some(*min), plan.max_len().min(*max)),
+        _ => (None, plan.max_len()),
+    };
+    let plan_line = format!(
+        "resize disk {disk}: {} #{pnum}: {} -> {}   (Resize-Partition)",
+        plan.dir.map(|d| d.name()).unwrap_or("resize"),
+        gib(p.length),
+        gib(new_len)
+    );
+    let id = d.identity();
+    if json::enabled() {
+        json::emit(&json::resize_plan(disk, &p, &plan, min_len, max_len, o.apply, &id));
+    } else {
+        println!("{plan_line}");
+        println!(
+            "  limits: current {}, min {} (immovable files), max {} ({} free after)",
+            gib(p.length),
+            min_len.map(gib).unwrap_or_else(|| "?".into()),
+            gib(max_len),
+            gib(plan.free_after)
+        );
+        print_checks(&plan.checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], std::slice::from_ref(&plan_line))?;
+    drop(d);
+    let t0 = std::time::Instant::now();
+    // Resize-Partition needs no disk handle; the layout is re-read only to
+    // re-resolve the partition by GUID and re-check the plan's assumptions
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    if let Some(n) = resize::before_apply(&l, &plan)? {
+        win::resize_partition(disk, n, plan.new_len)?;
+        let now = d
+            .layout()?
+            .find_id(&plan.part_id)
+            .map(|p| p.length)
+            .ok_or("resize: partition gone")?;
+        if now != plan.new_len {
+            return Err(format!(
+                "Resize-Partition returned but the partition reads back as {now} bytes, expected {}",
+                plan.new_len
+            ));
+        }
     }
     runlog::note(&[plan_line]);
     done(t0);
