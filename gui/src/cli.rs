@@ -346,12 +346,15 @@ pub fn format_args(disk: u32, partition: u32, o: &FormatOpts, apply: bool, allow
     tail(a, apply, allow_system)
 }
 
-/// `partmove resize <disk> <part> --size N`; size None is the bounds probe (the plan
+/// `partmove resize <disk> <part> --size N`; size None is the bounds probe `--by 0` (the plan
 /// carries min_length/max_length without a direction).
 pub fn resize_args(disk: u32, partition: u32, size: Option<u64>, apply: bool, allow_system: bool) -> Vec<String> {
     let mut a = vec!["resize".into(), disk.to_string(), partition.to_string()];
-    if let Some(s) = size {
-        a.extend(["--size".into(), s.to_string()]);
+    match size {
+        Some(s) => a.extend(["--size".into(), s.to_string()]),
+        // a no-change request: its plan fails the size check but still reports
+        // min_length / max_length (json-protocol, resize)
+        None => a.extend(["--by".into(), "0".into()]),
     }
     tail(a, apply, allow_system)
 }
@@ -792,7 +795,7 @@ mod tests {
     #[test]
     fn resize_argv() {
         // no --size is the dry-run bounds probe
-        assert_eq!(resize_args(0, 5, None, false, true), ["resize", "0", "5", "--allow-system-disk", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(resize_args(0, 5, None, false, true), ["resize", "0", "5", "--by", "0", "--allow-system-disk", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(
             resize_args(0, 5, Some(150 * GIB), true, true),
             ["resize", "0", "5", "--size", "161061273600", "--allow-system-disk", "--apply", "--yes", "--json"]

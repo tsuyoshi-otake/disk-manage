@@ -105,6 +105,8 @@ function render() {
     else el = resumeScreen(ctx);
   } else if (['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe'].includes(root)) {
     ensureOpState(root);
+    // preview of the whole-disk wipe (and its stronger confirm)
+    if (root === 'wipe' && mods.has('whole') && state.wipe.partition != null) { state.wipe.partition = null; state.wipe.plan = null; }
     if (sub === 'run') el = runScreen(ensureRun(root));
     else if (sub === 'done') el = doneScreen(ensureDone(root));
     else el = OP_SCREENS[root](ctx);
@@ -122,7 +124,10 @@ function render() {
   screen.append(el);
   document.getElementById('main').scrollTop = 0;
   setActiveNav(root);
-  if (mods.has('confirm')) {
+  if (mods.has('confirm') && root === 'wipe') {
+    const d = state.disks?.find((x) => x.number === state.wipe.disk);
+    if (d && state.wipe.partition == null) import('./components.js').then((c) => c.confirmDiskDialog({ disk: d, onOk: () => {} }));
+  } else if (mods.has('confirm')) {
     const t = state.clone.target != null ? state.disks?.find((d) => d.number === state.clone.target) : null;
     const d = root === 'move' ? state.disks?.find((x) => x.number === state.move.disk) : t;
     if (d) {
@@ -150,10 +155,12 @@ function ensureOpState(root) {
     const seg = freeSeg(d) ?? { start: 0, length: 1 << 30 };
     state.create = { disk: d?.number, seg: { start: seg.start, length: seg.length }, size: null, ptype: 'data', fs: 'ntfs', label: '', letter: 'auto', plan: null };
   } else if (root === 'delete' || root === 'format' || root === 'wipe') {
-    const p = firstPart(dataDisk);
-    if (root === 'delete') state.delete = { disk: dataDisk?.number, partition: p?.number ?? 1, plan: null };
-    else if (root === 'format') state.format = { disk: dataDisk?.number, partition: p?.number ?? 1, fs: null, label: '', full: false, plan: null };
-    else state.wipe = { disk: dataDisk?.number, partition: p?.number ?? 1, verify: true, trim: false, plan: null };
+    // a non-system disk that actually has a volume to act on
+    const pd = disks.find((d) => !d.system && !d.error && firstPart(d)) ?? dataDisk;
+    const p = firstPart(pd);
+    if (root === 'delete') state.delete = { disk: pd?.number, partition: p?.number ?? 1, plan: null };
+    else if (root === 'format') state.format = { disk: pd?.number, partition: p?.number ?? 1, fs: null, label: '', full: false, plan: null };
+    else state.wipe = { disk: pd?.number, partition: p?.number ?? 1, verify: true, trim: false, plan: null };
   } else if (root === 'resize') {
     const p = firstPart(sys) ?? firstPart(dataDisk);
     state.resize = { disk: p ? (sys?.partitions.includes(p) ? sys.number : dataDisk?.number) : dataDisk?.number, partition: p?.number ?? 5, size: null, bounds: null, boundsKey: null, plan: null };

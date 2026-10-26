@@ -46,6 +46,13 @@ export function freeLetters(state) {
 // through the typed-confirmation gate into the run.
 function opPlan(ctx, kind, { title, stepIdx, summary, cmd, args, runCmd, runArgs, runDesc, disk, strongConfirm, back }) {
   const st = ctx.state[kind];
+  guide.stick(
+    guide.section('計画の確認', 'ここまではまだ何も書き込んでいません。下の内容は実行するコマンドの「試し実行」の結果です。', 'info') +
+    guide.section('チェックの見方', guide.list([
+      '緑は問題なし、黄は注意、赤は実行できない理由です。',
+      '赤い項目にボタンがあれば、そこから直してもう一度確認できます。',
+      '「確認へ進む」の後、確認の入力をしてから実行されます。',
+    ]), 'shield'));
   const body = h('div', {}, h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.common.loading));
   const foot = h('div', { class: 'wiz-foot' });
   const recheck = () => { st.plan = null; st.planErr = null; ctx.rerender(); };
@@ -173,7 +180,7 @@ function createOptions(ctx, st) {
 
 function createPlan(ctx, st) {
   const d = disk(ctx, st.disk);
-  if (!d || !st.seg) return createScreen(ctx);
+  if (!d || !st.seg) return createOptions(ctx, st);
   const o = S.op.create;
   guide.stick(
     guide.section('計画の見方', guide.list([
@@ -280,7 +287,7 @@ function formatOptions(ctx, st) {
 function formatPlan(ctx, st) {
   const d = disk(ctx, st.disk);
   const p = part(d, st.partition);
-  if (!d || !p) return formatScreen(ctx);
+  if (!d || !p) return formatOptions(ctx, st);
   const o = S.op.format;
   const opts = () => ({ fs: st.fs ?? 'ntfs', label: st.label?.trim() || null, full: !!st.full });
   return opPlan(ctx, 'format', {
@@ -394,7 +401,7 @@ function resizeSize(ctx, st) {
 function resizePlan(ctx, st) {
   const d = disk(ctx, st.disk);
   const p = part(d, st.partition);
-  if (!d || !p || st.size == null) return resizeScreen(ctx);
+  if (!d || !p || st.size == null) return resizeSize(ctx, st);
   const o = S.op.resize;
   guide.stick(
     guide.section('計画の見方', guide.list([
@@ -593,11 +600,15 @@ export function convertScreen(ctx) {
     back: () => ctx.go('home'),
     summary: (plan) => {
       if (plan.already) return callout('warn', 'warn', o.already);
+      // mbr_type is the MBR side, kind/type_guid the GPT side (docs/json-protocol.md, convert)
+      const mbrSide = (mp) => `MBR 0x${(mp.mbr_type ?? 0).toString(16).padStart(2, '0').toUpperCase()}${mp.logical ? ' (論理)' : ''}${mp.boot ? ' (ブート)' : ''}`;
+      const gptSide = (mp) => S.kind[mp.kind] ?? mp.kind ?? '';
+      const toGpt = to === 'gpt';
       const rows = (plan.parts ?? []).map((mp) => h('tr', {},
         h('td', { class: 'c-no' }, String(mp.number)),
-        h('td', {}, `${mp.kind ?? ''}${mp.logical ? ' (論理)' : ''}${mp.boot ? ' (ブート)' : ''}`),
+        h('td', {}, toGpt ? mbrSide(mp) : gptSide(mp)),
         h('td', {}, '→'),
-        h('td', {}, mp.type_guid ? S.kind[mp.kind] ?? mp.kind : `type ${mp.mbr_type}`)));
+        h('td', {}, toGpt ? gptSide(mp) : mbrSide(mp))));
       return h('div', {},
         h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, `ディスク ${d.number} — ${d.model}`), diskBar(d, {})),
         rows.length ? h('table', { class: 'ptable' }, h('thead', {}, h('tr', {}, h('th', {}, '#'), h('th', {}, 'いま'), h('th', {}, ''), h('th', {}, '変換後'))), h('tbody', {}, rows)) : null,
@@ -651,7 +662,7 @@ function wipeOptions(ctx, st) {
 function wipePlan(ctx, st) {
   const d = disk(ctx, st.disk);
   const p = st.partition == null ? null : part(d, st.partition);
-  if (!d || (st.partition != null && !p)) return wipeScreen(ctx);
+  if (!d || (st.partition != null && !p)) return wipeOptions(ctx, st);
   const o = S.op.wipe;
   const opts = () => ({ verify: st.verify !== false, trim: !!st.trim });
   const whole = st.partition == null;

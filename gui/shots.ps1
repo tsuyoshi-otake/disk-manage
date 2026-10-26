@@ -21,7 +21,7 @@ $routes = @(
   'resize/size', 'resize/size:blockers', 'resize/plan', 'resize/run:frozen', 'resize/done',
   'copy/target', 'copy/options', 'copy/plan', 'copy/run:frozen', 'copy/done',
   'convert/plan', 'convert/run:frozen', 'convert/done',
-  'wipe/options', 'wipe/plan', 'wipe/run:frozen', 'wipe/done',
+  'wipe/options', 'wipe/plan', 'wipe/plan:whole', 'wipe/plan:whole,confirm', 'wipe/run:frozen', 'wipe/done',
   'recover/scan', 'recover/scan:frozen', 'recover/pick', 'recover/pick:nocand', 'recover/plan', 'recover/run:frozen', 'recover/done',
   'home:misalign',
   'logs'
