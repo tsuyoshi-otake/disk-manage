@@ -528,6 +528,40 @@ partmove recover <disk#> [--deep] [--apply --pick <n>] ...
   `IOCTL_ATA_PASS_THROUGH`、NVMe Format は `IOCTL_STORAGE_PROTOCOL_COMMAND`
   経由になる)
 
+## PreOS 実行 (`move --preos`) — C: も動かせる移動
+
+C: 自身を含む、動作中の Windows がロックできないボリュームの移動。v1 は
+**move のみ**対象 (shrink/extend/WinRE 操作はこれまでどおりホスト側)。
+
+```
+partmove move <disk#> <partition#> (--to <offset> | --by <+/-size>) --preos --apply [--yes]
+partmove preos --status     # 予約・実行状況を表示
+partmove preos --cancel     # 予約を全部取り消す (再起動前なら何も起きない)
+partmove preos --rearm      # 実行途中で電源断など → 同じイメージでもう一度だけ起動
+```
+
+流れ:
+
+1. 計画・確認はいつもどおりホストで行う (`--apply` の確認が同意の場所。PreOS 側は
+   一切確認しない)
+2. 確認後、操作内容を署名付きキューとして書き込む (場所は書き込み対象範囲と重ならない
+   パーティションを ESP → 回復 → データ → 別ディスクの順で選択。重なりチェックは
+   キュー時と PreOS 起動時の両方で行う)
+3. ローカルの `winre.wim` を元に、partmove.exe と起動スクリプトを注入した
+   WinRE 派生イメージを毎回作り直して回復パーティションに置く
+   (winre.wim がない環境では拒否し、ADK の `copype` + `MakeWinPEMedia` で作る
+   手順を案内する)
+4. 登録済み WinRE エントリをコピーした一時 BCD エントリを作り、
+   `bcdedit /bootsequence` で「次の 1 回だけ」起動するよう武装する
+   (`{default}` も登録済み WinRE エントリも書き換えない。`reagentc /boottore` は使わない)
+5. **自動では再起動しない**。次の再起動で PreOS がキューを実行し、結果を
+   `result.txt` に残して Windows に戻る
+6. 途中で落ちてもジャーナルで再開する (PreOS 側は `wpeutil reboot` で必ず戻る)
+
+BitLocker: `-FVE-FS-` ボリュームはこれまでどおり拒否。C: の移動で TPM
+プロテクタが有効な場合は、予約を拒否して次の案内を出す (自動では停止しない):
+`manage-bde -protectors -disable C: -RebootCount 2` (2 回の再起動後に自動で再有効化)
+
 ## 安全設計
 
 | 仕組み | 理由 |
@@ -539,6 +573,9 @@ partmove recover <disk#> [--deep] [--apply --pick <n>] ...
 | チャンクごとにジャーナルを fsync + atomic rename | どこで落ちても再開できる |
 | 再開時に GUID / 位置 / 長さ / タイプをジャーナルと照合 | 別ディスク・別状態のジャーナルで盲目的にコピーしない |
 | 開始位置とタイプは 1 回の `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` で同時に戻す | 中間状態が存在しない |
+| PreOS キューは SHA-256 + GUID 検証、署名なし・管理者保護の場所 | 改ざん・別ディスクのキューで書き込まない |
+| キュー/ジャーナルの置き場は全書き込み範囲と非交差、キュー時と PreOS 起動時に再検証 | 単一ディスクでもジャーナルを壊さず置ける |
+| BCD は WinRE エントリのコピー + ワンショット bootsequence | `{default}` に触れず、失敗しても必ず通常ブートに戻る |
 
 # ssdclone
 

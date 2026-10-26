@@ -1677,3 +1677,171 @@ pub fn assign_letter(dev: &str, letter: char) -> Result<(), String> {
     }
     Ok(())
 }
+
+// ---- PreOS (issue #14): thin wrappers for bcdedit/dism/wpeutil and the
+// MiniNT check. Every decision (queue site, WIM staging order, BCD wiring) is
+// in the Win32-free core (partmove::preos) and main.rs.
+
+/// bcdedit with args; stdout on success, the output as the error text otherwise.
+fn bcdedit(args: &[&str]) -> Result<String, String> {
+    use std::process::Command;
+    match Command::new("bcdedit").args(args).output() {
+        Ok(o) if o.status.success() => Ok(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+        Ok(o) => Err(format!("bcdedit {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => Err(format!("bcdedit: {e}")),
+    }
+}
+
+/// A `bcdedit /enum` line's value (locale-independent: the field names are fixed).
+fn bcd_field(out: &str, name: &str) -> Option<String> {
+    out.lines().find_map(|l| l.trim().strip_prefix(name).map(str::trim).filter(|s| !s.is_empty()).map(String::from))
+}
+
+/// The {guid} of the running Windows' registered WinRE loader entry
+/// ({current}'s recoverysequence); None when WinRE is not configured.
+pub fn bcd_winre_entry() -> Result<Option<String>, String> {
+    Ok(bcdedit(&["/enum", "{current}"]).ok().and_then(|o| bcd_field(&o, "recoverysequence")))
+}
+
+/// (device, osdevice) of a BCD entry — for a ramdisk loader both are
+/// `ramdisk=[<locator>]<path>,{options-guid}`.
+pub fn bcd_devices(entry: &str) -> Result<(String, String), String> {
+    let out = bcdedit(&["/enum", entry])?;
+    let dev = bcd_field(&out, "device").ok_or("the WinRE entry has no device")?;
+    let os = bcd_field(&out, "osdevice").ok_or("the WinRE entry has no osdevice")?;
+    Ok((dev, os))
+}
+
+/// `bcdedit /copy {entry} /d <desc>` -> the new entry's {guid}.
+pub fn bcd_copy(entry: &str, desc: &str) -> Result<String, String> {
+    let out = bcdedit(&["/copy", entry, "/d", desc])?;
+    out.rsplit_once('{')
+        .and_then(|(_, rest)| rest.find('}').map(|i| format!("{{{}}}", &rest[..i])))
+        .ok_or_else(|| format!("bcdedit /copy reported no new entry: {out}"))
+}
+
+pub fn bcd_set(entry: &str, key: &str, value: &str) -> Result<(), String> {
+    bcdedit(&["/set", entry, key, value]).map(|_| ())
+}
+
+/// `bcdedit /bootsequence {entry}`: boots `entry` on the next restart only
+/// (the firmware consumes it — a failed boot always returns to {default}).
+pub fn bcd_arm(entry: &str) -> Result<(), String> {
+    bcdedit(&["/bootsequence", entry]).map(|_| ())
+}
+
+/// Remove the one-shot boot: {bootmgr}'s bootsequence value is deleted
+/// ({default} itself is never touched).
+pub fn bcd_disarm() -> Result<(), String> {
+    bcdedit(&["/deletevalue", "{bootmgr}", "bootsequence"]).map(|_| ())
+}
+
+/// The currently armed one-shot entry, if any (for --status).
+pub fn bcd_bootsequence() -> Result<Option<String>, String> {
+    Ok(bcdedit(&["/enum", "{bootmgr}"]).ok().and_then(|o| bcd_field(&o, "bootsequence")))
+}
+
+/// `bcdedit /delete {entry}` — only ever the copy we created (bcd in state.txt),
+/// never {default} or the registered WinRE entry.
+pub fn bcd_delete(entry: &str) -> Result<(), String> {
+    bcdedit(&["/delete", entry]).map(|_| ())
+}
+
+/// `dism` with args (callers pass /English where useful); like bcdedit.
+pub fn dism(args: &[&str]) -> Result<String, String> {
+    use std::process::Command;
+    match Command::new("dism").args(args).output() {
+        Ok(o) if o.status.success() => Ok(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+        Ok(o) => Err(format!("dism {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => Err(format!("dism: {e}")),
+    }
+}
+
+/// Mount an image for injection / commit or discard the mount afterwards.
+pub fn dism_mount(wim: &Path, dir: &Path) -> Result<(), String> {
+    dism(&["/English", "/Mount-Image", &format!("/ImageFile:{}", wim.display()), &format!("/MountDir:{}", dir.display()), "/Index:1"])
+        .map(|_| ())
+}
+
+pub fn dism_unmount(dir: &Path, commit: bool) -> Result<(), String> {
+    dism(&["/English", "/Unmount-Image", &format!("/MountDir:{}", dir.display()), if commit { "/Commit" } else { "/Discard" }])
+        .map(|_| ())
+}
+
+/// Whether this process runs inside Windows PE / WinRE: the MiniNT key exists
+/// only there — preos-run refuses to run on a live Windows.
+pub fn is_winpe() -> bool {
+    use windows_sys::Win32::System::Registry::{RegCloseKey, RegOpenKeyExW, HKEY_LOCAL_MACHINE, KEY_READ};
+    let mut h: HANDLE = null_mut();
+    let ok = unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, wide(r"SYSTEM\ControlSet001\Control\MiniNT").as_ptr(), 0, KEY_READ, &mut h) };
+    if ok == 0 {
+        unsafe { RegCloseKey(h) };
+        true
+    } else {
+        false
+    }
+}
+
+/// `wpeutil reboot` — WinPE's clean restart (always from the ramdisk itself).
+pub fn wpeutil_reboot() -> Result<(), String> {
+    use std::process::Command;
+    match Command::new("wpeutil").arg("reboot").status() {
+        Ok(s) if s.success() => Ok(()),
+        Ok(s) => Err(format!("wpeutil reboot: exit {s}")),
+        Err(e) => Err(format!("wpeutil: {e}")),
+    }
+}
+
+/// `manage-bde -status <letter>` output, whatever the exit code (an unencrypted
+/// volume reports one too); callers look for protector types loosely — the
+/// output is localized but the protector names ("TPM" etc.) are not.
+pub fn manage_bde_status(letter: &str) -> Result<String, String> {
+    use std::process::Command;
+    match Command::new("manage-bde").args(["-status", letter]).output() {
+        Ok(o) => Ok(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
+        Err(e) => Err(format!("manage-bde: {e}")),
+    }
+}
+
+/// Mount a letterless partition's volume at `dir` (Add-PartitionAccessPath —
+/// the same mechanism stage_winre uses); drop it with `unmount_dir`.
+pub fn mount_dir(disk: u32, part: u32, dir: &Path) -> Result<(), String> {
+    let q = |p: &Path| p.display().to_string().replace('\'', "''");
+    powershell(&format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $p = Get-Partition -DiskNumber {disk} -PartitionNumber {part} -ErrorAction Stop; \
+         New-Item -ItemType Directory -Force '{d}' | Out-Null; \
+         $p | Add-PartitionAccessPath -AccessPath '{d}\\'",
+        d = q(dir)
+    ))
+    .map(|_| ())
+}
+
+/// Remove the access path `mount_dir` added (the mount point dir may remain).
+pub fn unmount_dir(disk: u32, part: u32, dir: &Path) -> Result<(), String> {
+    let q = |p: &Path| p.display().to_string().replace('\'', "''");
+    powershell(&format!(
+        "$ErrorActionPreference = 'Stop'; \
+         $p = Get-Partition -DiskNumber {disk} -PartitionNumber {part} -ErrorAction Stop; \
+         $p | Remove-PartitionAccessPath -AccessPath '{d}\\'",
+        d = q(dir)
+    ))
+    .map(|_| ())
+}
+
+/// `\Device\HarddiskVolumeN` of the volume covering (disk, start), for the BCD
+/// ramdisk locator (the form a real WinRE entry uses).
+pub fn volume_device(disk: u32, start: u64) -> Result<Option<String>, String> {
+    for n in 1..=4096 {
+        let dev = format!(r"\\.\HarddiskVolume{n}");
+        let q = match Handle::open_query(&dev, 0) {
+            Ok(h) => h,
+            Err(e) if err_code(&e) == Some(ERROR_FILE_NOT_FOUND) => continue,
+            Err(e) => return Err(e),
+        };
+        if disk_extents(&q)?.iter().any(|&(d, off, _)| d == disk && off == start) {
+            return Ok(Some(format!(r"\Device\HarddiskVolume{n}")));
+        }
+    }
+    Ok(None)
+}

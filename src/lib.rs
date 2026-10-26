@@ -25,6 +25,9 @@ pub mod copy;
 /// `create`/`delete`/`format`: free-extent search, the GPT entry to write, and the
 /// protection refusals (system partitions, pagefile, BitLocker)
 pub mod partops;
+/// PreOS execution (#14): the signed queue file, where it may live, the result
+/// file, and the move-only composite the WinRE-derived boot runs
+pub mod preos;
 /// `resize`: shrink/extend one partition in place — direction, the extend
 /// ceiling, and the host-fact checks (NTFS, BitLocker, the Windows shrink floor)
 pub mod resize;

@@ -1,0 +1,152 @@
+# Runs inside the preos-test VM (Windows PowerShell 5.1) as SYSTEM at every
+# startup: what it does this boot comes from C:\ssdtest\mode (the host script
+# sets it between VM starts; the script itself advances it before a restart).
+# Everything goes to C:\ssdtest\guest.log and COM1 (the host's serial-*.log).
+#
+# queue-run-1 -> restart -> [PreOS runs the queued move] -> queue-run-2 -> off
+# crash-1     -> restart -> [host powers the VM off mid-PreOS]
+# crash-2     -> --rearm -> restart -> [PreOS resumes] -> crash-3 -> off
+# cancel-1    -> off
+param([string]$Event = 'startup')
+$ErrorActionPreference = 'Continue'
+$dir = 'C:\ssdtest'
+$pm = "$dir\partmove.exe"
+$com = $null
+try { $com = New-Object System.IO.Ports.SerialPort 'COM1', 115200; $com.Open() } catch { $com = $null }
+
+function Say([string]$s) {
+    foreach ($l in ($s -split "`r?`n")) {
+        $l = ($l -split "`r")[-1].TrimEnd()
+        if ($l -eq '') { continue }
+        $line = "$(Get-Date -Format HH:mm:ss) $l"
+        Add-Content -Path "$dir\guest.log" -Value $line
+        if ($com) { try { $com.WriteLine($line) } catch {} }
+    }
+}
+function Show($o) { Say ($o | Out-String -Width 160) }
+function Fail([string]$m) { Say "FAIL: $m"; Off }
+function Off {
+    Say 'powering off'
+    if ($com) { $com.Close() }
+    Start-Sleep 15
+    shutdown.exe /s /f /t 0
+    exit
+}
+function Restart { Say 'restart for PreOS'; shutdown.exe /r /f /t 0; exit }
+function Pm {
+    # partmove writes progress on stderr; capture both
+    $o = & $pm @args 2>&1
+    $rc = $LASTEXITCODE
+    Say ($o | Out-String -Width 160)
+    if ($rc -ne 0) { Fail "partmove $args -> exit $rc" }
+    return $o
+}
+# the data partition (label 'Data', never the Windows volume) on the system disk
+function DataPart {
+    $d = (Get-Disk | Select-Object -First 1).Number
+    $p = Get-Partition -DiskNumber $d | Where-Object { $_.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -and $_.Size -lt 4GB }
+    if (-not $p) { Fail 'no Data partition found' }
+    return @{ Disk = $d; Part = $p }
+}
+function Hashes([string]$root) {
+    $sha = [Security.Cryptography.SHA256]::Create()
+    Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue |
+        Sort-Object FullName | ForEach-Object {
+            $f = [IO.File]::OpenRead($_.FullName)
+            try { $h = [BitConverter]::ToString($sha.ComputeHash($f)) -replace '-' } finally { $f.Close() }
+            [pscustomobject]@{ Path = $_.Name; Hash = $h }
+        }
+}
+function CheckMoved([int64]$offset, [int64]$by, [string]$why) {
+    $dp = DataPart
+    if ($dp.Part.Offset -ne $offset + $by) { Fail "$why : Data is at $($dp.Part.Offset), expected $($offset + $by)" }
+    $letter = "$($dp.Part.DriveLetter):"
+    $now = Hashes $letter
+    $was = Import-Csv "$dir\hashes.csv"
+    if (($now | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n" -ne ($was | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n") {
+        Fail "$why : moved partition's contents changed"
+    }
+    Say "$why : Data at $($dp.Part.Offset) (+$by), $($now.Count) files intact"
+}
+function Status() { $o = & $pm preos --status 2>&1; Say ($o | Out-String -Width 160); return ($o | Out-String) }
+
+if ($Event -eq 'register') {
+    schtasks.exe /create /tn ssdtest-onlogon /sc onstart /ru SYSTEM /rl HIGHEST `
+        /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\preos-guest.ps1" /f | Out-Null
+    Say 'registered the startup task'
+    exit
+}
+
+$mode = (Get-Content "$dir\mode" -ErrorAction SilentlyContinue | Select-Object -First 1)
+if (-not $mode) { $mode = 'queue-run-1' }
+Say "preos-guest: mode=$mode"
+Set-Location $dir
+Show (Get-Partition | Sort-Object DiskNumber, Offset | Format-Table DiskNumber, PartitionNumber, DriveLetter, Offset, Size, GptType -AutoSize | Out-String)
+
+switch ($mode) {
+    'queue-run-1' {
+        $dp = DataPart
+        Set-Content "$dir\moved-offset.txt" $dp.Part.Offset
+        Hashes "$($dp.Part.DriveLetter):" | Export-Csv -NoTypeInformation "$dir\hashes.csv"
+        Say "queueing: move disk $($dp.Disk) part #$($dp.Part.PartitionNumber) by +512MiB"
+        Pm move $dp.Disk $dp.Part.PartitionNumber --by +512M --preos --apply --yes --allow-system-disk
+        $st = Status
+        if ($st -notmatch 'queued') { Fail "not queued after move --preos" }
+        Set-Content -Encoding ascii "$dir\mode" 'queue-run-2'
+        Restart
+    }
+    'queue-run-2' {
+        $off = [int64](Get-Content "$dir\moved-offset.txt")
+        CheckMoved $off 536870912 'after PreOS'
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "status not done: $st" }
+        Set-Content -Encoding ascii "$dir\mode" 'crash-1'
+        Say 'PHASE queue-run OK'
+        Off
+    }
+    'crash-1' {
+        $dp = DataPart
+        Set-Content "$dir\moved-offset.txt" $dp.Part.Offset
+        Say "queueing: move disk $($dp.Disk) part #$($dp.Part.PartitionNumber) by +256MiB"
+        Pm move $dp.Disk $dp.Part.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
+        Set-Content -Encoding ascii "$dir\mode" 'crash-2'
+        Restart
+    }
+    'crash-2' {
+        # first boot after the host's hard power-off: the one-shot was consumed,
+        # the journal either is mid-run or the queue was not even opened yet
+        $st = Status
+        if ($st -match 'finished') {
+            Say 'PHASE crash-resume OK (the power loss landed after the run finished)'
+            Set-Content -Encoding ascii "$dir\mode" 'cancel-1'
+            Off
+        }
+        if ($st -notmatch 'interrupted|queued') { Fail "unexpected status after power loss: $st" }
+        Pm preos --rearm
+        Set-Content -Encoding ascii "$dir\mode" 'crash-3'
+        Restart
+    }
+    'crash-3' {
+        $off = [int64](Get-Content "$dir\moved-offset.txt")
+        CheckMoved $off 268435456 'after resume'
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "status not done after resume: $st" }
+        Set-Content -Encoding ascii "$dir\mode" 'cancel-1'
+        Say 'PHASE crash-resume OK'
+        Off
+    }
+    'cancel-1' {
+        $dp = DataPart
+        Pm move $dp.Disk $dp.Part.PartitionNumber --by +128M --preos --apply --yes --allow-system-disk
+        $st = Status
+        if ($st -notmatch 'queued') { Fail "not queued" }
+        Pm preos --cancel
+        $st = Status
+        if ($st -notmatch 'no PreOS queue') { Fail "still queued after --cancel: $st" }
+        $bm = (& bcdedit.exe /enum '{bootmgr}' | Out-String)
+        if ($bm -match 'bootsequence') { Fail "bootsequence still armed after --cancel" }
+        Say 'PHASE cancel OK'
+        Off
+    }
+    default { Fail "unknown mode $mode" }
+}
