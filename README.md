@@ -10,7 +10,7 @@ Windows 用のディスク操作 CLI 2 本と、それを包む GUI (Rust)。
 
 > [!WARNING]
 > **実験段階です (v0.x)。** 正しさはモデル検査・プロパティベーステスト・ミューテーションテスト・
-> VHDX・VMware で検証していますが、**物理ディスクでの実績は `allocate` の 1 件だけです**
+> VHDX・VMware で検証していますが、**物理ディスクでの実績は `allocate` (C: を広げる) の 2 件だけです**
 > (下記「検証」の「実機」)。
 > 使う前に必ずバックアップを取ってください。既知の制限は [Issues](../../issues) にあります。
 >
@@ -74,6 +74,94 @@ Windows 11 を使いながら、約 27 分で終わりました (v0.3.2 で途�
    エクスプローラーでは C: は 282.5 GB と表示されます)。
 
    ![完了後のディスク一覧](docs/images/allocate-4-done.png)
+
+## 利用例: コマンドラインで C: をさらに 20 GiB 広げる (実機)
+
+上と同じディスクで、続けて CLI から D: → C: へ 20 GiB を移した例です (v0.3.3、28.5 分)。
+**管理者として開いたターミナル**で実行します。ログはそのまま載せています (シリアル番号のみ伏せ字)。
+
+**1. まず `--apply` なしで計画を確認します。** ディスクには何も書き込みません。稼働中の Windows が入った
+ディスクには `--allow-system-disk` が必要です。
+
+```
+> partmove allocate 0 --from 5 --to 3 --size 20G --allow-system-disk
+plan: take 20.00 GiB off #5, give to #3
+  [ok] サイズ: 20480 MiB
+  [ok] パーティション: #3 <- #5
+  [ok] 移動するパーティション: #4, #5
+  [ok] WinRE: the live WinRE partition moves; it is disabled first, re-enabled and verified after
+  [ok] 縮小側のファイルシステム: #5: NTFS
+  [ok] 拡張側のファイルシステム: #3: NTFS
+  [ok] BitLocker: not present on moved partitions
+  [ok] 実行中の Windows: not moved
+  [ok] ページファイル: not on moved volumes
+  [ok] 縮小可能な量: 25455.5 MiB available, 20480.0 MiB requested
+  the donor can release at most 24.86 GiB
+   1. reagentc /disable   (recovery partition #4 is the live WinRE)
+   2. shrink #5: 162.38 GiB -> 142.38 GiB   (Resize-Partition)
+   3. move #5 right 20.00 GiB   (journaled copy)
+   4. move #4 right 20.00 GiB   (journaled copy)
+   5. reagentc /setreimage + /enable    (recovery partition #4 at its new home; Winre.wim copied back first if /disable took it off)
+   6. extend #3: 282.52 GiB -> 302.52 GiB   (Resize-Partition)
+target disk 0: KIOXIA-EXCERIA SATA SSD (rev SBFA1b.1)
+  serial  : ********K0W5
+  size    : 480 GB  (480,103,981,056 bytes = 447.13 GiB)
+  bus     : SATA
+  ** this disk holds the running Windows **
+  contents: GPT, 6 partitions
+    #1   msr        128.0 MiB @     0.0 MiB
+    #2   efi        100.0 MiB @   129.0 MiB  (no letter)
+    #3   data      282.52 GiB @   229.0 MiB  C:\
+    #4   recov       1.19 GiB @  282.74 GiB  (no letter)
+    #5   data      162.38 GiB @  283.93 GiB  D:\
+    #6   recov      846.0 MiB @  446.30 GiB  (no letter)
+dry run: nothing written (add --apply)
+```
+
+**2. `--apply` を付けて実行します。** 同じ計画とディスク情報を表示したあと、シリアル番号の末尾 4 桁
+(この例では `K0W5`) の入力を求めます。この例ではスクリプトから起動したため `--yes` で省略しています。
+進捗は標準エラーに出ます (`copy` の行は 1 行を上書きしながら更新され、下は各ステップの最後の値です)。
+
+```
+> partmove allocate 0 --from 5 --to 3 --size 20G --allow-system-disk --apply
+  (計画とディスク情報は 1. と同じ)
+run log: C:\ProgramData\disk-manage\logs\partmove.log
+step 1/6: reagentc /disable   (recovery partition #4 is the live WinRE) running
+step 1/6: reagentc /disable   (recovery partition #4 is the live WinRE) done
+step 2/6: shrink #5: 162.38 GiB -> 142.38 GiB   (Resize-Partition) running
+step 2/6: shrink #5: 162.38 GiB -> 142.38 GiB   (Resize-Partition) done
+step 3/6: move #5 right 20.00 GiB   (journaled copy) running
+copy 100%  145793.0 MiB  87 MiB/s
+step 3/6: move #5 right 20.00 GiB   (journaled copy) done
+step 4/6: move #4 right 20.00 GiB   (journaled copy) running
+copy 100%  1217.0 MiB  1 MiB/s
+step 4/6: move #4 right 20.00 GiB   (journaled copy) done
+step 5/6: reagentc /setreimage + /enable    (recovery partition #4 at its new home; Winre.wim copied back first if /disable took it off) running
+step 5/6: reagentc /setreimage + /enable    (recovery partition #4 at its new home; Winre.wim copied back first if /disable took it off) done
+step 6/6: extend #3: 282.52 GiB -> 302.52 GiB   (Resize-Partition) running
+step 6/6: extend #3: 282.52 GiB -> 302.52 GiB   (Resize-Partition) done
+done in 1712s
+```
+
+D: (使用中のデータ 145,793 MiB) の移動が時間の大半で、SATA SSD 上で約 87 MiB/s でした。
+
+**3. 結果。** 実行ログ (`%ProgramData%\disk-manage\logs\partmove.log`) の最後に結果が残ります。
+
+```
+allocate disk 0: take 20.00 GiB from #5, give to #3
+confirmed: --yes
+2026-10-26T02:05:39Z result: ok (1712 s)
+```
+
+| | 実行前 | 実行後 |
+|---|---|---|
+| C: | 282.52 GiB (空き 36.1 GiB) | **302.52 GiB** (空き 56.1 GiB) |
+| D: | 162.38 GiB | 142.38 GiB (データはそのまま) |
+| 回復パーティション | 282.74 GiB の位置 | 302.74 GiB の位置。WinRE は有効のまま |
+| `Repair-Volume -Scan` | | C:, D: とも NoErrorsFound |
+
+途中で止まった場合は、`partmove resume --apply --allow-system-disk` (または GUI の「中断した作業を再開」) で
+続きから実行できます。
 
 ## 入手
 
@@ -325,7 +413,7 @@ ssdclone clone 0 N --decrypt --apply
 | 論理セクタサイズが違う複製 (512 ↔ 4Kn) | **拒否**。GPT と NTFS ブートセクタの LBA は論理セクタ単位のため |
 | Windows 10 | **未検証** (拒否はしない)。Microsoft が Windows 10 評価版 ISO の公開を終了しており、検証用イメージを公式に入手できなかった |
 | Intel RST / VMD (RAID モード) 配下の NVMe | **未検証**。ディスク番号の列挙や IOCTL が通るか未確認 |
-| 物理ディスク全般 | **実績 1 件**。SATA SSD 480 GB のシステムディスクで `allocate` (D: → C: 19 GiB) が完了 (下記「実機」)。`ssdclone` と `partmove move` 単体は物理ディスクで未検証。VHDX と VMware 仮想ディスクでは検証済み |
+| 物理ディスク全般 | **実績 2 件**。SATA SSD 480 GB のシステムディスクで `allocate` が GUI (D: → C: 19 GiB) と CLI (20 GiB) で完了 (下記「実機」)。`ssdclone` と `partmove move` 単体は物理ディスクで未検証。VHDX と VMware 仮想ディスクでは検証済み |
 
 # 検証
 
@@ -337,7 +425,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | 機能 / 項目 | VHDX | VMware | 実機 | 備考 |
 |---|---|---|---|---|
 | **C: を広げる** (`allocate`、GUI) | — | ✅ 30 GiB | ✅ 19 GiB | VMware は WebView2 経由で実物の GUI を操作。実機は v0.3.2 で WinRE の手順が失敗し、v0.3.3 の再開で完了 |
-| C: を広げる (`allocate`、CLI) | — | ✅ 30 GiB | — | GUI は内部でこの CLI を呼ぶ |
+| C: を広げる (`allocate`、CLI) | — | ✅ 30 GiB | ✅ 20 GiB | GUI は内部でこの CLI を呼ぶ。実機のログは「利用例」に掲載 |
 | 稼働中のシステムディスク上での移動 | — | ✅ | ✅ | C: を使いながら D: と回復パーティションをずらす |
 | パーティションの移動 (`partmove move`) | ✅ 512e / 4Kn | ✅ | — | 実機では `allocate` の一部として動作 |
 | 途中で止まった作業の再開 (`resume`) | ✅ 強制終了 → 再開 | ✅ エラー → 再開 | ✅ エラー → 再開 | 電源断そのものはモデル検査と PBT で確認 |
@@ -423,6 +511,9 @@ v0.3.2 はそこへ `/setreimage` して「指定されたパスに有効なイ�
 3. v0.3.3 を入れて GUI の「再開」で残り 2 手順を 22 秒で完了。C: 263.5 → 282.5 GiB (GUI の表示は
    10 進の GB なので 283 → 303 GB)。WinRE は移動先の回復パーティションで有効、System32 側のイメージは
    削除済み、ジャーナルも消えた。
+4. 続けて v0.3.3 の CLI (`partmove allocate 0 --from 5 --to 3 --size 20G --allow-system-disk --apply`) で
+   さらに 20 GiB を移した。1712 秒で完了。C: 282.5 → 302.5 GiB、D: 162.4 → 142.4 GiB、WinRE は移動先で有効、
+   `Repair-Volume -Scan` は C:, D: とも NoErrorsFound。ログは「利用例: コマンドラインで…」に掲載。
 
 VMware テストの前提: VMware Workstation 15.5 以降 (Hyper-V 有効のホストでは WHP 経由で動く)、
 Windows 11 評価版 ISO (`-Iso`)、`-Dir` (既定 `X:\Virtual Machines\ssdclone-test`) に約 60 GB。
