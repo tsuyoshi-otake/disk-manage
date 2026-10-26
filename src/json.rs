@@ -495,6 +495,7 @@ pub fn journal_doc(j: Option<&Journal>, parse_error: Option<&str>) -> Obj {
                 .str("phase", phase_name(j.phase))
                 .num("done", j.done)
                 .num("length", j.length)
+                .num("total", j.copy_total())
                 .num("from", j.old_start)
                 .num("to", j.new_start)
                 .num("chunk", j.chunk);
@@ -852,6 +853,7 @@ pub fn alloc_journal_doc(j: &AllocJournal) -> Obj {
                 o.str("phase", phase_name(inner.phase))
                     .num("done", inner.done)
                     .num("length", inner.length)
+                    .num("total", inner.copy_total())
                     .num("chunk", inner.chunk);
                 Val::Obj(o.0)
             }),
@@ -1256,11 +1258,12 @@ mod tests {
             chunk: 50,
             phase: Phase::Copy,
             done: 150,
+            extents: None,
         };
         let s = journal_doc(Some(&j), None).render();
         assert_eq!(
             s,
-            r#"{"version":1,"exists":true,"kind":"move","disk":2,"disk_guid":"01010101-0101-0101-0101-010101010101","part_id":"02020202-0202-0202-0202-020202020202","phase":"copy","done":150,"length":300,"from":100,"to":200,"chunk":50}"#
+            r#"{"version":1,"exists":true,"kind":"move","disk":2,"disk_guid":"01010101-0101-0101-0101-010101010101","part_id":"02020202-0202-0202-0202-020202020202","phase":"copy","done":150,"length":300,"total":300,"from":100,"to":200,"chunk":50}"#
         );
     }
 

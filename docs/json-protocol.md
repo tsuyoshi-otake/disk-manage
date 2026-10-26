@@ -116,7 +116,7 @@ Whether a journal file holds an interrupted operation. Always a document, exit 0
 ```json
 {"version":1,"exists":false}
 {"version":1,"exists":true,"kind":"move","disk":4,"disk_guid":"…","part_id":"…",
- "phase":"copy","done":150,"length":300,"from":100,"to":200,"chunk":50}
+ "phase":"copy","done":150,"length":300,"total":300,"from":100,"to":200,"chunk":50}
 ```
 
 - `kind`: `move` | `alloc` — which operation left the journal (a pre-allocate-era move
@@ -124,19 +124,23 @@ Whether a journal file holds an interrupted operation. Always a document, exit 0
 - `phase` (move only): `hide` | `copy` | `finish`.
 - `disk_guid`, `chunk` (**additions** to GUI-SPEC): the disk GUID the journal is bound to
   (resume refuses another disk) and the copy chunk size.
+- `total` (**addition**): the bytes the copy sequence covers — `done` counts into it.
+  Equals `length` for a full copy and for journals written before NTFS sparse copies
+  existed; smaller when the move skipped the volume's free clusters.
 - An `alloc` journal instead reports the composite state:
 
 ```json
 {"version":1,"exists":true,"kind":"alloc","disk":4,"disk_guid":"…","size":32212254720,
  "target_part":"…guid…","donor_part":"…guid…","done_steps":3,"total_steps":6,
  "steps":[{"n":1,"kind":"winre_disable","partition":3},…],
- "inner":{"phase":"copy","done":12345678,"length":1099511627776,"chunk":16777216}}
+ "inner":{"phase":"copy","done":12345678,"length":1099511627776,"total":9663676416,"chunk":16777216}}
 ```
 
   - `size`: the bytes being reallocated. `target_part`/`donor_part` are partition GUIDs.
   - `steps`: the same objects as the `plan` event's `steps[]` below.
   - `inner`: when a crash happened inside a `move` step, the embedded engine journal —
-    `phase`, `done`/`length` bytes of the partition copied, `chunk`. Null otherwise.
+    `phase`, `done`/`total` of the copy sequence (see `total` on the `move` journal
+    above), the partition's `length`, `chunk`. Null otherwise.
 - A journal file that exists but does not parse reports `{"version":1,"exists":true,
   "error":"…"}` (exit 0 — it is a status query, not a failure).
 
@@ -178,8 +182,9 @@ With `--apply --yes`:
   - `partition` is null only in `resume` when the partition cannot be located by id.
 - `resume` adds `"resume":true,"phase":"<phase>","done":<bytes>` to `plan`.
 - A warning can appear before or after `plan` (e.g. non-MiB-aligned `--to` warns before it).
-- `progress`: `phase` is `copy` (the only phase that reports); `done`/`total` are bytes of
-  the partition; `rate` is bytes/s.
+- `progress`: `phase` is `copy` (the only phase that reports); `done`/`total` are bytes
+  actually copied — `total` is the partition `length` for a full copy, less when an NTFS
+  bitmap let the move skip free clusters; `rate` is bytes/s.
 - `done`: `start` is the partition's new byte offset.
 - On failure, an `error` event is the last line and the exit code is nonzero (a simulated
   crash with `--crash-after` exits 99 with no `done`; the journal stays for `resume`).
@@ -256,8 +261,10 @@ JSON Lines. A dry run:
   "partition":P,"state":"start|done"}`.
 - `progress` events inside a `move` step: `{"event":"progress","step":N,"done":…,
   "total":…,"overall_done":…,"overall_total":…,"rate":…}` — `done`/`total` are the
-  current move's bytes; `overall_done`/`overall_total` aggregate all move steps'
-  `length` (Windows resize/WinRE steps copy nothing and contribute 0).
+  current move's copied bytes (a sparse NTFS copy's `total` is below its `length`);
+  `overall_done`/`overall_total` aggregate all move steps, each estimated at its `length`
+  until its real copy total is learned (Windows resize/WinRE steps copy nothing and
+  contribute 0).
 - `done`: `{"event":"done","seconds":…}`.
 - A simulated crash exits 99 with the alloc journal on disk (`kind=alloc` in `journal`);
   `resume` picks it up from the same `--journal` file. A crash with the durable record
@@ -604,3 +611,6 @@ an existing warning/error would:
     `set-attr` sections.
 13. The whole `convert` section; its `progress` phase `write` is emitted per
     write call, unthrottled (bounded by the handful of table-structure writes).
+14. `total` on the `journal` document and its `inner` object: the bytes a move's copy
+    sequence covers (`length` for a full copy or a pre-NTFS-sparse journal, less when
+    free clusters are skipped); `progress`/`overall_total` report the same totals.

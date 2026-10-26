@@ -452,11 +452,12 @@ impl Dev for Disk {
         Ok(())
     }
 
-    fn lock_volume(&self, start: u64, len: u64) -> Result<(), String> {
-        for h in lock_volumes_overlapping(self.number, start, len)? {
+    fn lock_volume(&self, start: u64, len: u64) -> Result<Option<(Vec<u8>, u64)>, String> {
+        let mut bitmap = None;
+        for h in lock_volumes_overlapping(self.number, start, len, &mut bitmap)? {
             self.locks.borrow_mut().push(h);
         }
-        Ok(())
+        Ok(bitmap)
     }
 }
 
@@ -652,7 +653,12 @@ pub fn volume_label_for(disk: u32, start: u64) -> Option<String> {
 /// name but keeps a mounted filesystem that still write-protects the extent — invisible to
 /// the MountManager enumeration. Absent numbers fail with ERROR_FILE_NOT_FOUND; anything
 /// else that cannot be opened or queried is a hard error, never a silent skip.
-fn lock_volumes_overlapping(disk: u32, start: u64, len: u64) -> Result<Vec<Handle>, String> {
+fn lock_volumes_overlapping(
+    disk: u32,
+    start: u64,
+    len: u64,
+    bitmap: &mut Option<(Vec<u8>, u64)>,
+) -> Result<Vec<Handle>, String> {
     let mut out = Vec::new();
     for n in 1..=4096 {
         let dev = format!(r"\\.\HarddiskVolume{n}");
@@ -661,12 +667,19 @@ fn lock_volumes_overlapping(disk: u32, start: u64, len: u64) -> Result<Vec<Handl
             Err(e) if err_code(&e) == Some(ERROR_FILE_NOT_FOUND) => continue,
             Err(e) => return Err(e),
         };
-        if !disk_extents(&q)?.iter().any(|&(d, off, x)| d == disk && off < start + len && off + x > start) {
+        let exts = disk_extents(&q)?;
+        if !exts.iter().any(|&(d, off, x)| d == disk && off < start + len && off + x > start) {
             continue;
         }
+        // the volume that covers the whole range can yield its allocation bitmap, but
+        // only while locked and still mounted — the dismount right after ends that
+        let covers = exts.iter().any(|&(d, off, x)| d == disk && off <= start && off + x >= start + len);
         let h = Handle::open(&dev, true, 0)?;
         h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut [])
             .map_err(|e| format!("cannot lock {dev} (files open? pagefile?): {e}"))?;
+        if covers {
+            *bitmap = volume_bitmap(&h).ok();
+        }
         h.ioctl(FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
         out.push(h);
     }
@@ -681,6 +694,32 @@ pub fn volume_at(disk: u32, start: u64) -> Result<Option<String>, String> {
 // CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 27, METHOD_NEITHER, FILE_ANY_ACCESS)
 const FSCTL_GET_VOLUME_BITMAP: u32 = 0x0009_006F;
 
+/// NTFS cluster allocation bitmap of an open volume-ish handle: (bitmap bytes,
+/// cluster count). The volume must be mounted — call it while the handle's lock is
+/// held but before the dismount.
+fn volume_bitmap(h: &Handle) -> Result<(Vec<u8>, u64), String> {
+    let mut out = vec![0u64; 2 + 1024]; // header + first guess; grown below
+    for _ in 0..4 {
+        let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 8) };
+        match h.ioctl(FSCTL_GET_VOLUME_BITMAP, &0i64.to_le_bytes(), bytes) {
+            Ok(_) => {
+                let clusters = out[1];
+                if clusters > (out.len() as u64 - 2) * 64 {
+                    return Err("volume bitmap header inconsistent".into());
+                }
+                let b = unsafe { std::slice::from_raw_parts(out.as_ptr().add(2) as *const u8, clusters.div_ceil(8) as usize) };
+                return Ok((b.to_vec(), clusters));
+            }
+            Err(e) if err_code(&e) == Some(ERROR_MORE_DATA) && out[1] > 0 => {
+                // the header holds the total cluster count; grow and ask again
+                out = vec![0u64; 2 + (out[1] as usize).div_ceil(64) + 1];
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Err("volume bitmap kept growing".into())
+}
+
 /// A volume-like device (e.g. a VSS snapshot) opened read-only.
 pub struct RawVol(Handle);
 
@@ -691,26 +730,7 @@ impl RawVol {
 
     /// NTFS cluster allocation bitmap: (bitmap bytes, cluster count).
     pub fn bitmap(&self) -> Result<(Vec<u8>, u64), String> {
-        let mut out = vec![0u64; 2 + 1024]; // header + first guess; grown below
-        for _ in 0..4 {
-            let bytes = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, out.len() * 8) };
-            match self.0.ioctl(FSCTL_GET_VOLUME_BITMAP, &0i64.to_le_bytes(), bytes) {
-                Ok(_) => {
-                    let clusters = out[1];
-                    if clusters > (out.len() as u64 - 2) * 64 {
-                        return Err("volume bitmap header inconsistent".into());
-                    }
-                    let b = unsafe { std::slice::from_raw_parts(out.as_ptr().add(2) as *const u8, clusters.div_ceil(8) as usize) };
-                    return Ok((b.to_vec(), clusters));
-                }
-                Err(e) if err_code(&e) == Some(ERROR_MORE_DATA) && out[1] > 0 => {
-                    // the header holds the total cluster count; grow and ask again
-                    out = vec![0u64; 2 + (out[1] as usize).div_ceil(64) + 1];
-                }
-                Err(e) => return Err(e),
-            }
-        }
-        Err("volume bitmap kept growing".into())
+        volume_bitmap(&self.0)
     }
 }
 
