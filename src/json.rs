@@ -785,6 +785,50 @@ pub fn resize_plan(
     o
 }
 
+/// One partition of a `convert` plan: `kind`/`type_guid` are the GPT side,
+/// `mbr_type` the MBR type byte (the source type for `-> gpt`, the planned one
+/// for `-> mbr`). `start`/`length` are bytes; the byte range never changes.
+fn convert_part_json(p: &crate::convert::Part, ss: u64) -> Val {
+    let mut o = Obj::new();
+    o.num("number", p.number as u64)
+        .num("start", p.start_lba * ss)
+        .num("length", p.len_lba * ss)
+        .num("mbr_type", p.mbr_type as u64)
+        .str("kind", kind(&p.gpt_type))
+        .str("type_guid", &p.gpt_type.to_string())
+        .bool("logical", p.logical)
+        .bool("boot", p.boot);
+    Val::Obj(o.0)
+}
+
+/// The `plan` event of `partmove convert`: the style change, the partitions it
+/// maps (byte ranges are preserved), the entries it drops (`-> mbr` MSRs
+/// without a filesystem), the checklist and the disk identity.
+pub fn convert_plan(disk: u32, p: &crate::convert::Plan, ss: u64, apply: bool, target: &DiskIdentity) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "convert")
+        .num("disk", disk as u64)
+        .str("from", p.from.name())
+        .str("to", p.to.name())
+        .bool("already", p.already)
+        .str("disk_guid", &p.disk_guid.to_string())
+        .num("signature", p.signature as u64)
+        .arr("parts", p.parts.iter().map(|pt| convert_part_json(pt, ss)).collect())
+        .arr("dropped", p.dropped.iter().map(|pt| convert_part_json(pt, ss)).collect())
+        .arr("checks", p.checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("target", identity(target));
+    o
+}
+
+/// `{"event":"progress","phase":"write","done":…,"total":…}` while the sector
+/// writes of a `convert` run land (bytes).
+pub fn convert_progress(done: u64, total: u64) -> Obj {
+    let mut o = event("progress");
+    o.str("phase", "write").num("done", done).num("total", total);
+    o
+}
+
 /// The `journal` document when the file holds an interrupted `allocate`.
 pub fn alloc_journal_doc(j: &AllocJournal) -> Obj {
     let mut o = doc();

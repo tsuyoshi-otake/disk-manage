@@ -446,6 +446,72 @@ written, no confirmation is asked, and `done` (with `seconds:0`) ends the run ev
 
 A refused change (protected letter, guarded partition without `--force-system`, a `MOVING`
 partition, a bad label) is an `error` event — no `plan` is emitted.
+## `partmove convert <disk#> --to gpt|mbr --json`
+
+`partmove convert` switches a **data disk** between MBR and GPT without touching
+partition data: every partition keeps its exact byte range, only the partition-table
+structures are written. The disk that runs Windows is refused outright, and so is
+any disk carrying an active/boot MBR partition or the ESP this Windows booted from
+(system-disk conversion — mbr2gpt / bcdboot — is not implemented). There is no
+journal and no `resume`: re-running `partmove convert` re-derives the plan from the
+bytes on disk and finishes a crashed conversion — the disk itself is the record.
+
+JSON Lines. A dry run:
+
+```json
+{"event":"plan","op":"convert","disk":4,"from":"mbr","to":"gpt","already":false,
+ "disk_guid":"a1b2c3d4-…","signature":2882191156,
+ "parts":[
+   {"number":1,"start":17408,"length":209715200,"mbr_type":7,"kind":"basic",
+    "type_guid":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7","logical":false,"boot":false},
+   {"number":5,"start":729088,"length":629145600,"mbr_type":12,"kind":"basic",
+    "type_guid":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7","logical":true,"boot":false}],
+ "dropped":[],
+ "checks":[{"id":"style","status":"ok","name":"パーティション形式","detail":"…","fix":"","action":null}],
+ "apply":false,
+ "target":{"number":4,"model":"Msft Virtual Disk","…":"…"}}
+{"event":"dry_run"}
+```
+
+- `plan` event:
+  - `op` is `convert`. `from`/`to` are `mbr` | `gpt` — the style the disk reads
+    as now and the requested one. `already`: the disk is already the target
+    style. For `-> gpt` nothing is written (`done` follows `plan` directly);
+    for `-> mbr` the GPT areas are still wiped — that wipe is what finishes a
+    crashed conversion on re-run, so an "already MBR" plan is not a no-op.
+  - `disk_guid`: the GPT disk GUID — minted for `-> gpt`, the disk's existing
+    one for `-> mbr`. `signature`: the MBR signature — the existing one for
+    `-> gpt`, the one derived from `disk_guid` for `-> mbr`.
+  - `parts[]`: every partition the target table will name, in disk-offset
+    order. `number` is the Windows partition number (`Get-Partition`);
+    `start`/`length` are bytes and **never change in a conversion**.
+    `mbr_type` is the source type byte for `-> gpt` and the planned one for
+    `-> mbr`; `kind`/`type_guid` are the GPT side (planned for `-> gpt`,
+    source for `-> mbr`). `logical`: the partition comes from an MBR EBR chain
+    (it becomes a plain GPT entry; MBR output never has `logical:true`).
+    `boot`: the MBR 0x80 active flag — a `fail` check accompanies it, `boot`
+    stays in the entry so the GUI can mark which partition refused.
+  - `dropped[]`: partitions the target table cannot name — only `--to mbr`
+    drops anything, and only MSR partitions holding no filesystem (a `warn`
+    check says so; an MSR *with* one is a `fail`). Same shape as `parts[]`.
+  - `checks[]`: same shape as `allocate`'s. `id` values: `style` (the ok
+    summary), `contents` (LDM / Storage Spaces / a MOVING partition — fail),
+    `boot` (active/boot MBR flag — fail), `type` (a type with no mapping —
+    fail, the detail names it), `gpt-area` (a partition or EBR overlapping the
+    GPT metadata areas — fail, `fix` is the exact `partmove move` command),
+    `count` (>128 for GPT, >4 for MBR — fail), `limit` (past the
+    2^32−1-sector MBR limit — fail), `msr` (the MSR drop — warn or fail),
+    plus the host checks `esp` (the ESP this Windows booted from — fail),
+    `windows` (the running Windows' partition — fail), `flags` (Get-Partition
+    unreadable — fails closed), `bitlocker` (warn), `pagefile` (a pagefile on
+    a volume this disk carries — fail).
+  - `target`/`apply`: as in `move`'s plan event.
+- With `--apply --yes`: `plan`, then `progress` events `phase:"write"` —
+  `done`/`total` are **bytes of table structure written** (a few sectors), one
+  event per write call, not throttled — then `{"event":"done","seconds":…}`
+  after the layout re-read through Windows verified the new style.
+- A simulated crash (`--crash-after N`, exit 99) leaves the disk valid in one
+  of the two styles by construction; re-running `convert` finishes it.
 
 ## `ssdclone clone … --json`
 
@@ -536,3 +602,5 @@ an existing warning/error would:
 12. `attrs` on each partition object (GPT attribute bits as a hex string — additive, no
     field removed), and the whole `align-check` / `letter` / `label` / `set-type` /
     `set-attr` sections.
+13. The whole `convert` section; its `progress` phase `write` is emitted per
+    write call, unthrottled (bounded by the handful of table-structure writes).

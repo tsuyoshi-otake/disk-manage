@@ -29,6 +29,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 | **パーティションを移動** | パーティションをデータごと同じディスク上の別の位置へスライドする (GUID はそのままなので BCD も無修正) | パーティションの移動 |
 | **作成・削除・フォーマット** | 空き領域に GPT パーティションを作ってフォーマット・ドライブ文字の割り当てまで行う、パーティションを消す、ファイルシステムを上書きする (CLI のみ) | パーティションの作成 / 削除 / フォーマット |
 | **パーティションの縮小・拡張** | NTFS パーティションをその場で縮小・拡張する。ファイルシステムと GPT エントリをいっしょに変え、拡張は直後の空き領域に限る (CLI のみ) | パーティションのサイズ変更 |
+| **MBR ⇔ GPT 変換** | データディスクのパーティション形式を、中身を消さずに切り替える (CLI のみ)。MBR の論理パーティションも位置を変えずに GPT 化できる。途中で落ちてもディスクは読め、再実行で完了する | MBR/GPT 変換 (データ損失なし) |
 | **OS を SSD/HDD に移行** | 起動中の Windows のシステムディスクを VSS スナップショットから別のディスクへ複製し、そのまま起動できるようにする。複製先を大きくするなら C: を広げて複製 (`--grow-c`)。BitLocker を掛けたままの複製も可能 (実験的) | OS の移行 / ディスクのクローン |
 | **ページファイルの移動** | D: のページファイルが縮小を邪魔するとき、C: へ移して再起動するところまで GUI のボタンで行う | — |
 | **中断した作業を再開** | すべての手順を 1 本のジャーナルに記録し、電源断やエラーで止まっても続きから再開する | — |
@@ -49,9 +50,9 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
   (下記「検証」)。
 
 まだできないこと (GUI の「今後追加予定」): 動かせないファイルがある場合の起動時実行 /
-WinPE ブートメディア、MBR パーティションの属性変更 (タイプ ID・アクティブフラグ)、
-MBR ⇔ GPT 変換、パーティションのコピー・結合・分割、ディスクの消去。これらは今のところ Windows 標準の
-「ディスクの管理」や市販ソフトを使ってください。
+WinPE ブートメディア、MBR パーティションの属性変更 (タイプ ID・アクティブフラグ)、システムディスクの MBR ⇔ GPT 変換
+(データディスクは [`partmove convert`](#convert-mbr--gpt-変換) で可能)、パーティションのコピー・結合・分割、
+ディスクの消去。これらは今のところ Windows 標準の「ディスクの管理」や市販ソフトを使ってください。
 
 製品名は各社の商標です。本ソフトウェアはそれらの製品とは無関係です。
 
@@ -369,6 +370,42 @@ partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) [--force-system] [--
 - 「Y から容量を取って X を広げる」は `resize` ではなく `allocate` を使う
 - 1 回の `Resize-Partition` で終わるのでジャーナルは書かない。`--apply` のあとで
   GPT の長さを読み戻して確かめる
+## convert (MBR ⇔ GPT 変換)
+
+データディスクのパーティション形式を、中身を消さずに MBR ⇔ GPT で切り替える
+(CLI のみ)。`diskpart` の `convert gpt`/`convert mbr` は空のディスクしか受け付けず、
+`mbr2gpt` はシステムディスク向けで条件が厳しいため、これらに当てはまらない
+データディスクを対象にする:
+
+```
+partmove convert <disk#> --to gpt|mbr [--apply] [--yes] [--log <file>] [--json]
+```
+
+- すべてのパーティションの位置・長さ・内容はバイト単位でそのまま。書き換えるのは
+  パーティションテーブルの領域だけ
+- **MBR → GPT**: 基本パーティションに加えて、拡張パーティション内の論理パーティション
+  (EBR チェーン) も読み、同じ位置のまま並列の GPT エントリにする (拡張の殻は消える)。
+  タイプバイトの対応: `0x07` (NTFS/exFAT)、`0x0B`/`0x0C` (FAT32) → 基本データ、
+  `0x27` → 回復、`0xEF` → ESP。それ以外のタイプはバイトを示して拒否。
+  GPT は先頭 34 セクタ (4Kn では 6) と末尾 33 セクタ (同 5) を使うため、そこに重なる
+  パーティションや EBR のあるディスクは拒否する。その場合先に `partmove move` で
+  ずらせば変換できる (必要な距離とコマンドを表示。こちらからは自動で動かさない)
+- **GPT → MBR**: パーティションは 4 個まで (論理パーティションの合成はしない)。
+  終端が MBR の限界 (2^32 − 1 セクタ ≒ 512 B で 2 TiB) を超えるもの、MBR のタイプに
+  対応しない GPT タイプのものは拒否。MSR は中身がファイルシステムでないときだけ
+  「削除する」と計画に明記して落とす (MBR に MSR は存在しない)
+- **対象はデータディスクのみ**。Windows が動いているディスク、MBR のアクティブ
+  (起動) フラグ付きパーティション、使用中の ESP を含むディスクは拒否する
+  (システムディスクの変換 — mbr2gpt / bcdboot 相当 — は今後の予定)
+- 書き込み順はクラッシュ安全: MBR → GPT は末尾のバックアップ GPT → 先頭の GPT →
+  最後に LBA 0 を保護 MBR に書き換え、GPT → MBR は逆にまず LBA 0 に本物の MBR を書いてから
+  GPT の名残を消す。どの 1 セクタの書き込みの途中で落ちても、ディスクは必ずどちらかの
+  形式として読める。ジャーナルはなく、止まったら**同じ `partmove convert` をもう一度
+  実行すれば続きが完了する** (ディスク自身が記録になっている)
+- 変換後は `IOCTL_DISK_UPDATE_PROPERTIES` で Windows に再読み込みさせ、形式・各
+  パーティションの位置・タイプが計画どおりか照合してから完了とする
+- ボリューム ID が変わるためドライブ文字は変わることがある。BitLocker ボリュームの
+  内容はそのまま引き継がれるが、計画時に警告を出す
 
 ## 安全設計
 
@@ -515,7 +552,7 @@ ssdclone clone 0 N --decrypt --apply
 |---|---|
 | Windows 11, ベーシック GPT ディスク, 512e (論理セクタ 512 B) | **検証済み**。Windows 11 評価版 (26300) のシステムディスクを VSS 経由で複製し、複製のみで起動することを VMware で確認 (下記)。ホスト上の VHDX テストも通る |
 | 4Kn (論理セクタ 4096 B) | **検証済み (VHDX)**。4Kn VHDX で partmove の移動と 4Kn → 4Kn の複製が通る。物理 4Kn ディスクでは未検証 |
-| MBR ディスク | **拒否**。`disk N is an MBR disk` と分かりやすく失敗する。GPT 前提の設計のため対応しない (MBR のシステムは先に `mbr2gpt` で GPT 化する) |
+| MBR ディスク | **拒否** (移動・複製・作成など)。`disk N is an MBR disk` と分かりやすく失敗する。ただしデータディスクなら `partmove convert --to gpt` で中身を消さずに GPT 化できる ([convert](#convert-mbr--gpt-変換)。システムディスクの変換は未対応) |
 | ダイナミックディスク (LDM)・Storage Spaces | **拒否**。GPT タイプ GUID / MBR タイプバイトで検出し `dynamic disks are not supported` / `Storage Spaces are not supported`。ボリュームが他のディスクにまたがりうるメタデータをツールが解釈しないため (単体テストで網羅。実ディスクでの確認はこの Windows では `convert dynamic` が使えず未実施) |
 | 論理セクタサイズが違う複製 (512 ↔ 4Kn) | **拒否**。GPT と NTFS ブートセクタの LBA は論理セクタ単位のため |
 | Windows 10 | **未検証** (拒否はしない)。Microsoft が Windows 10 評価版 ISO の公開を終了しており、検証用イメージを公式に入手できなかった |
@@ -548,6 +585,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | 移行しながら C: を広げる (`--grow-c`) | — | ✅ | — | |
 | BitLocker のまま移行 (`--decrypt`) | — | ✅ データ / OS | — | 実験的 |
 | VSS スナップショット | ✅ | ✅ | ✅ 読み取りのみ | 実機は X: (HDD) で `examples/vss_probe.rs` |
+| MBR ⇔ GPT 変換 (`convert`) | — | — | — | 結合テストは `tests/convert-vhdx-test.ps1` (未実施)。クラッシュ安全性と変換規則は PBT で検証済み (下記) |
 | 4Kn ディスク | ✅ | — | — | |
 
 ## テストの種類
@@ -568,6 +606,8 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (作成/削除/フォーマット) | `tests/partops-vhdx-test.ps1`: ESP/MSR/回復のある 4 GB VHDX で、作成 → NTFS フォーマット → ファイルのハッシュ照合 → exFAT へ再フォーマット → マウント中の削除、作成の `--json` 計画、`--fs none --no-letter`、`--type recovery --offset`、保護パーティションの拒否と `--force-system` での解除まで確認 | 管理者 pwsh で `pwsh -File tests\partops-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (属性) | `tests/attr-vhdx-test.ps1`: データ/MSR/回復/FAT32/アライメントずれの各パーティションを持つ VHDX で、`letter`/`label`/`set-type`/`set-attr`/`align-check` の dry run・適用・Windows 側からの読み戻し (Get-Partition / Get-Volume) と、保護パーティション・MOVING・不正ラベル・使用中文字・MBR・システムディスク・ジャーナル中の拒否を確認 | 管理者 pwsh で `pwsh -File tests\attr-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (resize) | `tests/resize-vhdx-test.ps1`: `[TC (R:)] [TREC 回復] [TD (S:)] [TFAT fat32]` の 4 GB VHDX で、TD・TC を縮小 → ハッシュ照合 + chkdsk → 拡張 → ハッシュ照合 + chkdsk。回復パーティション (TREC) は Windows が縮められない (SizeMin = SizeMax) ため拒否されることを確認。非 NTFS・MSR・直後に空きのない拡張・下限以下の縮小・MiB 揃いでないサイズ・フラグ不備の拒否を、ディスクが無傷のまま確認 | 管理者 pwsh で `pwsh -File tests\resize-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
+| ステートフル PBT (convert) | `tests/convert_pbt.rs`: ランダムな MBR ディスク (プライマリ + EBR チェーンの論理パーティション) と GPT ディスクで、各書き込み呼び出しの直後にクラッシュを注入 (セクタ単位の破れた書き込み)。どの時点で落ちても「MBR または GPT として読め、すべてのパーティションが範囲・内容ともに届く」ことを毎ステップ検査し、最後に 1 回の完走で変換が終わること (liveness) を確かめる | `cargo test --release` |
+| VHDX (convert) | `tests/convert-vhdx-test.ps1`: プライマリ + 論理 ×2 の MBR VHDX にファイルとハッシュを記録 → `convert gpt` → ハッシュ照合 + chkdsk → `convert mbr` (並列 3 個 → 3 プライマリ) → ハッシュ照合 + chkdsk。さらに両方向の途中クラッシュ → 取り外し/再接続で読めることを確認 → 再実行で完了、システムディスクの拒否 | 管理者 pwsh で `pwsh -File tests\convert-vhdx-test.ps1 [-SectorSize 4096] [-Dir <作業フォルダ>]` |
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
 | VSS (ホスト) | `examples/vss_probe.rs`: 指定したボリュームを 1 つのスナップショットセットに入れ、ライターの状態を表示し、スナップショットデバイスからビットマップとブートセクタを読む (ライブのボリュームと比較)。`--file` でそのファイルがスナップショットにあるか、`--autorecovery` で自動回復ありの場合と比べられる。`--hold` 中に強制終了すれば、VSS がスナップショットを消すことを確認できる | 管理者で `cargo run --release --example vss_probe -- X: [<ボリューム>...] [--autorecovery] [--file <パス>] [--hold <秒>]` |
 
@@ -674,6 +714,7 @@ src/
   alloc.rs                     partmove allocate の複合ステップ計画・ジャーナル・再開
   partops.rs                   create/delete/format の計画 (空き領域検索・GPT エントリ・保護拒否。Win32 非依存)
   resize.rs                    resize の計画 (方向・拡張上限・各種拒否。Win32 非依存)
+  convert.rs                   MBR ⇔ GPT 変換の解析 (EBR チェーン含む)・タイプ対応・拒否規則・クラッシュ安全な書き込み順 (Win32 非依存)
   fmt.rs                       fmifs.dll FormatEx のバインド (フォーマット処理本体。format.com/diskpart は使わない)
   attr.rs                      letter/label/set-type/set-attr/align-check の検証と拒否ルール (Win32 非依存)
   json.rs                      --json のイベント出力 (docs/json-protocol.md)
@@ -701,6 +742,8 @@ tests/                         PBT (Rust) と VHDX / VMware の結合テスト (
   (上記「検証」) で確かめたことを書き添えてください。
 - **手伝ってほしいこと:** 「まだできないこと」に挙げた機能 (MBR ⇔ GPT 変換、
   WinPE ブートメディアなど)、コード署名 ([#8](../../issues/8))、
+- **手伝ってほしいこと:** 「まだできないこと」に挙げた機能 (単独での縮小・拡張、
+  システムディスクの MBR ⇔ GPT 変換、WinPE ブートメディアなど)、コード署名 ([#8](../../issues/8))、
   Windows 10・NVMe (RST / VMD)・4Kn の物理ディスクでの検証、英語版の README と GUI。
 
 # ライセンス

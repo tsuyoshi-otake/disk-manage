@@ -110,6 +110,18 @@ pub struct Entry {
     pub attrs: u64,
 }
 
+impl Entry {
+    /// Serialize into a 128-byte entry slot; the name stays empty (no MBR side
+    /// carries one — see convert.rs).
+    pub fn write_into(&self, slot: &mut [u8]) {
+        slot[..16].copy_from_slice(&self.ptype.0);
+        slot[16..32].copy_from_slice(&self.id.0);
+        slot[32..40].copy_from_slice(&self.first_lba.to_le_bytes());
+        slot[40..48].copy_from_slice(&self.last_lba.to_le_bytes());
+        slot[48..56].copy_from_slice(&self.attrs.to_le_bytes());
+    }
+}
+
 /// Non-empty entries of a raw entry array.
 pub fn parse_entries(raw: &[u8], h: &Header) -> Result<Vec<Entry>, String> {
     if (raw.len() as u64) < h.entries_bytes() {
@@ -206,7 +218,7 @@ pub fn build_target(src: &Header, raw_entries: &[u8], sector_size: u64, total_lb
     ])
 }
 
-fn protective_mbr(sector_size: usize, total_lba: u64) -> Vec<u8> {
+pub(crate) fn protective_mbr(sector_size: usize, total_lba: u64) -> Vec<u8> {
     let mut s = vec![0u8; sector_size];
     let p = &mut s[446..462];
     p[1..4].copy_from_slice(&[0x00, 0x02, 0x00]); // CHS of LBA 1

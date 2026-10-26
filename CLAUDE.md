@@ -26,6 +26,9 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   - `partops.rs`: `partmove create`/`delete`/`format` planning — the first-fit free-extent
     search, the GPT entry a create writes, and the protection refusals (ESP/MSR/recovery,
     pagefile, BitLocker; never the running Windows' partition or its boot ESP).
+  - `convert.rs`: `partmove convert` (data-disk MBR <-> GPT) — MBR/EBR parsing, GPT
+    building, type maps, refusal rules, and the crash-safe write order (backup GPT,
+    primary GPT, protective MBR last / real MBR first then wipe GPT remnants).
   - `pagefile.rs`: PagingFiles entries: which moved drives hold a pagefile (configured vs
     reboot pending) and what `partmove pagefile --off` writes. Allocate's pagefile check
     carries an `action` (pagefile_off / reboot) that the GUI offers as a button. Never run
@@ -104,6 +107,7 @@ pwsh -File tests\vhdx-test.ps1 [-CrashTest] [-SectorSize 4096]   # partmove on a
 pwsh -File tests\clone-vhdx-test.ps1          # ssdclone test.vhdx -> clone.vhdx, same sector size (run vhdx-test first)
 pwsh -File tests\refuse-vhdx-test.ps1         # MBR / 512<->4Kn / dynamic disks refused with --apply, disks unchanged
 pwsh -File tests\partops-vhdx-test.ps1        # create -> format -> files+hashes -> delete + ESP/MSR/recovery refusals on a 4 GB VHDX
+pwsh -File tests\convert-vhdx-test.ps1        # MBR (primary + 2 logicals) -> GPT -> MBR round trip, hashes+chkdsk, --crash-after mid-write, re-run finishes
 pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
 ```
 The VMware test needs the Windows 11 eval ISO at `X:\Download\win11eval\` and VMware Workstation

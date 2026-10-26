@@ -739,6 +739,33 @@ impl partmove::clone::WriteAt for Disk {
     }
 }
 
+/// The raw-sector access `convert` plans and writes through. The buffers are
+/// copied into an AlignedBuf because a FILE_FLAG_NO_BUFFERING handle requires
+/// sector-aligned memory; every call is a separate WRITE_THROUGH write, so the
+/// crash-safe order convert::Plan prescribes is durable step by step.
+impl partmove::convert::Sectors for Disk {
+    fn sector_size(&self) -> u64 {
+        self.sector_size as u64
+    }
+
+    fn total_lba(&self) -> u64 {
+        self.size / self.sector_size as u64
+    }
+
+    fn read_at(&self, lba: u64, buf: &mut [u8]) -> Result<(), String> {
+        let mut a = AlignedBuf::new(buf.len());
+        Dev::read_at(self, lba * self.sector_size as u64, &mut a.as_mut()[..buf.len()])?;
+        buf.copy_from_slice(&a.as_mut()[..buf.len()]);
+        Ok(())
+    }
+
+    fn write_at(&self, lba: u64, buf: &[u8]) -> Result<(), String> {
+        let mut a = AlignedBuf::new(buf.len());
+        a.as_mut()[..buf.len()].copy_from_slice(buf);
+        Dev::write_at(self, lba * self.sector_size as u64, &a.as_mut()[..buf.len()])
+    }
+}
+
 impl Disk {
     pub fn refresh(&self) {
         let _ = self.h.ioctl(IOCTL_DISK_UPDATE_PROPERTIES, &[], &mut []);

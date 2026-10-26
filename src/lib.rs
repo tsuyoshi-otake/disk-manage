@@ -14,6 +14,9 @@ pub mod guid;
 pub mod pagefile;
 pub mod support;
 pub mod layout;
+/// `convert`: data-disk MBR <-> GPT conversion — parsing, type maps, refusal
+/// rules and the crash-safe write order
+pub mod convert;
 /// `create`/`delete`/`format`: free-extent search, the GPT entry to write, and the
 /// protection refusals (system partitions, pagefile, BitLocker)
 pub mod partops;
