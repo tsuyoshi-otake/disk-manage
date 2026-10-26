@@ -349,6 +349,39 @@ impl Drop for SnapshotSet {
     }
 }
 
+/// Snapshot all `volumes` in one set and report the writers. A failed writer only means its data
+/// is crash-consistent (what the copy would be without writers, and what the application has to
+/// survive after a power cut anyway), so that is a warning unless `strict`.
+pub fn snapshot_set(volumes: &[String], strict: bool) -> Result<SnapshotSet, String> {
+    use partmove::json;
+    let set = SnapshotSet::create(volumes, CONTEXT)?;
+    let failed: Vec<&Writer> = set.writers.iter().filter(|w| !w.ok()).collect();
+    if json::enabled() {
+        json::emit(&json::vss_event(&set.id, volumes.len(), set.writers.len(), &failed.iter().map(ToString::to_string).collect::<Vec<_>>()));
+        for w in &failed {
+            json::warn(&format!("VSS writer {w}"));
+        }
+    } else {
+        println!(
+            "VSS snapshot set {{{}}}: {} volumes frozen at one instant, {} writers, {} failed",
+            set.id,
+            volumes.len(),
+            set.writers.len(),
+            failed.len()
+        );
+        for w in &failed {
+            eprintln!("{}: VSS writer {w}", if strict { "error" } else { "warning" });
+        }
+    }
+    if !failed.is_empty() {
+        if strict {
+            return Err("VSS writers failed (--strict-writers): snapshot set discarded".into());
+        }
+        json::warn("the data of the failed writers is copied crash-consistent, not application-consistent");
+    }
+    Ok(set)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

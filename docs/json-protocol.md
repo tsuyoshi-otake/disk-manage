@@ -306,6 +306,59 @@ partition in free space, formatted and lettered as asked. JSON Lines. A dry run:
   crash may leave the entry without a filesystem or letter, which `format`/drive-letter
   tools can finish.
 
+## `partmove copy <src-disk#> <part#> <dst-disk#> … --json`
+
+`partmove copy <src-disk#> <part#> <dst-disk#> [--offset <o>] [--size <n>]
+[--letter <X>] [--no-vss] [--no-verify] [--strict-writers]`: one partition's data
+onto free space of another GPT disk. The copy machinery is ssdclone's (a mounted
+NTFS source is read from a VSS snapshot, copying the used clusters only; other
+sources copy raw). JSON Lines. A dry run:
+
+```json
+{"event":"plan","op":"copy","src_disk":0,"src_partition":3,
+ "src_part_id":"a1b2c3d4-…","kind":"basic",
+ "type_guid":"ebd0a0a2-b9e5-4433-87c0-68b6b72699c7","type_name":"data",
+ "src_start":240123904,"src_length":2147483648,
+ "disk":4,"partition":2,"part_id":"e5f6a7b8-…","start":1048576,
+ "length":2147483648,"requested":null,"offset_fixed":false,"letter":"none",
+ "vss":true,"verify":true,
+ "method":"NTFS via VSS, allocated clusters","method_kind":"vss",
+ "copy_bytes":1073741824,"left_out":["pagefile.sys 1.00 GiB"],
+ "checks":[{"id":"commit","status":"ok","name":"コミットの順序","detail":"…","fix":"","action":null},…],
+ "apply":false,
+ "source":{"number":0,"model":"…","…":"…"},
+ "target":{"number":4,"model":"Msft Virtual Disk","…":"…"}}
+{"event":"dry_run"}
+```
+
+- `op` is `copy`. `src_disk`/`src_partition`/`src_part_id`/`src_start`/`src_length`
+  name the source partition; `disk`/`partition`/`part_id`/`start`/`length` the GPT
+  slot and extent the copy gets on the target (`partition`/`start` are null when no
+  slot/extent is free). `part_id` is freshly minted — never the source's GUID —
+  and the entry's type and attributes come from the source (with the no-automount
+  bit added unless `--letter`).
+- `requested`: `--size` as given (null when absent — then `length` is exactly the
+  source's). `--size` smaller than the source fails the `size` check; bigger grows
+  the partition and — for an NTFS source — the filesystem, extended after the
+  entry is written (`grow` check). `offset_fixed`: the extent came from `--offset`.
+- `vss`/`verify` mirror `--no-vss`/`--no-verify`. `method`/`method_kind`/`copy_bytes`
+  work like `ssdclone`'s `partitions[]` fields: `method_kind` is `vss` or `raw`,
+  and for `vss` the `copy_bytes` are a live-bitmap estimate (the snapshot is only
+  taken after confirmation, so the `progress` totals are the real numbers).
+  `left_out` lists the files a snapshot does not freeze (same text as the human plan).
+- `checks[]`: same shape as `allocate`'s. `id` values: `same_disk`, `sector_size`,
+  `moving`, `bitlocker`, `source`, `letter`, `size`, `grow`, `fit`, `slot`,
+  `commit`. `commit` is the crash-order note: the GPT entry is written only after
+  the copy verifies — a crash earlier leaves unallocated garbage, never a
+  half-published partition.
+- With `--apply`: `plan`, `vss` (when the source volume is snapshotted), `progress`
+  (the ssdclone shape — `partition` is the source partition number; `overall_*`
+  equal `done`/`total` here), `partition_done`, then `done`
+  (`{"event":"done","op":"copy","seconds":…}`). There is no journal: a crash before
+  the entry write leaves free-space garbage a re-run overwrites; a crash after it
+  leaves a complete partition (only the NTFS extend may be missing — extend it
+  with `Resize-Partition`).
+
 ## `partmove delete <disk#> <part#> --json`
 
 Removes the GPT entry (a mounted volume is locked + dismounted first). JSON Lines:
@@ -614,3 +667,6 @@ an existing warning/error would:
 14. `total` on the `journal` document and its `inner` object: the bytes a move's copy
     sequence covers (`length` for a full copy or a pre-NTFS-sparse journal, less when
     free clusters are skipped); `progress`/`overall_total` report the same totals.
+15. The whole `partmove copy` section. Like `ssdclone`, its `plan` is emitted
+    before any VSS snapshot exists, so `copy_bytes`/`left_out` of a `vss` method
+    are live-bitmap estimates even with `--apply`.

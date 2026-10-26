@@ -14,12 +14,14 @@
 //!   when interrupted is idempotent; progress is journaled after every chunk (`resume`)
 
 mod fmt;
+mod vss;
 mod win;
 
 use partmove::alloc::{self, AllocJournal, AllocStore};
+use partmove::clone::{self, Extent, NtfsGeom};
 use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::support::{self, PartType, Style};
-use partmove::{attr, bitlocker, confirm, convert, guid, json, pagefile, partops, resize, runlog};
+use partmove::{attr, bitlocker, confirm, convert, copy, guid, json, pagefile, partops, resize, runlog};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -98,6 +100,7 @@ fn main() {
         Some("move") => cmd_move(&args[1..]),
         Some("allocate") => cmd_allocate(&args[1..]),
         Some("create") => cmd_create(&args[1..]),
+        Some("copy") => cmd_copy(&args[1..]),
         Some("convert") => cmd_convert(&args[1..]),
         Some("delete") => cmd_delete(&args[1..]),
         Some("format") => cmd_format(&args[1..]),
@@ -119,6 +122,9 @@ fn main() {
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove create <disk#> --size <n> [--offset <o>] [--type data|esp|msr|recovery] \
                  [--fs ntfs|fat32|exfat|none] [--label <l>] [--letter <X>|--no-letter] \
+                 [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove copy <src-disk#> <part#> <dst-disk#> [--offset <o>] [--size <n>] \
+                 [--letter <X>] [--no-vss] [--no-verify] [--strict-writers] \
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove delete <disk#> <part#> [--force-system] \
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
@@ -143,6 +149,10 @@ fn main() {
                  partmove slides the partitions that still have to move).\n\
                  create makes a GPT partition in free space (the lowest extent of --size, or --offset; \
                  everything stays 1 MiB aligned) and formats it unless --fs none.\n\
+                 copy copies one partition to free space on another disk (same placement as create). \
+                 A mounted NTFS source is read from a VSS snapshot, copying the used clusters only; \
+                 --size larger than the source grows the copy's NTFS. The new entry gets a fresh GUID \
+                 and is written only after the copy verifies.\n\
                  delete/format refuse ESP, MSR and recovery partitions, a partition with a pagefile \
                  or BitLocker, unless --force-system — and never the running Windows' own partition \
                  or the ESP it booted from. format is a quick format unless --full.\n\
@@ -230,7 +240,9 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             "--force-system" => o.force_system = true,
             "--remove" => o.remove = true,
             // valueless per-command flags ride along in kv as (flag, "")
-            k @ ("--no-letter" | "--quick" | "--full") => kv.push((k.to_string(), String::new())),
+            k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers") => {
+                kv.push((k.to_string(), String::new()))
+            }
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
             | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount") =>
             {
@@ -2690,3 +2702,393 @@ fn cmd_resize(args: &[String]) -> Result<(), String> {
     done(t0);
     Ok(())
 }
+
+// ---- copy: one partition to free space on another disk ----
+
+const RUN: u64 = 4 * MIB;
+
+/// Where a copy reads from.
+enum CopySrc {
+    /// the source disk itself (a raw copy)
+    Disk,
+    /// a VSS snapshot device of the source's mounted NTFS volume
+    Snap(win::RawVol),
+}
+
+/// One source partition's copy: extents from `src`, target ranges to blank, raw
+/// extents from the source disk — the three lanes ssdclone's PartPlan has.
+struct VolCopy {
+    method: &'static str,
+    src: CopySrc,
+    extents: Vec<Extent>,
+    zero: Vec<Extent>,
+    raw_tail: Vec<Extent>,
+    /// what `unstable_files` left out, for the plan output
+    left_out: Vec<String>,
+    /// the mounted NTFS volume to read from a snapshot, while it is not in a
+    /// snapshot set yet
+    volume: Option<String>,
+    /// estimated copy bytes for a VSS copy before its snapshot exists
+    est: Option<u64>,
+}
+
+/// One source partition's copy plan: the extent lanes the run copies, or — when
+/// the source is a mounted NTFS and no snapshot exists yet — a placeholder that
+/// names the volume in `volume` and estimates the copy from the live bitmap.
+/// `dst_start` is the byte offset the partition gets on the target disk.
+fn plan_volume(src: &Disk, sp: &copy::SrcPart, dst_start: u64, vss_on: bool, set: Option<&vss::SnapshotSet>) -> Result<VolCopy, String> {
+    let ss = src.sector_size as u64;
+    let raw = |method: &'static str| VolCopy {
+        method,
+        src: CopySrc::Disk,
+        extents: Vec::new(),
+        zero: Vec::new(),
+        raw_tail: clone::whole(sp.length, RUN)
+            .into_iter()
+            .map(|(o, l)| Extent { src: sp.start + o, dst: dst_start + o, len: l })
+            .collect(),
+        left_out: Vec::new(),
+        volume: None,
+        est: None,
+    };
+    let boot = win::read_sector(src, sp.start, ss.max(512))?;
+    let mounted = win::volume_at(src.number, sp.start)?;
+    let Some(geom) = NtfsGeom::parse(&boot) else {
+        return Ok(raw(if mounted.is_some() { "raw (mounted, not NTFS: copied live)" } else { "raw" }));
+    };
+    let Some(volume) = mounted.filter(|_| vss_on) else {
+        return Ok(raw("raw (NTFS, no snapshot)"));
+    };
+    let Some(set) = set else {
+        // pre-snapshot placeholder: name the volume, estimate the copy bytes from
+        // the live bitmap (writes until the snapshot change the real number)
+        let mut p = raw("NTFS via VSS, allocated clusters");
+        p.volume = Some(volume.clone());
+        if let Ok(snap) = win::RawVol::open(&volume)
+            && let Ok((mut bitmap, clusters)) = snap.bitmap()
+            && clusters <= geom.clusters()
+            && clusters * geom.cluster_size <= sp.length
+        {
+            for (name, runs, zero) in win::unstable_files(&volume).unwrap_or_default() {
+                clone::mark_runs(&mut bitmap, clusters, &runs, false);
+                let bytes = runs.iter().map(|r| r.1).sum::<u64>() * geom.cluster_size;
+                p.left_out.push(format!("{name} {}{}", gib(bytes), if zero { " (zeroed)" } else { "" }));
+            }
+            p.est = Some(clone::runs_from_bitmap(&bitmap, clusters, geom.cluster_size, u64::MAX).iter().map(|r| r.1).sum());
+        }
+        return Ok(p);
+    };
+    let dev = set.device(&volume).ok_or(format!("{volume}: not in the VSS snapshot set"))?;
+    let snap = win::RawVol::open(dev)?;
+    let (mut bitmap, clusters) = snap.bitmap()?;
+    if clusters > geom.clusters() || clusters * geom.cluster_size > sp.length {
+        return Err(format!("{volume}: bitmap covers {clusters} clusters, boot sector says {}", geom.clusters()));
+    }
+    let mut zero_map = vec![0u8; bitmap.len()];
+    let mut left_out = Vec::new();
+    for (name, runs, zero) in win::unstable_files(dev)? {
+        clone::mark_runs(&mut bitmap, clusters, &runs, false);
+        if zero {
+            clone::mark_runs(&mut zero_map, clusters, &runs, true);
+        }
+        let bytes = runs.iter().map(|r| r.1).sum::<u64>() * geom.cluster_size;
+        left_out.push(format!("{name} {}{}", gib(bytes), if zero { " (zeroed)" } else { "" }));
+    }
+    let to_extents = |map: &[u8]| -> Vec<Extent> {
+        clone::runs_from_bitmap(map, clusters, geom.cluster_size, RUN)
+            .into_iter()
+            .map(|(o, l)| Extent { src: o, dst: dst_start + o, len: l })
+            .collect()
+    };
+    // past the last cluster: the backup boot sector (static, read from the disk itself)
+    let tail = clusters * geom.cluster_size;
+    let raw_tail = clone::whole(sp.length - tail, RUN)
+        .into_iter()
+        .map(|(o, l)| Extent { src: sp.start + tail + o, dst: dst_start + tail + o, len: l })
+        .collect();
+    Ok(VolCopy {
+        method: "NTFS via VSS, allocated clusters",
+        src: CopySrc::Snap(snap),
+        extents: to_extents(&bitmap),
+        zero: to_extents(&zero_map),
+        raw_tail,
+        left_out,
+        volume: None,
+        est: None,
+    })
+}
+
+/// `partmove copy <src-disk#> <part#> <dst-disk#>`: one partition onto free space
+/// of another GPT disk. The data lands first and is verified; the GPT entry is
+/// the last write, so an interrupted run leaves at most unallocated garbage —
+/// re-running overwrites it.
+fn cmd_copy(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv
+        .iter()
+        .filter(|(k, _)| k.is_empty())
+        .map(|(_, v)| v)
+        .collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    let has = |k: &str| kv.iter().any(|(key, _)| key == k);
+    if pos.len() != 3 {
+        return Err("need <src-disk#> <part#> <dst-disk#> [--offset <o>] [--size <n>]".into());
+    }
+    let src_disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    let dst_disk: u32 = pos[2].parse().map_err(|_| "bad disk number")?;
+    let offset = match get("--offset") {
+        Some(v) => Some(parse_size(v).filter(|v| *v >= 0).ok_or("bad --offset")? as u64),
+        None => None,
+    };
+    let size = match get("--size") {
+        Some(v) => Some(parse_size(v).filter(|v| *v >= 0).ok_or("bad --size")? as u64),
+        None => None,
+    };
+    let letter = match (get("--letter"), has("--no-letter")) {
+        (Some(_), true) => return Err("give only one of --letter / --no-letter".into()),
+        (Some(v), false) => {
+            let l = pagefile::parse_letter(v).ok_or("bad --letter (want e.g. --letter R)")?;
+            partops::Letter::At(l.chars().next().unwrap())
+        }
+        // a copy takes no letter unless asked (automount is kept off in the entry)
+        (None, _) => partops::Letter::No,
+    };
+    if let partops::Letter::At(c) = letter
+        && !win::free_letters().contains(&c.to_ascii_uppercase())
+    {
+        return Err(format!("{c}: is in use by another volume"));
+    }
+    let vss_on = !has("--no-vss");
+    let verify = !has("--no-verify");
+    let strict = has("--strict-writers");
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    // an unfinished move / allocate owns the layout until it is resumed
+    if o.journal.exists() {
+        return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+    }
+    // only the target side needs the flag; the source is read-only (copying the
+    // running Windows' partition is the point of the VSS path)
+    check_system_disk(dst_disk, &o)?;
+
+    let src = Disk::open(src_disk, false)?; // read-only: the source is never written
+    let dst = Disk::open(dst_disk, false)?;
+    // basic GPT on both ends (no MBR, dynamic or Storage Spaces)
+    src.check_source()?;
+    dst.check_source()?;
+    let ss = src.sector_size as u64;
+
+    // the source partition, with its GPT attributes (engine::Layout drops them)
+    let raw = src.full_layout()?;
+    let sp = raw
+        .parts
+        .iter()
+        .find(|p| p.number == pnum)
+        .map(|p| copy::SrcPart {
+            number: p.number,
+            start: p.start,
+            length: p.length,
+            ptype: p.ptype,
+            id: p.id,
+            attrs: p.attrs,
+        })
+        .ok_or(format!("partition {pnum} not found"))?;
+    // host facts: the first sector's BitLocker signature and filesystem
+    let boot = win::read_sector(&src, sp.start, ss.max(512))?;
+    let host = copy::Host {
+        bitlocker: bitlocker::is_encrypted(&boot),
+        ntfs: NtfsGeom::parse(&boot).is_some(),
+        src_sector: ss,
+        dst_sector: dst.sector_size as u64,
+    };
+    let dl = dst.layout()?;
+    let plan = copy::plan(src_disk, &sp, dst_disk, &dl, size, offset, letter, &host);
+    // minted now so the dry run shows the exact entry the apply would write
+    let pid = win::new_guid()?;
+
+    // the copy method for the plan: a VSS copy is estimated from the live bitmap
+    // (its snapshot does not exist until the gate has passed)
+    let mut vp = match plan.extent {
+        Some((dst_start, _)) => Some(plan_volume(&src, &sp, dst_start, vss_on, None)?),
+        None => None,
+    };
+    let (method, kind, bytes) = vp
+        .as_ref()
+        .map(|p| {
+            let kind = if p.volume.is_some() || matches!(p.src, CopySrc::Snap(_)) { "vss" } else { "raw" };
+            let bytes = if kind == "raw" { Some(p.raw_tail.iter().map(|x| x.len).sum()) } else { p.est };
+            (p.method, kind, bytes)
+        })
+        .unwrap_or(("unknown", "raw", None));
+
+    let (src_id, dst_id) = (src.identity(), dst.identity());
+    let plan_line = format!(
+        "copy disk {src_disk} #{}: {} {} -> disk {dst_disk} #{} {} at {}, {}, letter {}",
+        sp.number,
+        sp.ptype.type_name(),
+        gib(sp.length),
+        plan.slot.map(|s| s.to_string()).unwrap_or_else(|| "?".into()),
+        mib(plan.length),
+        plan.extent.map(|(s, _)| mib(s)).unwrap_or_else(|| "?".into()),
+        method,
+        plan.letter.describe()
+    );
+    if json::enabled() {
+        // the identities go out in the plan event; the human block still helps on stderr
+        eprintln!("{}", src_id.summary("source"));
+        eprint!("{}", dst_id.render("target"));
+        json::emit(&json::copy_plan(
+            &src_id,
+            &dst_id,
+            &plan,
+            &pid,
+            vss_on,
+            verify,
+            method,
+            kind,
+            bytes,
+            &vp.as_ref().map(|p| p.left_out.clone()).unwrap_or_default(),
+            o.apply,
+        ));
+    } else {
+        println!("{plan_line}");
+        println!("      new id {pid} (the source's {} is not reused)", sp.id);
+        if let Some(p) = &vp
+            && !p.left_out.is_empty()
+        {
+            println!("        not copied (not frozen by VSS): {}", p.left_out.join(", "));
+        }
+        print_checks(&plan.checks);
+        println!("{}", src_id.summary("source"));
+        print!("{}", dst_id.render("target"));
+    }
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("source", &src_id), ("target", &dst_id)], std::slice::from_ref(&plan_line))?;
+    let t0 = std::time::Instant::now();
+    win::enable_backup_privilege(); // to list the snapshots' System Volume Information
+    let dst_w = Disk::open(dst_disk, true)?;
+    // the layout is re-read to prove the plan's assumptions still hold: the
+    // extent must still be free and the slot still open
+    {
+        let now = dst_w.layout()?;
+        let again = copy::plan(src_disk, &sp, dst_disk, &now, size, offset, letter, &host);
+        if !again.ok() || again.extent != plan.extent || again.slot != plan.slot {
+            return Err("the target's layout changed since the plan; re-run".into());
+        }
+    }
+    let (dst_start, _) = plan.extent.ok_or("plan has no extent")?;
+    let e = plan.entry(ss, pid).ok_or("plan has no extent")?;
+    // snapshot the mounted NTFS source (after the gate, like ssdclone: a refused
+    // prompt leaves nothing behind), then plan the real extents from it
+    let mut set = None;
+    if let Some(p) = &vp
+        && let Some(volume) = p.volume.clone()
+    {
+        let s = set.insert(vss::snapshot_set(&[volume], strict)?);
+        vp = Some(plan_volume(&src, &sp, dst_start, vss_on, Some(s))?);
+    }
+    let vp = vp.ok_or("plan has no extent")?;
+
+    // CopyData: snapshot clusters (or the raw disk), the ranges to blank, the raw tail
+    let mut buf = win::AlignedBuf::new(RUN as usize);
+    let mut vbuf = win::AlignedBuf::new(RUN as usize);
+    let total: u64 = vp.extents.iter().chain(&vp.zero).chain(&vp.raw_tail).map(|x| x.len).sum();
+    let t = std::time::Instant::now();
+    let mut last_emit: Option<std::time::Instant> = None;
+    let mut prog = |done: u64| {
+        if json::enabled() {
+            // ~4 progress events per second per the protocol, plus the final 100 % one
+            if done == total || last_emit.is_none_or(|x| x.elapsed().as_millis() >= 250) {
+                last_emit = Some(std::time::Instant::now());
+                let rate = (done as f64 / t.elapsed().as_secs_f64().max(0.001)) as u64;
+                json::emit(&json::clone_progress(sp.number, done, total, done, total, rate));
+            }
+        } else {
+            let rate = done as f64 / MIB as f64 / t.elapsed().as_secs_f64().max(0.001);
+            eprint!("\r  {} copied, {rate:.0} MiB/s   ", gib(done));
+        }
+    };
+    {
+        let mut parts: Vec<(&dyn clone::ReadAt, &[Extent])> = Vec::new();
+        if let CopySrc::Snap(s) = &vp.src {
+            parts.push((s, &vp.extents));
+        }
+        parts.push((&clone::Zeros, &vp.zero));
+        parts.push((&src, &vp.raw_tail));
+        let mut done = 0;
+        for (from, extents) in parts {
+            let base = done;
+            done += clone::copy_extents(from, &dst_w, extents, buf.as_mut(), vbuf.as_mut(), verify, &mut |n| prog(base + n))?;
+        }
+    }
+    // FixHidden: the partition sits at a new offset, so its NTFS boot sectors
+    // point "hidden sectors" at the new start LBA
+    if plan.ntfs {
+        win::fix_hidden_sectors(&dst_w, &e, ss)?;
+    }
+    if json::enabled() {
+        json::emit(&json::partition_done(sp.number, verify));
+    } else {
+        eprintln!("\r  {} done{}                              ", gib(total), if verify { ", verified" } else { "" });
+    }
+    drop(vp); // close the snapshot device before the set is released
+    if let Some(s) = set {
+        match s.complete() {
+            Ok(writers) => writers.iter().filter(|w| !w.ok()).for_each(|w| json::warn(&format!("VSS writer {w}"))),
+            Err(e) => json::warn(&e),
+        }
+    }
+
+    // Publish: the commit point — the GPT entry lands only now. A grown copy is
+    // published at the source length first: Resize-Partition then grows the
+    // partition and the NTFS together (it refuses a partition already that size)
+    let np = win::NewPart {
+        number: e.index + 1,
+        start: e.first_lba * ss,
+        length: if plan.grow_fs() { plan.src.length } else { plan.length },
+        ptype: e.ptype,
+        id: e.id,
+        attrs: e.attrs,
+    };
+    dst_w.create_partition(&np)?;
+    runlog::note(&[plan_line, format!("created partition #{}: {} {} bytes at {}", np.number, np.ptype, np.length, np.start)]);
+
+    // after publish: extend the filesystem when the partition is bigger, then the letter
+    if plan.grow_fs() || matches!(plan.letter, partops::Letter::At(_)) {
+        let dev = win::wait_volume(dst_disk, np.start)?
+            .ok_or("partition written, but Windows never surfaced its volume (extend the NTFS / assign the letter later)")?;
+        if plan.grow_fs() {
+            // published at the source length; Resize-Partition grows the partition
+            // and the copied NTFS (boot sector total sectors) to the planned length
+            win::resize_partition(dst_disk, np.number, plan.length)?;
+            let b = win::read_sector(&dst_w, np.start, ss.max(512))?;
+            let g = NtfsGeom::parse(&b).ok_or("partition written, but the copied NTFS does not read back")?;
+            if g.total_sectors * g.bytes_per_sector + g.bytes_per_sector < plan.length {
+                return Err(format!(
+                    "partition written, but the NTFS did not extend (extend it later: Resize-Partition -DiskNumber {dst_disk} -PartitionNumber {})",
+                    np.number
+                ));
+            }
+            runlog::note(&[format!("extended NTFS to {} bytes", plan.length)]);
+        }
+        if let partops::Letter::At(c) = plan.letter {
+            win::assign_letter(&dev, c)?;
+            runlog::note(&[format!("letter {c}: assigned")]);
+        }
+    }
+    if json::enabled() {
+        json::emit(&json::copy_done(t0.elapsed().as_secs()));
+    } else {
+        println!("done in {}s", t0.elapsed().as_secs());
+    }
+    Ok(())
+}
+

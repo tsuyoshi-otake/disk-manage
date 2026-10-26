@@ -26,6 +26,9 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   - `partops.rs`: `partmove create`/`delete`/`format` planning — the first-fit free-extent
     search, the GPT entry a create writes, and the protection refusals (ESP/MSR/recovery,
     pagefile, BitLocker; never the running Windows' partition or its boot ESP).
+  - `copy.rs`: `partmove copy` planning — one partition onto free space of another GPT
+    disk (create-style placement via `partops::place`, --size grow rules, refusals) and
+    the copy-then-publish order: the GPT entry is written only after the data verifies.
   - `convert.rs`: `partmove convert` (data-disk MBR <-> GPT) — MBR/EBR parsing, GPT
     building, type maps, refusal rules, and the crash-safe write order (backup GPT,
     primary GPT, protective MBR last / real MBR first then wipe GPT remnants).

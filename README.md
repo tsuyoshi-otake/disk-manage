@@ -28,6 +28,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 | **C: を広げる** | `C: | 回復 | D:` のように C: の後ろに別のパーティションがあっても、D: の空きを C: へ回す。間の回復パーティションと D: を後ろへずらし、WinRE も移動先で有効に戻す | 空き領域の割り当て / パーティションのサイズ変更・移動 |
 | **パーティションを移動** | パーティションをデータごと同じディスク上の別の位置へスライドする (GUID はそのままなので BCD も無修正) | パーティションの移動 |
 | **作成・削除・フォーマット** | 空き領域に GPT パーティションを作ってフォーマット・ドライブ文字の割り当てまで行う、パーティションを消す、ファイルシステムを上書きする (CLI のみ) | パーティションの作成 / 削除 / フォーマット |
+| **パーティションのコピー** | 1 つのパーティションを、別のディスクの空き領域へ複製する。NTFS なら VSS スナップショットから使用中クラスタだけを読み、複製後に読み戻し照合する (CLI のみ) | パーティションのコピー |
 | **パーティションの縮小・拡張** | NTFS パーティションをその場で縮小・拡張する。ファイルシステムと GPT エントリをいっしょに変え、拡張は直後の空き領域に限る (CLI のみ) | パーティションのサイズ変更 |
 | **MBR ⇔ GPT 変換** | データディスクのパーティション形式を、中身を消さずに切り替える (CLI のみ)。MBR の論理パーティションも位置を変えずに GPT 化できる。途中で落ちてもディスクは読め、再実行で完了する | MBR/GPT 変換 (データ損失なし) |
 | **OS を SSD/HDD に移行** | 起動中の Windows のシステムディスクを VSS スナップショットから別のディスクへ複製し、そのまま起動できるようにする。複製先を大きくするなら C: を広げて複製 (`--grow-c`)。BitLocker を掛けたままの複製も可能 (実験的) | OS の移行 / ディスクのクローン |
@@ -51,8 +52,9 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 
 まだできないこと (GUI の「今後追加予定」): 動かせないファイルがある場合の起動時実行 /
 WinPE ブートメディア、MBR パーティションの属性変更 (タイプ ID・アクティブフラグ)、システムディスクの MBR ⇔ GPT 変換
-(データディスクは [`partmove convert`](#convert-mbr--gpt-変換) で可能)、パーティションのコピー・結合・分割、
-ディスクの消去。これらは今のところ Windows 標準の「ディスクの管理」や市販ソフトを使ってください。
+(データディスクは [`partmove convert`](#convert-mbr--gpt-変換) で可能)、パーティションの結合・分割
+(コピーは [`partmove copy`](#copy-パーティションのコピー) で可能)、ディスクの消去。これらは今のところ Windows 標準の
+「ディスクの管理」や市販ソフトを使ってください。
 
 製品名は各社の商標です。本ソフトウェアはそれらの製品とは無関係です。
 
@@ -315,6 +317,37 @@ partmove format <disk#> <part#> --fs ntfs|fat32|exfat [--label <l>] [--full] [--
   パーティションと、その Windows が起動した ESP はフラグを付けても絶対に触らない**
 - これら 3 つは 1 回のパーティションテーブル書き換えで終わるのでジャーナルは書かない
   (クラッシュしても resume の対象ではなく、エントリだけ残る可能性はある)
+
+## copy (パーティションのコピー)
+
+1 つのパーティションを、別の GPT ディスクの空き領域へ複製するコマンド (CLI のみ)。
+コピーの仕組みは `ssdclone` と同じものを使う (NTFS は VSS スナップショットから使用中
+クラスタだけを読み、それ以外は生コピー。コピーした範囲はすべて読み戻して照合する):
+
+```
+partmove copy <src-disk#> <part#> <dst-disk#> [--offset <o>] [--size <n>] [--letter <X>] [--no-vss] [--no-verify] [--strict-writers] [--apply] ...
+```
+
+- `create` と同じ置き方: `--offset` がなければ入る一番手前の空き領域を選ぶ。
+  `--size` 省略時はコピー元と同じサイズ、コピー元より大きい `--size` を付けると
+  パーティションが大きくなり、NTFS ならコピー後にファイルシステムも新しい
+  サイズへ拡張する (`resize` と同じ `Resize-Partition`)。小さい `--size` は拒否
+- 新しいパーティションは**新しい一意 GUID** を持つ (元の GUID は複製しない。別の
+  ディスク上なので NTFS のボリュームシリアルは複製されるまま — Windows は別ディスク上の
+  重複を許容する。`ssdclone` と同じ扱い)。タイプと属性はコピー元のまま。ドライブ文字は
+  `--letter` を付けたときだけ割り当てる (付けなければ「文字を割り当てない」属性が立つ)
+- 拒否する条件: コピー元が BitLocker (`-FVE-FS-`)、コピー元 = コピー先のディスク、
+  コピー先がベーシック GPT 以外 (MBR・ダイナミック・Storage Spaces)、論理セクタサイズが
+  違う両者、コピー先が起動中 Windows のディスク (`--allow-system-disk` で解除可能)
+- クラッシュ安全性: **GPT エントリはデータのコピーと照合が終わってから書き込む**。
+  途中で止まっても中途半端なパーティションは Windows から見えず、未割り当て領域に
+  コピー途中のデータが残るだけなので、同じコマンドを再実行すればよい (ジャーナルは
+  書かない。エントリを書いたあとに止まった場合は、コピー自体は完成している — 
+  大きい `--size` の NTFS 拡張だけが未実行のことがあり、その場合はあとで
+  `Resize-Partition` を実行すればよい)
+- `--no-vss` / `--no-verify` / `--strict-writers` は `ssdclone` と同じ意味
+  (ライブの NTFS をスナップショットなしで読む / 読み戻し照合をしない / 失敗した
+  VSS ライターで中止する)
 
 ## ドライブ文字・ラベル・タイプ・属性 (letter / label / set-type / set-attr / align-check)
 
@@ -588,6 +621,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | 事前チェックでの拒否 (ページファイルなど) | — | ✅ | ✅ | 理由と対処を GUI に表示 |
 | MBR・ダイナミックディスク・512 ↔ 4Kn の拒否 | ✅ | — | ✅ MBR | ディスクが無傷のことも確認。実機は MBR の SD カード (`move`、`ssdclone` の宛先) と HDD (`allocate`) |
 | パーティションの作成・削除・フォーマット | ✅ | — | — | NTFS・exFAT のフォーマット、マウント中の削除、ESP/MSR/回復の拒否と `--force-system` |
+| パーティションのコピー (`copy`) | ✅ | — | — | マウント中の NTFS を VSS 経由で別 VHDX へ同サイズ・+1 GiB (NTFS 拡張) でコピー、ハッシュ + chkdsk、拒否。配置・サイズ規則・クラッシュ順序は PBT |
 | ドライブ文字・ラベル・タイプ・属性・アライメント確認 | ✅ | — | — | `letter`/`label`/`set-type`/`set-attr`/`align-check` と拒否 (起動中の Windows・MSR・MBR など)。FAT32 ラベルは大文字で保存される |
 | パーティションの縮小・拡張 (`resize`) | ✅ | — | — | データパーティションの縮小・拡張、回復パーティション (Windows が縮められない)・非 NTFS などの拒否 |
 | OS の移行 (`ssdclone`) → 複製だけで起動 | ✅ データボリューム | ✅ | ✅ USB 宛先 (データ) | 読み戻し照合、ハッシュ、`Repair-Volume`。実機は VHDX → SD カードの複製のみで、起動はまだ |
@@ -617,6 +651,8 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (resize) | `tests/resize-vhdx-test.ps1`: `[TC (R:)] [TREC 回復] [TD (S:)] [TFAT fat32]` の 4 GB VHDX で、TD・TC を縮小 → ハッシュ照合 + chkdsk → 拡張 → ハッシュ照合 + chkdsk。回復パーティション (TREC) は Windows が縮められない (SizeMin = SizeMax) ため拒否されることを確認。非 NTFS・MSR・直後に空きのない拡張・下限以下の縮小・MiB 揃いでないサイズ・フラグ不備の拒否を、ディスクが無傷のまま確認 | 管理者 pwsh で `pwsh -File tests\resize-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | ステートフル PBT (convert) | `tests/convert_pbt.rs`: ランダムな MBR ディスク (プライマリ + EBR チェーンの論理パーティション) と GPT ディスクで、各書き込み呼び出しの直後にクラッシュを注入 (セクタ単位の破れた書き込み)。どの時点で落ちても「MBR または GPT として読め、すべてのパーティションが範囲・内容ともに届く」ことを毎ステップ検査し、最後に 1 回の完走で変換が終わること (liveness) を確かめる | `cargo test --release` |
 | VHDX (convert) | `tests/convert-vhdx-test.ps1`: プライマリ + 論理 ×2 の MBR VHDX にファイルとハッシュを記録 → `convert gpt` → ハッシュ照合 + chkdsk → `convert mbr` (並列 3 個 → 3 プライマリ) → ハッシュ照合 + chkdsk。さらに両方向の途中クラッシュ → 取り外し/再接続で読めることを確認 → 再実行で完了、システムディスクの拒否 | 管理者 pwsh で `pwsh -File tests\convert-vhdx-test.ps1 [-SectorSize 4096] [-Dir <作業フォルダ>]` |
+| PBT (`copy`) | `tests/copy_pbt.rs`: first-fit 配置・`--offset`・サイズ規則 (小さい `--size` の拒否、大きい `--size` の grow フラグ)・拒否 (元=先、BitLocker、MOVING、MSR+`--letter`、空きなし)・新エントリが新 GUID + 元のタイプ/属性を持ち文字なしなら no_automount が立つ・ステップ列が「コピー → 検証 → GPT 書き込み」の順で、クラッシュが半途のパーティションを残さないこと (コミット点は GPT 書き込み 1 回) | `cargo test --release` |
+| VHDX (`copy`) | `tests/copy-vhdx-test.ps1`: ファイル + ハッシュを持つ NTFS VHDX のパーティションを、2 台目の VHDX へ同サイズでコピー → マウントしてハッシュ照合 + chkdsk。次に `+1 GiB` の `--size` 付きでコピー → 新 GUID・拡張されたボリューム・ハッシュ照合 + chkdsk。拒否 (元=先・BitLocker なし確認) も確認 | 管理者 pwsh で `pwsh -File tests\copy-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
 | VSS (ホスト) | `examples/vss_probe.rs`: 指定したボリュームを 1 つのスナップショットセットに入れ、ライターの状態を表示し、スナップショットデバイスからビットマップとブートセクタを読む (ライブのボリュームと比較)。`--file` でそのファイルがスナップショットにあるか、`--autorecovery` で自動回復ありの場合と比べられる。`--hold` 中に強制終了すれば、VSS がスナップショットを消すことを確認できる | 管理者で `cargo run --release --example vss_probe -- X: [<ボリューム>...] [--autorecovery] [--file <パス>] [--hold <秒>]` |
 
