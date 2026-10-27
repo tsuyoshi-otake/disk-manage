@@ -1,13 +1,17 @@
 ------------------------------ MODULE PreOS ------------------------------
 (* Model of the PreOS session (src/main.rs preos_reserve / preos_cancel /
-   preos_rearm / preos_run_inner, src/preos.rs, the alloc::run composite runner).
-   One queue of N move steps. Each move is abstracted to what PartMove.tla
-   proves about it: a partition is "src", "moving" (MOVING type + masked boot
-   sectors, only its engine journal knows where the copy stands) or "dst", and a
-   move started again from its journal always finishes. Power can fail at any
-   point (bounded by MaxCrashes); the one-shot `bcdedit /bootsequence` entry is
-   consumed by the boot that uses it. Step SysStep (0 = none) moves the running
-   Windows' own C:, which Windows cannot boot from while it is "moving".      *)
+   preos_rearm / preos_run_inner / preos_self_arm, src/preos.rs, the alloc::run
+   composite runner). One queue of N move steps. Each move is abstracted to
+   what PartMove.tla proves about it: a partition is "src", "moving" (MOVING
+   type + masked boot sectors, only its engine journal knows where the copy
+   stands) or "dst", and a move started again from its journal always
+   finishes. Power can fail at any point (bounded by MaxCrashes); the one-shot
+   `bcdedit /bootsequence` entry is consumed by the boot that uses it. Step
+   SysStep (0 = none) moves the running Windows' own C:, which Windows cannot
+   boot from while it is "moving".
+
+   With SelfArm, each PreOS boot counts itself (boots.txt) and, below
+   MaxBoots, arms the next restart back into PreOS; the run's end disarms.   *)
 EXTENDS Naturals
 
 CONSTANTS N,           \* steps in the queue
@@ -16,7 +20,11 @@ CONSTANTS N,           \* steps in the queue
           HasMedia,    \* TRUE: the user has `partmove media` WinPE media to boot
           CancelGuard, \* TRUE: `preos --cancel` refuses while a move is in flight
           AllowCancel, \* FALSE: the user never cancels (for the liveness check)
-          Failures     \* FALSE: no step fails, only power losses (for the liveness check)
+          Failures,    \* FALSE: no step fails, only power losses (for the liveness check)
+          SelfArm,     \* TRUE: PreOS re-arms its own next boot (preos_self_arm)
+          MaxBoots,    \* preos::MAX_BOOTS
+          CrashBeforeArm \* TRUE: power can also fail while WinPE itself boots, before
+                         \* preos-run re-arms (the one-shot is already consumed)
 
 Steps == 1..N
 
@@ -26,21 +34,22 @@ VARIABLES part,      \* step -> "src" | "moving" | "dst"           (disk)
           jdone,     \* its `done`: steps finished
           jinner,    \* its embedded engine journal: a move in flight
           result,    \* result.txt: "none" | "ok" | "failed"
+          boots,     \* boots.txt: PreOS boots of the current run
           state,     \* %ProgramData% preos-state.txt present        (C:)
           armed,     \* {bootmgr} bootsequence set
           boot,      \* "windows" | "preos" | "media" | "off" | "stuck"
-          pc,        \* PreOS process: "idle" | "run" | "step" | "end"
+          pc,        \* PreOS process: "idle" | "run" | "step" | "result" | "unqueue" | "end"
           cur,       \* the step the PreOS process is on
           crashes
 
-vars == <<part, queue, jexists, jdone, jinner, result, state, armed, boot, pc, cur, crashes>>
+vars == <<part, queue, jexists, jdone, jinner, result, boots, state, armed, boot, pc, cur, crashes>>
 
 \* Windows can come up unless the partition it lives on is half moved
 Bootable == SysStep = 0 \/ part[SysStep] # "moving"
 
 Init == /\ part = [i \in Steps |-> "src"]
         /\ queue = FALSE /\ jexists = FALSE /\ jdone = 0 /\ jinner = FALSE
-        /\ result = "none" /\ state = FALSE /\ armed = FALSE
+        /\ result = "none" /\ boots = 0 /\ state = FALSE /\ armed = FALSE
         /\ boot = "windows" /\ pc = "idle" /\ cur = 0 /\ crashes = 0
 
 -----------------------------------------------------------------------------
@@ -50,22 +59,23 @@ Init == /\ part = [i \in Steps |-> "src"]
 \* whole on failure, so modelled as one step); refused while any queue exists
 Reserve == /\ boot = "windows" /\ ~state /\ \A i \in Steps : part[i] = "src"
            /\ queue' = TRUE /\ state' = TRUE /\ armed' = TRUE
-           /\ UNCHANGED <<part, jexists, jdone, jinner, result, boot, pc, cur, crashes>>
+           /\ UNCHANGED <<part, jexists, jdone, jinner, result, boots, boot, pc, cur, crashes>>
 
 \* preos --cancel: preos_cleanup removes the whole queue directory (queue,
-\* journal, result) and disarms
+\* journal, result, boots) and disarms
 Cancel == /\ AllowCancel /\ boot = "windows" /\ state
           /\ CancelGuard => ~(jexists /\ jinner)
           /\ queue' = FALSE /\ jexists' = FALSE /\ jdone' = 0 /\ jinner' = FALSE
-          /\ result' = "none" /\ state' = FALSE /\ armed' = FALSE
+          /\ result' = "none" /\ boots' = 0 /\ state' = FALSE /\ armed' = FALSE
           /\ UNCHANGED <<part, boot, pc, cur, crashes>>
 
 \* preos --rearm: only while no result exists (an interrupted run); with the
-\* guard, also after a failed run that left a move in flight (result.txt removed)
+\* guard, also after a failed run that left a move in flight (result.txt
+\* removed). A person re-arming starts a fresh boot count.
 Rearm == /\ boot = "windows" /\ state /\ queue /\ ~armed
          /\ \/ result = "none"
             \/ CancelGuard /\ result = "failed" /\ jexists /\ jinner
-         /\ armed' = TRUE /\ result' = "none"
+         /\ armed' = TRUE /\ result' = "none" /\ boots' = 0
          /\ UNCHANGED <<part, queue, jexists, jdone, jinner, state, boot, pc, cur, crashes>>
 
 \* a restart: the one-shot entry wins once, else the normal boot
@@ -73,7 +83,7 @@ Restart == /\ boot = "windows"
            /\ boot' = (IF armed THEN "preos" ELSE "windows")
            /\ pc' = (IF armed THEN "run" ELSE "idle")
            /\ armed' = FALSE
-           /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, state, cur, crashes>>
+           /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, cur, crashes>>
 
 \* power-on after a crash (or after PreOS's `wpeutil reboot`)
 PowerOn == /\ boot = "off"
@@ -82,25 +92,28 @@ PowerOn == /\ boot = "off"
                  ELSE /\ boot' = IF Bootable THEN "windows" ELSE "stuck"
                       /\ pc' = "idle"
            /\ armed' = FALSE
-           /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, state, cur, crashes>>
+           /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, cur, crashes>>
 
 \* Windows does not start: the user boots the WinPE media and runs preos-run
 MediaBoot == /\ boot = "stuck" /\ HasMedia
              /\ boot' = "media" /\ pc' = "run"
-             /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, state, armed, cur, crashes>>
+             /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, cur, crashes>>
 
 -----------------------------------------------------------------------------
 (* PreOS side: preos_run_inner (the staged image, or the media by hand) *)
 
 InPE == boot \in {"preos", "media"}
 
-\* find the queue, resume from journal.txt if there is one, else from the queue
+\* find the queue; count this boot and (staged image only, below the limit)
+\* arm the next restart back here; resume from journal.txt if there is one
 RunStart == /\ InPE /\ pc = "run"
             /\ IF ~queue
-                  THEN pc' = "end" /\ cur' = cur
+                  THEN pc' = "end" /\ cur' = cur /\ UNCHANGED <<boots, armed>>
                   ELSE /\ cur' = IF jexists THEN jdone + 1 ELSE 1
                        /\ pc' = "step"
-            /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, state, armed, boot, crashes>>
+                       /\ boots' = boots + 1
+                       /\ armed' = (armed \/ (SelfArm /\ boot = "preos" /\ boots + 1 < MaxBoots))
+            /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, state, boot, crashes>>
 
 \* one step of alloc::run: the durable journal exists before the first mutation;
 \* a step whose partition already sits at its goal is done "behind the journal's
@@ -108,43 +121,48 @@ RunStart == /\ InPE /\ pc = "run"
 StepBegin == /\ InPE /\ pc = "step" /\ cur <= N /\ part[cur] # "dst"
              /\ jexists' = TRUE /\ jdone' = cur - 1 /\ jinner' = TRUE
              /\ part' = [part EXCEPT ![cur] = "moving"]
-             /\ UNCHANGED <<queue, result, state, armed, boot, pc, cur, crashes>>
+             /\ UNCHANGED <<queue, result, boots, state, armed, boot, pc, cur, crashes>>
 
 \* ... and finishes it (Finish + journal save with done + 1, inner cleared)
 StepFinish == /\ InPE /\ pc = "step" /\ cur <= N /\ part[cur] = "moving" /\ jinner
               /\ part' = [part EXCEPT ![cur] = "dst"]
               /\ jdone' = cur /\ jinner' = FALSE /\ cur' = cur + 1
-              /\ UNCHANGED <<queue, jexists, result, state, armed, boot, pc, crashes>>
+              /\ UNCHANGED <<queue, jexists, result, boots, state, armed, boot, pc, crashes>>
 
 StepSkip == /\ InPE /\ pc = "step" /\ cur <= N /\ part[cur] = "dst"
             /\ jexists' = TRUE /\ jdone' = cur /\ jinner' = FALSE /\ cur' = cur + 1
-            /\ UNCHANGED <<part, queue, result, state, armed, boot, pc, crashes>>
+            /\ UNCHANGED <<part, queue, result, boots, state, armed, boot, pc, crashes>>
 
-\* all steps done: alloc::run removes the journal, then result.txt, then the queue
+\* all steps done: alloc::run removes the journal; the run's end disarms and
+\* drops boots.txt before the result is written
 StepsDone == /\ InPE /\ pc = "step" /\ cur > N
              /\ jexists' = FALSE /\ jdone' = 0 /\ jinner' = FALSE /\ pc' = "result"
-             /\ UNCHANGED <<part, queue, result, state, armed, boot, cur, crashes>>
+             /\ armed' = FALSE /\ boots' = 0
+             /\ UNCHANGED <<part, queue, result, state, boot, cur, crashes>>
 
 WriteResult == /\ InPE /\ pc = "result" /\ result' = "ok" /\ pc' = "unqueue"
-               /\ UNCHANGED <<part, queue, jexists, jdone, jinner, state, armed, boot, cur, crashes>>
+               /\ UNCHANGED <<part, queue, jexists, jdone, jinner, boots, state, armed, boot, cur, crashes>>
 
 Unqueue == /\ InPE /\ pc = "unqueue" /\ queue' = FALSE /\ pc' = "end"
-           /\ UNCHANGED <<part, jexists, jdone, jinner, result, state, armed, boot, cur, crashes>>
+           /\ UNCHANGED <<part, jexists, jdone, jinner, result, boots, state, armed, boot, cur, crashes>>
 
 \* every exit path reboots back to Windows (wpeutil reboot)
 Reboot == /\ InPE /\ pc = "end" /\ boot' = "off" /\ pc' = "idle"
-          /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, state, armed, cur, crashes>>
+          /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, cur, crashes>>
 
 \* power loss / reset anywhere (in Windows it changes nothing durable)
 Crash == /\ boot \in {"windows", "preos", "media"} /\ crashes < MaxCrashes
+         /\ (InPE /\ pc = "run") => CrashBeforeArm
          /\ boot' = "off" /\ pc' = "idle" /\ crashes' = crashes + 1
-         /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, state, armed, cur>>
+         /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, cur>>
 
-\* a step fails (validation refused, I/O error): result.txt says failed, the
-\* journal stays as it is; counted against the crash budget so runs end
+\* a step fails (validation refused, I/O error): disarm, then result.txt says
+\* failed, the journal stays as it is; counted against the crash budget so
+\* runs end
 StepFail == /\ Failures /\ InPE /\ pc = "step" /\ crashes < MaxCrashes
             /\ result' = "failed" /\ pc' = "end" /\ crashes' = crashes + 1
-            /\ UNCHANGED <<part, queue, jexists, jdone, jinner, state, armed, boot, cur>>
+            /\ armed' = FALSE /\ boots' = 0
+            /\ UNCHANGED <<part, queue, jexists, jdone, jinner, state, boot, cur>>
 
 PEStep == RunStart \/ StepBegin \/ StepFinish \/ StepSkip \/ StepsDone \/ WriteResult \/ Unqueue \/ Reboot
 
@@ -175,6 +193,10 @@ InOrder == \A i, k \in Steps : (i < k /\ part[k] # "src") => part[i] = "dst"
 
 \* a run reported ok really moved everything
 ResultTrue == result = "ok" => \A i \in Steps : part[i] = "dst"
+
+\* no boot loop: from the MaxBoots-th PreOS boot of a run on, nothing arms the
+\* next one (only a person's --rearm, which restarts the count)
+NoLoop == (InPE /\ pc \notin {"idle", "run"} /\ boots >= MaxBoots) => ~armed
 
 (* Liveness: once queued, the moves finish and Windows runs again *)
 Completes == (queue /\ state) ~> (\A i \in Steps : part[i] = "dst") /\ boot = "windows"

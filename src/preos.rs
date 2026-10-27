@@ -38,6 +38,12 @@ pub const RESULT_FILE: &str = "result.txt";
 /// PreOS's own trail (start/resume point, progress, result) — nothing else
 /// records where an interrupted run stood; `preos --status` prints it.
 pub const LOG_FILE: &str = "run.log";
+/// How many times PreOS has booted for the current run (a plain number). Each
+/// boot counts itself before re-arming, so a run that keeps dying cannot loop.
+pub const BOOTS_FILE: &str = "boots.txt";
+/// PreOS boots one run may take without a person stepping in: the host's arm
+/// gives the first, PreOS's own re-arm the rest (spec/PreOS.tla MaxBoots).
+pub const MAX_BOOTS: u32 = 3;
 /// Name of the staged WIM on its partition (ramdisk path in the BCD entry).
 pub const WIM_NAME: &str = "preos.wim";
 /// `bcdedit /copy /d` description of the one-shot boot entry.
@@ -471,6 +477,20 @@ pub fn cancel_refusal(journal: Option<&str>) -> Option<&'static str> {
     )
 }
 
+/// PreOS start: (this boot's number, re-arm the next boot?) from boots.txt.
+/// A power loss mid-run then boots straight back into PreOS — the only way an
+/// interrupted C: move resumes without the WinPE media, since Windows cannot
+/// start from a half-moved C:. Boot MAX_BOOTS no longer re-arms; an unreadable
+/// count is treated as the limit (never loop on a file we cannot trust).
+pub fn next_boot(saved: Option<&str>) -> (u32, bool) {
+    let before = match saved {
+        None => 0,
+        Some(t) => t.trim().parse::<u32>().unwrap_or(MAX_BOOTS),
+    };
+    let this = before.saturating_add(1);
+    (this, this < MAX_BOOTS)
+}
+
 /// `preos --rearm`: Ok(false) = arm again (no result yet: an interrupted run);
 /// Ok(true) = arm after removing result.txt — a failed run that left a move in
 /// flight must be finishable, since --cancel refuses it.
@@ -840,6 +860,29 @@ mod tests {
         assert!(!back.ok);
         assert_eq!(back.message, "disk vanished mid-write");
         assert!(Outcome::from_text("kind=preos\nstatus=ok").is_err());
+    }
+
+    #[test]
+    fn self_arm_stops_at_the_boot_limit() {
+        assert_eq!(next_boot(None), (1, true));
+        // a run that keeps dying boots PreOS at most MAX_BOOTS times in a row
+        let mut saved: Option<String> = None;
+        let mut boots = 0;
+        loop {
+            let (n, arm) = next_boot(saved.as_deref());
+            boots += 1;
+            assert_eq!(n, boots);
+            saved = Some(n.to_string());
+            if !arm {
+                break;
+            }
+        }
+        assert_eq!(boots, MAX_BOOTS);
+        assert_eq!(next_boot(Some(&MAX_BOOTS.to_string())), (MAX_BOOTS + 1, false));
+        // garbage never arms
+        assert!(!next_boot(Some("x")).1);
+        assert!(!next_boot(Some("")).1);
+        assert_eq!(next_boot(Some(" 1\r\n")), (2, true));
     }
 
     #[test]

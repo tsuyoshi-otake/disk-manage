@@ -800,7 +800,8 @@ JSON Lines — the `plan` event is the move's, then:
 
 `partmove preos --status --json` emits one document. `status` is `idle` (no
 reservation), `queued` (queue written, no journal yet), `interrupted` (a journal
-exists but no result — a power loss/reboot mid-run; `preos --rearm` re-arms the
+exists but no result — a power loss/reboot mid-run; `armed` set means PreOS
+re-armed itself and the next restart resumes, otherwise `preos --rearm` re-arms the
 same image), `done` / `failed` (a `result.txt` exists), or `missing` (the state
 file's queue is gone). `armed` is the one-shot BCD entry guid when set;
 `journal` says a progress journal exists; `queue`/`result` carry the parsed

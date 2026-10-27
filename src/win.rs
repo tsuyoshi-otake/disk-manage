@@ -1817,6 +1817,19 @@ pub fn bcd_arm(entry: &str) -> Result<(), String> {
     bcdedit(&["/bootsequence", entry]).map(|_| ())
 }
 
+/// Inside the staged image: arm the entry this boot came from for the next
+/// restart too — only when that entry is ours (`desc`), so `preos-run` from the
+/// WinPE media or any other boot never writes a one-shot. Returns its {guid}.
+pub fn bcd_arm_self(desc: &str) -> Result<String, String> {
+    let out = bcdedit(&["/enum", "{current}", "/v"])?;
+    let id = bcd_field(&out, "identifier").ok_or("no {current} boot entry")?;
+    if bcd_field(&out, "description").as_deref() != Some(desc) {
+        return Err(format!("this boot ({id}) is not the staged PreOS entry"));
+    }
+    bcd_arm(&id)?;
+    Ok(id)
+}
+
 /// Remove the one-shot boot: {bootmgr}'s bootsequence value is deleted
 /// ({default} itself is never touched).
 pub fn bcd_disarm() -> Result<(), String> {

@@ -6,14 +6,19 @@
 # part; its serial output lands in <Dir>\serial-preos-*.log as `guest | ...`.
 #
 # Elevated, from the repo root:  pwsh -File tests\vmware\preos-test.ps1 [-Stage <stage>[,<stage>...]]
-#   all (default): build, provision, payload, queue-run, crash, cancel, cmove
+#   all (default): build, provision, payload, queue-run, crash, bootlimit, cancel, cmove
 #   build:     fixed VHD (ESP, MSR, Windows, Recovery, Data + free tail) + DISM apply, then provision
 #   provision: boot files, WinRE, payload, unattend; detach -> VMDK descriptor
 #   payload:   new partmove.exe + preos-guest.ps1 into the installed disk (re-test after a change)
 #   queue-run: guest queues `move --preos` on the Data partition, restarts; the staged image
 #              runs it, reboots to Windows; the guest verifies the move and `preos --status`
 #   crash:     guest queues another move and restarts; the HOST powers the VM off mid-run
-#              (power loss), boots normally, the guest checks `interrupted`, --rearm, resumes
+#              (power loss); PreOS re-armed its own next boot, so the VM boots straight back
+#              into it and the run finishes (or, when the loss came before PreOS started, the
+#              guest checks `interrupted`, --rearm, resumes)
+#   bootlimit: guest queues another move; the HOST powers the VM off on every PreOS boot
+#              (3 times): after the third PreOS stops re-arming, Windows comes up with the
+#              run interrupted, --cancel is refused, --rearm restarts the count and finishes it
 #   cancel:    guest queues a move then `preos --cancel` before any restart; the next boot
 #              must be a plain Windows boot (nothing queued), then powers off
 #   cmove:     the running Windows' own C: — the guest writes tagged files on C:, shrinks C:
@@ -28,11 +33,16 @@ param(
     [int]$ImageIndex = 1,
     [string]$Dir = 'X:\Virtual Machines\preos-test',
     [int]$SourceGB = 40,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'cancel', 'cmove')] [string[]]$Stage = 'all',
+    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'cmove')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 120,
     # seconds to wait after the guest's restart-for-PreOS line before the hard
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
     [int]$KillAfterSec = 45,
+    # bootlimit: power off once the VM process has written this much since the
+    # restart for PreOS / since power-on: PreOS is then copying (the copy writes
+    # ~1.6 GB; booting WinPE writes next to nothing)
+    [int]$KillWriteMB = 250,
+
     # guest RAM; the VMware process takes well over this on the host, and the
     # PreOS boot also holds the whole staged image in a ramdisk
     [int]$MemMB = 2560
@@ -265,7 +275,7 @@ function Payload {
         }
         Write-TestData "$($data.DriveLetter):"
         # a re-test starts the guest's phases over, at the first stage asked for
-        $first = @('queue-run', 'crash', 'cancel', 'cmove') | Where-Object { Has $_ } | Select-Object -First 1
+        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'cmove') | Where-Object { Has $_ } | Select-Object -First 1
         if (-not $first) { $first = 'queue-run' }
         Set-Content -Encoding ascii "$($win.DriveLetter):\ssdtest\mode" "$first-1"
         Write-Host "refreshed $($win.DriveLetter):\ssdtest"
@@ -288,28 +298,51 @@ function Write-Vmx([string]$serial) {
 
 # boot the VM, stream the serial log as `guest | ...`, stop when it powers off;
 # throw unless the log holds $expect
-function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine) {
+# the vmware-vmx process running this VM's .vmx: its write counter
+function Vm-Written {
+    $p = Get-CimInstance Win32_Process -Filter "Name='vmware-vmx.exe'" |
+        Where-Object { $_.CommandLine -like "*$vmx*" } | Select-Object -First 1
+    if ($p) { [int64]$p.WriteTransferCount } else { $null }
+}
+
+# $copyKills: instead, after $killAfterLine power off as soon as the VM has written
+# -KillWriteMB (PreOS is copying), on that many PreOS boots in a row
+function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int]$copyKills = 0) {
     $log = Join-Path $Dir $serial
     Remove-Item -ErrorAction SilentlyContinue $log
     $t0 = Get-Date
     Exec $vmrun -T ws start $vmx nogui
-    $seen = 0; $armed = $false
+    $seen = 0; $armed = $false; $killed = 0
     do {
-        Start-Sleep 5
+        Start-Sleep $(if ($copyKills) { 1 } else { 5 })
         if (Test-Path $log) {
             $lines = @(Get-Content $log)
-            $lines | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" }
+            $new = @($lines | Select-Object -Skip $seen)
+            $new | ForEach-Object { Write-Host "  guest | $_" }
             $seen = $lines.Count
-            if ($killAfterLine -and -not $armed -and ($lines | Select-String -Quiet -SimpleMatch $killAfterLine)) {
+            if ($copyKills -and -not $armed -and ($lines | Select-String -Quiet -SimpleMatch $killAfterLine)) {
+                $armed = $true
+                $base = Vm-Written
+                Write-Host "  host  | marker seen; powering off once PreOS has written $KillWriteMB MB"
+            } elseif ($killAfterLine -and -not $armed -and ($lines | Select-String -Quiet -SimpleMatch $killAfterLine)) {
                 $armed = $true
                 Write-Host "  host  | marker seen; hard power-off in $KillAfterSec s (the power-loss test)"
                 Start-Sleep $KillAfterSec
                 if (Test-Running) {
                     & $vmrun -T ws stop $vmx hard | Out-Null
-                    Write-Host "  host  | vmrun stop hard; rebooting into normal Windows (the one-shot is consumed)"
+                    Write-Host "  host  | vmrun stop hard; powering on again (back into PreOS if it re-armed itself)"
                     Start-Sleep 5
                     Exec $vmrun -T ws start $vmx nogui
                 }
+            }
+            $w = Vm-Written
+            if ($armed -and $killed -lt $copyKills -and $null -ne $w -and $w - $base -gt $KillWriteMB * 1MB) {
+                $killed++
+                & $vmrun -T ws stop $vmx hard | Out-Null
+                Write-Host ("  host  | {0:N0} MB written: vmrun stop hard ({1}/{2}); powering on again" -f (($w - $base) / 1MB), $killed, $copyKills)
+                Start-Sleep 5
+                Exec $vmrun -T ws start $vmx nogui
+                $base = 0
             }
         }
         if ((Get-Date) - $t0 -gt [timespan]::FromMinutes($TimeoutMin)) {
@@ -333,6 +366,10 @@ if (Has 'all', 'queue-run') {
 if (Has 'all', 'crash') {
     Write-Vmx 'serial-preos-crash.log'
     Start-Vm 'serial-preos-crash.log' 'PHASE crash-resume OK' 'restart for PreOS'
+}
+if (Has 'all', 'bootlimit') {
+    Write-Vmx 'serial-preos-bootlimit.log'
+    Start-Vm 'serial-preos-bootlimit.log' 'PHASE boot-limit-resume OK' 'restart for PreOS' 3
 }
 if (Has 'all', 'cancel') {
     Write-Vmx 'serial-preos-cancel.log'
