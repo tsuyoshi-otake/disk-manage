@@ -134,7 +134,7 @@ the copy or exclusion logic, rerun the VMware test.
 cargo test --release            # ~70 tests; proptest is slow in debug
 cargo mutants --file src/gpt.rs --file src/clone.rs     # expect 0 missed; also engine.rs/guid.rs
 java -cp ~/tools/tla2tools.jar tlc2.TLC -config spec/Right.cfg spec/PartMove.tla
-#   also Left/Big/BigLeft/RightSmallChunk; BugChunkTooBig/BugNoHide must FAIL
+#   also Left/Big/BigLeft/RightSmallChunk/LeftByLenMinus1; Bug* must FAIL
 pwsh -File spec/tlc.ps1 [-Jar <tla2tools.jar>]   # all configs + expected results, as CI runs it
 ```
 

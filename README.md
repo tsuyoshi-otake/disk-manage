@@ -609,6 +609,7 @@ Secure Boot: ブートマネージャは Microsoft 署名済みの `bootmgfw.efi
 |---|---|
 | コピー前に GPT タイプを専用 GUID (`MOVING`) に変更 | クラッシュ→再起動しても Windows が半端な位置の FS をマウント・修復しない |
 | さらに NTFS の主・予備ブートセクタの OEM ID を `PARTMOVE` に書き換え、完了時に戻す | タイプ変更だけでは Windows が旧位置の NTFS をマウントし、予備ブートセクタをコピー済みデータの上に書き戻すことがあった (VM の電源断テストで確認) |
+| 完了時は移動先の主ブートセクタを戻してから GPT を書き換え、予備ブートセクタはその後に戻す | ちょうど「長さ - 1 セクタ」左へ動かすと、移動先の予備ブートセクタが GPT がまだ指している先頭セクタと重なる。先に戻すと、その瞬間に電源が落ちれば旧位置が NTFS として見えてしまう (TLA+ と PBT で発見) |
 | 各チャンクの書き込み後、ジャーナル保存前にディスクの書き込みキャッシュを flush | ジャーナルが進んだのにデータがキャッシュに残ったまま電源断、を防ぐ |
 | ボリュームを lock + dismount し、完了まで保持 | 移動中の書き込み・再マウントを防ぐ |
 | NTFS ならロック + ディスマウント後にディスク上の `$Bitmap` を読み、使用中クラスタ + ブート領域だけをコピー。その範囲はジャーナルに記録する | 空き領域のコピーを省く。コピーを始めた後は、中断しても必ず同じ範囲で再開する |
@@ -797,7 +798,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 
 | 層 | 内容 | 実行 |
 |---|---|---|
-| モデル検査 | `spec/PartMove.tla` (partmove のアルゴリズム) を TLC で全状態探索。任意時点のクラッシュ、チャンク内セクタの任意順・部分書き込みを含む。不変条件 JournalSound / SourceIntact / MountableIsWhole / Done と終了性 | `java -cp tla2tools.jar tlc2.TLC -config spec/Right.cfg spec/PartMove.tla` (他に Left / Big / BigLeft / RightSmallChunk) |
+| モデル検査 | `spec/PartMove.tla` (partmove のアルゴリズム) を TLC で全状態探索。任意時点のクラッシュ、チャンク内セクタの任意順・部分書き込みを含む。不変条件 JournalSound / SourceIntact / MountableIsWhole / Done と終了性。マウントできるかはパーティションタイプではなく GPT が指す先頭セクタの NTFS ブートセクタで判定する (MOVING タイプだけでは Windows のマウントを止められない) | `java -cp tla2tools.jar tlc2.TLC -config spec/Right.cfg spec/PartMove.tla` (他に Left / Big / BigLeft / RightSmallChunk / LeftByLenMinus1。Bug* はわざと違反する設定。`pwsh -File spec/tlc.ps1` で全部) |
 | 反例確認 | チャンク > 距離 (`BugChunkTooBig.cfg`)、タイプ変更なし (`BugNoHide.cfg`) で TLC が違反を検出することを確認 | 同上 |
 | ステートフル PBT | `tests/pbt.rs`: インメモリディスクに操作数ベースのクラッシュ注入 (破れた書き込み、GPT/ジャーナルは原子的に反映 or 未反映)。crash/resume/偽ジャーナル/再計画のランダム列の各ステップで TLA+ と同じ不変条件、最後に完走 (liveness) | `cargo test --release` |
 | PBT | `tests/clone_pbt.rs`: GPT の生成→書き込み→両コピーの解析が元と一致、ヘッダ/エントリ 1 バイト破損の検出、小さすぎる宛先の拒否、ビットマップ→ラン変換が立っているビットを過不足なく覆う、NTFS ブートセクタ解析 (spc 全 256 値)、`copy_extents` が範囲外を書かない・書き込み化けを verify で検出、読むたびに変わるクラスタ (VSS ストアのモデル) を除外すれば verify が通り、除外しなければ失敗する | `cargo test --release` |

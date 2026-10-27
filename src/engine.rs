@@ -443,9 +443,17 @@ pub fn run<D: Dev, S: JournalStore>(
         store.save(&j)?;
     }
 
-    fix_ntfs_hidden_sectors(d, &j)?;
-    // idempotent: may already be done if we crashed right after it last time
+    // Unmask the copied boot sectors: the primary before the GPT moves, the backup
+    // only after. A left move by length - 1 sector puts the destination's backup on
+    // the very sector the GPT entry still starts at, and an NTFS boot sector there
+    // would let Windows mount (and "repair") the moved-away source. All idempotent:
+    // a resume in Finish may find any of it already done.
+    let ss = d.sector_size();
+    finish_boot_sector(d, &j, j.new_start)?;
+    d.flush()?;
     d.set_part(&j.part_id, j.new_start, j.orig_type)?;
+    finish_boot_sector(d, &j, j.new_start + j.length - ss)?;
+    d.flush()?;
     store.remove()
 }
 
@@ -497,22 +505,20 @@ fn copy<D: Dev, S: JournalStore>(
 /// NTFS boot sectors record the partition start ("hidden sectors", u32 at 0x1C). Windows does not
 /// read it for data volumes (mount, chkdsk and Repair-Volume all accept a wrong value), but the
 /// boot code of a BIOS-booted volume does. format writes the low 32 bits of the start LBA, so do
-/// the same for both copies.
-/// Also unmasks the boot sectors `mask_ntfs_boot` disguised (they arrive masked with the copy).
-fn fix_ntfs_hidden_sectors<D: Dev>(d: &D, j: &Journal) -> Result<(), String> {
+/// the same for both copies (`at` is one of them).
+/// Also unmasks the boot sector `mask_ntfs_boot` disguised (it arrives masked with the copy).
+fn finish_boot_sector<D: Dev>(d: &D, j: &Journal, at: u64) -> Result<(), String> {
     let ss = d.sector_size();
     let lba32 = (j.new_start / ss) as u32;
     let mut buf = d.buffer(ss as usize);
-    for at in [j.new_start, j.new_start + j.length - ss] {
-        let b = &mut buf.as_mut()[..ss as usize];
-        d.read_at(at, b)?;
-        if &b[3..11] == MASKED_OEM {
-            b[3..11].copy_from_slice(NTFS_OEM);
-        }
-        if &b[3..11] == NTFS_OEM {
-            b[0x1C..0x20].copy_from_slice(&lba32.to_le_bytes());
-            d.write_at(at, b)?;
-        }
+    let b = &mut buf.as_mut()[..ss as usize];
+    d.read_at(at, b)?;
+    if &b[3..11] == MASKED_OEM {
+        b[3..11].copy_from_slice(NTFS_OEM);
+    }
+    if &b[3..11] == NTFS_OEM {
+        b[0x1C..0x20].copy_from_slice(&lba32.to_le_bytes());
+        d.write_at(at, b)?;
     }
     Ok(())
 }
