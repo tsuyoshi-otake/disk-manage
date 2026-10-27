@@ -726,6 +726,19 @@ mod tests {
     }
 
     #[test]
+    fn journal_chunk_bound_is_the_move_distance() {
+        // chunk == distance is the largest chunk plan() picks for a short move;
+        // one sector more could clobber uncopied source on a re-copy
+        let mut j = journal(Phase::Copy);
+        j.chunk = j.old_start.abs_diff(j.new_start);
+        assert_eq!(Journal::from_text(&j.to_text()), Ok(j.clone()));
+        j.chunk += 1;
+        assert!(Journal::from_text(&j.to_text()).is_err());
+        j.chunk = 0;
+        assert!(Journal::from_text(&j.to_text()).is_err());
+    }
+
+    #[test]
     fn pieces_order_and_split() {
         let mut j = journal(Phase::Copy); // right move, chunk 512, length 2048
         assert_eq!(j.pieces(), vec![(1536, 512), (1024, 512), (512, 512), (0, 512)]);
