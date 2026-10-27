@@ -539,8 +539,8 @@ C: 自身を含む、動作中の Windows がロックできないボリュー�
 ```
 partmove move <disk#> <partition#> (--to <offset> | --by <+/-size>) --preos --apply [--yes]
 partmove preos --status     # 予約・実行状況を表示
-partmove preos --cancel     # 予約を全部取り消す (再起動前なら何も起きない)
-partmove preos --rearm      # 実行途中で電源断など → 同じイメージでもう一度だけ起動
+partmove preos --cancel     # 予約を全部取り消す (再起動前なら何も起きない。移動が途中なら拒否)
+partmove preos --rearm      # 電源断などで中断、または途中で失敗 → 同じイメージでもう一度だけ起動
 ```
 
 流れ:
@@ -561,6 +561,16 @@ partmove preos --rearm      # 実行途中で電源断など → 同じイメー
    `result.txt` に残して Windows に戻る。各ステップと 5% ごとのコピー進捗は
    `run.log` に追記され、`partmove preos --status` で表示される
 6. 途中で落ちてもジャーナルで再開する (PreOS 側は `wpeutil reboot` で必ず戻る)
+7. 移動が途中の間 (`interrupted`、または途中で `failed`) は `--cancel` を拒否する。
+   そのジャーナルだけがコピーの進み具合を知っていて、消すとパーティションが MOVING・
+   隠したまま取り残されるため。原因を直して `--rearm` → 再起動で最後まで実行する
+   (失敗後の `--rearm` は result.txt を消してから武装し直す)
+
+**C: を動かす前に `partmove media` で WinPE メディアを作っておくこと。** C: の移動が
+途中で止まると (電源断の後に PreOS が再び起動しなかった、ステップが失敗した等)、
+Windows は半分動いた C: から起動できないので `--rearm` もできない。その場合は
+メディアから起動して `partmove preos-run` で続きを実行する
+(`spec/PreOS.tla` の BugSysMoveNoMedia がこの状況)
 
 BitLocker: `-FVE-FS-` ボリュームはこれまでどおり拒否。C: の移動で TPM
 プロテクタが有効な場合は、予約を拒否して次の案内を出す (自動では停止しない):
@@ -799,6 +809,8 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | 層 | 内容 | 実行 |
 |---|---|---|
 | モデル検査 | `spec/PartMove.tla` (partmove のアルゴリズム) を TLC で全状態探索。任意時点のクラッシュ、チャンク内セクタの任意順・部分書き込みを含む。不変条件 JournalSound / SourceIntact / MountableIsWhole / Done と終了性。マウントできるかはパーティションタイプではなく GPT が指す先頭セクタの NTFS ブートセクタで判定する (MOVING タイプだけでは Windows のマウントを止められない) | `java -cp tla2tools.jar tlc2.TLC -config spec/Right.cfg spec/PartMove.tla` (他に Left / Big / BigLeft / RightSmallChunk / LeftByLenMinus1。Bug* はわざと違反する設定。`pwsh -File spec/tlc.ps1` で全部) |
+| モデル検査 (PreOS) | `spec/PreOS.tla`: PreOS セッション全体 (予約・取消・再武装・一度きりの bootsequence・PreOS の各ステップ・任意時点の電源断・メディア起動)。各移動は PartMove.tla が示す性質 (src / moving / dst、ジャーナルから必ず完了) に抽象化。不変条件 NoOrphanMove (途中の移動には必ずそのジャーナルがある) / InOrder / ResultTrue と、予約したら移動が終わって Windows に戻る Completes。BugCancelOrphan (取消がジャーナルを消す) と BugSysMoveNoMedia (C: が途中で止まりメディアがない) はわざと違反する | `java -cp tla2tools.jar tlc2.TLC -config spec/PreOSSafe.cfg spec/PreOS.tla` (他に PreOSLive / PreOSDataLive。`spec/tlc.ps1` に含む) |
+| モデル検査 (allocate) | `spec/Alloc.tla`: allocate の合成処理 (WinRE 無効化・縮小・移動・拡張・WinRE 有効化) を複合ジャーナルから任意時点の電源断後に再開。どのステップも「実行済みだがジャーナル未記録」で切れうるので、再実行が自分の結果を受け入れること (リサイズは目標サイズ、移動は目標位置、WinRE は /info が示す状態) を検査。不変条件 Sound / NoOrphan / NeverRefused / Covered と終了性。Bug* は各受け入れを外した版 | `java -cp tla2tools.jar tlc2.TLC -config spec/AllocSafe.cfg spec/Alloc.tla` (他に AllocLive / AllocMoveFirst。`spec/tlc.ps1` に含む) |
 | 反例確認 | チャンク > 距離 (`BugChunkTooBig.cfg`)、タイプ変更なし (`BugNoHide.cfg`) で TLC が違反を検出することを確認 | 同上 |
 | ステートフル PBT | `tests/pbt.rs`: インメモリディスクに操作数ベースのクラッシュ注入 (破れた書き込み、GPT/ジャーナルは原子的に反映 or 未反映)。crash/resume/偽ジャーナル/再計画のランダム列の各ステップで TLA+ と同じ不変条件、最後に完走 (liveness) | `cargo test --release` |
 | PBT | `tests/clone_pbt.rs`: GPT の生成→書き込み→両コピーの解析が元と一致、ヘッダ/エントリ 1 バイト破損の検出、小さすぎる宛先の拒否、ビットマップ→ラン変換が立っているビットを過不足なく覆う、NTFS ブートセクタ解析 (spc 全 256 値)、`copy_extents` が範囲外を書かない・書き込み化けを verify で検出、読むたびに変わるクラスタ (VSS ストアのモデル) を除外すれば verify が通り、除外しなければ失敗する | `cargo test --release` |

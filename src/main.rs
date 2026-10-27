@@ -4273,6 +4273,9 @@ fn preos_status() -> Result<(), String> {
         None => (None, false, None),
     };
     let log = mounted.as_ref().and_then(|(dir, _, _)| std::fs::read_to_string(dir.join(preos::LOG_FILE)).ok());
+    let flying = preos::move_in_flight(
+        mounted.as_ref().and_then(|(dir, _, _)| std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok()).as_deref(),
+    );
     if let Some((_, d, p)) = &mounted {
         unmount_queue(*d, *p);
     }
@@ -4290,7 +4293,13 @@ fn preos_status() -> Result<(), String> {
     }
     match status {
         "done" => println!("PreOS run finished{}", result.map(|r| format!(" at {}", r.time)).unwrap_or_default()),
-        "failed" => println!("PreOS run failed: {}", result.map(|r| r.message).unwrap_or_default()),
+        "failed" => {
+            println!("PreOS run failed: {}", result.map(|r| r.message).unwrap_or_default());
+            if flying {
+                println!("a move is half done (its partition stays hidden): fix the cause, then");
+                println!("`partmove preos --rearm` and restart to finish it (--cancel is refused)");
+            }
+        }
         "interrupted" => {
             println!("the PreOS run was interrupted (power loss or reboot); the journal is intact");
             println!("run `partmove preos --rearm` and restart again to resume it");
@@ -4314,6 +4323,13 @@ fn preos_cancel() -> Result<(), String> {
     let Some(st) = load_state()? else {
         return Err("no PreOS queue to cancel".into());
     };
+    if let Ok((dir, d, p)) = mount_queue(&st) {
+        let journal = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
+        unmount_queue(d, p);
+        if let Some(why) = preos::cancel_refusal(journal.as_deref()) {
+            return Err(why.into());
+        }
+    }
     preos_cleanup(&st)?;
     let _ = std::fs::remove_file(preos_state_path());
     if json::enabled() {
@@ -4330,10 +4346,17 @@ fn preos_rearm() -> Result<(), String> {
     let mut st = load_state()?.ok_or("no PreOS queue to rearm")?;
     let (dir, d, p) = mount_queue(&st)?;
     let (queue, _j, result) = read_queue_dir(&dir);
+    let journal = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
+    // a failed run that left a move in flight is re-armed too (--cancel refuses
+    // it): its result.txt goes, so the next run's result is the one reported
+    let drop_result = match preos::rearm_plan(result.as_ref(), journal.as_deref()) {
+        Ok(true) if queue.is_some() => std::fs::remove_file(dir.join(preos::RESULT_FILE))
+            .map(|()| true)
+            .map_err(|e| format!("{}: {e}", preos::RESULT_FILE)),
+        r => r,
+    };
     unmount_queue(d, p);
-    if result.is_some() {
-        return Err("the queued run already wrote a result; nothing to rearm".into());
-    }
+    drop_result?;
     let q = queue.ok_or("the queue file is gone or corrupt; --cancel and run `move --preos` again")?;
     let (wd, _wp, woff) = find_part(&st.wim_disk_guid, &st.wim_part)?.ok_or("the staged image's partition is gone")?;
     let loc = win::volume_device(wd, woff)?.ok_or("the staged image's volume has no device path")?;
