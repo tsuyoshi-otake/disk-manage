@@ -4046,14 +4046,21 @@ fn copy_durable(src: &Path, dst: &Path) -> Result<(), String> {
 }
 
 /// Copy the local winre.wim, mount it with DISM, inject the static partmove.exe
-/// + the launch files, commit, and place it durably — on the recovery partition
+/// and the launch files, commit, and place it durably — on the recovery partition
 /// when it has room, else under %SystemDrive%\disk-manage (bootmgr loads the
 /// whole image into a ramdisk before the queue runs) — rebuilt every
 /// reservation (a stale image must never run an old queue).
 /// Returns (partition guid, partition disk GUID, byte offset, volume-relative path).
 fn preos_stage_wim() -> Result<(guid::Guid, guid::Guid, u64, String), String> {
     let work = programdata_dir().join("preos-wim");
-    let _ = std::fs::remove_dir_all(&work);
+    // an earlier staging cut short (crash, power loss) can leave the image
+    // mounted, which also keeps the work dir from being removed
+    win::dism_discard_stale(&work.join("mnt"));
+    match std::fs::remove_dir_all(&work) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("clear {}: {e}", work.display())),
+    }
     std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
     let staged = work.join("preos.wim");
     let sysdrive = win::system_drive()?;
@@ -4199,6 +4206,16 @@ fn cmd_preos(args: &[String]) -> Result<(), String> {
     }
 }
 
+/// Append a timestamped line to the queue dir's run.log; best effort, synced so
+/// it survives the same power loss the journal does.
+fn preos_log(dir: &Path, msg: &str) {
+    use std::io::Write;
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(dir.join(preos::LOG_FILE)) {
+        let _ = writeln!(f, "{} {msg}", now_iso());
+        let _ = f.sync_all();
+    }
+}
+
 /// Read the queue dir's files: (queue, journal pending?, result).
 fn read_queue_dir(dir: &Path) -> (Option<preos::Journal>, bool, Option<preos::Outcome>) {
     let q = std::fs::read_to_string(dir.join(preos::QUEUE_FILE)).ok().and_then(|t| preos::Journal::from_signed(&t).ok());
@@ -4222,6 +4239,7 @@ fn preos_status() -> Result<(), String> {
         Some((dir, _, _)) => read_queue_dir(dir),
         None => (None, false, None),
     };
+    let log = mounted.as_ref().and_then(|(dir, _, _)| std::fs::read_to_string(dir.join(preos::LOG_FILE)).ok());
     if let Some((_, d, p)) = &mounted {
         unmount_queue(*d, *p);
     }
@@ -4249,6 +4267,12 @@ fn preos_status() -> Result<(), String> {
             println!("restart Windows to run it, or `partmove preos --cancel` to undo the reservation");
         }
         _ => println!("the reservation's queue file is gone or unreadable; `partmove preos --cancel` cleans up"),
+    }
+    if let Some(log) = log.filter(|l| !l.trim().is_empty()) {
+        println!("PreOS run log:");
+        for line in log.lines() {
+            println!("  {line}");
+        }
     }
     Ok(())
 }
@@ -4378,6 +4402,7 @@ fn preos_run_inner() -> Result<(), String> {
         .and_then(|t| preos::Journal::from_signed(&t).ok())
         .map(|j| j.done)
         .unwrap_or(q.done);
+    preos_log(&dir, &if ok { "result: ok".to_string() } else { format!("result: failed: {msg}") });
     let outcome = preos::Outcome { id: q.id, ok, time: now_iso(), steps_done: done, steps_total: q.steps.len(), message: msg };
     write_journal(&result_at, &outcome.to_text())?;
     if ok {
@@ -4413,10 +4438,31 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path) -> Res
     let saved = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
     let j = q.resume_from(saved.as_deref())?;
     j.validate(l)?;
+    preos_log(
+        dir,
+        &format!(
+            "start at step {}/{}: {}",
+            j.done,
+            j.steps.len(),
+            match &j.inner {
+                Some(i) => format!(
+                    "move in flight, phase={:?} chunk={} done={}/{} extents={}",
+                    i.phase,
+                    i.chunk,
+                    i.done,
+                    i.copy_total(),
+                    i.extents.as_ref().map_or(0, |e| e.len())
+                ),
+                None => "no move in flight".into(),
+            }
+        ),
+    );
     let d = Disk::open(dnum, true)?;
     let n = j.steps.len();
     let mut on_step = |i: u32, s: &alloc::Step, done: bool| {
-        println!("step {i}/{n}: {} {}", step_desc(s), if done { "done" } else { "running" });
+        let line = format!("step {i}/{n}: {} {}", step_desc(s), if done { "done" } else { "running" });
+        println!("{line}");
+        preos_log(dir, &line);
     };
     let mut last = u64::MAX;
     let mut on_progress = |_i: u64, done: u64, total: u64| {
@@ -4424,6 +4470,10 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path) -> Res
         if pct != last {
             last = pct;
             println!("copy {pct}%");
+            // coarse: each line is a synced write next to the journal
+            if pct % 5 == 0 {
+                preos_log(dir, &format!("copy {pct}% ({done}/{total})"));
+            }
         }
     };
     preos::run(&d, &mut FilePreosJournal(&dir.join(preos::JOURNAL_FILE)), &j, alloc::Crash { step: None, chunks: None }, &mut on_step, &mut on_progress)

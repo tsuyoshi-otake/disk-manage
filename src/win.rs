@@ -453,6 +453,13 @@ impl Dev for Disk {
         Ok(())
     }
 
+    fn flush(&self) -> Result<(), String> {
+        if unsafe { FlushFileBuffers(self.h.0) } == 0 {
+            return Err(last_err("flush the disk's write cache"));
+        }
+        Ok(())
+    }
+
     fn lock_volume(&self, start: u64, len: u64) -> Result<(), String> {
         for h in lock_volumes_overlapping(self.number, start, len)? {
             self.locks.borrow_mut().push(h);
@@ -1806,7 +1813,13 @@ pub fn dism(args: &[&str]) -> Result<String, String> {
     use std::process::Command;
     match Command::new("dism").args(args).output() {
         Ok(o) if o.status.success() => Ok(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
-        Ok(o) => Err(format!("dism {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())),
+        // dism prints its errors on stdout
+        Ok(o) => Err(format!(
+            "dism {}: {}{}",
+            args.join(" "),
+            String::from_utf8_lossy(&o.stdout).trim(),
+            String::from_utf8_lossy(&o.stderr).trim()
+        )),
         Err(e) => Err(format!("dism: {e}")),
     }
 }
@@ -1820,6 +1833,14 @@ pub fn dism_mount(wim: &Path, dir: &Path) -> Result<(), String> {
 pub fn dism_unmount(dir: &Path, commit: bool) -> Result<(), String> {
     dism(&["/English", "/Unmount-Image", &format!("/MountDir:{}", dir.display()), if commit { "/Commit" } else { "/Discard" }])
         .map(|_| ())
+}
+
+/// Drop a mount a crash or power loss left behind at `dir` (DISM keeps it
+/// registered and refuses a new mount there with 0xc1420127); best effort —
+/// nothing mounted is the normal case.
+pub fn dism_discard_stale(dir: &Path) {
+    let _ = dism_unmount(dir, false);
+    let _ = dism(&["/English", "/Cleanup-Mountpoints"]);
 }
 
 /// Whether this process runs inside Windows PE / WinRE: the MiniNT key exists

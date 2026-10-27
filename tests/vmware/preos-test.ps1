@@ -25,7 +25,10 @@ param(
     [int]$TimeoutMin = 120,
     # seconds to wait after the guest's restart-for-PreOS line before the hard
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
-    [int]$KillAfterSec = 45
+    [int]$KillAfterSec = 45,
+    # guest RAM; the VMware process takes well over this on the host, and the
+    # PreOS boot also holds the whole staged image in a ramdisk
+    [int]$MemMB = 2560
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path (Split-Path $PSScriptRoot)
@@ -48,6 +51,13 @@ function Exec([string]$exe) {
     if ($LASTEXITCODE -ne 0) { throw "$exe $args failed (exit $LASTEXITCODE)" }
 }
 function Test-Running { [bool]((& $vmrun -T ws list) -match [regex]::Escape($vmx)) }
+# ~1.5 GB of test data on Data: the moved partition's contents to verify, and
+# enough copy work that a hard power-off lands mid-run. Content per sector is
+# recomputable (preos-data.cs), so the guest pinpoints damage and its source
+function Write-TestData([string]$root) {
+    if (-not ('PreosData' -as [type])) { Add-Type -Path "$PSScriptRoot\preos-data.cs" }
+    foreach ($i in 1..24) { [IO.File]::WriteAllBytes("$root\data$i.bin", [PreosData]::Make($i, 64MB)) }
+}
 # the attached test VHD's disk number — never anything else: every diskpart
 # `select disk` below goes through it
 function Get-VhdDisk {
@@ -179,16 +189,10 @@ function Provision {
         Exec reagentc.exe /setreimage /path "$($L.Rec):\Recovery\WindowsRE" /target "$w\Windows"
     } else { throw "no Winre.wim in the image; PreOS needs it" }
 
-    # ~1.5 GB of test data on Data: the moved partition's contents to verify, and
-    # enough copy work that a hard power-off lands mid-run
-    $rng = [Security.Cryptography.RandomNumberGenerator]::Create()
-    foreach ($i in 1..24) {
-        $b = New-Object byte[] 64MB; $rng.GetBytes($b)
-        [IO.File]::WriteAllBytes("$($L.Data):\data$i.bin", $b)
-    }
+    Write-TestData "$($L.Data):"
 
     New-Item -ItemType Directory "$w\ssdtest" | Out-Null
-    Copy-Item $exe, "$PSScriptRoot\preos-guest.ps1" "$w\ssdtest\"
+    Copy-Item $exe, "$PSScriptRoot\preos-guest.ps1", "$PSScriptRoot\preos-data.cs" "$w\ssdtest\"
     Set-Content -Encoding ascii "$w\ssdtest\mode" 'queue-run-1'
     New-Item -ItemType Directory -Force "$w\Windows\Setup\Scripts" | Out-Null
     Set-Content -Encoding ascii "$w\Windows\Setup\Scripts\SetupComplete.cmd" `
@@ -243,7 +247,16 @@ function Payload {
             $win | Set-Partition -NewDriveLetter $L.Win
             $win = Get-Partition -DiskNumber $n -PartitionNumber $win.PartitionNumber
         }
-        Copy-Item -Force $exe, "$PSScriptRoot\preos-guest.ps1" "$($win.DriveLetter):\ssdtest\"
+        Copy-Item -Force $exe, "$PSScriptRoot\preos-guest.ps1", "$PSScriptRoot\preos-data.cs" "$($win.DriveLetter):\ssdtest\"
+        # fresh tagged data on Data (the guest re-hashes it in queue-run-1)
+        $data = Get-Partition -DiskNumber $n | Where-Object { $_.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -and $_.Size -lt 4GB }
+        if (-not $data) { throw "no Data partition on the test disk (a failed run may have left it MOVING)" }
+        if (-not $data.DriveLetter) {
+            if (Test-Path "$($L.Data):\") { throw "drive $($L.Data): is in use" }
+            $data | Set-Partition -NewDriveLetter $L.Data
+            $data = Get-Partition -DiskNumber $n -PartitionNumber $data.PartitionNumber
+        }
+        Write-TestData "$($data.DriveLetter):"
         # a re-test starts the guest's phases over
         Set-Content -Encoding ascii "$($win.DriveLetter):\ssdtest\mode" 'queue-run-1'
         Write-Host "refreshed $($win.DriveLetter):\ssdtest"
@@ -254,7 +267,7 @@ function Write-Vmx([string]$serial) {
     $lines = @(
         '.encoding = "UTF-8"', 'config.version = "8"', 'virtualHW.version = "16"',
         'displayName = "preos-test"', 'guestOS = "windows9-64"', 'firmware = "efi"',
-        'memsize = "4096"', 'numvcpus = "2"', 'msg.autoAnswer = "TRUE"', 'uuid.action = "keep"',
+        "memsize = `"$MemMB`"", 'numvcpus = "2"', 'msg.autoAnswer = "TRUE"', 'uuid.action = "keep"',
         'ethernet0.present = "FALSE"', 'usb.present = "FALSE"', 'sound.present = "FALSE"', 'floppy0.present = "FALSE"',
         'serial0.present = "TRUE"', 'serial0.fileType = "file"', "serial0.fileName = `"$serial`"",
         'nvme0.present = "TRUE"', 'pciBridge0.present = "TRUE"'

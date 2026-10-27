@@ -48,6 +48,12 @@ pub trait Dev {
     fn set_part(&self, id: &Guid, start: u64, ptype: Guid) -> Result<(), String>;
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String>;
     fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String>;
+    /// Make every write so far durable (the device's write cache flushed). Write-through
+    /// alone is not enough: devices that ignore FUA (some USB bridges, virtual disks)
+    /// still honor a cache flush.
+    fn flush(&self) -> Result<(), String> {
+        Ok(())
+    }
     /// Keep every volume overlapping [start, start+len) locked + dismounted until the
     /// Dev is dropped.
     fn lock_volume(&self, start: u64, len: u64) -> Result<(), String>;
@@ -284,6 +290,8 @@ fn read_extents<D: Dev>(d: &D, start: u64, length: u64) -> Result<Option<Vec<(u6
     let mut buf = d.buffer(ss as usize);
     let b = &mut buf.as_mut()[..ss as usize];
     d.read_at(start, b)?;
+    // a Hide re-run after a crash may find the boot sector already masked
+    unmask(b);
     let Some(geom) = NtfsGeom::parse(b) else {
         return Ok(None);
     };
@@ -293,6 +301,9 @@ fn read_extents<D: Dev>(d: &D, start: u64, length: u64) -> Result<Option<Vec<(u6
         let mut a = d.buffer(buf.len());
         d.read_at(start + off, a.as_mut())?;
         buf.copy_from_slice(&a.as_mut()[..buf.len()]);
+        if off == 0 {
+            unmask(buf);
+        }
         Ok(())
     };
     let Some((bm, clusters)) = crate::ntfs::raw_bitmap(&mut read, ss)? else {
@@ -412,9 +423,16 @@ pub fn run<D: Dev, S: JournalStore>(
         j.extents = read_extents(d, j.old_start, j.length)?;
         store.save(&j)?;
         if p.ptype != guid::MOVING {
-            // retype so that Windows will not mount it again, even after a crash / reboot
+            // retype so that Windows will not assign it a letter again, even after a crash / reboot
             d.set_part(&j.part_id, j.old_start, guid::MOVING)?;
         }
+        // The type alone does not stop Windows mounting it: the next boot (or anything
+        // that queries the volume) recognizes NTFS by its boot sector, finds the copied
+        // part "corrupt" and repairs it — rewriting the backup boot sector over bytes the
+        // copy already moved. Mask both boot sectors so no file system claims the source
+        // while it is half moved; Finish restores them at the destination. Done before
+        // Copy is durable, so an unmasked source never has a byte copied out of it.
+        mask_ntfs_boot(d, j.old_start, j.length)?;
         j.phase = Phase::Copy;
         store.save(&j)?;
     }
@@ -461,6 +479,10 @@ fn copy<D: Dev, S: JournalStore>(
         let b = &mut buf.as_mut()[..n as usize];
         d.read_at(j.old_start + off, b)?;
         d.write_at(j.new_start + off, b)?;
+        // the piece must be on the media before the journal says so: a journal that
+        // runs ahead of the data skips this piece on resume, and its source may
+        // already be overwritten by then
+        d.flush()?;
         j.done += n;
         store.save(j)?;
         chunks += 1;
@@ -476,6 +498,7 @@ fn copy<D: Dev, S: JournalStore>(
 /// read it for data volumes (mount, chkdsk and Repair-Volume all accept a wrong value), but the
 /// boot code of a BIOS-booted volume does. format writes the low 32 bits of the start LBA, so do
 /// the same for both copies.
+/// Also unmasks the boot sectors `mask_ntfs_boot` disguised (they arrive masked with the copy).
 fn fix_ntfs_hidden_sectors<D: Dev>(d: &D, j: &Journal) -> Result<(), String> {
     let ss = d.sector_size();
     let lba32 = (j.new_start / ss) as u32;
@@ -483,12 +506,44 @@ fn fix_ntfs_hidden_sectors<D: Dev>(d: &D, j: &Journal) -> Result<(), String> {
     for at in [j.new_start, j.new_start + j.length - ss] {
         let b = &mut buf.as_mut()[..ss as usize];
         d.read_at(at, b)?;
-        if &b[3..11] == b"NTFS    " {
+        if &b[3..11] == MASKED_OEM {
+            b[3..11].copy_from_slice(NTFS_OEM);
+        }
+        if &b[3..11] == NTFS_OEM {
             b[0x1C..0x20].copy_from_slice(&lba32.to_le_bytes());
             d.write_at(at, b)?;
         }
     }
     Ok(())
+}
+
+const NTFS_OEM: &[u8; 8] = b"NTFS    ";
+/// Stands in for "NTFS    " in a moving partition's boot sectors: no file system
+/// recognizes it, so Windows cannot mount (and "repair") the half-moved source.
+pub const MASKED_OEM: &[u8; 8] = b"PARTMOVE";
+
+/// Replace the OEM ID of the NTFS boot sectors at the start and end of the
+/// partition at `start` with `MASKED_OEM` (non-NTFS sectors are left alone);
+/// idempotent, and flushed before returning.
+fn mask_ntfs_boot<D: Dev>(d: &D, start: u64, length: u64) -> Result<(), String> {
+    let ss = d.sector_size();
+    let mut buf = d.buffer(ss as usize);
+    for at in [start, start + length - ss] {
+        let b = &mut buf.as_mut()[..ss as usize];
+        d.read_at(at, b)?;
+        if &b[3..11] == NTFS_OEM {
+            b[3..11].copy_from_slice(MASKED_OEM);
+            d.write_at(at, b)?;
+        }
+    }
+    d.flush()
+}
+
+/// A boot sector read back while it may be masked: what it says unmasked.
+fn unmask(b: &mut [u8]) {
+    if b.len() >= 11 && &b[3..11] == MASKED_OEM {
+        b[3..11].copy_from_slice(NTFS_OEM);
+    }
 }
 
 #[cfg(test)]

@@ -35,6 +35,9 @@ pub const DIR: &str = r"disk-manage\preos";
 pub const QUEUE_FILE: &str = "queue.txt";
 pub const JOURNAL_FILE: &str = "journal.txt";
 pub const RESULT_FILE: &str = "result.txt";
+/// PreOS's own trail (start/resume point, progress, result) — nothing else
+/// records where an interrupted run stood; `preos --status` prints it.
+pub const LOG_FILE: &str = "run.log";
 /// Name of the staged WIM on its partition (ramdisk path in the BCD entry).
 pub const WIM_NAME: &str = "preos.wim";
 /// `bcdedit /copy /d` description of the one-shot boot entry.

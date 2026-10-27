@@ -59,6 +59,17 @@ function Hashes([string]$root) {
             [pscustomobject]@{ Path = $_.Name; Hash = $h }
         }
 }
+# the host writes dataNN.bin with recomputable content (preos-data.cs): list
+# the damaged sector runs and the file offsets their bytes came from
+function Damage([string]$path) {
+    try {
+        if (-not ('PreosData' -as [type])) { Add-Type -Path "$dir\preos-data.cs" }
+        $name = [IO.Path]::GetFileNameWithoutExtension($path)
+        $runs = [PreosData]::Check($path, [int]($name -replace '\D'))
+        if ($runs.Count -eq 0) { Say "  $name : every sector as written (damage elsewhere?)" }
+        foreach ($r in $runs) { Say "  $name damaged $r" }
+    } catch { Say "  damage check of $path failed: $_" }
+}
 function CheckMoved([int64]$offset, [int64]$by, [string]$why) {
     $dp = DataPart
     if ($dp.Part.Offset -ne $offset + $by) { Fail "$why : Data is at $($dp.Part.Offset), expected $($offset + $by)" }
@@ -69,7 +80,9 @@ function CheckMoved([int64]$offset, [int64]$by, [string]$why) {
     $a = ($now | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
     $b = ($was | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
     if ($a -ne $b) {
-        Show (Compare-Object @($was | ForEach-Object { "$($_.Path)=$($_.Hash)" }) @($now | ForEach-Object { "$($_.Path)=$($_.Hash)" }))
+        $diff = Compare-Object @($was | ForEach-Object { "$($_.Path)=$($_.Hash)" }) @($now | ForEach-Object { "$($_.Path)=$($_.Hash)" })
+        Show $diff
+        $diff | Where-Object SideIndicator -eq '=>' | ForEach-Object { Damage "$letter\$(($_.InputObject -split '=')[0])" }
         Fail "$why : moved partition's contents changed"
     }
     Say "$why : Data at $($dp.Part.Offset) (+$by), $($now.Count) files intact"
@@ -136,8 +149,9 @@ switch ($mode) {
     }
     'crash-3' {
         $off = [int64](Get-Content "$dir\moved-offset.txt")
-        CheckMoved $off 268435456 'after resume'
+        # status first: it prints PreOS's run.log, wanted even when the check fails
         $st = Status
+        CheckMoved $off 268435456 'after resume'
         if ($st -notmatch 'finished') { Fail "status not done after resume: $st" }
         Set-Content -Encoding ascii "$dir\mode" 'cancel-1'
         Say 'PHASE crash-resume OK'
