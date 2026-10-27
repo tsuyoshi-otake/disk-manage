@@ -144,6 +144,17 @@ switch ($mode) {
             Off
         }
         if ($st -notmatch 'interrupted|queued') { Fail "unexpected status after power loss: $st" }
+        if ($st -match 'interrupted') {
+            # the journal of the half-done move is all that knows where its copy
+            # stands: --cancel must refuse to delete it (spec/PreOS.tla NoOrphanMove)
+            $o = & $pm preos --cancel 2>&1
+            $rc = $LASTEXITCODE
+            Say ($o | Out-String -Width 160)
+            if ($rc -eq 0) { Fail "--cancel deleted the queue of a half-done move" }
+            if (($o | Out-String) -notmatch 'half done') { Fail "--cancel failed for another reason (exit $rc)" }
+            if ((Status) -notmatch 'interrupted') { Fail "the refused --cancel changed the status" }
+            Say 'PHASE cancel-refused OK'
+        }
         Pm preos --rearm
         Set-Content -Encoding ascii "$dir\mode" 'crash-3'
         Restart

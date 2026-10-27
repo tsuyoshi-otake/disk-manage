@@ -813,7 +813,7 @@ files when present:
    "steps_done":1,"steps_total":1,"message":""}}
 ```
 
-`preos --cancel --json` emits `{"event":"cancelled"}`; `preos --rearm --json`
+`preos --cancel --json` emits `{"event":"cancelled"}` (refused with an error while a move is half done: `interrupted`, or `failed` with a journal); after a failed run with a move in flight, `--rearm` removes `result.txt` and re-arms; `preos --rearm --json`
 emits `{"event":"armed","message":"…"}`. A GUI "restart and run" action is just
 `move --preos --apply --yes` followed by a system restart — no extra plumbing.
 
