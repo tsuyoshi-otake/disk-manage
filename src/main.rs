@@ -4302,7 +4302,11 @@ fn preos_status() -> Result<(), String> {
         }
         "interrupted" => {
             println!("the PreOS run was interrupted (power loss or reboot); the journal is intact");
-            println!("run `partmove preos --rearm` and restart again to resume it");
+            if armed.is_some() {
+                println!("PreOS re-armed itself: the next restart resumes it");
+            } else {
+                println!("run `partmove preos --rearm` and restart again to resume it");
+            }
         }
         "queued" => {
             println!("a move is queued for PreOS{}", if armed.is_some() { " and the next restart is armed" } else { "" });
@@ -4355,6 +4359,10 @@ fn preos_rearm() -> Result<(), String> {
             .map_err(|e| format!("{}: {e}", preos::RESULT_FILE)),
         r => r,
     };
+    if drop_result.is_ok() {
+        // a person re-arming starts a fresh count of PreOS's own re-arms
+        let _ = std::fs::remove_file(dir.join(preos::BOOTS_FILE));
+    }
     unmount_queue(d, p);
     drop_result?;
     let q = queue.ok_or("the queue file is gone or corrupt; --cancel and run `move --preos` again")?;
@@ -4426,8 +4434,20 @@ fn preos_run_inner() -> Result<(), String> {
     }
     let (vol, dir) = (&roots[queues[0]].0, PathBuf::from(&roots[queues[0]].1).join(preos::DIR));
     let result_at = dir.join(preos::RESULT_FILE);
+    let armed = preos_self_arm(&dir);
+    // the run ended (either way) — no more boots into PreOS: disarm before the
+    // result, so a result is never followed by a stray re-run
+    let end = || {
+        if armed {
+            if let Err(e) = win::bcd_disarm() {
+                preos_log(&dir, &format!("could not disarm the next boot: {e}"));
+            }
+        }
+        let _ = std::fs::remove_file(dir.join(preos::BOOTS_FILE));
+    };
     // a rejected queue still leaves result.txt so `preos --status` reports it
     let fail = |msg: String| -> Result<(), String> {
+        end();
         let r = preos::Outcome {
             id: guid::Guid([0; 16]),
             ok: false,
@@ -4460,12 +4480,45 @@ fn preos_run_inner() -> Result<(), String> {
         .unwrap_or(q.done);
     preos_log(&dir, &if ok { "result: ok".to_string() } else { format!("result: failed: {msg}") });
     let outcome = preos::Outcome { id: q.id, ok, time: now_iso(), steps_done: done, steps_total: q.steps.len(), message: msg };
+    end();
     write_journal(&result_at, &outcome.to_text())?;
     if ok {
         // the run is over: the queue must never replay on a stray later boot
         let _ = std::fs::remove_file(dir.join(preos::QUEUE_FILE));
     }
     r
+}
+
+/// Count this PreOS boot in boots.txt (durably, before anything else) and, up to
+/// preos::MAX_BOOTS, arm the next restart back into this same image: a power
+/// loss mid-run then resumes by itself instead of leaving it to the user —
+/// which for a C: move would mean the WinPE media, as Windows cannot boot from
+/// it half moved (spec/PreOS.tla SelfArm). Returns whether it armed.
+fn preos_self_arm(dir: &Path) -> bool {
+    let saved = std::fs::read_to_string(dir.join(preos::BOOTS_FILE)).ok();
+    let (n, arm) = preos::next_boot(saved.as_deref());
+    let max = preos::MAX_BOOTS;
+    if let Err(e) = write_journal(&dir.join(preos::BOOTS_FILE), &n.to_string()) {
+        preos_log(dir, &format!("boot {n}/{max}: cannot record the boot count ({e}); not re-arming"));
+        return false;
+    }
+    if !arm {
+        preos_log(
+            dir,
+            &format!("boot {n}/{max}: not re-arming (limit); if this run is cut off too, `partmove preos --rearm` from Windows (or `partmove preos-run` from the WinPE media when C: is moving)"),
+        );
+        return false;
+    }
+    match win::bcd_arm_self(preos::BCD_DESC) {
+        Ok(id) => {
+            preos_log(dir, &format!("boot {n}/{max}: armed {id} so a power loss resumes here"));
+            true
+        }
+        Err(e) => {
+            preos_log(dir, &format!("boot {n}/{max}: not re-armed: {e}"));
+            false
+        }
+    }
 }
 
 /// Everything after the queue parsed: match the disk by GUID, re-verify the

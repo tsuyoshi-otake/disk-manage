@@ -5,7 +5,9 @@
 #
 # queue-run-1 -> restart -> [PreOS runs the queued move] -> queue-run-2 -> off
 # crash-1     -> restart -> [host powers the VM off mid-PreOS]
-# crash-2     -> --rearm -> restart -> [PreOS resumes] -> crash-3 -> off
+# crash-2     -> [PreOS re-armed itself and finished] -> off, or --rearm -> restart -> crash-3 -> off
+# bootlimit-1 -> restart -> [host powers off 3 PreOS boots] -> bootlimit-2 -> --rearm -> restart
+#             -> [PreOS finishes] -> bootlimit-3 -> off
 # cancel-1    -> off
 # cmove-1     -> shrink C:, queue C: +256MiB -> restart -> [PreOS moves C:] -> cmove-2 -> off
 param([string]$Event = 'startup')
@@ -135,14 +137,24 @@ switch ($mode) {
         Restart
     }
     'crash-2' {
-        # first boot after the host's hard power-off: the one-shot was consumed,
-        # the journal either is mid-run or the queue was not even opened yet
+        # first Windows boot after the host's hard power-off. PreOS re-arms its own
+        # next boot (preos_self_arm), so a loss mid-run boots straight back into
+        # PreOS, which resumes and finishes before Windows comes up
         $st = Status
+        if ($st -match 'not re-armed:') { Fail 'PreOS could not re-arm its own next boot (see the run log above)' }
         if ($st -match 'finished') {
-            Say 'PHASE crash-resume OK (the power loss landed after the run finished)'
-            Set-Content -Encoding ascii "$dir\mode" 'cancel-1'
+            if ($st -match 'boot 2/3: armed') {
+                if (([regex]::Matches($st, 'start at step')).Count -lt 2) { Fail 'a second PreOS boot but only one run start in the log' }
+                Say 'PHASE self-arm OK'
+            } else {
+                Say 'the power loss landed after the run finished'
+            }
+            Set-Content -Encoding ascii "$dir\mode" 'bootlimit-1'
+            Say 'PHASE crash-resume OK'
             Off
         }
+        # interrupted is only right when the loss hit before PreOS re-armed
+        Say 'the power loss landed before PreOS re-armed (or during its first steps)'
         if ($st -notmatch 'interrupted|queued') { Fail "unexpected status after power loss: $st" }
         if ($st -match 'interrupted') {
             # the journal of the half-done move is all that knows where its copy
@@ -165,8 +177,50 @@ switch ($mode) {
         $st = Status
         CheckMoved $off 268435456 'after resume'
         if ($st -notmatch 'finished') { Fail "status not done after resume: $st" }
-        Set-Content -Encoding ascii "$dir\mode" 'cancel-1'
+        Set-Content -Encoding ascii "$dir\mode" 'bootlimit-1'
         Say 'PHASE crash-resume OK'
+        Off
+    }
+    'bootlimit-1' {
+        # the boot limit: the host kills PreOS on every boot; after MAX_BOOTS (3)
+        # PreOS stops re-arming and Windows comes up with the run interrupted
+        $dp = DataPart
+        Set-Content "$dir\moved-offset.txt" $dp.Part.Offset
+        Say "queueing: move disk $($dp.Disk) part #$($dp.Part.PartitionNumber) by +256MiB (boot-limit test)"
+        Pm move $dp.Disk $dp.Part.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
+
+        Set-Content -Encoding ascii "$dir\mode" 'bootlimit-2'
+        Restart
+    }
+    'bootlimit-2' {
+        $st = Status
+        if ($st -match 'finished') { Fail 'the run finished between the power losses (retune -KillWriteMB)' }
+        if ($st -notmatch 'interrupted') { Fail "unexpected status after the power losses: $st" }
+        if ($st -notmatch 'boot 2/3: armed') { Fail 'PreOS did not re-arm after the first power loss' }
+        if ($st -notmatch 'boot 3/3: not re-arming \(limit\)') { Fail 'Windows came up before the boot limit (a power loss missed PreOS?)' }
+        if ($st -match 'boot 4/') { Fail 'PreOS booted past the limit' }
+        if ((& bcdedit.exe /enum '{bootmgr}' | Out-String) -match 'bootsequence') { Fail 'still armed past the limit' }
+        Say 'PHASE boot-limit OK'
+        # a half-done move: --cancel refuses, --rearm (fresh count) finishes it
+        $o = & $pm preos --cancel 2>&1
+        $rc = $LASTEXITCODE
+        Say ($o | Out-String -Width 160)
+        if ($rc -eq 0) { Fail '--cancel deleted the queue of a half-done move' }
+        if (($o | Out-String) -notmatch 'half done') { Fail "--cancel failed for another reason (exit $rc)" }
+        Say 'PHASE cancel-refused OK'
+        Pm preos --rearm
+        Set-Content -Encoding ascii "$dir\mode" 'bootlimit-3'
+        Restart
+    }
+    'bootlimit-3' {
+        $off = [int64](Get-Content "$dir\moved-offset.txt")
+        $st = Status
+        CheckMoved $off 268435456 'after the boot limit + rearm'
+        if ($st -notmatch 'finished') { Fail "status not done after rearm: $st" }
+        # run.log keeps appending: the boot after --rearm counts from 1 again
+        if ($st -notmatch '(?s)boot 3/3: not re-arming.*boot 1/3: armed') { Fail '--rearm did not restart the boot count' }
+        Set-Content -Encoding ascii "$dir\mode" 'cancel-1'
+        Say 'PHASE boot-limit-resume OK'
         Off
     }
     'cancel-1' {
