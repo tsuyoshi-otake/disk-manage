@@ -312,10 +312,29 @@ impl World {
             let (o, l) = (o as usize, l as usize);
             expect_new[o..o + l].copy_from_slice(&disk[old + o..old + o + l]);
         }
-        // the finish phase patches the hidden-sectors field wherever the sector
-        // actually carries the NTFS signature (a copied or still-garbage one)
+        // a seeded Copy-phase journal (see `attempt`) means Hide already ran: the
+        // source's boot sectors are masked, and one the copy list leaves in the
+        // destination's unused space stays masked there
+        if g.fs() && g.extents.is_some() {
+            let ranges = g.copy_ranges();
+            for b in boot_sectors(g) {
+                let at = old + b + 3;
+                disk[at..at + 8].copy_from_slice(engine::MASKED_OEM);
+                if let Some(rel) = at.checked_sub(g.new() as usize).filter(|&r| r < n) {
+                    if !ranges.iter().any(|&(o, l)| o as usize <= rel && rel < (o + l) as usize) {
+                        expect_new[rel..rel + 8].copy_from_slice(engine::MASKED_OEM);
+                    }
+                }
+            }
+        }
+        // the finish phase unmasks the boot sectors and patches the hidden-sectors
+        // field wherever the sector actually carries the (masked) NTFS signature (a
+        // copied or still-garbage one)
         if g.fs() {
             for b in boot_sectors(g) {
+                if &expect_new[b + 3..b + 11] == engine::MASKED_OEM {
+                    expect_new[b + 3..b + 11].copy_from_slice(b"NTFS    ");
+                }
                 if &expect_new[b + 3..b + 11] == b"NTFS    " {
                     expect_new[b + 0x1C..b + 0x20].copy_from_slice(&((g.new() / g.ss) as u32).to_le_bytes());
                 }
@@ -379,8 +398,9 @@ impl World {
                 let mut j = self.plan().expect("fresh plan must succeed");
                 // a copy list the journal already decided is trusted only past
                 // Hide (Hide always rebuilds it from the raw disk): model the
-                // crash right after the MOVING retype — the GPT says MOVING and
-                // the journal sits at Copy with done = 0 and the decided list.
+                // crash right after Hide — the GPT says MOVING, both boot sectors
+                // are masked and the journal sits at Copy with done = 0 and the
+                // decided list.
                 if let Some(e) = self.geo().extents.clone() {
                     j.phase = Phase::Copy;
                     j.extents = Some(e);
@@ -389,6 +409,7 @@ impl World {
                             p.ptype = guid::MOVING;
                         }
                     }
+                    // (World::new masked the boot sectors already)
                     *self.journal.borrow_mut() = Some(j.to_text());
                 }
                 j
@@ -433,17 +454,30 @@ impl World {
                 assert_eq!(a, b);
             }
         }
-        // 3. MountableIsWhole: if Windows could mount it, it is complete where the GPT points
+        // 3. MountableIsWhole: if Windows could mount it, it is complete where the GPT points.
+        // The MOVING type does not stop a mount: an NTFS boot sector where the entry starts
+        // does, whatever the type (the backup boot sector is fixed only after the GPT
+        // moves: its OEM ID may still be masked, its hidden sectors stale)
         let p = self.part();
         assert!(p.start == g.old() || p.start == g.new(), "start {}", p.start);
         assert!(p.ptype == g.ptype || p.ptype == guid::MOVING);
-        if p.ptype != guid::MOVING {
-            let at = &disk[p.start as usize..(p.start + g.bytes()) as usize];
-            if p.start == g.old() {
-                assert!(at == &self.orig_disk[g.old() as usize..(g.old() + g.bytes()) as usize], "mountable old copy damaged");
+        let at = &disk[p.start as usize..(p.start + g.bytes()) as usize];
+        if p.ptype != guid::MOVING || (g.fs() && &at[3..11] == b"NTFS    ") {
+            let want = if p.start == g.old() {
+                &self.orig_disk[g.old() as usize..(g.old() + g.bytes()) as usize]
             } else {
-                assert!(at == &self.expect_new[..], "mountable new copy wrong");
+                &self.expect_new[..]
+            };
+            let (mut a, mut w) = (at.to_vec(), want.to_vec());
+            if g.fs() {
+                let b = boot_sectors(&g)[1];
+                for v in [&mut a, &mut w] {
+                    v[b + 3..b + 11].fill(0);
+                    v[b + 0x1C..b + 0x20].fill(0);
+                }
             }
+            let at_old = p.start == g.old();
+            assert!(a == w, "mountable copy at {} damaged at byte {:?}", if at_old { "old" } else { "new" }, a.iter().zip(&w).position(|(x, y)| x != y));
         }
         // 4. JournalSound / SourceIntact
         let orig = self.part_bytes(g.old(), &self.orig_disk);
@@ -967,4 +1001,23 @@ fn done_off_a_piece_boundary_is_refused() {
     let r = engine::run(&w.dev, &mut store, j, None, &mut |_, _| {});
     assert!(r.unwrap_err().contains("boundary"));
     assert!(w.snapshot() == before, "a refused resume must not touch anything");
+}
+
+#[test]
+fn left_move_by_len_minus_one_never_exposes_the_source() {
+    // the destination's backup boot sector is the very sector the GPT entry
+    // points at until Finish moves it: unmasked there before the GPT moves, it
+    // makes the half-moved source mountable. Crash at every operation.
+    let g = Geo { ss: 512, len: 8, dist: 7, right: false, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: None };
+    for budget in 0.. {
+        let w = World::new(&g);
+        let r = w.attempt(Some(budget));
+        w.check();
+        if r.is_ok() {
+            break;
+        }
+        w.attempt(None).unwrap();
+        w.check();
+        assert!(w.done());
+    }
 }

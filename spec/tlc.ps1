@@ -16,6 +16,9 @@ $expect = [ordered]@{
     RightSmallChunk = $null
     BugChunkTooBig  = 'SourceIntact'      # re-copying a torn chunk clobbers uncopied source
     BugNoHide       = 'MountableIsWhole'  # a crash exposes a half-moved volume to Windows
+    BugTypeOnly     = 'MountableIsWhole'  # MOVING alone: Windows still mounts the NTFS boot sector
+    BugBackupFirst  = 'MountableIsWhole'  # left by len-1: the unmasked backup lands where the GPT points
+    LeftByLenMinus1 = $null
 }
 $known = Get-ChildItem $PSScriptRoot -Filter *.cfg | ForEach-Object BaseName
 $unlisted = $known | Where-Object { -not $expect.Contains($_) }
