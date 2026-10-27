@@ -44,12 +44,13 @@ pub fn journal_args(journal: &Path) -> Vec<String> {
     ]
 }
 
-/// `partmove move <disk#> <partition#> --to <offset> --journal <file> [--allow-system-disk] [--apply --yes] --json`
+/// `partmove move <disk#> <partition#> --to <offset> --journal <file> [--allow-system-disk] [--preos] [--apply --yes] --json`
 ///
 /// `allow_system` is needed for partitions on the disk Windows is running from;
 /// the GUI sets it whenever the disk has `system: true` (the CLI still refuses
-/// volumes it cannot lock, e.g. C:, EFI, MSR).
-pub fn move_args(disk: u32, partition: u32, to: u64, journal: &Path, apply: bool, allow_system: bool) -> Vec<String> {
+/// volumes it cannot lock, e.g. C:, EFI, MSR). `preos` schedules the move for
+/// the next restart instead of running it now (`move --preos`).
+pub fn move_args(disk: u32, partition: u32, to: u64, journal: &Path, apply: bool, allow_system: bool, preos: bool) -> Vec<String> {
     let mut a = vec![
         "move".into(),
         disk.to_string(),
@@ -62,11 +63,87 @@ pub fn move_args(disk: u32, partition: u32, to: u64, journal: &Path, apply: bool
     if allow_system {
         a.push("--allow-system-disk".into());
     }
+    if preos {
+        a.push("--preos".into());
+    }
     if apply {
         a.extend(["--apply".into(), "--yes".into()]);
     }
     a.push("--json".into());
     a
+}
+
+/// `partmove preos --status|--cancel|--rearm --json`: `--status` answers one
+/// document; `--cancel`/`--rearm` a single `cancelled`/`armed` event.
+pub fn preos_args(action: &str) -> Vec<String> {
+    let flag = match action {
+        "cancel" => "--cancel",
+        "rearm" => "--rearm",
+        _ => "--status",
+    };
+    vec!["preos".into(), flag.into(), "--json".into()]
+}
+
+/// Where `partmove media` writes its bootable tree.
+#[derive(serde::Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum MediaDest {
+    /// a FAT32 volume the tree lands on (--to E:); partmove never formats it
+    Volume { letter: String },
+    /// an empty folder the tree is written under (--dir <folder>)
+    Dir { dir: String },
+    /// an .iso built from the tree via the ADK's oscdimg (--iso <file>)
+    Iso { file: String },
+}
+
+/// `partmove media (--to L: | --dir <folder> | --iso <file>) [--overwrite]
+/// [--apply --yes] --json`. There is no --allow-system-disk: the CLI itself
+/// refuses a volume on the disk Windows is running from.
+pub fn media_args(dest: &MediaDest, overwrite: bool, apply: bool) -> Result<Vec<String>, String> {
+    let mut a = vec!["media".into()];
+    match dest {
+        MediaDest::Volume { letter } => {
+            let b = letter.as_bytes();
+            if !(b.len() == 2 && b[0].is_ascii_alphabetic() && b[1] == b':') {
+                return Err(format!("bad drive letter {letter:?}"));
+            }
+            a.extend(["--to".into(), letter.to_ascii_uppercase()]);
+        }
+        MediaDest::Dir { dir } => {
+            if dir.trim().is_empty() {
+                return Err("no folder given".into());
+            }
+            a.extend(["--dir".into(), dir.clone()]);
+        }
+        MediaDest::Iso { file } => {
+            if file.trim().is_empty() {
+                return Err("no .iso path given".into());
+            }
+            a.extend(["--iso".into(), file.clone()]);
+        }
+    }
+    if overwrite {
+        a.push("--overwrite".into());
+    }
+    if apply {
+        a.extend(["--apply".into(), "--yes".into()]);
+    }
+    a.push("--json".into());
+    Ok(a)
+}
+
+/// `shutdown.exe /r /t <secs> /d p:2:4 /c <comment>` — a planned restart with
+/// reason code and comment. Spawned directly, never through a shell.
+pub fn restart_args(delay_s: u32, comment: &str) -> Vec<String> {
+    vec![
+        "/r".into(),
+        "/t".into(),
+        delay_s.to_string(),
+        "/d".into(),
+        "p:2:4".into(),
+        "/c".into(),
+        comment.into(),
+    ]
 }
 
 /// `partmove allocate <disk#> --from <part#> --to <part#> --size <n> --journal <file> [--allow-system-disk] [--apply --yes] --json`
@@ -248,6 +325,74 @@ fn has_failed_check(plan: &Value) -> bool {
     plan.get("checks")
         .and_then(Value::as_array)
         .is_some_and(|cs| cs.iter().any(|c| c.get("status").and_then(Value::as_str) == Some("fail")))
+}
+
+/// Like [`plan_or_doc`], but a trailing `error` event never discards the plan:
+/// the refusal lands in `blocked` so the GUI can still show the plan's detail
+/// (`media` reports `oscdimg`/`free`/`bytes` even for a refused destination).
+pub fn plan_or_blocked<I: IntoIterator<Item = Line>>(lines: I) -> Result<Value, String> {
+    let mut doc = None;
+    let mut plan: Option<Value> = None;
+    for l in lines {
+        match l {
+            Line::Doc(v) => doc = Some(v),
+            Line::Event(v) => match v.get("event").and_then(Value::as_str) {
+                Some("plan") => plan = Some(v),
+                Some("error") => {
+                    let msg = v.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_string();
+                    return match plan {
+                        Some(mut p) => {
+                            p["blocked"] = Value::String(msg);
+                            Ok(p)
+                        }
+                        _ => Err(msg),
+                    };
+                }
+                _ => {}
+            },
+            Line::Noise(_) => {}
+        }
+    }
+    if let Some(v) = plan {
+        return Ok(v);
+    }
+    if let Some(v) = doc {
+        if let Some(e) = v.get("error").and_then(Value::as_str) {
+            return Err(e.to_string());
+        }
+        return Ok(v);
+    }
+    Err("the CLI produced no JSON output".into())
+}
+
+/// Commands that answer with one non-plan event (`preos --cancel`/`--rearm`
+/// emit `cancelled`/`armed`) or one document; `error` events and error
+/// documents fail like everywhere.
+pub fn event_or_doc<I: IntoIterator<Item = Line>>(lines: I) -> Result<Value, String> {
+    let mut doc = None;
+    let mut event = None;
+    for l in lines {
+        match l {
+            Line::Doc(v) => doc = Some(v),
+            Line::Event(v) => {
+                if v.get("event").and_then(Value::as_str) == Some("error") {
+                    return Err(v.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_string());
+                }
+                event = Some(v);
+            }
+            Line::Noise(_) => {}
+        }
+    }
+    if let Some(v) = event {
+        return Ok(v);
+    }
+    if let Some(v) = doc {
+        if let Some(e) = v.get("error").and_then(Value::as_str) {
+            return Err(e.to_string());
+        }
+        return Ok(v);
+    }
+    Err("the CLI produced no JSON output".into())
 }
 
 /// `partmove create` options (from the create wizard).
@@ -539,7 +684,7 @@ mod tests {
 
     #[test]
     fn move_plan_is_dry_run() {
-        let a = move_args(2, 4, 1_000_000_000, &jpath(), false, false);
+        let a = move_args(2, 4, 1_000_000_000, &jpath(), false, false, false);
         assert_eq!(
             a,
             [
@@ -552,20 +697,108 @@ mod tests {
 
     #[test]
     fn move_apply_adds_yes_before_json() {
-        let a = move_args(2, 4, 42, &jpath(), true, false);
+        let a = move_args(2, 4, 42, &jpath(), true, false, false);
         assert_eq!(&a[a.len() - 3..], ["--apply", "--yes", "--json"]);
     }
 
     #[test]
     fn move_system_disk_flag() {
-        let a = move_args(0, 4, 42, &jpath(), true, true);
+        let a = move_args(0, 4, 42, &jpath(), true, true, false);
         assert!(a.contains(&"--allow-system-disk".to_string()));
         // flag must come before --apply so the gate sees it
         let i = a.iter().position(|s| s == "--allow-system-disk").unwrap();
         let j = a.iter().position(|s| s == "--apply").unwrap();
         assert!(i < j);
-        let b = move_args(0, 4, 42, &jpath(), true, false);
+        let b = move_args(0, 4, 42, &jpath(), true, false, false);
         assert!(!b.contains(&"--allow-system-disk".to_string()));
+    }
+
+    #[test]
+    fn move_preos_only_when_asked() {
+        let plain = move_args(0, 3, 42, &jpath(), false, true, false);
+        assert!(!plain.contains(&"--preos".to_string()));
+        let preos = move_args(0, 3, 42, &jpath(), true, true, true);
+        let i = preos.iter().position(|s| s == "--preos").unwrap();
+        // after --allow-system-disk, before --apply
+        assert!(i > preos.iter().position(|s| s == "--allow-system-disk").unwrap());
+        assert!(i < preos.iter().position(|s| s == "--apply").unwrap());
+    }
+
+    #[test]
+    fn preos_argv() {
+        assert_eq!(preos_args("status"), ["preos", "--status", "--json"]);
+        assert_eq!(preos_args("cancel"), ["preos", "--cancel", "--json"]);
+        assert_eq!(preos_args("rearm"), ["preos", "--rearm", "--json"]);
+        // unknown actions fall back to the read-only --status, never to a flag
+        // that would change the reservation
+        assert_eq!(preos_args("bogus"), ["preos", "--status", "--json"]);
+    }
+
+    #[test]
+    fn media_argv() {
+        let v = |d: MediaDest| media_args(&d, false, false);
+        assert_eq!(
+            v(MediaDest::Volume { letter: "e:".into() }).unwrap(),
+            ["media", "--to", "E:", "--json"]
+        );
+        assert_eq!(
+            v(MediaDest::Dir { dir: r"D:\pe".into() }).unwrap(),
+            ["media", "--dir", r"D:\pe", "--json"]
+        );
+        assert_eq!(
+            v(MediaDest::Iso { file: r"D:\pe.iso".into() }).unwrap(),
+            ["media", "--iso", r"D:\pe.iso", "--json"]
+        );
+        assert_eq!(
+            media_args(&MediaDest::Volume { letter: "E:".into() }, true, true).unwrap(),
+            ["media", "--to", "E:", "--overwrite", "--apply", "--yes", "--json"]
+        );
+        for bad in ["", "E", "E\\", "1:", "EE:", "--apply"] {
+            assert!(media_args(&MediaDest::Volume { letter: bad.into() }, false, false).is_err(), "{bad}");
+        }
+        assert!(media_args(&MediaDest::Dir { dir: " ".into() }, false, false).is_err());
+        assert!(media_args(&MediaDest::Iso { file: "".into() }, false, false).is_err());
+    }
+
+    #[test]
+    fn restart_argv() {
+        assert_eq!(
+            restart_args(10, "disk-manage: preos"),
+            ["/r", "/t", "10", "/d", "p:2:4", "/c", "disk-manage: preos"]
+        );
+        assert_eq!(restart_args(60, "x")[2], "60");
+    }
+
+    #[test]
+    fn event_or_doc_takes_the_single_event() {
+        let lines = vec![Line::Event(json!({"event":"cancelled"}))];
+        assert_eq!(event_or_doc(lines).unwrap()["event"], "cancelled");
+        let lines = vec![
+            Line::Event(json!({"event":"armed","message":"armed again"})),
+            Line::Noise("x".into()),
+        ];
+        assert_eq!(event_or_doc(lines).unwrap()["message"], "armed again");
+        let lines = vec![Line::Event(json!({"event":"error","message":"no PreOS queue to cancel"}))];
+        assert_eq!(event_or_doc(lines).unwrap_err(), "no PreOS queue to cancel");
+        let lines = vec![Line::Doc(json!({"version":1,"error":"no PreOS queue"}))];
+        assert!(event_or_doc(lines).is_err());
+        assert!(event_or_doc(vec![]).is_err());
+    }
+
+    #[test]
+    fn plan_or_blocked_keeps_the_plan_with_the_refusal() {
+        // `media` emits the plan (with oscdimg/free) and then refuses; the GUI
+        // needs both halves
+        let lines = vec![
+            Line::Event(json!({"event":"plan","op":"media","oscdimg":null,"free":100})),
+            Line::Event(json!({"event":"error","message":"--iso needs the ADK's oscdimg.exe"})),
+        ];
+        let p = plan_or_blocked(lines).unwrap();
+        assert_eq!(p["blocked"], "--iso needs the ADK's oscdimg.exe");
+        assert_eq!(p["free"], 100);
+        // an error with no plan at all still fails
+        let lines = vec![Line::Event(json!({"event":"error","message":"boom"}))];
+        assert_eq!(plan_or_blocked(lines).unwrap_err(), "boom");
     }
 
     #[test]

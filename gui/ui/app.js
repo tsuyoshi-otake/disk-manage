@@ -5,21 +5,26 @@ import { h, chip, btn, callout, segmentsOf } from './components.js';
 import * as guide from './guide.js';
 import { invoke, listen, isMock } from './backend.js';
 import { homeScreen, resumeScreen, logsScreen } from './screens.js';
-import { cloneScreen, moveScreen, runScreen, doneScreen, placementIntervals, movable } from './wizards.js';
+import { cloneScreen, moveScreen, runScreen, doneScreen, placementIntervals, movable, moveSelectable } from './wizards.js';
 import { allocScreen, stepLabel } from './alloc.js';
 import { createScreen, deleteScreen, formatScreen, resizeScreen, copyScreen, convertScreen, wipeScreen, recoverScreen } from './ops.js';
-import { DISKS as _mockDisks, frozenEvents, frozenDone, setJournal } from './mock.js';
+import { mediaScreen } from './media.js';
+import { DISKS as _mockDisks, frozenEvents, frozenDone, setJournal, setPreos } from './mock.js';
 
 const state = {
   info: null,
   disks: null, disksError: null, disksAt: null, systemDisk: -1,
   journal: null, sel: null, align: {},
+  // the PreOS reservation `preos --status` reports; preosSeen marks the
+  // done/failed result the banner already showed once
+  preos: null, preosErr: null, preosSeen: null,
   clone: { source: null, target: null, opts: {}, plan: null },
-  move: { disk: null, part: null, to: null, plan: null },
+  move: { disk: null, part: null, to: null, plan: null, preos: false },
   alloc: { disk: null, target: null, donor: null, size: null, plan: null, probe: null },
   // the per-partition/disk flows opened from the action bar (#11-#18)
   create: null, delete: null, format: null, resize: null,
   copy: null, convert: null, wipe: null, recover: null,
+  media: null,
   run: null,
 };
 
@@ -74,7 +79,7 @@ function parseHash() {
 }
 
 const MiB = 1 << 20;
-const KNOWN = new Set(['home', 'clone', 'move', 'alloc', 'resume', 'logs',
+const KNOWN = new Set(['home', 'clone', 'move', 'alloc', 'resume', 'logs', 'media',
   'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover']);
 
 function render() {
@@ -116,6 +121,10 @@ function render() {
     else if (sub === 'done') el = doneScreen(ensureDone('recover'));
     else if (sub === 'scan' && mods.has('frozen') && isMock) { ensureRun('recscan'); el = recoverScreen(ctx); }
     else el = recoverScreen(ctx);
+  } else if (root === 'media') {
+    if (sub === 'run') el = runScreen(ensureRun('media'));
+    else if (sub === 'done') el = doneScreen(ensureDone('media'));
+    else el = mediaScreen(ctx);
   } else if (root === 'logs') {
     el = logsScreen(ctx);
   } else {
@@ -299,6 +308,16 @@ function handleRunEvent(ev) {
     case 'warning':
       r.stepText = ev.message ?? r.stepText;
       break;
+    case 'queue':
+      // move --preos: the reservation being written — the queued event and a
+      // clean exit follow, then the run ends on the queued result screen
+      r.queue = ev;
+      r.stepText = S.preos.queueSteps(ev.steps_total ?? ev.steps?.length ?? 0);
+      break;
+    case 'queued':
+      r.queued = ev;
+      r.stepText = '起動時実行を予約しました';
+      break;
     case 'progress':
       if (r.kind === 'alloc' || (ev.step != null && r.parts.some((p) => p.step))) {
         const pt = r.parts.find((p) => p.index === ev.step);
@@ -354,12 +373,15 @@ function handleRunExit(ev) {
   const failed = r.error || (r.exit != null && r.exit !== 0 && !r.cancelled);
   if (failed || r.cancelled) { rerenderIfRun(); return; }
   if (r.kind === 'recscan') { state.run = null; ctx.go('recover/pick'); return; }
+  // a --preos move does not "finish" here: it ends on the queued screen with
+  // the restart choice — the move itself happens on the next boot
+  if (r.kind === 'move' && r.queued) { ctx.go('move/queued'); return; }
   ctx.go(r.kind === 'resume' ? 'resume/done' : `${r.kind}/done`);
 }
 
 function rerenderIfRun() {
   const root = ctx.route.split('/')[0];
-  if (['clone', 'move', 'alloc', 'resume',
+  if (['clone', 'move', 'alloc', 'resume', 'media',
     'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover'].includes(root)) render();
 }
 
@@ -370,11 +392,12 @@ const NAV = [
   { key: 'clone', route: 'clone/source', ic: 'migrate', label: () => S.nav.clone, g: 'システムディスクを別のディスクへ丸ごと複製します (OS の SSD 移行)。' },
   { key: 'move', route: 'move/disk', ic: 'move', label: () => S.nav.move, g: 'パーティションを同じディスク上の別の位置へずらします (例: C: を広げるため回復を後ろへ)。' },
   { key: 'alloc', route: 'alloc/target', ic: 'resize', label: () => S.nav.alloc, g: '後ろのパーティションから空きを移して C: などを大きくします (空き領域の割り当て)。' },
+  { key: 'media', route: 'media/dest', ic: 'boot', label: () => S.nav.media, g: 'partmove / ssdclone が使える起動用 WinPE メディアを作ります (Windows が起動しないときの rescue 環境)。' },
   { key: 'resume', route: 'resume', ic: 'resume', label: () => S.nav.resume, g: '途中で止まった移動を続けます。ジャーナルがあるときだけバッジが付きます。', badge: () => (state.journal?.exists ? 1 : 0) },
   { key: 'logs', route: 'logs', ic: 'logs', label: () => S.nav.logs, g: '実行ログのフォルダを開きます。' },
 ];
 const PLANNED = [
-  [14, 'boot'], [17, 'merge'],
+  [17, 'merge'],
 ];
 
 function buildShell() {
@@ -470,6 +493,28 @@ async function applyMockMods(mods, path) {
   }
   if (mods.has('misalign')) window.__MOCK_MISALIGN__ = true;
   if (mods.has('nocand')) window.__MOCK_NOCAND__ = true;
+  // PreOS reservation states: #home:preos-queued / preos-interrupted /
+  // preos-done / preos-failed / preos-missing / preos-queued-disarmed
+  for (const m of ['queued', 'queued-disarmed', 'interrupted', 'done', 'failed', 'missing']) {
+    if (mods.has(`preos-${m}`)) {
+      setPreos(m);
+      try { state.preos = await invoke('preos_status'); } catch (e) { state.preosErr = String(e); }
+    }
+  }
+  if (mods.has('nooscdimg')) window.__MOCK_NOOSCDIMG__ = true;
+  if (mods.has('media-exists')) window.__MOCK_MEDIA_EXISTS__ = true;
+  // the queued result screen reached after a --preos move apply
+  if (path === 'move/queued' && !state.run?.queued) {
+    state.move.preos = true;
+    beginRun('move', 'partmove move 0 3 --to 400122683392 --preos');
+    state.run.queue = { event: 'queue', id: '7c0a1b2c', disk: 0, disk_guid: 'A1B2C3D4-E5F6-7890-ABCD-EF0123456789', steps_total: 1, steps_done: 0, steps: [{ n: 1, op: 'move', partition: 3 }] };
+    state.run.queued = { event: 'queued', id: '7c0a1b2c', site: 'recovery', site_disk: 0, site_partition: 4, wim: '\\Recovery\\disk-manage\\preos.wim', bcd: '{12345678-abcd-ef01-2345-6789abcdef01}' };
+    state.run.done = {}; state.run.exit = 0;
+  }
+  // media preview routes start with a sensible destination picked
+  if (path.startsWith('media/') && state.media == null) {
+    state.media = { kind: 'volume', letter: 'H:', path: '', overwrite: false, plan: null, planErr: null, oscdimg: undefined };
+  }
   // op-flow defaults so preview routes (create/plan, wipe/run…) show a real state
   const opRoots = ['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover'];
   const opRoot = opRoots.find((k) => path.startsWith(`${k}/`));
@@ -565,6 +610,13 @@ async function refresh() {
     state.journal = await invoke('journal_status');
   } catch {
     state.journal = null;
+  }
+  try {
+    state.preos = await invoke('preos_status');
+    state.preosErr = null;
+  } catch (e) {
+    state.preos = null;
+    state.preosErr = String(e);
   }
   const { path, mods } = parseHash();
   await applyMockMods(mods, path);
