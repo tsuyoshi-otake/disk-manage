@@ -62,6 +62,13 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     `result.txt`, and the move-only runner over `alloc::run`. `partmove move --preos`
     reserves on the host; `partmove preos-run` in the staged WinRE-derived image runs it
     and `wpeutil reboot`s; `preos --status/--cancel/--rearm` manage the reservation.
+  - `media.rs`: `partmove media` (issue #14) — hand-booted WinPE media built from the same
+    local winre.wim: the four-file UEFI tree (bootx64.efi, boot.sdi, boot.wim, generated
+    BCD last), the --to/--dir/--iso refusal rules, and the bcdedit/oscdimg argument
+    lists. Every bcdedit invocation carries `/store <the scratch store>` — nothing may
+    reach the system store — and the launch files open an interactive shell, never run
+    a queue or reboot. main.rs shares the PreOS copy -> mount -> inject -> commit WIM
+    staging, and writes every payload via `<dest>.tmp` + durable rename, BCD last.
   - `confirm.rs`, `runlog.rs`: the `--apply` gate (target identity + typed token, `--yes`)
     and the run log.
 - `src/win.rs`: every Win32 call (disk/volume IOCTLs, volume bitmap, retrieval pointers,

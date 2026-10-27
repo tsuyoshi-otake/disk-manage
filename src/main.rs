@@ -21,7 +21,7 @@ use partmove::alloc::{self, AllocJournal, AllocStore};
 use partmove::clone::{self, Extent, NtfsGeom};
 use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::support::{self, PartType, Style};
-use partmove::{attr, bitlocker, blockers, confirm, convert, copy, guid, json, pagefile, partops, preos, recover, resize, runlog, wipe};
+use partmove::{attr, bitlocker, blockers, confirm, convert, copy, guid, json, media, pagefile, partops, preos, recover, resize, runlog, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -113,6 +113,7 @@ fn main() {
         Some("resume") => cmd_resume(&args[1..]),
         Some("preos") => cmd_preos(&args[1..]),
         Some("preos-run") => cmd_preos_run(),
+        Some("media") => cmd_media(&args[1..]),
         Some("letter") => cmd_letter(&args[1..]),
         Some("label") => cmd_label(&args[1..]),
         Some("set-type") => cmd_set_type(&args[1..]),
@@ -129,6 +130,8 @@ fn main() {
                  [--journal <file>] [--preos] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove preos (--status | --cancel | --rearm) [--json]\n  \
                  partmove preos-run   (inside the staged WinPE image — never on a live Windows)\n  \
+                 partmove media (--to <letter>: | --dir <folder> [--iso <file>] | --iso <file>) \
+                 [--overwrite] [--apply] [--json] [--yes] [--log <file>]\n  \
                  partmove allocate <disk#> --from <part#> --to <part#> --size <n> \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove create <disk#> --size <n> [--offset <o>] [--type data|esp|msr|recovery] \
@@ -201,6 +204,11 @@ fn main() {
                  CallNtPowerInformation (hibernation and fast startup off, effective at once).\n\
                  shadows lists the volumes holding System Restore shadow storage; --delete removes every \
                  shadow copy stored on that volume — the restore points are destroyed.\n\
+                 media writes bootable WinPE media (UEFI x64): onto a FAT32 volume you prepared (--to E:), \
+                 into an empty or new folder (--dir, for you to burn or convert), or into an .iso via the \
+                 ADK's oscdimg (--iso, with or without --dir). The image is the local winre.wim with \
+                 partmove.exe and ssdclone.exe on PATH; booting it opens a shell — it never runs a queued \
+                 move or reboots by itself.\n\
                  --json gives machine output (docs/json-protocol.md); with --apply it requires --yes.\n\
                  --apply shows the disk and asks you to type the last 4 characters of its serial number (or its \
                  size), --yes skips that. Each --apply run is logged to --log <file> \
@@ -269,11 +277,12 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             "--force-system" => o.force_system = true,
             "--remove" => o.remove = true,
             // valueless per-command flags ride along in kv as (flag, "")
-            k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers" | "--trim" | "--verify" | "--deep" | "--preos" | "--status" | "--cancel" | "--rearm") => {
+            k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers" | "--trim" | "--verify" | "--deep" | "--preos" | "--status" | "--cancel" | "--rearm" | "--overwrite") => {
                 kv.push((k.to_string(), String::new()))
             }
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
-            | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount" | "--pick") =>
+            | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount" | "--pick"
+            | "--dir" | "--iso") =>
             {
                 let v = args.get(i + 1).ok_or(format!("{k} needs a value"))?.clone();
                 match k {
@@ -4047,6 +4056,82 @@ fn copy_durable(src: &Path, dst: &Path) -> Result<(), String> {
     win::rename_durable(&tmp, dst)
 }
 
+/// The refusal PreOS staging and `media` print when no winre.wim exists to
+/// derive from — the ADK path is the fallback either way (issue #14).
+const WINRE_MISSING: &str = "no local Windows Recovery Environment: the staged image needs winre.wim. \
+    Create Windows PE media with the ADK instead (`copype amd64 <dir>` then `MakeWinPEMedia`), inject \
+    partmove.exe and the launch files by hand, and boot it once — v1 refuses what it cannot stage \
+    automatically";
+
+/// The winre.wim copy -> DISM mount -> inject -> commit pipeline the PreOS
+/// reservation and `media` share (issue #14). A mount a cut-short earlier run
+/// left behind is discarded first; a failed `inject` unmounts with /Discard so
+/// a half-edited image is never committed. Returns (the staged WIM, the
+/// registered WinRE's (disk, partition) — for callers that place on it).
+fn stage_wim(
+    work: &Path,
+    wim_name: &str,
+    inject: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(PathBuf, Option<(u32, u32)>), String> {
+    // an earlier staging cut short (crash, power loss) can leave the image
+    // mounted, which also keeps the work dir from being removed
+    win::dism_discard_stale(&work.join("mnt"));
+    match std::fs::remove_dir_all(work) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("clear {}: {e}", work.display())),
+    }
+    std::fs::create_dir_all(work).map_err(|e| format!("{}: {e}", work.display()))?;
+    let staged = work.join(wim_name);
+    // the source: where reagentc says the enabled WinRE lives (on a recovery
+    // partition, \Recovery\WindowsRE), or the copy a disabled WinRE leaves in
+    // the running Windows
+    let re = win::winre_location()?;
+    match re {
+        Some((disk, part)) => {
+            let dir = win::winre_dir()?.unwrap_or_else(|| r"Recovery\WindowsRE".into());
+            with_part_mounted(disk, part, "wim-src", |m| {
+                std::fs::copy(m.join(&dir).join("winre.wim"), &staged)
+                    .map(|_| ())
+                    .map_err(|e| format!("copy {dir}\\winre.wim off the recovery partition: {e}"))
+            })?;
+        }
+        None => {
+            let src = PathBuf::from(format!(r"{}\Windows\System32\Recovery\Winre.wim", win::system_drive()?));
+            if !src.exists() {
+                return Err(WINRE_MISSING.into());
+            }
+            std::fs::copy(&src, &staged).map_err(|e| format!("copy {}: {e}", src.display()))?;
+        }
+    }
+    // the copy keeps winre.wim's hidden + system attributes; the staged image
+    // is our own file (and lands on the user's media as a plain boot.wim)
+    win::set_normal_attributes(&staged)?;
+    let mnt = work.join("mnt");
+    std::fs::create_dir_all(&mnt).map_err(|e| format!("{e}"))?;
+    win::dism_mount(&staged, &mnt)?;
+    let inject = inject(&mnt);
+    // a failed injection must not leave a half-edited image mounted
+    let un = win::dism_unmount(&mnt, inject.is_ok());
+    inject.and(un)?;
+    Ok((staged, re))
+}
+
+/// The PreOS injection set: the exe at the image root (X:\partmove.exe) and the
+/// launch files — byte-for-byte `preos::WINPESHL_INI`/`STARTNET_CMD`.
+fn inject_preos(mnt: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    // WinPE has no VC++ runtime: the injected exe must be the
+    // static-CRT build, same as the release zip ships
+    std::fs::copy(&exe, mnt.join("partmove.exe")).map_err(|e| format!("inject partmove.exe: {e}"))?;
+    let sys32 = mnt.join(r"Windows\System32");
+    std::fs::write(sys32.join("winpeshl.ini"), preos::WINPESHL_INI).map_err(|e| format!("winpeshl.ini: {e}"))?;
+    // the fallback launcher: if winpeshl.ini is ignored startnet.cmd
+    // runs instead, and a dead end still reboots back to Windows
+    std::fs::write(sys32.join("startnet.cmd"), preos::STARTNET_CMD).map_err(|e| format!("startnet.cmd: {e}"))?;
+    Ok(())
+}
+
 /// Copy the local winre.wim, mount it with DISM, inject the static partmove.exe
 /// and the launch files, commit, and place it durably — on the recovery partition
 /// when it has room, else under %SystemDrive%\disk-manage (bootmgr loads the
@@ -4055,62 +4140,8 @@ fn copy_durable(src: &Path, dst: &Path) -> Result<(), String> {
 /// Returns (partition guid, partition disk GUID, byte offset, volume-relative path).
 fn preos_stage_wim() -> Result<(guid::Guid, guid::Guid, u64, String), String> {
     let work = programdata_dir().join("preos-wim");
-    // an earlier staging cut short (crash, power loss) can leave the image
-    // mounted, which also keeps the work dir from being removed
-    win::dism_discard_stale(&work.join("mnt"));
-    match std::fs::remove_dir_all(&work) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-        Err(e) => return Err(format!("clear {}: {e}", work.display())),
-    }
-    std::fs::create_dir_all(&work).map_err(|e| format!("{}: {e}", work.display()))?;
-    let staged = work.join("preos.wim");
+    let (staged, re) = stage_wim(&work, preos::WIM_NAME, inject_preos)?;
     let sysdrive = win::system_drive()?;
-    // the source: where reagentc says the enabled WinRE lives (on a recovery
-    // partition, \Recovery\WindowsRE), or the copy a disabled WinRE leaves in
-    // the running Windows
-    let re = win::winre_location()?;
-    match re {
-        Some((disk, part)) => {
-            let dir = win::winre_dir()?.unwrap_or_else(|| r"Recovery\WindowsRE".into());
-            with_part_mounted(disk, part, "preos-src", |m| {
-                std::fs::copy(m.join(&dir).join("winre.wim"), &staged)
-                    .map(|_| ())
-                    .map_err(|e| format!("copy {dir}\\winre.wim off the recovery partition: {e}"))
-            })?;
-        }
-        None => {
-            let src = PathBuf::from(format!(r"{sysdrive}\Windows\System32\Recovery\Winre.wim"));
-            if !src.exists() {
-                return Err("no local Windows Recovery Environment: PreOS needs winre.wim. Create Windows PE media \
-                            with the ADK instead (`copype amd64 <dir>` then `MakeWinPEMedia`), inject partmove.exe \
-                            and the launch files by hand, and boot it once — v1 refuses reservations it cannot \
-                            stage automatically"
-                    .into());
-            }
-            std::fs::copy(&src, &staged).map_err(|e| format!("copy {}: {e}", src.display()))?;
-        }
-    }
-    let mnt = work.join("mnt");
-    std::fs::create_dir_all(&mnt).map_err(|e| format!("{e}"))?;
-    win::dism_mount(&staged, &mnt)?;
-    let inject = (|| -> Result<(), String> {
-        let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
-        // WinPE has no VC++ runtime: the injected exe must be the
-        // static-CRT build, same as the release zip ships
-        std::fs::copy(&exe, mnt.join("partmove.exe")).map_err(|e| format!("inject partmove.exe: {e}"))?;
-        let sys32 = mnt.join(r"Windows\System32");
-        std::fs::write(sys32.join("winpeshl.ini"), "[LaunchApps]\r\nX:\\partmove.exe, preos-run\r\n")
-            .map_err(|e| format!("winpeshl.ini: {e}"))?;
-        // the fallback launcher: if winpeshl.ini is ignored startnet.cmd
-        // runs instead, and a dead end still reboots back to Windows
-        std::fs::write(sys32.join("startnet.cmd"), "@echo off\r\nX:\\partmove.exe preos-run\r\nwpeutil reboot\r\n")
-            .map_err(|e| format!("startnet.cmd: {e}"))?;
-        Ok(())
-    })();
-    // a failed injection must not leave a half-edited image mounted
-    let un = win::dism_unmount(&mnt, inject.is_ok());
-    inject.and(un)?;
     let need = std::fs::metadata(&staged).map_err(|e| format!("{}: {e}", staged.display()))?.len() + 64 * MIB;
     if let Some((disk, part)) = re {
         let d = Disk::open(disk, false)?;
@@ -4480,3 +4511,522 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path) -> Res
     };
     preos::run(&d, &mut FilePreosJournal(&dir.join(preos::JOURNAL_FILE)), &j, alloc::Crash { step: None, chunks: None }, &mut on_step, &mut on_progress)
 }
+
+// ---- WinPE boot media (issue #14): partmove media ----
+
+const MEDIA_USAGE: &str =
+    "usage: partmove media (--to <letter>: | --dir <folder> [--iso <file>] | --iso <file>) [--overwrite]";
+
+/// What differs per destination kind: the facts the check ran on, where the
+/// tree's root is, and which disk the confirm gate shows.
+enum MediaDest {
+    /// --to <letter>: an existing FAT32 volume (a USB stick the user formatted)
+    Volume { facts: media::Volume, root: PathBuf, shown: String, disk: u32 },
+    /// --dir <folder> (or --iso alone, whose tree root is the staging dir)
+    Folder { facts: media::Folder, root: PathBuf, shown: String, disk: u32 },
+}
+
+impl MediaDest {
+    fn check(&self, wim: u64) -> Result<(), String> {
+        match self {
+            MediaDest::Volume { facts, .. } => media::check_volume(facts, wim),
+            MediaDest::Folder { facts, .. } => media::check_folder(facts, wim),
+        }
+    }
+    fn root(&self) -> &Path {
+        match self {
+            MediaDest::Volume { root, .. } | MediaDest::Folder { root, .. } => root,
+        }
+    }
+    fn shown(&self) -> &str {
+        match self {
+            MediaDest::Volume { shown, .. } | MediaDest::Folder { shown, .. } => shown,
+        }
+    }
+    fn disk(&self) -> u32 {
+        match self {
+            MediaDest::Volume { disk, .. } | MediaDest::Folder { disk, .. } => *disk,
+        }
+    }
+    fn free(&self) -> u64 {
+        match self {
+            MediaDest::Volume { facts, .. } => facts.free,
+            MediaDest::Folder { facts, .. } => facts.free,
+        }
+    }
+    fn kind(&self) -> &'static str {
+        match self {
+            MediaDest::Volume { .. } => "volume",
+            MediaDest::Folder { .. } => "dir",
+        }
+    }
+}
+
+/// An `--iso` request: the file it lands at, the tools that build it (None is
+/// a refusal, not a skip), and the free space of its volume.
+struct MediaIso {
+    path: PathBuf,
+    free: u64,
+    disk: u32,
+    oscdimg: Option<PathBuf>,
+    efisys: Option<PathBuf>,
+}
+
+impl MediaIso {
+    fn check(&self, wim: u64, overwrite: bool) -> Result<(), String> {
+        if self.oscdimg.is_none() {
+            return Err("--iso needs the ADK's oscdimg.exe: not found in the ADK Deployment Tools dir \
+                        or on PATH (nothing is downloaded — install the Windows ADK or use --dir \
+                        and build the ISO yourself)"
+                .into());
+        }
+        if self.efisys.is_none() {
+            return Err("--iso needs the UEFI boot image efisys.bin: not found under \
+                        %SystemRoot%\\Boot\\DVD\\EFI or next to oscdimg.exe"
+                .into());
+        }
+        media::check_iso(self.path.exists(), overwrite, self.free, wim)
+    }
+}
+
+/// The winre.wim `stage_wim` will copy, as (display path, byte length): same
+/// resolution (registered location first, the System32 copy else) so the plan
+/// shows the real source and its size.
+fn winre_wim_info() -> Result<(String, u64), String> {
+    match win::winre_location()? {
+        Some((disk, part)) => {
+            let dir = win::winre_dir()?.unwrap_or_else(|| r"Recovery\WindowsRE".into());
+            let rel = PathBuf::from(&dir).join("winre.wim");
+            let len = with_part_mounted(disk, part, "media-src", |m| {
+                std::fs::metadata(m.join(&rel))
+                    .map(|m| m.len())
+                    .map_err(|e| format!("{}: {e}", m.join(&rel).display()))
+            })?;
+            Ok((format!("harddisk{disk}\\partition{part}\\{}", rel.display()), len))
+        }
+        None => {
+            let src = PathBuf::from(format!(r"{}\Windows\System32\Recovery\Winre.wim", win::system_drive()?));
+            if !src.is_file() {
+                return Err(WINRE_MISSING.into());
+            }
+            let len = std::fs::metadata(&src).map_err(|e| format!("{}: {e}", src.display()))?.len();
+            Ok((src.display().to_string(), len))
+        }
+    }
+}
+
+/// `win::volume_of_path` for a possibly not-yet-existing path (a --dir the run
+/// creates, an --iso file): an existing ancestor decides the volume.
+fn volume_for_path(path: &Path) -> Result<String, String> {
+    let mut p = path;
+    loop {
+        match win::volume_of_path(p) {
+            Ok(v) => return Ok(v),
+            // a real lookup failure on an existing path is the error to surface
+            Err(e) if p.exists() => return Err(e),
+            Err(_) => {}
+        }
+        p = p.parent().ok_or_else(|| format!("cannot find the volume of {}", path.display()))?;
+    }
+}
+
+/// The Volume holding `dev` (a \\?\Volume{guid} path) in `vols`.
+fn volume_by_dev<'a>(vols: &'a [win::Volume], dev: &str, what: &str) -> Result<&'a win::Volume, String> {
+    vols.iter()
+        .find(|v| v.dev.eq_ignore_ascii_case(dev))
+        .ok_or_else(|| format!("the volume of {what} is not a local volume"))
+}
+
+/// Whether `v` covers the partition the PreOS queue lives on (from the host
+/// state file); false when no queue exists.
+fn volume_holds_queue(v: &win::Volume) -> Result<bool, String> {
+    let Some(st) = load_state()? else { return Ok(false) };
+    if st.queue_part == guid::Guid([0; 16]) {
+        return Ok(false);
+    }
+    let Some((d, _p, off)) = find_part(&st.queue_disk_guid, &st.queue_part)? else { return Ok(false) };
+    Ok(v.extents.iter().any(|&(ed, o, n)| ed == d && o <= off && off < o + n))
+}
+
+/// The --dir facts (other entries, existing media files): a folder must be
+/// empty or new, or hold only a previous media build (--overwrite rebuilds it).
+fn dir_facts(root: &Path) -> Result<(bool, bool), String> {
+    if !root.exists() {
+        return Ok((false, false));
+    }
+    if !root.is_dir() {
+        return Err(format!("{} is not a folder", root.display()));
+    }
+    let media_files = media::FILES.iter().any(|f| root.join(f).exists() || root.join(format!("{f}.tmp")).exists());
+    fn walk(dir: &Path, rel: &str, other: &mut bool) -> Result<(), String> {
+        for e in std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))? {
+            let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            let rel = if rel.is_empty() { name } else { format!("{rel}\\{name}") };
+            let path = e.path();
+            let is_dir = e.file_type().map_err(|err| format!("{}: {err}", path.display()))?.is_dir();
+            if media::outside_tree(&rel, is_dir) {
+                *other = true;
+                return Ok(());
+            }
+            if is_dir {
+                walk(&path, &rel, other)?;
+            }
+        }
+        Ok(())
+    }
+    let mut other = false;
+    walk(root, "", &mut other)?;
+    Ok((other, media_files))
+}
+
+/// The ADK's oscdimg.exe: the standard Deployment Tools install dir first,
+/// then PATH — local installs only, nothing is ever downloaded.
+fn oscdimg() -> Option<PathBuf> {
+    let kits = PathBuf::from(std::env::var("ProgramFiles(x86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into()));
+    let adk = kits.join(r"Windows Kits\10\Assessment and Deployment Kit\Deployment Tools\amd64\Oscdimg\oscdimg.exe");
+    if adk.is_file() {
+        return Some(adk);
+    }
+    std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p).map(|d| d.join("oscdimg.exe")).find(|f| f.is_file()))
+}
+
+/// The UEFI El Torito boot image: the copy Windows keeps under
+/// %SystemRoot%\Boot\DVD\EFI\<lang> (en-US first, any locale after), else the
+/// ADK's efisys.bin next to oscdimg.exe.
+fn efisys_bin() -> Option<PathBuf> {
+    let sysroot = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+    let dvd = sysroot.join(r"Boot\DVD\EFI");
+    let enus = dvd.join(r"en-US\efisys.bin");
+    if enus.is_file() {
+        return Some(enus);
+    }
+    if let Ok(rd) = std::fs::read_dir(&dvd) {
+        for e in rd.flatten() {
+            let p = e.path().join("efisys.bin");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    oscdimg().and_then(|o| o.parent().map(|p| p.join("efisys.bin"))).filter(|p| p.is_file())
+}
+
+/// Bytes the media files (and stale .tmp siblings) under `root` take — what an
+/// --overwrite run frees by deleting them before it writes.
+fn media_reclaim(root: &Path) -> u64 {
+    media::FILES
+        .iter()
+        .flat_map(|f| [root.join(f), root.join(format!("{f}.tmp"))])
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum()
+}
+
+/// The media injection set: both tools into \Windows\System32 (PATH covers
+/// it), the banner at the image root (X:\media-banner.cmd), and the two
+/// launchers — an interactive shell, never an auto-run queue or a reboot.
+fn inject_media(mnt: &Path) -> Result<(), String> {
+    let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    // WinPE has no VC++ runtime: both exes must be the static-CRT builds,
+    // same as the release zip ships
+    let ss = exe.with_file_name("ssdclone.exe");
+    if !ss.is_file() {
+        return Err(format!("ssdclone.exe is not next to {}; the media carries both tools", exe.display()));
+    }
+    let sys32 = mnt.join(r"Windows\System32");
+    std::fs::copy(&exe, sys32.join("partmove.exe")).map_err(|e| format!("inject partmove.exe: {e}"))?;
+    std::fs::copy(&ss, sys32.join("ssdclone.exe")).map_err(|e| format!("inject ssdclone.exe: {e}"))?;
+    std::fs::write(sys32.join("winpeshl.ini"), media::WINPESHL_INI).map_err(|e| format!("winpeshl.ini: {e}"))?;
+    std::fs::write(sys32.join("startnet.cmd"), media::STARTNET_CMD).map_err(|e| format!("startnet.cmd: {e}"))?;
+    // the VMware test's keyboardless hook: only when whoever builds the media
+    // asks for it (tests\vmware\media-test.ps1 sets the variable), never by default
+    let hook = std::env::var_os("PARTMOVE_MEDIA_TEST_HOOK").is_some_and(|v| v == "1");
+    std::fs::write(mnt.join("media-banner.cmd"), media::banner_cmd(env!("CARGO_PKG_VERSION"), hook))
+        .map_err(|e| format!("media-banner.cmd: {e}"))?;
+    Ok(())
+}
+
+/// `partmove media` (issue #14): hand-booted WinPE media — the file tree onto a
+/// FAT32 volume, into a folder, or into an .iso via oscdimg. Everything
+/// host-side is gathered up front so the dry run shows the real plan.
+fn cmd_media(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    let (to, dir, iso) = (get("--to"), get("--dir"), get("--iso"));
+    match (to.is_some(), dir.is_some(), iso.is_some()) {
+        (true, false, false) | (false, true, _) | (false, false, true) => {}
+        _ => return Err(MEDIA_USAGE.into()),
+    }
+    if kv.iter().any(|(k, _)| k.is_empty()) {
+        return Err(MEDIA_USAGE.into());
+    }
+    let overwrite = kv.iter().any(|(k, _)| k == "--overwrite");
+    if !media::arch_supported(std::env::consts::ARCH) {
+        return Err("boot media is UEFI x64 only; this build cannot make it".into());
+    }
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    if !win::is_elevated() {
+        return Err("media needs an elevated prompt (DISM mounts the image); nothing was written".into());
+    }
+
+    // every source the tree needs, resolved before a byte is staged
+    let (wim_src, wim_len) = winre_wim_info()?;
+    let sysroot = PathBuf::from(std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into()));
+    let bootmgfw = sysroot.join(r"Boot\EFI\bootmgfw.efi");
+    let bootsdi = sysroot.join(r"Boot\DVD\EFI\boot.sdi");
+    for p in [&bootmgfw, &bootsdi] {
+        if !p.is_file() {
+            return Err(format!("{} is missing; boot media cannot be built without it", p.display()));
+        }
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    if !exe.with_file_name("ssdclone.exe").is_file() {
+        return Err(format!("ssdclone.exe is not next to {}; the media carries both tools", exe.display()));
+    }
+    let flen = |p: &Path| std::fs::metadata(p).map(|m| m.len()).unwrap_or(0);
+    // the staged image is the source wim plus the injected exes and scripts;
+    // the second free-space check (before copying) uses the real size
+    let est_wim = wim_len + flen(&exe) + flen(&exe.with_file_name("ssdclone.exe"));
+
+    let vols = win::volumes()?;
+    let dest = if let Some(l) = to {
+        let letter = pagefile::parse_letter(l).ok_or("--to needs a drive letter (E:)")?;
+        let root = format!("{letter}\\");
+        let v = vols
+            .iter()
+            .find(|v| win::volume_letters(&v.dev).iter().any(|x| x.eq_ignore_ascii_case(&letter)))
+            .ok_or(format!("no volume mounted at {root}"))?;
+        let (_, fs) = win::volume_info(&v.dev).unwrap_or_else(|| (String::new(), String::new()));
+        // fail closed: a volume on the system disk must be refused, not assumed
+        let sys_disk = win::system_disk()?;
+        let on_system = v.extents.iter().any(|(d, _, _)| *d == sys_disk);
+        let (_, free) = win::volume_space(&v.dev).ok_or(format!("cannot read the free space of {root}"))?;
+        let existing: Vec<String> = media::FILES
+            .iter()
+            .filter(|f| Path::new(&root).join(f).exists())
+            .map(|f| f.to_string())
+            .collect();
+        let disk = v.extents.first().map(|e| e.0).ok_or(format!("{root} has no disk extents"))?;
+        let reclaim = media_reclaim(Path::new(&root));
+        MediaDest::Volume {
+            facts: media::Volume {
+                fs,
+                on_system_disk: on_system,
+                holds_queue: volume_holds_queue(v)?,
+                free,
+                existing,
+                reclaim,
+                overwrite,
+            },
+            root: PathBuf::from(&root),
+            shown: root,
+            disk,
+        }
+    } else {
+        let (root, shown) = match dir {
+            Some(d) => {
+                // the volume lookups below need an absolute path; a relative
+                // one is against the cwd
+                let root = std::path::absolute(PathBuf::from(d)).map_err(|e| format!("{d}: {e}"))?;
+                let shown = root.display().to_string();
+                (root, shown)
+            }
+            // --iso alone: the tree is assembled under the staging work dir
+            // and removed when the .iso is written
+            None => (programdata_dir().join("media").join("out"), "(the staging dir — removed after)".into()),
+        };
+        let dev = volume_for_path(&root)?;
+        let v = volume_by_dev(&vols, &dev, &shown)?;
+        let (_, free) = win::volume_space(&v.dev).ok_or(format!("cannot read the free space of {shown}"))?;
+        let (other, media_files) = if dir.is_some() { dir_facts(&root)? } else { (false, false) };
+        let disk = v.extents.first().map(|e| e.0).ok_or(format!("the volume of {shown} has no disk extents"))?;
+        MediaDest::Folder {
+            facts: media::Folder { other, media_files, overwrite, free, reclaim: media_reclaim(&root) },
+            root,
+            shown,
+            disk,
+        }
+    };
+    let iso = match iso {
+        Some(p) => {
+            let path = PathBuf::from(p);
+            if !path.is_absolute() {
+                return Err("--iso needs an absolute path".into());
+            }
+            match path.parent() {
+                Some(parent) if parent.is_dir() => {}
+                _ => return Err(format!("the folder of {} does not exist", path.display())),
+            }
+            let dev = volume_for_path(&path)?;
+            let v = volume_by_dev(&vols, &dev, p)?;
+            let (_, free) = win::volume_space(&v.dev).ok_or(format!("cannot read the free space of {p}"))?;
+            let disk = v.extents.first().map(|e| e.0).ok_or(format!("the volume of {p} has no disk extents"))?;
+            Some(MediaIso { path, free, disk, oscdimg: oscdimg(), efisys: efisys_bin() })
+        }
+        None => None,
+    };
+
+    // the plan: the four files in write order, sizes and free space
+    let files: Vec<(&str, u64, String)> = vec![
+        (media::FILES[0], flen(&bootmgfw), bootmgfw.display().to_string()),
+        (media::FILES[1], flen(&bootsdi), bootsdi.display().to_string()),
+        (media::FILES[2], est_wim, format!("{wim_src} (staged)")),
+        (media::FILES[3], 0, "generated (bcdedit /createstore)".into()),
+    ];
+    let total: u64 = files.iter().map(|f| f.1).sum();
+    let check = dest.check(est_wim).and_then(|()| match &iso {
+        Some(i) => i.check(est_wim, overwrite),
+        None => Ok(()),
+    });
+
+    // the gate shows the disk the biggest write lands on: the .iso's volume
+    // when one is built, else the tree's
+    let gate_disk = iso.as_ref().map(|i| i.disk).unwrap_or_else(|| dest.disk());
+    let gd = Disk::open(gate_disk, false)?;
+    let id = gd.identity();
+    // what the plan names as the destination: the .iso for --iso alone (the
+    // staging dir is scratch), the tree's root otherwise
+    let target_desc = match dir.is_some() || to.is_some() {
+        true => dest.shown().to_string(),
+        false => iso.as_ref().map(|i| i.path.display().to_string()).unwrap_or_else(|| dest.shown().to_string()),
+    };
+    if json::enabled() {
+        let fj: Vec<(&str, u64, &str)> = files.iter().map(|(p, s, src)| (*p, *s, src.as_str())).collect();
+        json::emit(&json::media_plan(
+            match iso.is_some() && dir.is_none() && to.is_none() {
+                true => "iso",
+                false => dest.kind(),
+            },
+            &target_desc,
+            &wim_src,
+            wim_len,
+            &fj,
+            total,
+            dest.free(),
+            iso.as_ref().map(|i| i.path.display().to_string()).as_deref(),
+            iso.as_ref().and_then(|i| i.oscdimg.as_ref()).map(|p| p.display().to_string()).as_deref(),
+            &id,
+            o.apply,
+        ));
+    } else {
+        println!("media: bootable WinPE media (UEFI x64)");
+        println!("  source : {wim_src} ({})", mib(wim_len));
+        println!("  inject : partmove.exe + ssdclone.exe on PATH, cmd shell (no queue runs)");
+        for (rel, size, src) in &files {
+            println!("    \\{rel:<28} {:>9}  <- {src}", if *size == 0 { "built".to_string() } else { mib(*size) });
+        }
+        println!("  write  : {} ({} free)", dest.shown(), gib(dest.free()));
+        if let Some(i) = &iso {
+            match &i.oscdimg {
+                Some(osc) => println!("  iso    : {} via {}", i.path.display(), osc.display()),
+                None => println!("  iso    : {} (oscdimg.exe not found)", i.path.display()),
+            }
+        }
+        print!("{}", id.render("target"));
+    }
+    check?;
+    if !o.apply {
+        if json::enabled() {
+            json::emit(&json::dry_run());
+        } else {
+            println!("dry run: nothing written (add --apply)");
+        }
+        return Ok(());
+    }
+    let plan_line = format!("media {} <- {} ({})", target_desc, wim_src, mib(total));
+    confirm::gate("partmove", &[("target", &id)], std::slice::from_ref(&plan_line))?;
+    drop(gd);
+
+    let t0 = std::time::Instant::now();
+    let work = programdata_dir().join("media");
+    let r = media_apply(&work, &dest, iso.as_ref(), overwrite, &bootmgfw, &bootsdi);
+    // the staging dir is scratch — cleaned on success and failure alike
+    let _ = std::fs::remove_dir_all(&work);
+    r?;
+    runlog::note(&[plan_line]);
+    done(t0);
+    Ok(())
+}
+
+/// The --apply work after the gate: stage the image, build the store in the
+/// work dir, copy the tree (BCD last), then the .iso.
+fn media_apply(
+    work: &Path,
+    dest: &MediaDest,
+    iso: Option<&MediaIso>,
+    overwrite: bool,
+    bootmgfw: &Path,
+    bootsdi: &Path,
+) -> Result<(), String> {
+    println!("staging the image (DISM mount, inject, commit)...");
+    let (staged, _re) = stage_wim(&work.join("wim"), "boot.wim", inject_media)?;
+    let staged_len = std::fs::metadata(&staged).map_err(|e| format!("{}: {e}", staged.display()))?.len();
+    // the free-space rule again, now against the real staged size
+    dest.check(staged_len)?;
+    if let Some(i) = iso {
+        i.check(staged_len, overwrite)?;
+    }
+    let bcd = work.join("bcd");
+    let store = bcd.display().to_string();
+    println!("building the media's boot store...");
+    win::bcd_media(&store, &media::bcd_createstore(&store))?;
+    for cmd in media::bcd_commands(&store) {
+        win::bcd_media(&store, &cmd)?;
+    }
+    let root = dest.root();
+    // the --iso-alone tree root lives under the scratch dir: a cut-short
+    // earlier run's leftovers must not leak into the next .iso
+    if root.starts_with(work) {
+        let _ = std::fs::remove_dir_all(root);
+    }
+    // --overwrite: the old BCD goes first, so from here until the new one
+    // lands last the tree does not boot at all (never an old store over a
+    // half-replaced image); each old file then goes just before its
+    // replacement is written, which is what lets a stick that holds one image
+    // take the next (the free-space check counted those bytes)
+    let remove = |p: &Path| match std::fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", p.display())),
+    };
+    if overwrite {
+        remove(&root.join(media::FILES[3]))?;
+    }
+    for f in media::FILES {
+        let dst = root.join(f);
+        if let Some(p) = dst.parent() {
+            std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        if overwrite {
+            remove(&root.join(format!("{f}.tmp")))?;
+            remove(&dst)?;
+        }
+        let src = match f {
+            r"EFI\Boot\bootx64.efi" => bootmgfw,
+            r"boot\boot.sdi" => bootsdi,
+            r"sources\boot.wim" => &staged,
+            _ => &bcd,
+        };
+        println!("writing {}", dst.display());
+        copy_durable(src, &dst)?;
+    }
+    if let Some(i) = iso {
+        // an .iso goes through a .tmp name like every other payload file: a
+        // half-built image never lands at the real name
+        let mut tmp = i.path.clone().into_os_string();
+        tmp.push(".tmp");
+        let tmp = PathBuf::from(tmp);
+        let _ = std::fs::remove_file(&tmp);
+        let osc = i.oscdimg.as_deref().ok_or("oscdimg.exe was not found")?;
+        let efi = i.efisys.as_deref().ok_or("efisys.bin was not found")?;
+        let args = media::oscdimg_args(&root.display().to_string(), &efi.display().to_string(), &tmp.display().to_string());
+        println!("oscdimg {}", args.join(" "));
+        win::oscdimg(osc, &args)?;
+        win::rename_durable(&tmp, &i.path)?;
+    }
+    Ok(())
+}
+

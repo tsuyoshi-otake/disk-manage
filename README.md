@@ -35,6 +35,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 | **OS を SSD/HDD に移行** | 起動中の Windows のシステムディスクを VSS スナップショットから別のディスクへ複製し、そのまま起動できるようにする。複製先を大きくするなら C: を広げて複製 (`--grow-c`)。BitLocker を掛けたままの複製も可能 (実験的) | OS の移行 / ディスクのクローン |
 | **ページファイルの移動** | D: のページファイルが縮小を邪魔するとき、C: へ移して再起動するところまで GUI のボタンで行う | — |
 | **起動時実行 (実験的)** | 稼働中の Windows では動かせない移動 (C: を含む) を予約し、次の 1 回の再起動で WinRE を元にしたイメージから実行して Windows に戻る。CLI の `move --preos` のみ | PreOS モード |
+| **WinPE ブートメディア (実験的)** | ローカルの WinRE から、partmove/ssdclone 入りの起動可能な WinPE を作る。Windows が起動しないときの rescue 環境。CLI の `media` のみ、UEFI・x64 専用 | — |
 | **中断した作業を再開** | すべての手順を 1 本のジャーナルに記録し、電源断やエラーで止まっても続きから再開する | — |
 | **ドライブ文字・ラベル・属性** | ドライブ文字の割り当て/削除、ボリュームラベル、GPT パーティションタイプ・属性ビット (隠し/読み取り専用/自動マウントなし) の変更 | ドライブ文字の変更・ラベルの変更・パーティション属性 |
 | **アライメント確認** | 各パーティションが 1 MiB / 4 KiB 境界上にあるか調べ、ずれていれば修正する `move` コマンドを提示する | アライメントの確認 |
@@ -53,7 +54,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
   (下記「検証」)。
 
 まだできないこと (GUI の「今後追加予定」): 移動以外の操作の起動時実行 (移動は CLI の
-`move --preos` で可能、実験的)、WinPE ブートメディア、MBR パーティションの属性変更 (タイプ ID・アクティブフラグ)、システムディスクの MBR ⇔ GPT 変換
+`move --preos` で可能、実験的)、MBR パーティションの属性変更 (タイプ ID・アクティブフラグ)、システムディスクの MBR ⇔ GPT 変換
 (データディスクは [`partmove convert`](#convert-mbr--gpt-変換) で可能)、パーティションの結合・分割
 (コピーは [`partmove copy`](#copy-パーティションのコピー) で可能)。これらは今のところ Windows 標準の
 「ディスクの管理」や市販ソフトを使ってください。
@@ -565,6 +566,43 @@ BitLocker: `-FVE-FS-` ボリュームはこれまでどおり拒否。C: の移�
 プロテクタが有効な場合は、予約を拒否して次の案内を出す (自動では停止しない):
 `manage-bde -protectors -disable C: -RebootCount 2` (2 回の再起動後に自動で再有効化)
 
+## WinPE ブートメディア (`partmove media`) — Windows が起動しないとき用
+
+ローカルの `winre.wim` (PreOS と同じイメージ源) に partmove.exe と ssdclone.exe、
+対話シェルを起動するランチャーを注入した、手動起動の WinPE メディアを作る。
+Windows が起動しなくなったとき、稼働中の Windows に触られたくない操作をすると
+きに使う。キューの自動実行も自動再起動もしない — 起動するとバナー付きの
+コマンドプロンプトが開き、partmove / ssdclone が PATH に入った状態で待つ
+(PreOS のキューが残っていれば `partmove preos-run` で実行できる)。
+UEFI・x64 専用。winre.wim がない環境では PreOS と同じく ADK の手順を案内して拒否。
+
+まずメディアを用意する: FAT32 でフォーマットした USB メモリを自分で作る
+(partmove はフォーマットもパーティション作成もしない)。
+
+```
+partmove media --to E: [--apply] [--overwrite]            # FAT32 ボリュームへ直接書き込み
+partmove media --dir <フォルダ> [--iso <file>] [--apply]  # 空/新規フォルダへツリーを作成
+partmove media --iso <file> [--apply]                    # ADK の oscdimg で .iso まで作成
+```
+
+- `--to`: 既存の FAT32 ボリュームに 4 ファイルのメディアツリー
+  (`\EFI\Boot\bootx64.efi`、`\boot\boot.sdi`、`\sources\boot.wim`、生成した
+  `\EFI\Microsoft\Boot\BCD`) を書き込む。FAT32 以外、システムディスク上の
+  ボリューム、PreOS キューのあるボリューム、空き不足、既存ファイル
+  (`--overwrite` なし) は全部拒否
+- `--dir`: 自分で焼く・変換する用にフォルダへツリーを作成
+- `--iso`: ADK の oscdimg.exe がある環境だけ。UEFI ブートの .iso を作る
+  (何もダウンロードしない。oscdimg か efisys.bin がなければ理由を出して拒否)
+- `--apply` なしでは計画の表示だけ (イメージのソース・各ファイルのサイズ・
+  空き容量)。管理者権限が必要 (DISM でイメージをマウントするため)
+
+Secure Boot: ブートマネージャは Microsoft 署名済みの `bootmgfw.efi`
+(`C:\Windows\Boot\EFI`) をそのまま使うので、Secure Boot が有効なまま起動できる。
+
+通常のメディアは起動時に何も自動実行しない。環境変数 `PARTMOVE_MEDIA_TEST_HOOK=1`
+を付けて作ったときだけ、起動時に全ドライブの `\media-test.cmd` を探して実行する
+テスト用フックが入る (VMware テスト専用。普段使いのメディアでは付けないこと)。
+
 ## 安全設計
 
 | 仕組み | 理由 |
@@ -783,6 +821,9 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
 | PBT (PreOS) | `tests/preos_pbt.rs`: キューの実行をランダムな位置で電源断 → 再開する状態機械。どの時点でも書き込み範囲の外 (キューのあるパーティション含む) は不変、ジャーナルは常に署名付きで読めて同じキューに属し進捗がピース境界にある、パーティションは重ならず MOVING 以外は元の内容のまま、完了後は移動先に元の内容がある。改ざんしたキュー/ジャーナルはディスクに触れずに拒否。ほかにキュー/ジャーナルの置き場 (`pick`) が書き込み範囲と重ならないこと、キューのテキスト形式の往復 | `cargo test --release` |
 | VMware (PreOS) | `tests/vmware/preos-test.ps1`: DISM 展開した Windows 11 を VMware で起動し、ゲストが Data パーティションの `move --preos` を予約 → 再起動 → WinRE 由来のイメージが実行して Windows に戻る → 配置・ハッシュ・`preos --status` を確認。次に予約 → 再起動 → コピー途中でホストが電源を切る → 通常起動で `interrupted` を確認 → `--rearm` → 再開して完了・ハッシュ照合。予約 → `--cancel` で bootsequence も消えることを確認。最後に稼働中の C: 自体を扱う: C: にファイルを書き、512 MiB オンライン縮小 → C: の `+256M` 移動を予約 → 再起動 → 移動した C: から Windows が起動し、位置・ハッシュ・`Repair-Volume -Scan`・WinRE (Enabled)・BCD (`partition=C:`) を確認、後ろの空きへ拡張して再スキャン。データファイルは位置から再計算できる内容 (`preos-data.cs`) で、不一致なら壊れたセクタとその由来を表示 | 管理者 pwsh で `pwsh -File tests\vmware\preos-test.ps1`。修正後は `pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,queue-run,crash,cancel,cmove"` (payload は指定した最初の段からやり直す。C: だけなら `-Stage payload,cmove`。`-KillAfterSec` で電源断の時刻、`-MemMB` で VM のメモリを調整) |
+| PBT (media) | `tests/media_pbt.rs`: ランダムなボリューム/フォルダの条件で、拒否されるはずの対象 (非 FAT32・システムディスク上・キュー保持・空き不足・既存ファイル) に計画が立たないこと、計画の書き込み先が常に 4 つのメディアパスとその `.tmp` に収まること、生成するすべての bcdedit 引数列が `/store <一時パス>` で始まり `{current}`/`{default}` を含まないこと、PreOS の注入セットがリファクタ後もバイト単位で不変なことを確認 | `cargo test --release` |
+| VHDX (media) | `tests/media-vhdx-test.ps1`: FAT32 ボリュームの 2 GB VHDX に `media --to` → 4 ファイルと BCD の中身 (`bcdedit /store ... /enum all` に ramdisk エントリ) を確認 → NTFS・小さすぎるボリューム・既存ファイルあり (`--overwrite` なし) の拒否 → `--dir` の作成と拒否まで確認 | 管理者 pwsh で `pwsh -File tests\media-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
+| VMware (media) | `tests/vmware/media-test.ps1`: メディアを書いた VHD を UEFI VM の唯一のブートディスクにして起動 → WinPE のシェルが起動し、イメージ内で `partmove disks` / `partmove list 0` / ssdclone が PATH から動くことを確認 (メディアは `PARTMOVE_MEDIA_TEST_HOOK=1` で作り、起動時にメディア上の `media-test.cmd` が結果を `media-test.log` に書いて電源を切る。WinRE にはシリアルポートのドライバーがないため。ホストは停止後に VHD を読み取り専用でつないで確認) (注入される exe は静的 CRT ビルド。スクリプトが `target\guest` に作る) | 管理者 pwsh で `pwsh -File tests\vmware\media-test.ps1` (`-Stage media,boot` で分けられる) |
 | VSS (ホスト) | `examples/vss_probe.rs`: 指定したボリュームを 1 つのスナップショットセットに入れ、ライターの状態を表示し、スナップショットデバイスからビットマップとブートセクタを読む (ライブのボリュームと比較)。`--file` でそのファイルがスナップショットにあるか、`--autorecovery` で自動回復ありの場合と比べられる。`--hold` 中に強制終了すれば、VSS がスナップショットを消すことを確認できる | 管理者で `cargo run --release --example vss_probe -- X: [<ボリューム>...] [--autorecovery] [--file <パス>] [--hold <秒>]` |
 
 `src/win.rs` と `src/vss.rs` (Win32 / COM 呼び出し) は VHDX / VMware / ホストの VSS テストでのみ検証している。
@@ -914,8 +955,8 @@ tests/                         PBT (Rust) と VHDX / VMware の結合テスト (
 - **プルリクエスト:** 小さな修正はそのまま、大きな変更は先に Issue で方針を相談してください。
   `cargo test --release` が通ること、ディスクに書き込む処理を変えたら VHDX / VMware のテスト
   (上記「検証」) で確かめたことを書き添えてください。
-- **手伝ってほしいこと:** 「まだできないこと」に挙げた機能 (システムディスクの MBR ⇔ GPT 変換、
-  WinPE ブートメディアなど)、コード署名 ([#8](../../issues/8))、
+- **手伝ってほしいこと:** 「まだできないこと」に挙げた機能 (システムディスクの MBR ⇔ GPT 変換など)、
+  コード署名 ([#8](../../issues/8))、
   Windows 10・NVMe (RST / VMD)・4Kn の物理ディスクでの検証、英語版の README と GUI。
 
 # ライセンス

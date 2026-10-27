@@ -482,6 +482,52 @@ pub fn dry_run() -> Obj {
     event("dry_run")
 }
 
+/// The `plan` event of `partmove media` (`op` is "media"): the winre.wim the
+/// image is staged from, the destination (`dest` is "volume" for --to, "dir"
+/// for --dir, "iso" for --iso alone), the media tree in write order
+/// (files[] — the BCD is always last), the byte total, and the free space
+/// measured on the destination's volume. `iso`/`oscdimg` are set when an .iso
+/// is built (oscdimg:null means it was looked for and not found).
+#[allow(clippy::too_many_arguments)]
+pub fn media_plan(
+    dest: &str,
+    path: &str,
+    wim_source: &str,
+    wim_bytes: u64,
+    files: &[(&str, u64, &str)],
+    bytes: u64,
+    free: u64,
+    iso: Option<&str>,
+    oscdimg: Option<&str>,
+    target: &DiskIdentity,
+    apply: bool,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "media")
+        .str("dest", dest)
+        .str("target", path)
+        .str("wim_source", wim_source)
+        .num("wim_bytes", wim_bytes)
+        .arr(
+            "files",
+            files
+                .iter()
+                .map(|(path, size, src)| {
+                    let mut f = Obj::new();
+                    f.str("path", path).num("bytes", *size).str("src", src);
+                    Val::Obj(f.0)
+                })
+                .collect(),
+        )
+        .num("bytes", bytes)
+        .num("free", free)
+        .opt_str("iso", iso)
+        .opt_str("oscdimg", oscdimg)
+        .set("target_disk", identity(target))
+        .bool("apply", apply);
+    o
+}
+
 /// The `journal` document: whether a journal file holds an interrupted move.
 /// `Err` (the file exists but does not parse) reports exists:true plus `error`.
 pub fn journal_doc(j: Option<&Journal>, parse_error: Option<&str>) -> Obj {
