@@ -42,6 +42,13 @@ pub const LOG_FILE: &str = "run.log";
 pub const WIM_NAME: &str = "preos.wim";
 /// `bcdedit /copy /d` description of the one-shot boot entry.
 pub const BCD_DESC: &str = "disk-manage PreOS";
+/// What the staged image is injected with so its boot runs `partmove
+/// preos-run`: winpeshl.ini's [LaunchApps] first, startnet.cmd as the fallback
+/// when winpeshl.ini is ignored, and `wpeutil reboot` so a dead end returns to
+/// Windows instead of stranding the boot in a shell. The literal bytes are
+/// part of the format — the staging refactor must not change them.
+pub const WINPESHL_INI: &str = "[LaunchApps]\r\nX:\\partmove.exe, preos-run\r\n";
+pub const STARTNET_CMD: &str = "@echo off\r\nX:\\partmove.exe preos-run\r\nwpeutil reboot\r\n";
 
 /// The durable queue/journal record. `steps` is v1-scoped to `Step::Move` only
 /// (Shrink/Extend/Winre* need a live Windows). `done` counts finished steps;

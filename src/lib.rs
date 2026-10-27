@@ -28,6 +28,10 @@ pub mod partops;
 /// PreOS execution (#14): the signed queue file, where it may live, the result
 /// file, and the move-only composite the WinRE-derived boot runs
 pub mod preos;
+/// `media` (#14): hand-booted WinPE media — the four-file tree and its write
+/// order, the target refusal rules, the store-scoped bcdedit/oscdimg argument
+/// lists, and the injected launch files
+pub mod media;
 /// `resize`: shrink/extend one partition in place — direction, the extend
 /// ceiling, and the host-fact checks (NTFS, BitLocker, the Windows shrink floor)
 pub mod resize;

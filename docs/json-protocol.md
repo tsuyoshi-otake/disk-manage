@@ -817,6 +817,39 @@ files when present:
 emits `{"event":"armed","message":"…"}`. A GUI "restart and run" action is just
 `move --preos --apply --yes` followed by a system restart — no extra plumbing.
 
+## `partmove media … --json`
+
+`partmove media (--to <letter>: | --dir <folder> [--iso <file>] | --iso <file>)
+[--overwrite]` builds bootable WinPE media (UEFI x64 only) from the local
+winre.wim. The dry run emits `plan` then `dry_run` like every other command;
+`--apply` re-emits `plan` and goes through the confirmation gate. `dest` is
+`volume` for `--to`, `dir` for `--dir`, `iso` for `--iso` alone (its tree is
+built in a staging dir that is removed afterwards). `files[]` is the media
+tree in write order — the generated BCD is always last — with each file's
+byte size and source description; `bytes` is their total, `free` the
+destination volume's free space. `iso`/`oscdimg` appear when an .iso is
+requested (`oscdimg:null` = looked for, not found). `target_disk` is the disk
+identity the confirmation gate shows (the .iso's volume's disk when an .iso
+is built, else the tree's).
+
+```json
+{"event":"plan","op":"media","dest":"volume","target":"E:\\",
+ "wim_source":"C:\\Windows\\System32\\Recovery\\Winre.wim","wim_bytes":587202560,
+ "files":[
+  {"path":"EFI\\Boot\\bootx64.efi","bytes":1740808,"src":"C:\\Windows\\Boot\\EFI\\bootmgfw.efi"},
+  {"path":"boot\\boot.sdi","bytes":3170304,"src":"C:\\Windows\\Boot\\DVD\\EFI\\boot.sdi"},
+  {"path":"sources\\boot.wim","bytes":592000000,"src":"C:\\Windows\\…\\Winre.wim (staged)"},
+  {"path":"EFI\\Microsoft\\Boot\\BCD","bytes":0,"src":"generated (bcdedit /createstore)"}],
+ "bytes":597000000,"free":15000000000,"target_disk":{"number":3,…},"apply":false}
+{"event":"dry_run"}
+```
+
+Refusals are `error` events like everywhere: non-FAT32 `--to`, a volume on the
+system disk, the PreOS queue's volume, insufficient free space, existing files
+without `--overwrite`, a non-empty `--dir`, a missing oscdimg/efisys.bin for
+`--iso`, a non-elevated shell, a non-x64 build, and a missing winre.wim all
+fail before anything is staged or written.
+
 ## Deviations from GUI-SPEC (authoritative list)
 
 1. `volumes_error` on `disks`/`list` documents (volume enumeration failure reporting).
@@ -856,3 +889,5 @@ emits `{"event":"armed","message":"…"}`. A GUI "restart and run" action is jus
     `hibernate` / `shadows` sections.
 18. The whole PreOS section: `queue`/`queued` events on `move --preos`, the
     `preos --status` document, and `cancelled`/`armed` events.
+19. The whole `media` section: the `media` `plan` event with its `dest`/
+    `files[]`/`wim_source`/`iso`/`oscdimg` fields.

@@ -1812,6 +1812,77 @@ pub fn bcd_delete(entry: &str) -> Result<(), String> {
     bcdedit(&["/delete", entry]).map(|_| ())
 }
 
+/// Run one bcdedit command of the media build's list (partmove::media builds
+/// the full arg vectors). Every one must already be scoped to `store` —
+/// `/createstore <store>` creates the file, everything else carries
+/// `/store <store>` first — and the well-known system-store objects must never
+/// appear as operands. A list that fails the check is refused before bcdedit
+/// sees it: the system store is never in reach here.
+pub fn bcd_media(store: &str, args: &[String]) -> Result<(), String> {
+    let scoped = match args.first().map(String::as_str) {
+        Some("/createstore") => args.len() == 2 && args[1] == store,
+        Some("/store") => args.len() >= 3 && args[1] == store,
+        _ => false,
+    };
+    if !scoped || args.iter().any(|a| a == "{current}" || a == "{default}") {
+        return Err(format!("a media bcdedit command escaped its store: {}", args.join(" ")));
+    }
+    let v: Vec<&str> = args.iter().map(String::as_str).collect();
+    bcdedit(&v).map(|_| ())
+}
+
+/// Whether this process runs elevated — `media` refuses early when it is not
+/// (DISM and bcdedit would fail later anyway, with less clear errors).
+pub fn is_elevated() -> bool {
+    use windows_sys::Win32::Security::{GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY};
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    unsafe {
+        let mut tok = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut tok) == 0 {
+            return false;
+        }
+        let tok = Handle(tok);
+        let mut e: TOKEN_ELEVATION = std::mem::zeroed();
+        let mut n = 0u32;
+        GetTokenInformation(
+            tok.0,
+            TokenElevation,
+            &mut e as *mut _ as *mut std::ffi::c_void,
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut n,
+        ) != 0
+            && e.TokenIsElevated != 0
+    }
+}
+
+/// `\\?\Volume{guid}` (no trailing slash) of the volume `path` lives on, for
+/// the media --dir/--iso free-space and gate lookups. `path` itself may not
+/// exist yet; its volume root always does.
+pub fn volume_of_path(path: &Path) -> Result<String, String> {
+    use std::os::windows::ffi::OsStrExt;
+    let p: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut root = [0u16; 1024];
+    if unsafe { GetVolumePathNameW(p.as_ptr(), root.as_mut_ptr(), root.len() as u32) } == 0 {
+        return Err(last_err(&format!("volume of {}", path.display())));
+    }
+    let mut name = [0u16; 64];
+    if unsafe { GetVolumeNameForVolumeMountPointW(root.as_ptr(), name.as_mut_ptr(), name.len() as u32) } == 0 {
+        return Err(last_err(&format!("volume name of {}", wide_string(&root))));
+    }
+    Ok(wide_string(&name).trim_end_matches('\\').to_string())
+}
+
+/// The ADK's oscdimg with `args` (partmove::media builds the list); the output
+/// text on failure, like bcdedit/dism.
+pub fn oscdimg(exe: &Path, args: &[String]) -> Result<(), String> {
+    use std::process::Command;
+    match Command::new(exe).args(args).output() {
+        Ok(o) if o.status.success() => Ok(()),
+        Ok(o) => Err(format!("oscdimg: {}{}", String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim())),
+        Err(e) => Err(format!("oscdimg: {e}")),
+    }
+}
+
 /// `dism` with args (callers pass /English where useful); like bcdedit.
 pub fn dism(args: &[&str]) -> Result<String, String> {
     use std::process::Command;
