@@ -23,14 +23,16 @@ fn arb_volume() -> impl Strategy<Value = media::Volume> {
         any::<bool>(),
         any::<u64>(),
         prop::collection::vec(prop::sample::select(media::FILES.to_vec()).prop_map(String::from), 0..=4),
+        0u64..4 << 30,
         any::<bool>(),
     )
-        .prop_map(|(fs, system, queue, free, existing, overwrite)| media::Volume {
+        .prop_map(|(fs, system, queue, free, existing, reclaim, overwrite)| media::Volume {
             fs: fs.to_string(),
             on_system_disk: system,
             holds_queue: queue,
             free,
             existing,
+            reclaim,
             overwrite,
         })
 }
@@ -65,13 +67,15 @@ fn arb_rel() -> impl Strategy<Value = (String, bool)> {
 proptest! {
     /// A random --to volume: the check passes iff every refusal condition is
     /// clear — FAT32, off the system disk, off the queue's partition, room for
-    /// the image + margin, and no existing media file without --overwrite.
+    /// the image + margin (counting what --overwrite deletes first), and no
+    /// existing media file without --overwrite.
     #[test]
     fn volume_check_iff_rules(v in arb_volume(), wim in 0u64..4 << 30) {
+        let room = if v.overwrite { v.free.saturating_add(v.reclaim) } else { v.free };
         let ok = v.fs == "FAT32"
             && !v.on_system_disk
             && !v.holds_queue
-            && v.free >= wim + media::MARGIN
+            && room >= wim + media::MARGIN
             && (v.existing.is_empty() || v.overwrite);
         prop_assert_eq!(media::check_volume(&v, wim).is_ok(), ok, "{:?} wim={}", v, wim);
     }
@@ -84,10 +88,12 @@ proptest! {
         media_files in any::<bool>(),
         overwrite in any::<bool>(),
         free in any::<u64>(),
+        reclaim in 0u64..4 << 30,
         wim in 0u64..4 << 30,
     ) {
-        let f = media::Folder { other, media_files, overwrite, free };
-        let ok = !other && (!media_files || overwrite) && free >= wim + media::MARGIN;
+        let f = media::Folder { other, media_files, overwrite, free, reclaim };
+        let room = if overwrite { free.saturating_add(reclaim) } else { free };
+        let ok = !other && (!media_files || overwrite) && room >= wim + media::MARGIN;
         prop_assert_eq!(media::check_folder(&f, wim).is_ok(), ok);
     }
 
@@ -157,9 +163,11 @@ proptest! {
     /// never runs a queue or reboots by itself — preos-run is only named in
     /// banner text, winpeshl.ini and startnet.cmd cannot contain it.
     #[test]
-    fn launch_files_never_autorun(version in r"[0-9]+\.[0-9]+\.[0-9]+") {
-        let b = media::banner_cmd(&version);
+    fn launch_files_never_autorun(version in r"[0-9]+\.[0-9]+\.[0-9]+", hook in any::<bool>()) {
+        let b = media::banner_cmd(&version, hook);
         prop_assert!(b.contains(&version));
+        // the test hook (a script from any volume) only when asked for
+        prop_assert_eq!(b.contains("media-test.cmd"), hook);
         prop_assert!(!media::WINPESHL_INI.contains("preos"));
         prop_assert!(!media::STARTNET_CMD.contains("preos"));
         for f in [media::WINPESHL_INI, media::STARTNET_CMD, b.as_str()] {

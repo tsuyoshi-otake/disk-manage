@@ -4104,6 +4104,9 @@ fn stage_wim(
             std::fs::copy(&src, &staged).map_err(|e| format!("copy {}: {e}", src.display()))?;
         }
     }
+    // the copy keeps winre.wim's hidden + system attributes; the staged image
+    // is our own file (and lands on the user's media as a plain boot.wim)
+    win::set_normal_attributes(&staged)?;
     let mnt = work.join("mnt");
     std::fs::create_dir_all(&mnt).map_err(|e| format!("{e}"))?;
     win::dism_mount(&staged, &mnt)?;
@@ -4709,6 +4712,17 @@ fn efisys_bin() -> Option<PathBuf> {
     oscdimg().and_then(|o| o.parent().map(|p| p.join("efisys.bin"))).filter(|p| p.is_file())
 }
 
+/// Bytes the media files (and stale .tmp siblings) under `root` take — what an
+/// --overwrite run frees by deleting them before it writes.
+fn media_reclaim(root: &Path) -> u64 {
+    media::FILES
+        .iter()
+        .flat_map(|f| [root.join(f), root.join(format!("{f}.tmp"))])
+        .filter_map(|p| std::fs::metadata(p).ok())
+        .map(|m| m.len())
+        .sum()
+}
+
 /// The media injection set: both tools into \Windows\System32 (PATH covers
 /// it), the banner at the image root (X:\media-banner.cmd), and the two
 /// launchers — an interactive shell, never an auto-run queue or a reboot.
@@ -4725,7 +4739,10 @@ fn inject_media(mnt: &Path) -> Result<(), String> {
     std::fs::copy(&ss, sys32.join("ssdclone.exe")).map_err(|e| format!("inject ssdclone.exe: {e}"))?;
     std::fs::write(sys32.join("winpeshl.ini"), media::WINPESHL_INI).map_err(|e| format!("winpeshl.ini: {e}"))?;
     std::fs::write(sys32.join("startnet.cmd"), media::STARTNET_CMD).map_err(|e| format!("startnet.cmd: {e}"))?;
-    std::fs::write(mnt.join("media-banner.cmd"), media::banner_cmd(env!("CARGO_PKG_VERSION")))
+    // the VMware test's keyboardless hook: only when whoever builds the media
+    // asks for it (tests\vmware\media-test.ps1 sets the variable), never by default
+    let hook = std::env::var_os("PARTMOVE_MEDIA_TEST_HOOK").is_some_and(|v| v == "1");
+    std::fs::write(mnt.join("media-banner.cmd"), media::banner_cmd(env!("CARGO_PKG_VERSION"), hook))
         .map_err(|e| format!("media-banner.cmd: {e}"))?;
     Ok(())
 }
@@ -4793,8 +4810,17 @@ fn cmd_media(args: &[String]) -> Result<(), String> {
             .map(|f| f.to_string())
             .collect();
         let disk = v.extents.first().map(|e| e.0).ok_or(format!("{root} has no disk extents"))?;
+        let reclaim = media_reclaim(Path::new(&root));
         MediaDest::Volume {
-            facts: media::Volume { fs, on_system_disk: on_system, holds_queue: volume_holds_queue(v)?, free, existing, overwrite },
+            facts: media::Volume {
+                fs,
+                on_system_disk: on_system,
+                holds_queue: volume_holds_queue(v)?,
+                free,
+                existing,
+                reclaim,
+                overwrite,
+            },
             root: PathBuf::from(&root),
             shown: root,
             disk,
@@ -4818,7 +4844,7 @@ fn cmd_media(args: &[String]) -> Result<(), String> {
         let (other, media_files) = if dir.is_some() { dir_facts(&root)? } else { (false, false) };
         let disk = v.extents.first().map(|e| e.0).ok_or(format!("the volume of {shown} has no disk extents"))?;
         MediaDest::Folder {
-            facts: media::Folder { other, media_files, overwrite, free },
+            facts: media::Folder { other, media_files, overwrite, free, reclaim: media_reclaim(&root) },
             root,
             shown,
             disk,
@@ -4956,10 +4982,27 @@ fn media_apply(
     if root.starts_with(work) {
         let _ = std::fs::remove_dir_all(root);
     }
+    // --overwrite: the old BCD goes first, so from here until the new one
+    // lands last the tree does not boot at all (never an old store over a
+    // half-replaced image); each old file then goes just before its
+    // replacement is written, which is what lets a stick that holds one image
+    // take the next (the free-space check counted those bytes)
+    let remove = |p: &Path| match std::fs::remove_file(p) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {e}", p.display())),
+    };
+    if overwrite {
+        remove(&root.join(media::FILES[3]))?;
+    }
     for f in media::FILES {
         let dst = root.join(f);
         if let Some(p) = dst.parent() {
             std::fs::create_dir_all(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+        if overwrite {
+            remove(&root.join(format!("{f}.tmp")))?;
+            remove(&dst)?;
         }
         let src = match f {
             r"EFI\Boot\bootx64.efi" => bootmgfw,

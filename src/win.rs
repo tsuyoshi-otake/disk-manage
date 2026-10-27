@@ -1046,6 +1046,16 @@ impl Disk {
     }
 }
 
+/// Clear a file's hidden / system / read-only attributes (FILE_ATTRIBUTE_NORMAL).
+pub fn set_normal_attributes(path: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Storage::FileSystem::{SetFileAttributesW, FILE_ATTRIBUTE_NORMAL};
+    let p = wide(&path.display().to_string());
+    if unsafe { SetFileAttributesW(p.as_ptr(), FILE_ATTRIBUTE_NORMAL) } == 0 {
+        return Err(last_err(&format!("attributes of {}", path.display())));
+    }
+    Ok(())
+}
+
 /// Rename like `std::fs::rename`, but durable: MOVEFILE_WRITE_THROUGH makes the rename
 /// itself reach the disk before returning. A plain rename can be lost to a power failure
 /// (directory metadata is only cached), which would roll a journal back to an older state.

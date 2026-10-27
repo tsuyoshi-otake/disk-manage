@@ -599,6 +599,10 @@ partmove media --iso <file> [--apply]                    # ADK の oscdimg で .
 Secure Boot: ブートマネージャは Microsoft 署名済みの `bootmgfw.efi`
 (`C:\Windows\Boot\EFI`) をそのまま使うので、Secure Boot が有効なまま起動できる。
 
+通常のメディアは起動時に何も自動実行しない。環境変数 `PARTMOVE_MEDIA_TEST_HOOK=1`
+を付けて作ったときだけ、起動時に全ドライブの `\media-test.cmd` を探して実行する
+テスト用フックが入る (VMware テスト専用。普段使いのメディアでは付けないこと)。
+
 ## 安全設計
 
 | 仕組み | 理由 |
@@ -819,7 +823,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VMware (PreOS) | `tests/vmware/preos-test.ps1`: DISM 展開した Windows 11 を VMware で起動し、ゲストが Data パーティションの `move --preos` を予約 → 再起動 → WinRE 由来のイメージが実行して Windows に戻る → 配置・ハッシュ・`preos --status` を確認。次に予約 → 再起動 → コピー途中でホストが電源を切る → 通常起動で `interrupted` を確認 → `--rearm` → 再開して完了・ハッシュ照合。最後に予約 → `--cancel` で bootsequence も消えることを確認。データファイルは位置から再計算できる内容 (`preos-data.cs`) で、不一致なら壊れたセクタとその由来を表示 | 管理者 pwsh で `pwsh -File tests\vmware\preos-test.ps1`。修正後は `pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,queue-run,crash,cancel"` (`-KillAfterSec` で電源断の時刻、`-MemMB` で VM のメモリを調整) |
 | PBT (media) | `tests/media_pbt.rs`: ランダムなボリューム/フォルダの条件で、拒否されるはずの対象 (非 FAT32・システムディスク上・キュー保持・空き不足・既存ファイル) に計画が立たないこと、計画の書き込み先が常に 4 つのメディアパスとその `.tmp` に収まること、生成するすべての bcdedit 引数列が `/store <一時パス>` で始まり `{current}`/`{default}` を含まないこと、PreOS の注入セットがリファクタ後もバイト単位で不変なことを確認 | `cargo test --release` |
 | VHDX (media) | `tests/media-vhdx-test.ps1`: FAT32 ボリュームの 2 GB VHDX に `media --to` → 4 ファイルと BCD の中身 (`bcdedit /store ... /enum all` に ramdisk エントリ) を確認 → NTFS・小さすぎるボリューム・既存ファイルあり (`--overwrite` なし) の拒否 → `--dir` の作成と拒否まで確認 | 管理者 pwsh で `pwsh -File tests\media-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
-| VMware (media) | `tests/vmware/media-test.ps1`: メディアを書いた VHD を UEFI VM の唯一のブートディスクにして起動 → バナーがシリアルポートに届くこと、イメージ内で `partmove disks` / `partmove list 0` / ssdclone が PATH から動くことを確認 (注入される exe は静的 CRT ビルド。スクリプトが `target\guest` に作る) | 管理者 pwsh で `pwsh -File tests\vmware\media-test.ps1` (`-Stage media,boot` で分けられる) |
+| VMware (media) | `tests/vmware/media-test.ps1`: メディアを書いた VHD を UEFI VM の唯一のブートディスクにして起動 → WinPE のシェルが起動し、イメージ内で `partmove disks` / `partmove list 0` / ssdclone が PATH から動くことを確認 (メディアは `PARTMOVE_MEDIA_TEST_HOOK=1` で作り、起動時にメディア上の `media-test.cmd` が結果を `media-test.log` に書いて電源を切る。WinRE にはシリアルポートのドライバーがないため。ホストは停止後に VHD を読み取り専用でつないで確認) (注入される exe は静的 CRT ビルド。スクリプトが `target\guest` に作る) | 管理者 pwsh で `pwsh -File tests\vmware\media-test.ps1` (`-Stage media,boot` で分けられる) |
 | VSS (ホスト) | `examples/vss_probe.rs`: 指定したボリュームを 1 つのスナップショットセットに入れ、ライターの状態を表示し、スナップショットデバイスからビットマップとブートセクタを読む (ライブのボリュームと比較)。`--file` でそのファイルがスナップショットにあるか、`--autorecovery` で自動回復ありの場合と比べられる。`--hold` 中に強制終了すれば、VSS がスナップショットを消すことを確認できる | 管理者で `cargo run --release --example vss_probe -- X: [<ボリューム>...] [--autorecovery] [--file <パス>] [--hold <秒>]` |
 
 `src/win.rs` と `src/vss.rs` (Win32 / COM 呼び出し) は VHDX / VMware / ホストの VSS テストでのみ検証している。

@@ -105,7 +105,12 @@ assign letter=$ntfsLetter
     }
 
     Write-Host "--- refuse: existing files without --overwrite"
-    Assert-Refused 'already' $letter 'media', '--to', "${letter}:", '--apply', '--yes'
+    # the tree is there on purpose: the refusal must leave it exactly as it was
+    $before = Get-FileHash -Algorithm SHA256 "${letter}:\EFI\Microsoft\Boot\BCD", "${letter}:\sources\boot.wim"
+    Assert-Refused 'already' '' 'media', '--to', "${letter}:", '--apply', '--yes'
+    $after = Get-FileHash -Algorithm SHA256 "${letter}:\EFI\Microsoft\Boot\BCD", "${letter}:\sources\boot.wim"
+    if (($before.Hash -join ',') -ne ($after.Hash -join ',')) { throw "a refused run changed the existing media" }
+    Assert-MediaTree "${letter}:\"
     # with --overwrite the existing tree is fine; an unrelated file on the
     # volume is not a destination path and survives
     Set-Content "${letter}:\keep-me.txt" 'hi'

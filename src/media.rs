@@ -48,8 +48,18 @@ pub struct Volume {
     pub free: u64,
     /// media destination paths already present (listed in the refusal)
     pub existing: Vec<String>,
+    /// bytes those existing media files (and stale .tmp siblings) take: an
+    /// --overwrite run deletes each before writing its replacement
+    pub reclaim: u64,
     /// --overwrite given
     pub overwrite: bool,
+}
+
+/// Free space a destination offers the media: what is free, plus what the
+/// replaced media files give back under --overwrite (the apply deletes each
+/// one before writing it, so a stick that holds one image can take the next).
+fn room(free: u64, reclaim: u64, overwrite: bool) -> u64 {
+    if overwrite { free.saturating_add(reclaim) } else { free }
 }
 
 /// Err when the volume may not take the media.
@@ -66,16 +76,17 @@ pub fn check_volume(v: &Volume, wim: u64) -> Result<(), String> {
     if v.holds_queue {
         return Err("the volume holds the PreOS queue; pick another one".into());
     }
+    if !v.existing.is_empty() && !v.overwrite {
+        return Err(format!("the volume already has {} (use --overwrite to replace it)", v.existing.join(", ")));
+    }
     let need = wim + MARGIN;
-    if v.free < need {
+    let have = room(v.free, v.reclaim, v.overwrite);
+    if have < need {
         return Err(format!(
             "not enough free space: the media needs {} MiB, the volume has {} MiB free",
             need / MIB,
-            v.free / MIB
+            have / MIB
         ));
-    }
-    if !v.existing.is_empty() && !v.overwrite {
-        return Err(format!("the volume already has {} (use --overwrite to replace it)", v.existing.join(", ")));
     }
     Ok(())
 }
@@ -91,6 +102,8 @@ pub struct Folder {
     pub overwrite: bool,
     /// free bytes of the volume the folder is on
     pub free: u64,
+    /// bytes the existing media files take (given back under --overwrite)
+    pub reclaim: u64,
 }
 
 /// Err when the folder may not take the tree.
@@ -102,11 +115,12 @@ pub fn check_folder(f: &Folder, wim: u64) -> Result<(), String> {
         return Err("the folder already holds media files (use --overwrite to rebuild it)".into());
     }
     let need = wim + MARGIN;
-    if f.free < need {
+    let have = room(f.free, f.reclaim, f.overwrite);
+    if have < need {
         return Err(format!(
             "not enough free space: the media needs {} MiB, the volume has {} MiB free",
             need / MIB,
-            f.free / MIB
+            have / MIB
         ));
     }
     Ok(())
@@ -216,31 +230,38 @@ pub const STARTNET_CMD: &str = "@echo off\r\nwpeinit\r\ncall X:\\media-banner.cm
 
 /// X:\media-banner.cmd — the sign-on every launcher path shows. `version` is
 /// baked in at inject time. The banner mirrors itself on COM1 for headless/VM
-/// runs (silently skipped when no serial port exists), then runs the
-/// maintainer's media-test.cmd hook so the VMware test can drive the shell
-/// without a keyboard.
-pub fn banner_cmd(version: &str) -> String {
-    [
+/// runs (silently skipped when no serial port exists). With `test_hook` (only
+/// the VMware test asks for it, see main.rs) it then runs media-test.cmd from
+/// any volume so the test can drive the shell without a keyboard — never in
+/// real media: a script any user could drop on a data volume would run in the
+/// WinPE shell of whoever boots the media.
+pub fn banner_cmd(version: &str, test_hook: bool) -> String {
+    let title = format!("echo  disk-manage WinPE media  (partmove {version} / ssdclone)");
+    let com = format!("    echo disk-manage WinPE media, partmove {version} > COM1");
+    let mut lines = vec![
         "@echo off",
         "echo ======================================================",
-        &format!("echo  disk-manage WinPE media  (partmove {version} / ssdclone)"),
+        &title,
         "echo  partmove and ssdclone are on PATH.",
         "echo  A move queued for PreOS runs with:  partmove preos-run",
         "echo ======================================================",
         "rem The same banner on COM1 for headless runs; skipped without one.",
         "mode com1 baud=115200 >nul 2>&1",
         "if not errorlevel 1 (",
-        &format!("    echo disk-manage WinPE media, partmove {version} > COM1"),
+        &com,
         "    echo partmove / ssdclone are on PATH; queued move: partmove preos-run > COM1",
         ")",
-        "rem Test hook: media-test.cmd on any volume runs here (the VMware test",
-        "rem drops it on the media next to the tree to drive the shell).",
-        "for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (",
-        "    if exist %%d:\\media-test.cmd call %%d:\\media-test.cmd",
-        ")",
-    ]
-    .join("\r\n")
-        + "\r\n"
+    ];
+    if test_hook {
+        lines.extend([
+            "rem Test hook: media-test.cmd on any volume runs here (the VMware test",
+            "rem drops it on the media next to the tree to drive the shell).",
+            "for %%d in (C D E F G H I J K L M N O P Q R S T U V W X Y Z) do (",
+            "    if exist %%d:\\media-test.cmd call %%d:\\media-test.cmd",
+            ")",
+        ]);
+    }
+    lines.join("\r\n") + "\r\n"
 }
 
 #[cfg(test)]
@@ -265,6 +286,7 @@ mod tests {
             holds_queue: false,
             free: 2 << 30,
             existing: vec![],
+            reclaim: 0,
             overwrite: false,
         };
         assert!(check_volume(&good, 400 * MIB).is_ok());
@@ -289,11 +311,18 @@ mod tests {
         v.existing = vec![r"sources\boot.wim".into()];
         v.overwrite = true;
         assert!(check_volume(&v, 400 * MIB).is_ok());
+        // a stick already full with the previous image: --overwrite gets that
+        // image's bytes back, without it the existing files are the refusal
+        v.free = 100 * MIB;
+        v.reclaim = 450 * MIB;
+        assert!(check_volume(&v, 400 * MIB).is_ok());
+        v.overwrite = false;
+        assert!(check_volume(&v, 400 * MIB).unwrap_err().contains("already"));
     }
 
     #[test]
     fn folder_refusals() {
-        let good = Folder { other: false, media_files: false, overwrite: false, free: 2 << 30 };
+        let good = Folder { other: false, media_files: false, overwrite: false, free: 2 << 30, reclaim: 0 };
         assert!(check_folder(&good, 400 * MIB).is_ok());
         assert!(check_folder(&Folder { other: true, ..good.clone() }, 400 * MIB).is_err());
         assert!(check_folder(&Folder { media_files: true, ..good.clone() }, 400 * MIB).is_err());
@@ -384,13 +413,16 @@ mod tests {
         assert!(STARTNET_CMD.contains("media-banner.cmd"));
         assert!(STARTNET_CMD.ends_with("cmd\r\n"));
         // the banner: version, PATH claim, the queued-move hint, serial, hook
-        let b = banner_cmd("1.2.3");
+        let b = banner_cmd("1.2.3", false);
         assert!(b.contains("partmove 1.2.3"));
         assert!(b.contains("on PATH"));
         assert!(b.contains("partmove preos-run"));
         assert!(b.contains("COM1"));
-        assert!(b.contains("media-test.cmd"));
+        // real media never runs a script found on some volume
+        assert!(!b.contains("media-test.cmd"));
         assert!(b.ends_with("\r\n"));
+        let t = banner_cmd("1.2.3", true);
+        assert!(t.starts_with(&b) && t.contains("call %%d:\\media-test.cmd"));
         // nothing in the media launch set reboots or runs a queue by itself
         for f in [WINPESHL_INI, STARTNET_CMD, &b] {
             assert!(!f.contains("wpeutil"), "{f}");
