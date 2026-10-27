@@ -6,7 +6,7 @@
 # part; its serial output lands in <Dir>\serial-preos-*.log as `guest | ...`.
 #
 # Elevated, from the repo root:  pwsh -File tests\vmware\preos-test.ps1 [-Stage <stage>[,<stage>...]]
-#   all (default): build, provision, payload, queue-run, crash, cancel
+#   all (default): build, provision, payload, queue-run, crash, cancel, cmove
 #   build:     fixed VHD (ESP, MSR, Windows, Recovery, Data + free tail) + DISM apply, then provision
 #   provision: boot files, WinRE, payload, unattend; detach -> VMDK descriptor
 #   payload:   new partmove.exe + preos-guest.ps1 into the installed disk (re-test after a change)
@@ -16,12 +16,19 @@
 #              (power loss), boots normally, the guest checks `interrupted`, --rearm, resumes
 #   cancel:    guest queues a move then `preos --cancel` before any restart; the next boot
 #              must be a plain Windows boot (nothing queued), then powers off
+#   cmove:     the running Windows' own C: — the guest writes tagged files on C:, shrinks C:
+#              by 512 MiB (online `resize`), queues `move --preos` of C: by +256 MiB and
+#              restarts; Windows must then boot from the moved C: and the guest verifies its
+#              offset, the files, `Repair-Volume -Scan`, WinRE and the BCD, then extends C:
+#              back into the free space behind it
+# payload restarts the guest's phases at the first stage listed (so `-Stage payload,cmove`
+# runs only that one)
 param(
     [string]$Iso = 'X:\Download\win11eval\win11-26h2-enterprise-eval-en-us.iso',
     [int]$ImageIndex = 1,
     [string]$Dir = 'X:\Virtual Machines\preos-test',
     [int]$SourceGB = 40,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'cancel')] [string[]]$Stage = 'all',
+    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'cancel', 'cmove')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 120,
     # seconds to wait after the guest's restart-for-PreOS line before the hard
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
@@ -257,8 +264,10 @@ function Payload {
             $data = Get-Partition -DiskNumber $n -PartitionNumber $data.PartitionNumber
         }
         Write-TestData "$($data.DriveLetter):"
-        # a re-test starts the guest's phases over
-        Set-Content -Encoding ascii "$($win.DriveLetter):\ssdtest\mode" 'queue-run-1'
+        # a re-test starts the guest's phases over, at the first stage asked for
+        $first = @('queue-run', 'crash', 'cancel', 'cmove') | Where-Object { Has $_ } | Select-Object -First 1
+        if (-not $first) { $first = 'queue-run' }
+        Set-Content -Encoding ascii "$($win.DriveLetter):\ssdtest\mode" "$first-1"
         Write-Host "refreshed $($win.DriveLetter):\ssdtest"
     } finally { Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk" }
 }
@@ -328,5 +337,9 @@ if (Has 'all', 'crash') {
 if (Has 'all', 'cancel') {
     Write-Vmx 'serial-preos-cancel.log'
     Start-Vm 'serial-preos-cancel.log' 'PHASE cancel OK'
-    Write-Host 'PASS: queue-run + crash-resume + cancel all verified'
 }
+if (Has 'all', 'cmove') {
+    Write-Vmx 'serial-preos-cmove.log'
+    Start-Vm 'serial-preos-cmove.log' 'PHASE cmove OK'
+}
+Write-Host "PASS: $($Stage -join ', ') verified"

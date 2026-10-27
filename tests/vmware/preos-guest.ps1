@@ -7,6 +7,7 @@
 # crash-1     -> restart -> [host powers the VM off mid-PreOS]
 # crash-2     -> --rearm -> restart -> [PreOS resumes] -> crash-3 -> off
 # cancel-1    -> off
+# cmove-1     -> shrink C:, queue C: +256MiB -> restart -> [PreOS moves C:] -> cmove-2 -> off
 param([string]$Event = 'startup')
 $ErrorActionPreference = 'Continue'
 $dir = 'C:\ssdtest'
@@ -167,7 +168,57 @@ switch ($mode) {
         if ($st -notmatch 'no PreOS queue') { Fail "still queued after --cancel: $st" }
         $bm = (& bcdedit.exe /enum '{bootmgr}' | Out-String)
         if ($bm -match 'bootsequence') { Fail "bootsequence still armed after --cancel" }
+        Set-Content -Encoding ascii "$dir\mode" 'cmove-1'
         Say 'PHASE cancel OK'
+        Off
+    }
+    'cmove-1' {
+        # the running Windows' own partition: tagged files on it, then make room
+        # behind it (online shrink) and queue the move into that room
+        if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
+        $c = Get-Partition -DriveLetter C
+        New-Item -ItemType Directory -Force "$dir\cdata" | Out-Null
+        if (-not ('PreosData' -as [type])) { Add-Type -Path "$dir\preos-data.cs" }
+        foreach ($i in 101..104) { [IO.File]::WriteAllBytes("$dir\cdata\data$i.bin", [PreosData]::Make($i, 64MB)) }
+        Hashes "$dir\cdata" | Export-Csv -NoTypeInformation "$dir\chashes.csv"
+        Say "shrinking C: (disk $($c.DiskNumber) part #$($c.PartitionNumber)) by 512MiB"
+        Pm resize $c.DiskNumber $c.PartitionNumber --by -512M --apply --yes --allow-system-disk
+        $c = Get-Partition -DriveLetter C
+        Set-Content "$dir\c-offset.txt" $c.Offset
+        Say "queueing: move C: (offset $($c.Offset)) by +256MiB"
+        Pm move $c.DiskNumber $c.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
+        if ((Status) -notmatch 'queued') { Fail "C: move not queued" }
+        Set-Content -Encoding ascii "$dir\mode" 'cmove-2'
+        Restart
+    }
+    'cmove-2' {
+        # this boot itself is the main check: Windows came up from the moved C:
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "status not done after the C: move: $st" }
+        $off = [int64](Get-Content "$dir\c-offset.txt")
+        $c = Get-Partition -DriveLetter C
+        if ($c.Offset -ne $off + 268435456) { Fail "C: is at $($c.Offset), expected $($off + 268435456)" }
+        $a = (Hashes "$dir\cdata" | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        $b = (Import-Csv "$dir\chashes.csv" | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        if ($a -ne $b) {
+            Get-ChildItem "$dir\cdata" -File | ForEach-Object { Damage $_.FullName }
+            Fail "files on C: changed"
+        }
+        Say "C: at $($c.Offset) (+268435456), $((Get-ChildItem "$dir\cdata" -File).Count) files intact"
+        $scan = Repair-Volume -DriveLetter C -Scan
+        Say "Repair-Volume -Scan C: $scan"
+        if ("$scan" -ne 'NoErrorsFound') { Fail "C: scan: $scan" }
+        $re = (& reagentc.exe /info | Out-String)
+        Say $re
+        if ($re -notmatch 'Enabled') { Fail 'WinRE not enabled after the C: move' }
+        $bcd = (& bcdedit.exe /enum '{current}' | Out-String)
+        Say $bcd
+        if ($bcd -notmatch 'partition=C:') { Fail 'the boot entry does not point at C:' }
+        # the room left behind C: (512 - 256 MiB): extend into it, as a user would
+        Pm resize $c.DiskNumber $c.PartitionNumber --by +256M --apply --yes --allow-system-disk
+        $scan = Repair-Volume -DriveLetter C -Scan
+        if ("$scan" -ne 'NoErrorsFound') { Fail "C: scan after extend: $scan" }
+        Say 'PHASE cmove OK'
         Off
     }
     default { Fail "unknown mode $mode" }
