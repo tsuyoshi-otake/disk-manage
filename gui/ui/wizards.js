@@ -5,6 +5,7 @@ import { fmtBytes, fmtMiB, fmtRate, fmtDuration, eta, pct } from './fmt.js';
 import * as guide from './guide.js';
 import { h, chip, btn, callout, diskBar, partTable, stepper, toggleCard, radioDiskCard, confirmDialog, pageHeader, diskMeta, segmentsOf } from './components.js';
 import { invoke, isMock } from './backend.js';
+import { askReboot } from './preos.js';
 
 const CLONE_STEPS = [S.step.cloneSource, S.step.cloneTarget, S.step.cloneOptions, S.step.clonePlan, S.step.cloneRun, S.step.cloneDone];
 const MOVE_STEPS = [S.step.moveDisk, S.step.movePart, S.step.moveTo, S.step.movePlan, S.step.moveRun, S.step.moveDone];
@@ -291,15 +292,23 @@ function startCloneRun(ctx, st) {
 
 // GUI-side movability mirror of partmove's checks: a volume the tool can
 // lock+dismount (rules out EFI/MSR), not mid-move. On the running system disk
-// only volumes Windows lets go of are offered (not C:, EFI, MSR); those runs
-// pass --allow-system-disk.
+// the volumes Windows lets go of plan online and pass --allow-system-disk; a
+// volume Windows itself uses (C:) stays selectable as 'sysvol' — the plan
+// step routes it through 起動時実行 (--preos) instead.
 const MOVABLE_KINDS = new Set(['basic', 'recovery']);
 export function movable(d, p) {
   if (p.kind === 'moving') return 'moving';
-  if (!MOVABLE_KINDS.has(p.kind)) return d.system ? 'sysvol' : 'kind';
+  if (!MOVABLE_KINDS.has(p.kind)) return 'kind';
   if (!p.volume) return 'novol';
   if (d.system && (p.volume.letters ?? []).includes('C:')) return 'sysvol';
   return true;
+}
+
+// rows the wizard lets the user pick: online-movable, plus 'sysvol' which
+// reaches the same place via the PreOS offer on the plan step
+export function moveSelectable(d, p) {
+  const mv = movable(d, p);
+  return mv === true || mv === 'sysvol';
 }
 
 export function moveAllowSystem(d) {
@@ -311,7 +320,7 @@ export function moveScreen(ctx) {
   const sub = ctx.route.split('/')[1] ?? 'disk';
   const body = {
     disk: moveDisk, part: movePart, position: movePosition,
-    plan: movePlan, run: runScreen, done: doneScreen,
+    plan: movePlan, run: runScreen, done: doneScreen, queued: moveQueued,
   }[sub]?.(ctx, st);
   return body ?? moveDisk(ctx, st);
 }
@@ -322,19 +331,19 @@ function moveDisk(ctx, st) {
     guide.section('このステップで', guide.list([
       'GPT 形式のディスクが対象です。',
       '起動中の Windows があるディスクでも、Windows が手放せるパーティション (回復・データ) は動かせます。',
-      'C:・EFI・MSR は起動中は動かせません (起動時実行は今後対応予定)。',
+      'C: は「再起動して実行」(起動時実行) で動かせます。EFI・MSR は動かせません。',
     ]), 'check')
   );
   const disks = ctx.state.disks ?? [];
   const cards = disks.map((d) => {
-    const usable = d.style === 'gpt' && (d.partitions ?? []).some((p) => movable(d, p) === true) && !d.error;
+    const usable = d.style === 'gpt' && (d.partitions ?? []).some((p) => moveSelectable(d, p)) && !d.error;
     const reason = d.error ? d.error
       : d.style !== 'gpt' ? `${d.style.toUpperCase()} ディスクには対応していません (ベーシック GPT のみ)`
       : '移動できるパーティションがありません';
     return radioDiskCard(d, {
       checked: st.disk === d.number,
       disabled: !usable, reason: usable ? null : reason,
-      onclick: () => { st.disk = d.number; st.part = null; st.to = null; st.plan = null; ctx.rerender(); },
+      onclick: () => { st.disk = d.number; st.part = null; st.to = null; st.plan = null; st.preos = false; ctx.rerender(); },
       extra: (d.partitions ?? []).length ? diskBar(d, {}) : null,
     });
   });
@@ -355,16 +364,16 @@ function movePart(ctx, st) {
     guide.section('どれを動かせるか', guide.list([
       'ボリュームがあるパーティション (データ・回復など) を動かせます。',
       '移動中は Windows から見えなくなります (専用タイプに変わるため)。',
-      'システムの入ったパーティション・MSR などは動かせません。',
+      'C: など Windows が使っているボリュームは「再起動して実行」で動かせます。EFI・MSR は動かせません。',
     ]), 'info')
   );
   const why = { sysvol: S.move.sysvol, novol: S.move.noVolume, moving: S.move.moving, kind: S.move.noKind };
   const tbl = partTable(d, {
     selected: st.part,
-    movable: (p) => movable(d, p) === true,
+    movable: (p) => moveSelectable(d, p),
     onPick: (p) => {
-      if (movable(d, p) !== true) return;
-      st.part = p.number; st.to = null; st.plan = null; ctx.rerender();
+      if (!moveSelectable(d, p)) return;
+      st.part = p.number; st.to = null; st.plan = null; st.preos = false; ctx.rerender();
     },
   });
   // reason under each non-movable row is explained in the guide on hover; mark rows
@@ -372,8 +381,8 @@ function movePart(ctx, st) {
     selected: st.part,
     onPick: (p) => {
       if (!p || p === 'free') return;
-      if (movable(d, p) !== true) return;
-      st.part = p.number; st.to = null; st.plan = null; ctx.rerender();
+      if (!moveSelectable(d, p)) return;
+      st.part = p.number; st.to = null; st.plan = null; st.preos = false; ctx.rerender();
     },
   });
   return wizFrame(ctx, MOVE_STEPS, 1, {
@@ -442,8 +451,8 @@ function movePosition(ctx, st) {
     preview.replaceChildren(diskBar(after, {}));
     nextBtn.disabled = diff === 0;
   };
-  slider.addEventListener('input', () => { st.to = clampValid(Number(slider.value)); st.plan = null; refresh(); });
-  num.addEventListener('change', () => { st.to = clampValid(Number(num.value) * MiB); st.plan = null; refresh(); });
+  slider.addEventListener('input', () => { st.to = clampValid(Number(slider.value)); st.plan = null; st.preos = false; refresh(); });
+  num.addEventListener('change', () => { st.to = clampValid(Number(num.value) * MiB); st.plan = null; st.preos = false; refresh(); });
   const nextBtn = btn(S.common.next, { kind: 'primary', ic: 'arrowR', onclick: () => ctx.go('move/plan') });
   guide.stick(
     guide.section('移動先の決め方', guide.list([
@@ -491,6 +500,8 @@ function movePlan(ctx, st) {
     `データを ${diff > 0 ? '右' : '左'} へ ${fmtMiB(Math.abs(diff))} 分、チャンク単位でコピーします (1 チャンクごとにジャーナルへ記録)。`,
     'パーティションの開始位置とタイプを一度に元へ戻します。',
   ];
+  const itemsPreos = [S.preos.planItem1, S.preos.planItem2, S.preos.planItem3, S.preos.planItem4,
+    ...(movable(d, p) === 'sysvol' ? [S.preos.planItemSys] : [])];
   const content = h('div', {},
     h('div', { class: 'plan-lbl' }, `変更前 — ${S.common.diskN(d.number)}`),
     diskBar(before, {}),
@@ -498,39 +509,90 @@ function movePlan(ctx, st) {
     h('div', { class: 'plan-lbl' }, `変更後 — ${S.common.diskN(d.number)}`),
     diskBar(after, {}),
     h('div', { class: 'plan-cols' },
-      h('div', {}, h('h3', { class: 'plan-h' }, '実行されること'), h('ol', { class: 'plan-list' }, items.map((t) => h('li', {}, t)))),
-      h('div', {}, callout('safe', 'shield', S.move.planSafe1), callout('safe', 'shield', S.move.planSafe2))),
+      h('div', {}, h('h3', { class: 'plan-h' }, '実行されること'), h('ol', { class: 'plan-list' }, (st.preos ? itemsPreos : items).map((t) => h('li', {}, t)))),
+      st.preos
+        ? h('div', {}, callout('warn', 'boot', S.preos.planWhy), callout('safe', 'shield', S.move.planSafe2))
+        : h('div', {}, callout('safe', 'shield', S.move.planSafe1), callout('safe', 'shield', S.move.planSafe2))),
   );
   const startRun = () => {
-    ctx.beginRun('move', `partmove move ${st.disk} ${st.part} --to ${st.to}`);
+    ctx.beginRun('move', `partmove move ${st.disk} ${st.part} --to ${st.to}${st.preos ? ' --preos' : ''}`);
     ctx.go('move/run');
-    invoke('run_move', { disk: st.disk, partition: st.part, to: st.to, allowSystem: moveAllowSystem(d) }).catch((e) => ctx.runError(String(e)));
+    invoke('run_move', { disk: st.disk, partition: st.part, to: st.to, allowSystem: moveAllowSystem(d), preos: !!st.preos }).catch((e) => ctx.runError(String(e)));
   };
-  // dry-run the real CLI once per (disk, part, to): refuses surface here, not at apply
-  const planKey = `${st.disk}:${st.part}:${st.to}`;
+  // dry-run the real CLI once per (disk, part, to, preos): refuses surface here, not at apply
+  const planKey = `${st.disk}:${st.part}:${st.to}:${st.preos ? 'preos' : ''}`;
   if (st.planKey !== planKey) {
     st.planKey = planKey; st.planErr = null; st.planOk = false;
-    invoke('plan_move', { disk: st.disk, partition: st.part, to: st.to, allowSystem: moveAllowSystem(d) })
+    invoke('plan_move', { disk: st.disk, partition: st.part, to: st.to, allowSystem: moveAllowSystem(d), preos: !!st.preos })
       .then(() => { st.planOk = true; ctx.rerender(); })
       .catch((e) => { st.planErr = String(e); ctx.rerender(); });
   }
   if (st.planErr) {
+    // a volume Windows is using refuses to lock/dismount online; offer the
+    // 起動時実行 reservation instead of silently switching — the user picks it
+    // (not again once a --preos plan itself refused)
+    const offer = !st.preos && moveNeedsPreos(d, p, st.planErr);
     return wizFrame(ctx, MOVE_STEPS, 3, {
       title: S.move.planTitle, why: S.move.planWhy,
       content: h('div', {},
         callout('danger', 'error', S.errors.loadFailed, st.planErr),
+        offer ? h('div', { class: 'dcard-home preos' },
+          callout('warn', 'boot', S.preos.offerTitle, S.preos.offerBody),
+          h('div', { class: 'j-btns' },
+            btn(S.preos.offerBtn, {
+              kind: 'primary', ic: 'boot', test: 'preos-offer',
+              onclick: () => { st.preos = true; st.planErr = null; st.planOk = false; ctx.rerender(); },
+            }))) : null,
         btn('移動先に戻る', { ic: 'arrowL', onclick: () => ctx.go('move/position'), cls: 'mt' })),
     });
   }
   return wizFrame(ctx, MOVE_STEPS, 3, {
-    title: S.move.planTitle, why: S.move.planWhy,
+    title: st.preos ? S.preos.planTitle : S.move.planTitle,
+    why: st.preos ? S.preos.planWhy : S.move.planWhy,
     content,
     foot: wizNav(ctx, {
       back: () => ctx.go('move/position'),
-      next: () => askConfirm(ctx, d, S.confirm.moveWarn, startRun),
+      next: () => askConfirm(ctx, d, st.preos ? S.preos.confirmWarn : S.confirm.moveWarn, startRun),
       nextLabel: '確認へ進む',
       nextDisabled: !st.planOk, nextTitle: '計画を検証しています…',
     }),
+  });
+}
+
+// the CLI cannot name "needs PreOS" in its refusal, so the offer keys on the
+// lock/dismount failure text — on any disk, a volume Windows cannot release
+// is exactly what --preos exists for
+function moveNeedsPreos(d, p, msg) {
+  const m = movable(d, p);
+  if (m === 'sysvol') return true;
+  return m === true && /cannot lock|cannot dismount|in use|files open/i.test(msg ?? '');
+}
+
+// after `move --preos --apply`: the reservation is on disk, the move itself
+// runs on the next restart. Two choices: reboot now (with the same second
+// confirmation as the banner) or come back later — the queue survives either.
+function moveQueued(ctx, st) {
+  const run = ctx.state.run;
+  const q = run?.queue, queued = run?.queued;
+  guide.stick(
+    guide.section('あとで再起動するときは', guide.list([
+      '予約は消えません — いつ再起動しても実行されます。',
+      'やめたくなったらホームのバナーから「予約を取り消す」を選べます。',
+      '次の起動後、実行結果もホームのバナーに出ます。',
+    ]), 'info')
+  );
+  const steps = q?.steps_total ?? q?.steps?.length ?? 0;
+  return wizFrame(ctx, MOVE_STEPS, 5, {
+    title: S.preos.queuedTitle, why: S.preos.queuedWhy,
+    content: h('div', { 'data-test': 'move-queued' },
+      callout('ok', 'check', S.preos.queuedTitle, S.preos.queueSteps(steps)),
+      queued ? callout('info', 'boot', 'キューの置き場所', S.preos.queueWritten(
+        `${queued.site ?? ''}${queued.site_disk != null ? ` (ディスク ${queued.site_disk} #${queued.site_partition})` : ''}`,
+        queued.wim ?? '')) : null,
+      h('div', { class: 'done-btns' },
+        btn(S.preos.rebootNow, { kind: 'danger', ic: 'power', test: 'queued-reboot', onclick: () => askReboot(ctx) }),
+        btn(S.preos.rebootLater, { kind: 'primary', test: 'queued-later', onclick: () => ctx.refresh().then(() => ctx.go('home')) }))),
+    foot: null,
   });
 }
 
@@ -613,7 +675,9 @@ export function doneScreen(ctx, st) {
   const opItems = op ? [
     op.next1,
     run?.kind === 'wipe' ? (ctx.state.wipe?.partition == null ? op.nextDisk1 : op.nextPart1) : op.next2,
-    run?.kind === 'convert' ? (ctx.state.convert?.to === 'gpt' ? op.next2G : op.next2M) : null,
+    run?.kind === 'convert' ? (ctx.state.convert?.to === 'gpt' ? op.next2G : op.next2M)
+      : run?.kind === 'media' ? op.next3 : null,
+    run?.kind === 'media' && ctx.state.media?.kind === 'iso' ? op.isoNote : null,
   ] : [];
   const items = isClone ? [S.clone.next1, S.clone.next2] : isAlloc ? [S.alloc.next1, S.alloc.next2] : opItems;
   const extend = isClone && done?.extend_c;

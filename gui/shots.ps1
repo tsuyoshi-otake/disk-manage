@@ -12,7 +12,7 @@ $routes = @(
   'home', 'home:sel', 'home:loadfail',
   'clone/source', 'clone/target', 'clone/options', 'clone/plan', 'clone/plan:confirm',
   'clone/run:frozen', 'clone/done',
-  'move/disk', 'move/part', 'move/position', 'move/plan', 'move/run:frozen', 'move/done',
+  'move/disk', 'move/part', 'move/position', 'move/plan', 'move/run:frozen', 'move/done', 'move/queued',
   'alloc/target', 'alloc/donor', 'alloc/size', 'alloc/checks', 'alloc/checks:pffail', 'alloc/checks:blockers', 'alloc/plan', 'alloc/run:frozen', 'alloc/done',
   'resume', 'resume:journal', 'resume:ajournal', 'resume/run:frozen',
   'create/options', 'create/plan', 'create/run:frozen', 'create/done',
@@ -23,7 +23,9 @@ $routes = @(
   'convert/plan', 'convert/run:frozen', 'convert/done',
   'wipe/options', 'wipe/plan', 'wipe/plan:whole', 'wipe/plan:whole,confirm', 'wipe/run:frozen', 'wipe/done',
   'recover/scan', 'recover/scan:frozen', 'recover/pick', 'recover/pick:nocand', 'recover/plan', 'recover/run:frozen', 'recover/done',
+  'media/dest', 'media/dest:nooscdimg', 'media/options', 'media/plan', 'media/plan:media-exists', 'media/run:frozen', 'media/done',
   'home:misalign',
+  'home:preos-queued', 'home:preos-interrupted', 'home:preos-done', 'home:preos-failed', 'home:preos-failed-flying', 'home:preos-missing',
   'logs'
 )
 foreach ($theme in 'light', 'dark') {

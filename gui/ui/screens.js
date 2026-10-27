@@ -5,9 +5,10 @@ import { fmtBytes, fmtMiB, pct } from './fmt.js';
 import * as guide from './guide.js';
 import { h, chip, btn, callout, diskBar, partTable, confirmDialog, pageHeader, freeExtents, segmentsOf } from './components.js';
 import { invoke } from './backend.js';
-import { askConfirm, movable } from './wizards.js';
+import { askConfirm, movable, moveSelectable } from './wizards.js';
 import { stepLabel } from './alloc.js';
 import { propsDialog, copyTargets } from './ops.js';
+import { preosBanner } from './preos.js';
 
 const MiB = 1 << 20;
 
@@ -68,6 +69,10 @@ export function homeScreen(ctx) {
     wrap.append(h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.common.loading));
     return wrap;
   }
+  // the PreOS reservation banner sits with the other state callouts, above
+  // the disk list — it must be visible before the user picks anything
+  const banner = preosBanner(ctx);
+  if (banner) wrap.append(banner);
   for (const d of st.disks) {
     wrap.append(diskCard(ctx, d));
     fetchAlign(ctx, d);
@@ -234,7 +239,7 @@ function actionBar(ctx) {
       }),
       btn(S.home.actionMove, {
         ic: 'move', test: 'act-move',
-        disabled: mv !== true, title: moveReason ?? '',
+        disabled: !moveSelectable(d, p), title: moveReason ?? '',
         onclick: () => { ctx.state.move = { disk: d.number, part: p.number, to: null, opts: {}, plan: null }; ctx.go('move/position'); },
       }),
       btn(S.home.actCopyP, {

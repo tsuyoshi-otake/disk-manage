@@ -43,7 +43,8 @@ export const DISKS = {
       target_ok: false, target_error: 'disk 2 is not empty: it has a partition table (use diskpart clean)',
       usable_start: 1048576, usable_end: 62109237248,
       partitions: [
-        { number: 1, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'C7E20000-0001-4000-8000-0000000000AA', start: 1048576, length: 62108131328, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{e}\\', letters: ['E:'], label: 'USBメモリ', fs: 'exFAT', capacity: 62108131328, free: 50000000000 } },
+        { number: 1, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'C7E20000-0001-4000-8000-0000000000AA', start: 1048576, length: 40000000000, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{e}\\', letters: ['E:'], label: 'USBメモリ', fs: 'exFAT', capacity: 39999995904, free: 30000000000 } },
+        { number: 2, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'C7E20000-0002-4000-8000-0000000000AB', start: 40000000000, length: 22108131328, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{h}\\', letters: ['H:'], label: 'RESCUE', fs: 'FAT32', capacity: 22108131328, free: 15000000000 } },
       ],
       error: null,
     },
@@ -79,6 +80,30 @@ export const DISKS = {
 
 let journalState = { version: 1, exists: false };
 export function setJournal(j) { journalState = j; }
+
+// The PreOS reservation the `preos_*` commands answer about. The hash mods
+// `#…:preos-queued|preos-interrupted|preos-done|preos-failed|preos-failed-flying|preos-missing`
+// select each status the way journal/blockers pick theirs.
+let preosState = { version: 1, command: 'preos', status: 'idle', armed: null, journal: false };
+export function setPreos(status) {
+  const q = {
+    id: '7c0a1b2c', disk_guid: 'A1B2C3D4-E5F6-7890-ABCD-EF0123456789',
+    steps_total: 1, steps_done: status === 'interrupted' ? 0 : status === 'done' || status === 'failed' ? 1 : 0,
+    steps: [{ n: 1, op: 'move', partition: 3, part_id: 'B3A5E001-1003-4003-8003-000000000003', from: 122683392, to: 400122683392, length: 499000000000 }],
+  };
+  const base = { version: 1, command: 'preos', queue: q };
+  preosState = {
+    idle: { version: 1, command: 'preos', status: 'idle', armed: null, journal: false },
+    queued: { ...base, status: 'queued', armed: '{12345678-abcd-ef01-2345-6789abcdef01}', journal: false },
+    'queued-disarmed': { ...base, status: 'queued', armed: null, journal: false },
+    interrupted: { ...base, status: 'interrupted', armed: null, journal: true },
+    done: { ...base, status: 'done', armed: null, journal: false, result: { id: q.id, status: 'ok', time: '2026-10-27T03:14:15Z', steps_done: 1, steps_total: 1, message: '' } },
+    failed: { ...base, status: 'failed', armed: null, journal: false, result: { id: q.id, status: 'error', time: '2026-10-27T03:14:15Z', steps_done: 0, steps_total: 1, message: 'the staged image could not mount the queue volume' } },
+    // failed mid-move: the journal is left behind (--cancel refused, --rearm allowed)
+    'failed-flying': { ...base, status: 'failed', armed: null, journal: true, result: { id: q.id, status: 'error', time: '2026-10-27T03:14:15Z', steps_done: 0, steps_total: 1, message: 'step 1: read error at 123456789' } },
+    missing: { version: 1, command: 'preos', status: 'missing', armed: '{12345678-abcd-ef01-2345-6789abcdef01}', journal: false },
+  }[status] ?? base;
+}
 
 const listeners = { 'run-event': new Set(), 'run-exit': new Set(), 'confirm-close': new Set() };
 export function listen(name, cb) {
@@ -301,13 +326,13 @@ function allocEvents(plan) {
   return evs;
 }
 
-function movePlan({ disk: dnum, partition, to, allowSystem }) {
+function movePlan({ disk: dnum, partition, to, allowSystem, preos }) {
   const d = disk(dnum);
   if (!d) return err(`disk ${dnum} not found`);
   const p = d.partitions.find((x) => x.number === partition);
   if (!p) return err(`partition ${partition} not found`);
   if (d.system && !allowSystem) return err(`disk ${dnum} holds the running Windows; refusing without --allow-system-disk`);
-  if (d.system && (p.volume?.letters ?? []).includes('C:')) return err(`cannot lock or dismount volume C:\\ (it holds the running Windows)`);
+  if (d.system && (p.volume?.letters ?? []).includes('C:') && !preos) return err(`cannot lock or dismount volume C:\\ (it holds the running Windows)`);
   const distance = Math.abs(to - p.start);
   return P({
     event: 'plan', disk: dnum, partition, part_id: p.id, type_name: p.kind,
@@ -565,6 +590,50 @@ function recoverPlanMock({ disk: dn, deep, pick }) {
   });
 }
 
+// `partmove media` plan: the same four-file tree the CLI reports, the
+// destination's free space, and the refusals the CLI emits after the plan
+// (kept in `blocked`, like a failed-check plan). `#…:nooscdimg` pretends the
+// ADK is absent; `#…:media-exists` pretends a tree is already on the target.
+function mediaPlanMock({ dest, overwrite }) {
+  const oscdimg = window.__MOCK_NOOSCDIMG__ ? null : 'C:\\Program Files (x86)\\Windows Kits\\10\\Assessment and Deployment Kit\\Deployment Tools\\amd64\\Oscdimg\\oscdimg.exe';
+  const files = [
+    { path: 'EFI\\Boot\\bootx64.efi', bytes: 1740808, src: 'C:\\Windows\\Boot\\EFI\\bootmgfw.efi' },
+    { path: 'boot\\boot.sdi', bytes: 3170304, src: 'C:\\Windows\\Boot\\DVD\\EFI\\boot.sdi' },
+    { path: 'sources\\boot.wim', bytes: 592000000, src: 'C:\\Windows\\System32\\Recovery\\Winre.wim (staged)' },
+    { path: 'EFI\\Microsoft\\Boot\\BCD', bytes: 0, src: 'generated (bcdedit /createstore)' },
+  ];
+  const bytes = files.reduce((a, f) => a + f.bytes, 0);
+  let blocked = null, target = 'E:\\', disk_ = disk(2), free = 0;
+  if (dest?.kind === 'volume') {
+    const letter = (dest.letter ?? '').toUpperCase();
+    const found = DISKS.disks.flatMap((d) => (d.partitions ?? []).map((p) => ({ d, p }))).find(({ p }) => (p.volume?.letters ?? []).includes(letter));
+    if (!found) return err(`no volume mounted at ${letter}`);
+    disk_ = found.d; free = found.p.volume?.free ?? 0; target = `${letter}\\`;
+    if (found.d.system) blocked = `volume ${letter} is on the disk that holds the running Windows`;
+    else if (found.p.volume?.fs !== 'FAT32') blocked = `volume ${letter} is ${found.p.volume?.fs ?? '?'}, not FAT32`;
+  } else if (dest?.kind === 'dir') {
+    target = dest.dir; disk_ = disk(3); free = 60000000000;
+  } else if (dest?.kind === 'iso') {
+    target = dest.file; disk_ = disk(3); free = 60000000000;
+    if (!oscdimg) blocked = "--iso needs the ADK's oscdimg.exe: not found in the ADK Deployment Tools dir or on PATH";
+  } else {
+    return err('no destination given');
+  }
+  if (window.__MOCK_MEDIA_EXISTS__ && !overwrite && !blocked) {
+    blocked = `${target}: files already exist (use --overwrite to replace them)`;
+  }
+  return P({
+    event: 'plan', op: 'media', dest: dest.kind === 'iso' ? 'iso' : dest.kind, target,
+    wim_source: 'C:\\Windows\\System32\\Recovery\\Winre.wim', wim_bytes: 587202560,
+    files, bytes, free,
+    iso: dest.kind === 'iso' ? dest.file : undefined,
+    oscdimg: dest.kind === 'iso' ? oscdimg : undefined,
+    target_disk: { number: disk_.number, model: disk_.model, serial: disk_.serial, size: disk_.size, bus: disk_.bus },
+    apply: false,
+    ...(blocked ? { blocked } : {}),
+  });
+}
+
 function propPlanMock({ disk: dn, partition, op }) {
   const d = disk(dn), p = findPart(dn, partition);
   if (!d || !p) return err(`partition ${partition} not found on disk ${dn}`);
@@ -605,8 +674,34 @@ export function invoke(cmd, a = {}) {
       // the preview cannot restart anything: pretend Windows came back up
       pfState = 'clear';
       return P(60);
+    case 'reboot_preos':
+      // never restarts: the preview just reports the delay (the queued banner
+      // stays — a real reboot would have run the queue)
+      return P(10);
     case 'cancel_reboot':
       return P(null);
+    case 'preos_status': return P(structuredClone(preosState));
+    case 'preos_cancel':
+      if (preosState.status === 'idle') return err('no PreOS queue to cancel');
+      // the CLI's preos::cancel_refusal: never delete a half-done move's journal
+      if (preosState.journal) return err('a queued move is half done: its partition stays hidden until the PreOS run finishes it, and cancelling would delete the journal that knows where the copy stands. `partmove preos --rearm` and restart to finish it');
+      setPreos('idle');
+      return P({ event: 'cancelled' });
+    case 'preos_rearm':
+      if (preosState.status === 'idle') return err('no PreOS queue to rearm');
+      if (preosState.status === 'failed' && !preosState.journal) return err('the queued run already wrote a result; nothing to rearm');
+      setPreos('queued');
+      return P({ event: 'armed', message: 'armed again: the next restart resumes the PreOS run at step 0/1' });
+    case 'plan_media': return mediaPlanMock(a);
+    case 'run_media':
+      return mediaPlanMock({ ...a, overwrite: a.overwrite }).then((plan) => {
+        if (plan.blocked) return err(plan.blocked);
+        const evs = [{ event: 'plan', ...plan, apply: true }];
+        const total = plan.bytes;
+        for (let i = 0; i <= 4; i++) evs.push({ event: 'progress', phase: 'write', done: Math.round((total * i) / 4), total });
+        evs.push({ event: 'done', seconds: 96.3 });
+        simulate('media', evs, 5000);
+      });
     case 'run_alloc':
       return allocPlan({ disk: a.disk, from: a.from, to: a.to, size: a.size }).then((plan) => {
         setJournal({ version: 1, exists: true, kind: 'alloc', disk: a.disk, disk_guid: 'A1B2C3D4-E5F6-7890-ABCD-EF0123456789', size: a.size, done_steps: 0, total_steps: plan.steps.length, steps: plan.steps, inner: null });
@@ -618,7 +713,20 @@ export function invoke(cmd, a = {}) {
         simulate('clone', cloneEvents(plan), 9500);
       });
     case 'run_move':
-      return movePlan({ disk: a.disk, partition: a.partition, to: a.to, allowSystem: a.allowSystem }).then((plan) => {
+      return movePlan({ disk: a.disk, partition: a.partition, to: a.to, allowSystem: a.allowSystem, preos: a.preos }).then((plan) => {
+        if (a.preos) {
+          // move --preos writes the queue instead of running: plan, then the
+          // reservation events, then exit — the GUI shows the restart choice
+          const q = {
+            event: 'queue', id: '7c0a1b2c', disk: a.disk, disk_guid: 'A1B2C3D4-E5F6-7890-ABCD-EF0123456789',
+            steps_total: 1, steps_done: 0,
+            steps: [{ n: 1, op: 'move', partition: a.partition, part_id: plan.part_id, from: plan.from, to: plan.to, length: plan.length }],
+          };
+          const queued = { event: 'queued', id: '7c0a1b2c', site: 'recovery', site_disk: a.disk, site_partition: 4, wim: '\\Recovery\\disk-manage\\preos.wim', bcd: '{12345678-abcd-ef01-2345-6789abcdef01}' };
+          simulate('move', [{ event: 'plan', ...plan, apply: true }, q, queued], 2600);
+          setPreos('queued');
+          return;
+        }
         setJournal({ version: 1, exists: true, disk: a.disk, part_id: plan.part_id, phase: 'copy', done: Math.round(plan.length * 0.35), length: plan.length, from: plan.from, to: plan.to });
         simulate('move', moveEvents(plan), 7000);
         at(7600, () => setJournal({ version: 1, exists: false }));
@@ -825,6 +933,13 @@ export function frozenEvents(kind) {
     const total = 3 * GiB;
     return [{ event: 'progress', phase: 'scan', done: Math.round(total * 0.45), total, rate: 268435456 }];
   }
+  if (kind === 'media') {
+    const total = 597000000;
+    return [
+      { event: 'plan', op: 'media', dest: 'volume', target: 'H:\\', wim_source: 'C:\\Windows\\System32\\Recovery\\Winre.wim', bytes: total, apply: true },
+      { event: 'progress', phase: 'write', done: Math.round(total * 0.55), total },
+    ];
+  }
   const j = { length: 107374182400, from: 105906176, to: 358615252992 };
   return [
     { event: 'plan', disk: 3, partition: 2, part_id: 'D11A0000-0002-4000-8000-0000000000BB', type_name: 'basic', length: j.length, from: j.from, to: j.to, direction: 'right', distance: j.to - j.from, chunk: 256 * MiB, aligned: true, resume: kind === 'resume', target: { number: 3, model: 'CT500MX500SSD1', serial: '2028E4AB91C7', size: 500107862016, bus: 'SATA' } },
@@ -847,5 +962,6 @@ export function frozenDone(kind) {
     recover: { event: 'done', op: 'recover', seconds: 0.8 },
   }[kind];
   if (short) return [short, { __exit: true, code: 0 }];
+  if (kind === 'media') return [{ event: 'done', seconds: 96.3 }, { __exit: true, code: 0 }];
   return [{ event: 'done', start: 358615252992, seconds: 380 }, { __exit: true, code: 0 }];
 }

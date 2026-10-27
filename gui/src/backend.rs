@@ -93,14 +93,19 @@ fn spawn(exe: &str, args: &[String]) -> Result<Child, String> {
     cmd.spawn().map_err(|e| format!("{exe} の起動に失敗しました: {e}"))
 }
 
-/// Run a command to completion and return its plan event or document.
-fn run_oneshot(exe: &str, args: Vec<String>) -> Result<Value, String> {
+/// Run a command to completion and reduce its stdout lines into one answer:
+/// a plan event, a document, or (preos actions) a single `cancelled`/`armed`
+/// event, depending on `reduce`.
+fn run_oneshot_with<F>(exe: &str, args: Vec<String>, reduce: F) -> Result<Value, String>
+where
+    F: FnOnce(Vec<Line>) -> Result<Value, String>,
+{
     let out = spawn(exe, &args)?
         .wait_with_output()
         .map_err(|e| format!("{exe} の出力の読み取りに失敗しました: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let lines = text.lines().map(cli::parse_line);
-    match cli::plan_or_doc(lines) {
+    let lines: Vec<Line> = text.lines().map(cli::parse_line).collect();
+    match reduce(lines) {
         Ok(v) => Ok(v),
         Err(e) => {
             let stderr = String::from_utf8_lossy(&out.stderr);
@@ -112,6 +117,11 @@ fn run_oneshot(exe: &str, args: Vec<String>) -> Result<Value, String> {
             }
         }
     }
+}
+
+/// Run a command to completion and return its plan event or document.
+fn run_oneshot(exe: &str, args: Vec<String>) -> Result<Value, String> {
+    run_oneshot_with(exe, args, cli::plan_or_doc)
 }
 
 /// Spawn a long run and forward every stdout JSON line as `run-event`.
@@ -204,14 +214,46 @@ pub async fn plan_clone(source: u32, target: u32, opts: CloneOpts) -> Result<Val
 }
 
 #[tauri::command]
-pub async fn plan_move(disk: u32, partition: u32, to: u64, allow_system: Option<bool>) -> Result<Value, String> {
+pub async fn plan_move(disk: u32, partition: u32, to: u64, allow_system: Option<bool>, preos: Option<bool>) -> Result<Value, String> {
     let journal = journal_path();
     let allow_system = allow_system.unwrap_or(false);
+    let preos = preos.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
-        run_oneshot("partmove.exe", cli::move_args(disk, partition, to, &journal, false, allow_system))
+        run_oneshot("partmove.exe", cli::move_args(disk, partition, to, &journal, false, allow_system, preos))
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+/// `partmove preos --status`: the reservation document shown in the home banner.
+#[tauri::command]
+pub async fn preos_status() -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(|| run_oneshot("partmove.exe", cli::preos_args("status")))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// `partmove preos --cancel`: drop the reservation (emits `cancelled`).
+#[tauri::command]
+pub async fn preos_cancel(state: State<'_, AppState>) -> Result<Value, String> {
+    if running(&state) {
+        return Err("ほかの操作を実行中です".into());
+    }
+    tauri::async_runtime::spawn_blocking(|| run_oneshot_with("partmove.exe", cli::preos_args("cancel"), cli::event_or_doc))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// `partmove preos --rearm`: an interrupted run's boot hook was spent; arm the
+/// same staged image once more so the next restart resumes it (emits `armed`).
+#[tauri::command]
+pub async fn preos_rearm(state: State<'_, AppState>) -> Result<Value, String> {
+    if running(&state) {
+        return Err("ほかの操作を実行中です".into());
+    }
+    tauri::async_runtime::spawn_blocking(|| run_oneshot_with("partmove.exe", cli::preos_args("rearm"), cli::event_or_doc))
+        .await
+        .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
@@ -259,8 +301,17 @@ pub async fn run_move(
     partition: u32,
     to: u64,
     allow_system: Option<bool>,
+    preos: Option<bool>,
 ) -> Result<(), String> {
-    let args = cli::move_args(disk, partition, to, &journal_path(), true, allow_system.unwrap_or(false));
+    let args = cli::move_args(
+        disk,
+        partition,
+        to,
+        &journal_path(),
+        true,
+        allow_system.unwrap_or(false),
+        preos.unwrap_or(false),
+    );
     start_run(&app, &state, "partmove.exe", args)
 }
 
@@ -424,6 +475,23 @@ pub async fn resume_move(app: AppHandle, state: State<'_, AppState>, allow_syste
     start_run(&app, &state, "partmove.exe", args)
 }
 
+/// `partmove media …` dry run. A refused destination still returns its plan
+/// (`blocked` carries the CLI's reason) so the wizard can show free space and
+/// the missing oscdimg next to the refusal.
+#[tauri::command]
+pub async fn plan_media(dest: cli::MediaDest, overwrite: Option<bool>) -> Result<Value, String> {
+    let args = cli::media_args(&dest, overwrite.unwrap_or(false), false)?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot_with("partmove.exe", args, cli::plan_or_blocked))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn run_media(app: AppHandle, state: State<'_, AppState>, dest: cli::MediaDest, overwrite: Option<bool>) -> Result<(), String> {
+    let args = cli::media_args(&dest, overwrite.unwrap_or(false), true)?;
+    start_run(&app, &state, "partmove.exe", args)
+}
+
 #[tauri::command]
 pub async fn cancel_run(state: State<'_, AppState>) -> Result<bool, String> {
     let child = state.child.lock().unwrap().clone();
@@ -492,7 +560,7 @@ pub async fn delete_shadows(state: State<'_, AppState>, volume: String) -> Resul
 /// to take it back with `cancel_reboot`.
 pub const REBOOT_DELAY_S: u32 = 60;
 
-fn shutdown_exe(args: &[&str], what: &str) -> Result<(), String> {
+fn shutdown_exe(args: &[String], what: &str) -> Result<(), String> {
     let mut cmd = Command::new("shutdown.exe");
     cmd.args(args);
     #[cfg(windows)]
@@ -515,15 +583,37 @@ pub async fn reboot(state: State<'_, AppState>) -> Result<u32, String> {
     if running(&state) {
         return Err("実行中の操作があるため再起動できません".into());
     }
-    let t = REBOOT_DELAY_S.to_string();
-    shutdown_exe(&["/r", "/t", &t, "/d", "p:2:4", "/c", "disk-manage: ページファイルの設定を反映するため再起動します"], "再起動")?;
+    shutdown_exe(
+        &cli::restart_args(REBOOT_DELAY_S, "disk-manage: ページファイルの設定を反映するため再起動します"),
+        "再起動",
+    )?;
     Ok(REBOOT_DELAY_S)
+}
+
+/// Seconds between 「今すぐ再起動」 on a queued PreOS run and the restart itself.
+/// Shorter than [`REBOOT_DELAY_S`]: the queue is already armed, the delay only
+/// leaves room to save other work (shutdown /a still cancels it).
+pub const PREOS_REBOOT_DELAY_S: u32 = 10;
+
+/// Restart into a queued or re-armed PreOS run (`shutdown.exe /r /t 10`). Only
+/// ever called after the second confirmation in the UI; refused while a run
+/// is in flight.
+#[tauri::command]
+pub async fn reboot_preos(state: State<'_, AppState>) -> Result<u32, String> {
+    if running(&state) {
+        return Err("実行中の操作があるため再起動できません".into());
+    }
+    shutdown_exe(
+        &cli::restart_args(PREOS_REBOOT_DELAY_S, "disk-manage: 起動時実行 (PreOS) のため再起動します"),
+        "再起動",
+    )?;
+    Ok(PREOS_REBOOT_DELAY_S)
 }
 
 /// Take back a restart `reboot` scheduled (`shutdown /a`).
 #[tauri::command]
 pub async fn cancel_reboot() -> Result<(), String> {
-    shutdown_exe(&["/a"], "再起動の取り消し")
+    shutdown_exe(&["/a".to_string()], "再起動の取り消し")
 }
 
 #[tauri::command]
