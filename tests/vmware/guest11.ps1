@@ -410,9 +410,9 @@ if ($mode -eq 'winre') {
         if ($i -notmatch 'harddisk0\\partition4') { Fail 'setup: WinRE did not land on partition 4' }
         @{ CSize = [int64](Get-Partition -DriveLetter C).Size } | ConvertTo-Json | Set-Content "$dir\winre-c.json"
         Remove-Item -ErrorAction SilentlyContinue "$dir\winre.json", "$dir\pm032.out", "$dir\pm032.err"
-        Say 'v0.3.2: partmove allocate 0 --from 5 --to 3 --size 256M --apply (must fail at the WinRE re-enable)'
+        Say 'v0.3.2: partmove allocate 0 --from 5 --to 3 --size 128M --apply (must fail at the WinRE re-enable)'
         $pm = Start-Process -PassThru -NoNewWindow -FilePath "$dir\pm032.exe" `
-            -ArgumentList 'allocate', '0', '--from', '5', '--to', '3', '--size', '256M', '--journal', "`"$dir\winre.json`"", '--apply', '--yes', '--allow-system-disk' `
+            -ArgumentList 'allocate', '0', '--from', '5', '--to', '3', '--size', '128M', '--journal', "`"$dir\winre.json`"", '--apply', '--yes', '--allow-system-disk' `
             -RedirectStandardOutput "$dir\pm032.out" -RedirectStandardError "$dir\pm032.err"
         # A reagentc-staged WinRE (Setup install) leaves #4 empty on /disable, with the
         # image in System32\Recovery. reagentc keeps a /setreimage'd one on #4, so do
@@ -445,6 +445,9 @@ if ($mode -eq 'winre') {
         Say "after the failure: local image $(Test-Path $local)"
         Info | Out-Null
         Say 'WINRE REPRO OK'
+        # kept for the redo below: the same journal, as if the resume had been cut
+        # off after its WinRE step but before journaling it
+        Copy-Item -Force "$dir\winre.json" "$dir\winre-redo.json"
         Say 'fixed: partmove resume --journal winre.json --apply --yes --allow-system-disk'
         $out = & "$dir\partmove.exe" resume --journal "$dir\winre.json" --apply --yes --allow-system-disk 2>&1 | Out-String
         $out -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Say "$_" }
@@ -456,8 +459,22 @@ if ($mode -eq 'winre') {
         $c0 = (Get-Content "$dir\winre-c.json" -Raw | ConvertFrom-Json).CSize
         $c1 = [int64](Get-Partition -DriveLetter C).Size
         Say "C: $c0 -> $c1"
-        if ($c1 -ne $c0 + 256MB) { Fail 'C: did not grow by 256 MiB' }
+        if ($c1 -ne $c0 + 128MB) { Fail 'C: did not grow by 128 MiB' }
         Say 'WINRE RESUME OK'
+        # redo from done=4 (spec/Alloc.tla): WinRE is already enabled on #4 and C:
+        # already extended, so both steps must accept their own result
+        Say 'redo: partmove resume --journal winre-redo.json --apply --yes --allow-system-disk'
+        $out = & "$dir\partmove.exe" resume --journal "$dir\winre-redo.json" --apply --yes --allow-system-disk 2>&1 | Out-String
+        $out -split "`r?`n" | Where-Object { $_.Trim() } | ForEach-Object { Say "$_" }
+        Say "redo exit code: $LASTEXITCODE"
+        if ($LASTEXITCODE -ne 0) { Fail "the redo failed ($LASTEXITCODE)" }
+        $i = Info
+        if ($i -notmatch 'harddisk0\partition4') { Fail 'WinRE left partition 4 on the redo' }
+        if ($i -notmatch 'Enabled') { Fail 'WinRE is not enabled after the redo' }
+        if (Test-Path $local) { Fail 'the redo put an image back in System32\Recovery' }
+        $c2 = [int64](Get-Partition -DriveLetter C).Size
+        if ($c2 -ne $c1) { Fail "the redo changed C: ($c1 -> $c2)" }
+        Say 'WINRE REDO OK'
         Set-Content "$dir\step.txt" 'boot'
         Reboot
     }

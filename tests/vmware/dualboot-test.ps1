@@ -26,7 +26,7 @@
 #   pfgui: on the GUI copy (after allocgui): pagefile -> D:, the GUI must show the refusal
 #          with its remedy; cdp-pf.ps1 clicks 「ページファイルを移す」 and 「今すぐ再起動」 (issue #24)
 #   winre: on the GUI copy: WinRE staged by reagentc itself (as on a Setup install), v0.3.2
-#          allocate 256M (D: shrinks on every run) must fail at /setreimage (the user's host), the current build resumes
+#          allocate 128M (D: shrinks on every run; Windows could release only ~0.14 GiB of it by now) must fail at /setreimage (the user's host), the current build resumes
 #          it (-OldPartmove: the v0.3.2 partmove.exe)
 #
 # Every stage that attaches the VHD or runs the VM takes the heavy lock
