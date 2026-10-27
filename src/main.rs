@@ -2910,8 +2910,10 @@ fn cmd_resize(args: &[String]) -> Result<(), String> {
         let mut b = [0u8; 512];
         Dev::read_at(&d, p.start, &mut b).map(|_| bitlocker::is_encrypted(&b))
     };
-    let supported = match (fs.as_deref(), plan.dir) {
-        (Some("NTFS"), Some(_)) => Some(win::partition_supported_size(disk, pnum)),
+    // queried for a no-change request too: `--by 0` is the bounds probe the GUI
+    // reads min_length / max_length from (Get-PartitionSupportedSize only reads)
+    let supported = match fs.as_deref() {
+        Some("NTFS") => Some(win::partition_supported_size(disk, pnum)),
         _ => None,
     };
     let mut hibernation = resize::Hibernation::Clear;
