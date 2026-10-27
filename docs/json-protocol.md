@@ -522,8 +522,9 @@ after the partition (to grow it by taking space from a later partition, use
 - `checks[]`: same shape as `allocate`'s. `id` values: `size` (MiB alignment or
   a no-change request), `part` (exists; basic-data or recovery type — ESP, MSR
   and MOVING refuse), `room` (extend only: fits the free space after), `fs`
-  (the volume is NTFS), `bitlocker` (the FVE signature; `warn` under
-  `--force-system`, `fail` when the first sector cannot be read), `shrink`
+  (the volume is NTFS), `bitlocker` (the FVE signature: `ok` for an unlocked, settled volume, which Windows
+  resizes encrypted; locked or mid-conversion `fail`s, `warn` under `--force-system`;
+  `fail` when the first sector cannot be read), `shrink`
   (shrink only: `new_length` ≥ `SizeMin`; `fail` when the floor cannot be read),
   `extend` (extend only: `new_length` ≤ `SizeMax`; `warn` when the query itself
   failed — the geometric `max_length` still stands), `hibernation` (shrink
@@ -763,7 +764,8 @@ an existing warning/error would:
   - `partitions[].index` is the 1-based GPT entry number (the `#N` of the human plan);
     `method` is the existing human method text, `method_kind` one of `vss`,
     `vss_decrypted`, `raw` (other values may appear, e.g. a `raw (…)` variant is still
-    `raw`).
+    `raw`). A BitLocker partition without `--decrypt` is `raw`: copied whole, still encrypted,
+    with the source volume locked while it is read.
   - `copy_bytes`: for `raw` partitions the exact byte count; for `vss`/`vss_decrypted`
     partitions an **estimate from the live volume's bitmap**, before the snapshot exists
     (spec order puts `plan` before `vss`), minus the files `unstable_files` excludes; null

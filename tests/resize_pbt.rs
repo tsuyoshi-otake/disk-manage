@@ -7,7 +7,7 @@ use partmove::alloc::Status;
 use partmove::engine::{Layout, Part};
 use partmove::guid::{self, Guid};
 use partmove::resize::{self, Dir, Hibernation, Host};
-use partmove::{blockers, pagefile};
+use partmove::{bitlocker, blockers, pagefile};
 use proptest::prelude::*;
 
 const M: u64 = resize::ALIGN;
@@ -80,6 +80,7 @@ fn clean_host() -> Host {
     Host {
         fs: Some("NTFS".into()),
         bitlocker: Ok(false),
+        bde: None,
         supported: None,
         hibernation: Hibernation::Clear,
         blockers: None,
@@ -218,6 +219,14 @@ proptest! {
         dir in prop_oneof![Just(Dir::Shrink), Just(Dir::Extend)],
         fs in prop_oneof![Just(None), Just(Some("NTFS".to_string())), Just(Some("FAT32".to_string())), Just(Some("ReFS".to_string()))],
         bitlocker in prop_oneof![Just(Ok(false)), Just(Ok(true)), Just(Err("no read".to_string()))],
+        bde in prop_oneof![
+            1 => Just(None),
+            1 => Just(Some(("D:".to_string(), Err("no answer".to_string())))),
+            4 => (0u32..6, any::<bool>()).prop_map(|(conversion, locked)| Some((
+                "D:".to_string(),
+                Ok(bitlocker::VolumeState { conversion, percent: 40, locked })
+            )))
+        ],
         supported in prop_oneof![
             2 => Just(None),
             4 => (5u64..40, 41u64..80).prop_map(|(mn, mx)| Some(Ok((mn * M, mx * M)))),
@@ -245,16 +254,19 @@ proptest! {
             Dir::Shrink => 30 * M,
             Dir::Extend => 60 * M,
         };
-        let h = Host { fs, bitlocker: bitlocker.clone(), supported, hibernation, blockers };
+        let h = Host { fs, bitlocker: bitlocker.clone(), bde: bde.clone(), supported, hibernation, blockers };
         let pl = full_plan(&l, 1, new_len, &h, force);
 
         prop_assert_eq!(!fails(&pl.checks, "fs"), h.fs.as_deref() == Some("NTFS"));
         match &h.bitlocker {
             Ok(true) => {
-                prop_assert_eq!(fails(&pl.checks, "bitlocker"), !force);
+                // resized in place when unlocked and settled; anything else refuses,
+                // and --force-system downgrades that refusal to a warning
+                let ok = matches!(&h.bde, Some((_, Ok(s))) if !s.locked && s.conversion <= 1);
+                prop_assert_eq!(fails(&pl.checks, "bitlocker"), !ok && !force);
                 prop_assert_eq!(
                     pl.checks.iter().any(|c| c.id == "bitlocker" && c.status == Status::Warn),
-                    force
+                    !ok && force
                 );
             }
             Ok(false) => prop_assert!(!fails(&pl.checks, "bitlocker")),

@@ -10,6 +10,7 @@
 //! single write: no journal, nothing to resume.
 
 use crate::alloc::{Check, Status};
+use crate::bitlocker;
 use crate::blockers;
 use crate::engine::{Layout, Part};
 use crate::guid::{self, Guid};
@@ -211,6 +212,9 @@ pub struct Host {
     /// the -FVE-FS- signature on the first sector; Err: the sector could not
     /// be read at all
     pub bitlocker: Result<bool, String>,
+    /// for a BitLocker volume: how manage-bde names it ("D:" or its volume GUID path) and its
+    /// Win32_EncryptableVolume state; None when there is no volume to ask
+    pub bde: Option<(String, Result<bitlocker::VolumeState, String>)>,
     /// Get-PartitionSupportedSize (SizeMin, SizeMax); None when never asked
     /// (a non-NTFS partition has no answer worth having)
     pub supported: Option<Result<(u64, u64), String>>,
@@ -245,21 +249,24 @@ pub fn host_checks(p: &Plan, h: &Host, force: bool) -> Vec<Check> {
     }
     match &h.bitlocker {
         Ok(false) => v.push(Check::new("bitlocker", Status::Ok, "BitLocker", "not present")),
-        Ok(true) if force => v.push(Check::new(
-            "bitlocker",
-            Status::Warn,
-            "BitLocker",
-            "BitLocker で暗号化されたパーティションを縮小・拡張します --force-system で強制します",
-        )),
-        Ok(true) => v.push(
-            Check::new(
-                "bitlocker",
-                Status::Fail,
-                "BitLocker",
-                "BitLocker で暗号化されたパーティションは縮小・拡張できません",
-            )
-            .fix("先に BitLocker を解除してください (解除せず変えるなら --force-system)"),
-        ),
+        Ok(true) => {
+            // Windows resizes an unlocked BitLocker volume in place, encrypted as it is
+            let r = match &h.bde {
+                Some((vol, Ok(s))) => bitlocker::check_resizable(vol, s),
+                Some((_, Err(e))) => Err(format!("BitLocker の状態を確認できませんでした ({e})")),
+                None => Err("BitLocker の状態を確認できませんでした (ボリュームがありません)".into()),
+            };
+            match r {
+                Ok(()) => v.push(Check::new(
+                    "bitlocker",
+                    Status::Ok,
+                    "BitLocker",
+                    "ロック解除済み。暗号化したまま縮小・拡張します",
+                )),
+                Err(m) if force => v.push(Check::new("bitlocker", Status::Warn, "BitLocker", format!("{m} (--force-system で続行)"))),
+                Err(m) => v.push(Check::new("bitlocker", Status::Fail, "BitLocker", m)),
+            }
+        }
         Err(e) => v.push(Check::new(
             "bitlocker",
             Status::Fail,

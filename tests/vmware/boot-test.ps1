@@ -25,9 +25,11 @@ param(
     [ValidateSet('all', 'build', 'provision', 'payload', 'clone', 'boot')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 120,
     [switch]$GrowC,
-    # '' off; 'data' encrypts the Data volume before the clone; 'os' also tries C: (bounded wait).
-    # Marker file on C:\ssdtest steers guest.ps1; the --decrypt clone is checked in the boot stage.
-    [ValidateSet('', 'data', 'os')] [string]$BitLocker = ''
+    # '' off; 'data' encrypts the Data volume before the clone; 'os' also tries C: (bounded wait);
+    # both clone with --decrypt. 'keep' encrypts Data and clones without it: Data must arrive
+    # encrypted and unlock with the source's recovery password.
+    # Marker file on C:\ssdtest steers guest.ps1; the clone is checked in the boot stage.
+    [ValidateSet('', 'data', 'os', 'keep')] [string]$BitLocker = ''
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path (Split-Path $PSScriptRoot)

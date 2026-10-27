@@ -23,7 +23,8 @@ use partmove::gpt;
 use partmove::support;
 use partmove::layout;
 use partmove::{confirm, json, runlog};
-use std::process::{exit, Command};
+use std::process::exit;
+use partmove::engine::Dev;
 use win::{AlignedBuf, Disk, RawVol};
 
 const MIB: u64 = 1 << 20;
@@ -60,7 +61,8 @@ fn main() {
                  Dry run unless --apply. The target must have no volumes (diskpart: clean).\n\
                  --strict-writers: abort if a VSS writer fails (default: warn, its data is then crash-consistent).\n\
                  --grow-c: on a larger target, move the partitions after C: to its end, so C: can be extended.\n\
-                 --decrypt: copy unlocked BitLocker volumes as plain (unencrypted) NTFS.\n\
+                 --decrypt: copy unlocked BitLocker volumes as plain (unencrypted) NTFS; without it they are copied\n\
+                 whole, still encrypted (locked meanwhile), except the running Windows' C:, which needs --decrypt.\n\
                  --json gives machine output (docs/json-protocol.md); with --apply it requires --yes.\n\
                  --apply shows the target disk and asks you to type the last 4 characters of its serial number \
                  (or its size), --yes skips that. Each --apply run is logged to --log <file> \
@@ -94,21 +96,6 @@ struct Opts {
     decrypt: bool,
 }
 
-/// Run a PowerShell snippet, preferring PowerShell 7. A script that ran and failed is NOT
-/// re-run under the other interpreter: a script need not be idempotent. Only a spawn failure
-/// falls through.
-fn powershell(script: &str) -> Result<String, String> {
-    let mut last = String::new();
-    for exe in ["pwsh", "powershell"] {
-        match Command::new(exe).args(["-NoProfile", "-NonInteractive", "-Command", script]).output() {
-            Ok(o) if o.status.success() => return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
-            Ok(o) => return Err(format!("{exe}: {}", String::from_utf8_lossy(&o.stderr).trim())),
-            Err(e) => last = format!("{exe}: {e}"),
-        }
-    }
-    Err(last)
-}
-
 enum Src {
     Disk,
     /// a snapshot device from the `vss::SnapshotSet`
@@ -117,6 +104,7 @@ enum Src {
 
 const VIA_VSS: &str = "NTFS via VSS, allocated clusters";
 const VIA_VSS_DECRYPTED: &str = "NTFS via VSS, allocated clusters, BitLocker -> UNENCRYPTED";
+const RAW_BDE: &str = "raw, BitLocker kept encrypted (locked while copied)";
 
 struct PartPlan {
     entry: gpt::Entry,
@@ -138,6 +126,8 @@ struct PartPlan {
     /// estimated copy bytes for a VSS partition before its snapshot exists (for the JSON
     /// plan event; the real number comes from the snapshot bitmap)
     est: Option<u64>,
+    /// a BitLocker volume copied raw: lock (dismount) it for the copy
+    lock: bool,
 }
 
 /// Without a snapshot set, a mounted NTFS volume gets a placeholder plan that names it in
@@ -167,11 +157,14 @@ fn plan_partition(
         left_out: Vec::new(),
         volume: None,
         est: None,
+        lock: false,
     };
     let boot = win::read_sector(src, offset, ss.max(512))?;
     let encrypted = bitlocker::is_encrypted(&boot);
     if encrypted && !o.decrypt {
-        return Err(format!("partition #{} is BitLocker-encrypted", e.index + 1)); // see encrypted_partitions
+        // the ciphertext as it is, the FVE metadata with it (its offsets are volume-relative);
+        // cmd_clone refused the running Windows' volume, which cannot be locked
+        return Ok(PartPlan { lock: true, ..raw(RAW_BDE) });
     }
     let mounted = win::volume_at(src.number, offset)?;
     // The disk holds ciphertext, but an unlocked BitLocker volume reads as plain NTFS through its
@@ -259,6 +252,7 @@ fn plan_partition(
         left_out,
         volume: None,
         est: None,
+        lock: false,
     })
 }
 
@@ -303,19 +297,8 @@ fn grow_layout(src_no: u32, hdr: &gpt::Header, entries: &[gpt::Entry], ss: u64, 
     Ok(placed)
 }
 
-/// Conversion and lock state of the volume at a volume GUID path (Win32_EncryptableVolume).
 fn bde_state(guid_path: &str) -> Result<bitlocker::VolumeState, String> {
-    let out = powershell(&format!(
-        "$v = Get-CimInstance -Namespace root/cimv2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume | \
-         Where-Object {{ $_.DeviceID.TrimEnd('\\') -eq '{guid_path}' }}; \
-         if (-not $v) {{ throw 'no Win32_EncryptableVolume for it' }}; \
-         $c = Invoke-CimMethod -InputObject $v -MethodName GetConversionStatus; \
-         $l = Invoke-CimMethod -InputObject $v -MethodName GetLockStatus; \
-         \"$($c.ConversionStatus)|$($c.EncryptionPercentage)|$($l.LockStatus)\""
-    ))
-    .map_err(|e| format!("BitLocker state of {guid_path}: {e}"))?;
-    bitlocker::VolumeState::parse(out.lines().last().unwrap_or(""))
-        .ok_or_else(|| format!("BitLocker state of {guid_path}: unexpected output {out:?}"))
+    win::bde_state(guid_path)
 }
 
 /// Source partitions with a BitLocker volume header, named the way manage-bde takes them, with
@@ -394,24 +377,42 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
         hdr.disk_guid,
         entries.len()
     ));
-    // a raw copy of a mounted BitLocker volume would be torn: refuse before planning anything,
-    // unless --decrypt and every encrypted volume is unlocked and fully encrypted
+    // BitLocker volumes are copied raw, locked so nothing writes to them meanwhile, unless
+    // --decrypt; the running Windows' own cannot be locked (a raw copy would be torn): refused
+    // before planning anything, unless --decrypt and every encrypted volume is unlocked and
+    // fully encrypted
     let (encrypted, guid_paths): (Vec<_>, Vec<_>) = encrypted_partitions(&src, &entries, ss)?.into_iter().unzip();
-    if !encrypted.is_empty() {
-        if !decrypt {
-            return Err(bitlocker::refusal(&encrypted, src_no, dst_no));
+    let mut kept = Vec::new();
+    if !encrypted.is_empty() && !decrypt {
+        let sys = win::system_partition();
+        let first = |n: u32| entries.iter().find(|x| x.index + 1 == n).map(|x| x.first_lba * ss);
+        let in_use: Vec<_> = encrypted.iter().filter(|e| sys.is_some() && sys == first(e.partition).map(|o| (src_no, o))).cloned().collect();
+        if !in_use.is_empty() {
+            return Err(bitlocker::refusal(&in_use, src_no, dst_no));
         }
+        for (e, g) in encrypted.iter().zip(&guid_paths) {
+            // no volume: nothing can write to it; mid-conversion BitLocker keeps rewriting it
+            if let Some(g) = g {
+                let s = bde_state(g)?;
+                bitlocker::check_stable(&e.volume, &s)?;
+                kept.push((e.partition, s.locked));
+            }
+        }
+        json::info(&bitlocker::kept_note(&encrypted));
+    }
+    let decrypted = if decrypt { encrypted.clone() } else { Vec::new() }; // the ones going plain
+    if !decrypted.is_empty() {
         if !vss {
             return Err("--decrypt reads BitLocker volumes through a VSS snapshot; drop --no-vss".into());
         }
-        for (e, g) in encrypted.iter().zip(&guid_paths) {
+        for (e, g) in decrypted.iter().zip(&guid_paths) {
             let g = g.as_deref().ok_or(format!("partition #{} is BitLocker-encrypted and has no volume", e.partition))?;
             bitlocker::check_decryptable(e, &bde_state(g)?)?;
         }
         if json::enabled() {
-            json::warn(&bitlocker::decrypt_warning(&encrypted));
+            json::warn(&bitlocker::decrypt_warning(&decrypted));
         } else {
-            println!("{}", bitlocker::decrypt_warning(&encrypted));
+            println!("{}", bitlocker::decrypt_warning(&decrypted));
         }
     }
     let (src_id, dst_id) = (src.identity(), dst.identity());
@@ -433,6 +434,19 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     let mut set = None;
     let mut plans = entries.iter().map(|e| plan_partition(&src, e, ss, &o, None)).collect::<Result<Vec<_>, _>>()?;
     let volumes: Vec<String> = plans.iter().filter_map(|p| p.volume.clone()).collect();
+    if apply {
+        // before the snapshots (nothing to freeze on a dismounted volume); held until `src` is
+        // dropped. A volume BitLocker itself keeps locked cannot be written to anyway.
+        for p in plans.iter().filter(|p| p.lock) {
+            let n = p.entry.index + 1;
+            if let Err(e) = src.lock_volume(p.offset, p.len) {
+                match kept.iter().find(|k| k.0 == n) {
+                    Some((_, true)) => json::warn(&format!("partition #{n}: {e}; it is BitLocker-locked, copied as it is")),
+                    _ => return Err(format!("partition #{n} (BitLocker, copied raw): {e}")),
+                }
+            }
+        }
+    }
     // the plan event describes the pre-snapshot plan: copy_bytes is an estimate from the
     // live bitmap for VSS partitions (docs/json-protocol.md)
     if json::enabled() {
@@ -572,11 +586,11 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
         return Err("target GPT read-back mismatch".into());
     }
     if json::enabled() {
-        if !encrypted.is_empty() {
-            json::warn(&bitlocker::decrypt_warning(&encrypted));
+        if !decrypted.is_empty() {
+            json::warn(&bitlocker::decrypt_warning(&decrypted));
         }
         let extend_c = (placed != entries).then_some("Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax");
-        json::emit(&json::clone_done(t0.elapsed().as_secs(), placed != entries, extend_c, !encrypted.is_empty()));
+        json::emit(&json::clone_done(t0.elapsed().as_secs(), placed != entries, extend_c, !decrypted.is_empty()));
     } else {
         println!(
             "done in {:.0}s. Target has the same disk GUID as the source: Windows keeps it offline while both \
@@ -590,8 +604,8 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
                  (or diskpart: select volume C, extend)"
             );
         }
-        if !encrypted.is_empty() {
-            println!("{}", bitlocker::decrypt_warning(&encrypted));
+        if !decrypted.is_empty() {
+            println!("{}", bitlocker::decrypt_warning(&decrypted));
         }
     }
     Ok(())

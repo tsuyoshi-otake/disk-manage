@@ -651,6 +651,13 @@ fn cmd_move(args: &[String]) -> Result<(), String> {
     let d = Disk::open(disk, false)?;
     let l = d.layout()?;
     let p = l.parts.iter().find(|p| p.number == pnum).ok_or(format!("partition {pnum} not found"))?;
+    // BitLocker's driver blocks raw writes into an encrypted volume (bitlocker::move_refusal);
+    // an unreadable first sector fails closed
+    let mut boot = [0u8; 512];
+    Dev::read_at(&d, p.start, &mut boot).map_err(|e| format!("partition #{pnum}: first sector unreadable ({e})"))?;
+    if bitlocker::is_encrypted(&boot) {
+        return Err(bitlocker::move_refusal(&format!("#{pnum}")));
+    }
     let new_start = match (kv.iter().find(|(k, _)| k == "--to"), kv.iter().find(|(k, _)| k == "--by")) {
         (Some((_, v)), None) => parse_size(v).filter(|v| *v >= 0).ok_or("bad --to")? as u64,
         (None, Some((_, v))) => {
@@ -838,28 +845,51 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
         }
     }
 
-    // BitLocker on anything that moves: the FVE header tells it from the first sector
-    let locked: Vec<String> = p
-        .moves
-        .iter()
-        .filter(|&&num| {
-            let mut b = [0u8; 512];
-            Dev::read_at(d, part(num).start, &mut b).map(|_| bitlocker::is_encrypted(&b)).unwrap_or(false)
-        })
-        .map(|n| format!("#{n}"))
-        .collect();
-    if locked.is_empty() {
-        p.checks.push(Check::new("bitlocker", Status::Ok, "BitLocker", "not present on moved partitions"));
+    // BitLocker (the FVE header on the first sector): a moved volume refuses (BitLocker's
+    // driver blocks raw writes into it, see bitlocker::move_refusal); the donor and the
+    // target are resized by Windows in place, which works encrypted once they are unlocked
+    let encrypted = |num: u32| {
+        let mut b = [0u8; 512];
+        // fail closed: an unreadable first sector could be a BitLocker volume
+        Dev::read_at(d, part(num).start, &mut b).map(|_| bitlocker::is_encrypted(&b))
+    };
+    let resized: Vec<u32> = if shrink_amt > 0 { vec![p.donor, p.target] } else { vec![p.target] };
+    let mut bde_ok = Vec::new();
+    let mut bde_fail = Vec::new();
+    for &num in p.moves.iter().chain(&resized) {
+        let moved = p.moves.contains(&num);
+        match encrypted(num) {
+            Ok(false) => {}
+            Err(e) => bde_fail.push(format!("#{num}: 先頭セクタを読めず BitLocker の有無を確認できませんでした ({e})")),
+            Ok(true) => {
+                let r = if moved {
+                    let name = vol(num).and_then(|v| win::volume_letters(&v.dev).into_iter().next());
+                    Err(bitlocker::move_refusal(&name.unwrap_or(format!("#{num}"))))
+                } else {
+                    match vol(num).map(bde_query) {
+                        Some((name, Ok(s))) => bitlocker::check_resizable(&name, &s),
+                        Some((_, Err(e))) => Err(format!("BitLocker の状態を確認できませんでした ({e})")),
+                        None => Err("BitLocker のボリュームがロックされているか、マウントされていません".into()),
+                    }
+                };
+                match r {
+                    Ok(()) => bde_ok.push(format!("#{num}")),
+                    Err(m) => bde_fail.push(format!("#{num}: {m}")),
+                }
+            }
+        }
+    }
+    if !bde_fail.is_empty() {
+        p.checks.push(Check::new("bitlocker", Status::Fail, "BitLocker", bde_fail.join(" / ")));
+    } else if bde_ok.is_empty() {
+        p.checks.push(Check::new("bitlocker", Status::Ok, "BitLocker", "not present on moved or resized partitions"));
     } else {
-        p.checks.push(
-            Check::new(
-                "bitlocker",
-                Status::Fail,
-                "BitLocker",
-                format!("{} で BitLocker が有効です。暗号化されたボリュームは移動できません", locked.join(", ")),
-            )
-            .fix("先に BitLocker を解除してください"),
-        );
+        p.checks.push(Check::new(
+            "bitlocker",
+            Status::Ok,
+            "BitLocker",
+            format!("{} は暗号化したまま縮小・拡張します (Windows が行います)", bde_ok.join(", ")),
+        ));
     }
 
     // the running Windows' own partition can never be locked long enough to move
@@ -2195,6 +2225,14 @@ fn phase_progress(phase: &'static str) -> impl FnMut(u64, u64) {
     }
 }
 
+/// A BitLocker volume as manage-bde takes it (its first drive letter, else its volume GUID
+/// path) and its Win32_EncryptableVolume state.
+fn bde_query(v: &win::Volume) -> (String, Result<bitlocker::VolumeState, String>) {
+    let name = win::volume_letters(&v.dev).into_iter().next().unwrap_or_else(|| format!("{}\\", v.dev.trim_end_matches('\\')));
+    let state = win::bde_state(&v.dev);
+    (name, state)
+}
+
 /// Everything the OS knows about the partition `delete`/`format` must refuse or
 /// dismount: where the running Windows is, Get-Partition's system flags, the volume
 /// covering it, the BitLocker signature on its first sector, and the pagefile state of
@@ -2919,6 +2957,10 @@ fn cmd_resize(args: &[String]) -> Result<(), String> {
         let mut b = [0u8; 512];
         Dev::read_at(&d, p.start, &mut b).map(|_| bitlocker::is_encrypted(&b))
     };
+    let bde = match (&bitlocker, vol) {
+        (Ok(true), Some(v)) => Some(bde_query(v)),
+        _ => None,
+    };
     // queried for a no-change request too: `--by 0` is the bounds probe the GUI
     // reads min_length / max_length from (Get-PartitionSupportedSize only reads)
     let supported = match fs.as_deref() {
@@ -2952,7 +2994,7 @@ fn cmd_resize(args: &[String]) -> Result<(), String> {
         }
         _ => None,
     };
-    let host = resize::Host { fs, bitlocker, supported, hibernation, blockers };
+    let host = resize::Host { fs, bitlocker, bde, supported, hibernation, blockers };
     plan.checks.extend(resize::host_checks(&plan, &host, o.force_system));
 
     let (min_len, max_len) = match &host.supported {
@@ -3740,18 +3782,7 @@ fn preos_reserve(j: &Journal, l: &engine::Layout, pnum: u32) -> Result<(), Strin
     let site = preos::pick(j.disk, &writes, &preos_sites(&layouts))
         .ok_or("no partition is outside the move's write ranges: nowhere safe to keep the queue")?
         .clone();
-    // moving the running Windows' volume leaves TPM-sealed BitLocker protectors
-    // unable to unseal on the next boot; suspending is the user's explicit call
-    if win::system_partition() == Some((j.disk, j.old_start))
-        && win::manage_bde_status("C:")?.to_uppercase().contains("TPM")
-    {
-        return Err(
-            "C: has TPM-sealed BitLocker protectors; a PreOS move would leave the next boot unable to unseal. \
-             Suspend them first: `manage-bde -protectors -disable C: -RebootCount 2` (they re-enable after two \
-             restarts). partmove never suspends BitLocker itself"
-                .into(),
-        );
-    }
+    // an encrypted C: never gets here: cmd_move refuses BitLocker volumes (move_refusal)
     match preos_reserve_inner(&q, &site) {
         Err(e) => {
             if let Ok(Some(st)) = load_state() {

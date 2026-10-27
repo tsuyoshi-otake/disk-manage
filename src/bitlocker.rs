@@ -64,6 +64,51 @@ pub fn check_decryptable(e: &Encrypted, s: &VolumeState) -> Result<(), String> {
     }
 }
 
+/// Whether BitLocker has settled on this volume: not mid-conversion, where it keeps rewriting
+/// the disk (ssdclone copies a settled one raw). `v` names the volume in the message.
+pub fn check_stable(v: &str, s: &VolumeState) -> Result<(), String> {
+    match s.conversion {
+        0 | 1 => Ok(()),
+        c => Err(converting(v, c, s.percent)),
+    }
+}
+
+/// Why partmove does not move a BitLocker partition, and what to do instead. BitLocker's
+/// driver (fvevol, also in WinRE / the PreOS image) guards the disk range of an encrypted
+/// volume: raw writes into it fail (metadata blocks, a locked volume) or are silently
+/// dropped (the volume header), even with the volume locked and dismounted or the
+/// partition retyped — seen in the VMware test, so a raw move cannot work.
+pub fn move_refusal(v: &str) -> String {
+    format!(
+        "{v} は BitLocker で暗号化されているため移動できません (Windows の BitLocker ドライバが、暗号化ボリュームの領域への直接の書き込みを止めます)。\
+         先に解除してください: manage-bde -off {v} を実行し、manage-bde -status {v} が「暗号化は完全に解除されています」になるまで待つ。\
+         移動後に manage-bde -on {v} -RecoveryPassword で暗号化し直せます"
+    )
+}
+
+/// Whether Windows may shrink / extend this BitLocker volume in place (Resize-Partition works on
+/// an unlocked BitLocker volume like on plain NTFS): unlocked, and not mid-conversion.
+pub fn check_resizable(v: &str, s: &VolumeState) -> Result<(), String> {
+    if s.locked {
+        return Err(format!(
+            "{v} の BitLocker がロックされています。ロックを解除してください (manage-bde -unlock {v} -RecoveryPassword <回復キー>)"
+        ));
+    }
+    check_stable(v, s)
+}
+
+fn converting(v: &str, c: u32, pct: u32) -> String {
+    match c {
+        2 | 4 => format!(
+            "{v} は BitLocker で暗号化している途中です ({pct}%)。manage-bde -status {v} が「完全に暗号化されています」になるまで待ってください (一時停止中なら manage-bde -resume {v})"
+        ),
+        3 | 5 => format!(
+            "{v} は BitLocker を解除している途中です (残り {pct}%)。manage-bde -status {v} が「暗号化は完全に解除されています」になるまで待ってください (一時停止中なら manage-bde -resume {v})"
+        ),
+        c => format!("{v} の BitLocker の変換状態が不明です ({c})"),
+    }
+}
+
 /// Printed before and after a --decrypt clone.
 pub fn decrypt_warning(parts: &[Encrypted]) -> String {
     let list = parts.iter().map(|p| format!("#{} ({})", p.partition, p.volume)).collect::<Vec<_>>().join(", ");
@@ -77,14 +122,26 @@ pub fn decrypt_warning(parts: &[Encrypted]) -> String {
     m.join("\n")
 }
 
-/// The refusal for a disk with BitLocker volumes: how to decrypt, clone and re-encrypt.
+/// What ssdclone says about the BitLocker volumes it copies as they are (raw, still encrypted).
+pub fn kept_note(parts: &[Encrypted]) -> String {
+    let list = parts.iter().map(|p| format!("#{} ({})", p.partition, p.volume)).collect::<Vec<_>>().join(", ");
+    [
+        format!("BitLocker partition(s) {list} are copied whole and stay encrypted (same keys and recovery key)."),
+        "  Each is locked (dismounted) while it is copied. On the new disk it unlocks as before; if Windows".into(),
+        "  asks, use its password or recovery key (manage-bde -protectors -get <volume> shows the key's ID).".into(),
+    ]
+    .join("\n")
+}
+
+/// The refusal for the running Windows' BitLocker volume: how to decrypt, clone and re-encrypt.
 pub fn refusal(parts: &[Encrypted], src: u32, dst: u32) -> String {
     let list = parts.iter().map(|p| format!("#{} ({})", p.partition, p.volume)).collect::<Vec<_>>().join(", ");
     let each = |cmd: &str| parts.iter().map(|p| format!("       manage-bde {cmd} {}", p.volume)).collect::<Vec<_>>();
     let (s, are) = if parts.len() == 1 { ("", "is") } else { ("s", "are") };
     let mut m = vec![
-        format!("partition{s} {list} {are} BitLocker-encrypted, and ssdclone does not copy encrypted volumes"),
-        "(it reads NTFS through a VSS snapshot; a raw copy of a running encrypted volume would be torn).".into(),
+        format!("partition{s} {list} {are} BitLocker-encrypted and in use by the running Windows: ssdclone copies"),
+        "other BitLocker volumes as they are (encrypted, locked while copied), but this one cannot be locked,".into(),
+        "and a raw copy of it while Windows writes to it would be torn.".into(),
         "To clone this disk:".into(),
         "  1. check the state of every volume:".into(),
         "       manage-bde -status".into(),

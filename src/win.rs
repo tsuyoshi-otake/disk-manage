@@ -1977,15 +1977,31 @@ pub fn wpeutil_reboot() -> Result<(), String> {
     }
 }
 
-/// `manage-bde -status <letter>` output, whatever the exit code (an unencrypted
-/// volume reports one too); callers look for protector types loosely — the
-/// output is localized but the protector names ("TPM" etc.) are not.
-pub fn manage_bde_status(letter: &str) -> Result<String, String> {
-    use std::process::Command;
-    match Command::new("manage-bde").args(["-status", letter]).output() {
-        Ok(o) => Ok(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
-        Err(e) => Err(format!("manage-bde: {e}")),
-    }
+/// The Win32_EncryptableVolume lookup the BitLocker queries below share ($v, $null when there
+/// is none): by volume GUID path (`\\?\Volume{...}`, trailing backslash optional) or drive
+/// letter ("C:").
+fn bde_volume(vol: &str) -> String {
+    let v = vol.trim_end_matches('\\').replace('\'', "''");
+    format!(
+        "$v = Get-CimInstance -Namespace root/cimv2/Security/MicrosoftVolumeEncryption -ClassName Win32_EncryptableVolume | \
+         Where-Object {{ $_.DeviceID.TrimEnd('\\') -eq '{v}' -or $_.DriveLetter -eq '{v}' }}; "
+    )
+}
+
+const BDE_NONE: &str = "if (-not $v) { throw 'no Win32_EncryptableVolume for it' }; ";
+
+/// Conversion and lock state of a BitLocker volume (Win32_EncryptableVolume), by volume GUID
+/// path or drive letter.
+pub fn bde_state(vol: &str) -> Result<partmove::bitlocker::VolumeState, String> {
+    let out = powershell(&format!(
+        "{}{BDE_NONE}$c = Invoke-CimMethod -InputObject $v -MethodName GetConversionStatus; \
+         $l = Invoke-CimMethod -InputObject $v -MethodName GetLockStatus; \
+         \"$($c.ConversionStatus)|$($c.EncryptionPercentage)|$($l.LockStatus)\"",
+        bde_volume(vol)
+    ))
+    .map_err(|e| format!("BitLocker state of {vol}: {e}"))?;
+    partmove::bitlocker::VolumeState::parse(out.lines().last().unwrap_or(""))
+        .ok_or_else(|| format!("BitLocker state of {vol}: unexpected output {out:?}"))
 }
 
 /// Mount a letterless partition's volume at `dir` (Add-PartitionAccessPath —

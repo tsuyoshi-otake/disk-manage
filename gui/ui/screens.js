@@ -24,7 +24,6 @@ function resizable(d, p) {
   if (d.style !== 'gpt') return S.home.noMbr;
   if (p.kind === 'moving') return S.home.noMoving;
   if (p.kind !== 'basic' && p.kind !== 'recovery') return S.home.noKindOp;
-  if (p.bitlocker) return S.home.noBitlockerOp;
   if (p.volume?.fs !== 'NTFS') return 'NTFS ボリュームだけが対象です';
   return null;
 }
