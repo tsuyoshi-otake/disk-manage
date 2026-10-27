@@ -406,12 +406,13 @@ impl World {
     }
 
     /// partition bytes at `start`, with NTFS hidden-sector fields blanked (they legitimately
-    /// change in the finish phase)
+    /// change in the finish phase) and the OEM IDs too (masked from Hide until Finish)
     fn part_bytes(&self, start: u64, from: &[u8]) -> Vec<u8> {
         let g = self.geo();
         let mut v = from[start as usize..(start + g.bytes()) as usize].to_vec();
         if g.fs() {
             for b in boot_sectors(g) {
+                v[b + 3..b + 11].fill(0);
                 v[b + 0x1C..b + 0x20].fill(0);
             }
         }
@@ -907,7 +908,8 @@ fn sparse_move_copies_used_clusters_and_skips_free_space() {
         w.check();
         let moved: u64 = w.geo().copy_ranges().iter().map(|r| r.1).sum();
         assert!(moved < w.geo().bytes() / 4, "the list should skip most of the volume");
-        assert!(w.dev.written.get() <= moved + 2 * w.geo().ss, "wrote {}", w.dev.written.get());
+        // + the two boot sectors masked in Hide and unmasked/fixed in Finish
+        assert!(w.dev.written.get() <= moved + 4 * w.geo().ss, "wrote {}", w.dev.written.get());
     }
 }
 

@@ -529,17 +529,57 @@ partmove recover <disk#> [--deep] [--apply --pick <n>] ...
   `IOCTL_ATA_PASS_THROUGH`、NVMe Format は `IOCTL_STORAGE_PROTOCOL_COMMAND`
   経由になる)
 
+## PreOS 実行 (`move --preos`) — C: も動かせる移動
+
+C: 自身を含む、動作中の Windows がロックできないボリュームの移動。v1 は
+**move のみ**対象 (shrink/extend/WinRE 操作はこれまでどおりホスト側)。
+
+```
+partmove move <disk#> <partition#> (--to <offset> | --by <+/-size>) --preos --apply [--yes]
+partmove preos --status     # 予約・実行状況を表示
+partmove preos --cancel     # 予約を全部取り消す (再起動前なら何も起きない)
+partmove preos --rearm      # 実行途中で電源断など → 同じイメージでもう一度だけ起動
+```
+
+流れ:
+
+1. 計画・確認はいつもどおりホストで行う (`--apply` の確認が同意の場所。PreOS 側は
+   一切確認しない)
+2. 確認後、操作内容を署名付きキューとして書き込む (場所は書き込み対象範囲と重ならない
+   パーティションを ESP → 回復 → データ → 別ディスクの順で選択。重なりチェックは
+   キュー時と PreOS 起動時の両方で行う)
+3. ローカルの `winre.wim` を元に、partmove.exe と起動スクリプトを注入した
+   WinRE 派生イメージを毎回作り直して回復パーティションに置く
+   (winre.wim がない環境では拒否し、ADK の `copype` + `MakeWinPEMedia` で作る
+   手順を案内する)
+4. 登録済み WinRE エントリをコピーした一時 BCD エントリを作り、
+   `bcdedit /bootsequence` で「次の 1 回だけ」起動するよう武装する
+   (`{default}` も登録済み WinRE エントリも書き換えない。`reagentc /boottore` は使わない)
+5. **自動では再起動しない**。次の再起動で PreOS がキューを実行し、結果を
+   `result.txt` に残して Windows に戻る。各ステップと 5% ごとのコピー進捗は
+   `run.log` に追記され、`partmove preos --status` で表示される
+6. 途中で落ちてもジャーナルで再開する (PreOS 側は `wpeutil reboot` で必ず戻る)
+
+BitLocker: `-FVE-FS-` ボリュームはこれまでどおり拒否。C: の移動で TPM
+プロテクタが有効な場合は、予約を拒否して次の案内を出す (自動では停止しない):
+`manage-bde -protectors -disable C: -RebootCount 2` (2 回の再起動後に自動で再有効化)
+
 ## 安全設計
 
 | 仕組み | 理由 |
 |---|---|
 | コピー前に GPT タイプを専用 GUID (`MOVING`) に変更 | クラッシュ→再起動しても Windows が半端な位置の FS をマウント・修復しない |
+| さらに NTFS の主・予備ブートセクタの OEM ID を `PARTMOVE` に書き換え、完了時に戻す | タイプ変更だけでは Windows が旧位置の NTFS をマウントし、予備ブートセクタをコピー済みデータの上に書き戻すことがあった (VM の電源断テストで確認) |
+| 各チャンクの書き込み後、ジャーナル保存前にディスクの書き込みキャッシュを flush | ジャーナルが進んだのにデータがキャッシュに残ったまま電源断、を防ぐ |
 | ボリュームを lock + dismount し、完了まで保持 | 移動中の書き込み・再マウントを防ぐ |
 | NTFS ならロック + ディスマウント後にディスク上の `$Bitmap` を読み、使用中クラスタ + ブート領域だけをコピー。その範囲はジャーナルに記録する | 空き領域のコピーを省く。コピーを始めた後は、中断しても必ず同じ範囲で再開する |
 | チャンク ≤ 移動距離 | 書きかけのチャンクを再コピーしても未コピーの元データを壊さない (冪等) |
 | チャンクごとにジャーナルを fsync + atomic rename | どこで落ちても再開できる |
 | 再開時に GUID / 位置 / 長さ / タイプをジャーナルと照合 | 別ディスク・別状態のジャーナルで盲目的にコピーしない |
 | 開始位置とタイプは 1 回の `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` で同時に戻す | 中間状態が存在しない |
+| PreOS キューは SHA-256 + GUID 検証、署名なし・管理者保護の場所 | 改ざん・別ディスクのキューで書き込まない |
+| キュー/ジャーナルの置き場は全書き込み範囲と非交差、キュー時と PreOS 起動時に再検証 | 単一ディスクでもジャーナルを壊さず置ける |
+| BCD は WinRE エントリのコピー + ワンショット bootsequence | `{default}` に触れず、失敗しても必ず通常ブートに戻る |
 
 # ssdclone
 
@@ -740,6 +780,8 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | PBT (wipe/recover) | `tests/wipe_pbt.rs`: ゼロ埋めが指定範囲をちょうど覆い範囲外は一切書かない (書き込み記録で検査)、`--verify` が任意位置の非ゼロを検出、crash-after で途中停止、システムディスクはフラグの有無に関わらず拒否。`tests/recover_pbt.rs`: スキャン位置が速いパスでは MiB 境界のみ・deep では全セクタのみ空き範囲内、合成 NTFS/FAT32/exFAT (ブートセクタ・バックアップ・$MFT・ラベル) の検出と信頼度、ジオメトリ破損では high にならないこと、重なり・位置外れ・スロット満杯の拒否 | `cargo test --release` |
 | VHDX (wipe/recover) | `tests/wipe-recover-vhdx-test.ps1`: NTFS ×2 とファイル/ハッシュの VHDX で、片方を delete → recover が検出 (速い/deep 両方、生きているパーティションの内側には候補なし) → `--apply --pick` で GPT エントリを新 GUID で再作成 → マウント → ハッシュ + chkdsk → もう片方を `wipe --verify --trim` → 範囲はゼロで復旧側は無傷 → 最後にディスク全体を wipe してテーブルも消滅 | 管理者 pwsh で `pwsh -File tests\wipe-recover-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
+| PBT (PreOS) | `tests/preos_pbt.rs`: キューの実行をランダムな位置で電源断 → 再開する状態機械。どの時点でも書き込み範囲の外 (キューのあるパーティション含む) は不変、ジャーナルは常に署名付きで読めて同じキューに属し進捗がピース境界にある、パーティションは重ならず MOVING 以外は元の内容のまま、完了後は移動先に元の内容がある。改ざんしたキュー/ジャーナルはディスクに触れずに拒否。ほかにキュー/ジャーナルの置き場 (`pick`) が書き込み範囲と重ならないこと、キューのテキスト形式の往復 | `cargo test --release` |
+| VMware (PreOS) | `tests/vmware/preos-test.ps1`: DISM 展開した Windows 11 を VMware で起動し、ゲストが Data パーティションの `move --preos` を予約 → 再起動 → WinRE 由来のイメージが実行して Windows に戻る → 配置・ハッシュ・`preos --status` を確認。次に予約 → 再起動 → コピー途中でホストが電源を切る → 通常起動で `interrupted` を確認 → `--rearm` → 再開して完了・ハッシュ照合。最後に予約 → `--cancel` で bootsequence も消えることを確認。データファイルは位置から再計算できる内容 (`preos-data.cs`) で、不一致なら壊れたセクタとその由来を表示 | 管理者 pwsh で `pwsh -File tests\vmware\preos-test.ps1`。修正後は `pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,queue-run,crash,cancel"` (`-KillAfterSec` で電源断の時刻、`-MemMB` で VM のメモリを調整) |
 | VSS (ホスト) | `examples/vss_probe.rs`: 指定したボリュームを 1 つのスナップショットセットに入れ、ライターの状態を表示し、スナップショットデバイスからビットマップとブートセクタを読む (ライブのボリュームと比較)。`--file` でそのファイルがスナップショットにあるか、`--autorecovery` で自動回復ありの場合と比べられる。`--hold` 中に強制終了すれば、VSS がスナップショットを消すことを確認できる | 管理者で `cargo run --release --example vss_probe -- X: [<ボリューム>...] [--autorecovery] [--file <パス>] [--hold <秒>]` |
 
 `src/win.rs` と `src/vss.rs` (Win32 / COM 呼び出し) は VHDX / VMware / ホストの VSS テストでのみ検証している。

@@ -11,6 +11,7 @@ use crate::alloc::{self, AllocJournal};
 use crate::confirm::DiskIdentity;
 use crate::engine::{Journal, Phase};
 use crate::guid::{self, Guid};
+use crate::preos;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1160,6 +1161,74 @@ pub fn clone_done(seconds: u64, moved: bool, extend_c: Option<&str>, bitlocker_r
         .bool("moved", moved)
         .opt_str("extend_c", extend_c)
         .bool("bitlocker_reenable", bitlocker_reenable);
+    o
+}
+
+// ---- PreOS execution (issue #14): the queue/queued/result events of the
+// design's 決定事項 8. `move --preos` emits `queue` + `queued` after the plan;
+// `preos --status` reports one document.
+
+/// The `queue` event: the signed queue that was just written — the consented
+/// steps the next restart will run.
+pub fn preos_queue(j: &preos::Journal) -> Obj {
+    let mut o = event("queue");
+    o.str("id", &j.id.to_string())
+        .num("disk", j.disk as u64)
+        .str("disk_guid", &j.disk_guid.to_string())
+        .num("steps_total", j.steps.len() as u64)
+        .num("steps_done", j.done as u64)
+        .arr("steps", j.steps.iter().enumerate().map(|(i, s)| alloc_step_json(i as u64 + 1, s)).collect());
+    o
+}
+
+/// The `queued` event: the reservation is complete — where the queue lives and
+/// which staged image / BCD entry the next restart uses.
+pub fn preos_queued(id: &Guid, site_class: &str, site_disk: u32, site_part: u32, wim: &str, bcd: &str) -> Obj {
+    let mut o = event("queued");
+    o.str("id", &id.to_string())
+        .str("site", site_class)
+        .num("site_disk", site_disk as u64)
+        .num("site_partition", site_part as u64)
+        .str("wim", wim)
+        .str("bcd", bcd);
+    o
+}
+
+fn result_fields(o: &mut Obj, r: &preos::Outcome) {
+    o.str("id", &r.id.to_string())
+        .str("status", if r.ok { "ok" } else { "error" })
+        .str("time", &r.time)
+        .num("steps_done", r.steps_done as u64)
+        .num("steps_total", r.steps_total as u64)
+        .str("message", &r.message);
+}
+
+/// `preos --status`: one document — the state (`idle`, `queued`, `interrupted`,
+/// `done`, `failed`, `missing`), plus the queue and result objects when present.
+pub fn preos_status(
+    status: &str,
+    queue: Option<&preos::Journal>,
+    journal_pending: bool,
+    result: Option<&preos::Outcome>,
+    armed: Option<&str>,
+) -> Obj {
+    let mut o = doc();
+    o.str("command", "preos");
+    o.str("status", status);
+    o.opt_str("armed", armed);
+    o.bool("journal", journal_pending);
+    if let Some(q) = queue {
+        o.obj("queue", |o| {
+            o.str("id", &q.id.to_string())
+                .str("disk_guid", &q.disk_guid.to_string())
+                .num("steps_total", q.steps.len() as u64)
+                .num("steps_done", q.done as u64)
+                .arr("steps", q.steps.iter().enumerate().map(|(i, s)| alloc_step_json(i as u64 + 1, s)).collect());
+        });
+    }
+    if let Some(r) = result {
+        o.obj("result", |o| result_fields(o, r));
+    }
     o
 }
 

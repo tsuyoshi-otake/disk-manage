@@ -1,0 +1,814 @@
+//! PreOS execution (issue #14): operations on volumes a running Windows cannot
+//! lock (C: itself) run inside a WinRE-derived image booted once through a
+//! temporary BCD entry. This module is the Win32-free half: the queue/journal/
+//! result file formats, where those files may live, and the move-only composite
+//! runner. Everything that talks to DISM, bcdedit, reagentc or volumes lives in
+//! thin wrappers in win.rs / main.rs.
+//!
+//! Files, under `\disk-manage\preos` on the chosen storage partition:
+//!
+//! - `queue.txt`: the confirmed operation — the composite journal's initial
+//!   state (`kind=preos`, move steps only in v1) plus a `sha256=` line over the
+//!   body. Written once by the host, never mutated: it is the user-consented
+//!   plan, and tampering is caught by the hash, by the strict parser and by the
+//!   GUID/offset/length validation against the live layout.
+//! - `journal.txt`: the same format, carrying progress (`done`, the embedded
+//!   engine journal of the in-flight move). Created by `preos-run`, updated per
+//!   chunk like every other journal, removed when the run completes.
+//! - `result.txt`: `kind=result` — what happened (status, time, steps, message)
+//!   for the host's `preos --status`.
+//!
+//! The old invariant "the journal lives on a different disk" is relaxed for this
+//! use: on a single-disk machine moving C: leaves no other disk. The queue and
+//! its journal may sit on the modified disk when their partition is disjoint
+//! from every byte range the operation writes — chosen in the order ESP,
+//! recovery partition, data partition, another disk — and that disjointness is
+//! verified both when the queue is written and again at PreOS start.
+
+use crate::alloc::{self, AllocJournal, Step};
+use crate::engine::{self, Dev, Layout, Part};
+use crate::guid::{self, Guid};
+use std::fmt::Write as _;
+
+/// Volume-relative directory holding the queue, journal and result.
+pub const DIR: &str = r"disk-manage\preos";
+pub const QUEUE_FILE: &str = "queue.txt";
+pub const JOURNAL_FILE: &str = "journal.txt";
+pub const RESULT_FILE: &str = "result.txt";
+/// PreOS's own trail (start/resume point, progress, result) — nothing else
+/// records where an interrupted run stood; `preos --status` prints it.
+pub const LOG_FILE: &str = "run.log";
+/// Name of the staged WIM on its partition (ramdisk path in the BCD entry).
+pub const WIM_NAME: &str = "preos.wim";
+/// `bcdedit /copy /d` description of the one-shot boot entry.
+pub const BCD_DESC: &str = "disk-manage PreOS";
+
+/// The durable queue/journal record. `steps` is v1-scoped to `Step::Move` only
+/// (Shrink/Extend/Winre* need a live Windows). `done` counts finished steps;
+/// while a move runs, `inner` is that move's engine journal — same contract as
+/// the allocate composite, so progress, crash and resume all reuse it.
+#[derive(Clone, Debug)]
+pub struct Journal {
+    /// the disk number as seen when the queue was written (display only; the
+    /// GUID is the binding — numbers shift between boots)
+    pub disk: u32,
+    pub disk_guid: Guid,
+    /// random id minted at queue time; the progress journal must carry the same
+    /// one or it belongs to an older reservation
+    pub id: Guid,
+    pub steps: Vec<Step>,
+    pub done: usize,
+    pub inner: Option<engine::Journal>,
+}
+
+/// Persistence for the journal file (like `engine::JournalStore`/`alloc::AllocStore`
+/// for the other record kinds).
+pub trait Store {
+    fn save(&mut self, j: &Journal) -> Result<(), String>;
+    /// The whole operation finished; the journal file goes away.
+    fn remove(&mut self) -> Result<(), String>;
+}
+
+impl Journal {
+    /// The queue's initial state: every step pending, no move in flight.
+    pub fn initial(disk: u32, disk_guid: Guid, id: Guid, steps: Vec<Step>) -> Journal {
+        Journal { disk, disk_guid, id, steps, done: 0, inner: None }
+    }
+
+    /// The body text (everything the hash covers).
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "kind=preos");
+        let _ = writeln!(s, "disk={}", self.disk);
+        let _ = writeln!(s, "disk_guid={}", self.disk_guid);
+        let _ = writeln!(s, "id={}", self.id);
+        let _ = writeln!(s, "done={}", self.done);
+        let _ = writeln!(s, "steps={}", self.steps.len());
+        for (i, step) in self.steps.iter().enumerate() {
+            let _ = writeln!(s, "s{i}={}", alloc::step_text(step));
+        }
+        if let Some(j) = &self.inner {
+            let _ = write!(s, "inner={}:{}:{}", alloc::phase_tag(j.phase), j.chunk, j.done);
+            if let Some(e) = &j.extents {
+                let _ = write!(s, ":{}", engine::extents_text(e));
+            }
+            let _ = writeln!(s);
+        }
+        s
+    }
+
+    /// Body + the `sha256=` trailer line — the on-disk form of both queue.txt
+    /// and journal.txt (progress writes re-sign, so a torn or edited file is
+    /// always caught before a byte is written to a disk).
+    pub fn to_signed(&self) -> String {
+        let body = self.to_text();
+        format!("{body}sha256={}\n", sha256_hex(body.as_bytes()))
+    }
+
+    pub fn from_text(text: &str) -> Result<Journal, String> {
+        let mut kind = None;
+        let mut disk = None;
+        let mut disk_guid = None;
+        let mut id = None;
+        let mut done = None;
+        let mut nsteps = None;
+        let mut raw_steps: Vec<(usize, String)> = Vec::new();
+        let mut inner = None;
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                match k {
+                    "kind" => kind = Some(v.to_string()),
+                    "disk" => disk = Some(v.parse::<u32>().map_err(|_| "journal: bad disk".to_string())?),
+                    "disk_guid" => disk_guid = Some(Guid::parse(v).ok_or("journal: bad disk_guid")?),
+                    "id" => id = Some(Guid::parse(v).ok_or("journal: bad id")?),
+                    "done" => done = Some(v.parse::<usize>().map_err(|_| "journal: bad done".to_string())?),
+                    "steps" => nsteps = Some(v.parse::<usize>().map_err(|_| "journal: bad steps".to_string())?),
+                    "inner" => inner = Some(v.to_string()),
+                    _ => {
+                        if let Some(rest) = k.strip_prefix('s')
+                            && let Ok(i) = rest.parse::<usize>()
+                        {
+                            raw_steps.push((i, v.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+        if kind.as_deref() != Some("preos") {
+            return Err("not a preos journal".into());
+        }
+        let (disk, disk_guid, id, done, nsteps) = match (disk, disk_guid, id, done, nsteps) {
+            (Some(a), Some(b), Some(c), Some(d), Some(e)) => (a, b, c, d, e),
+            _ => return Err("journal: missing fields".into()),
+        };
+        if nsteps == 0 || raw_steps.len() != nsteps || done > nsteps {
+            return Err("journal: inconsistent steps".into());
+        }
+        raw_steps.sort_by_key(|(i, _)| *i);
+        let mut steps = Vec::new();
+        for (want, (i, v)) in raw_steps.iter().enumerate() {
+            if *i != want {
+                return Err("journal: non-sequential steps".into());
+            }
+            steps.push(alloc::parse_step(v).ok_or("journal: bad step")?);
+        }
+        // the host-side steps have no PreOS implementation — Resize-Partition,
+        // reagentc and VSS do not exist there. Refuse them outright so a queue
+        // can never ask for one.
+        if steps.iter().any(|s| !matches!(s, Step::Move { .. })) {
+            return Err("journal: holds a step PreOS cannot run".into());
+        }
+        let inner = match inner {
+            None => None,
+            Some(s) => {
+                // an in-flight move is only valid on the step about to run
+                let step = steps.get(done).ok_or("journal: inner past the last step")?;
+                let Step::Move { part, orig_type, from, to, length, .. } = *step else {
+                    return Err("journal: inner on a non-move step".into());
+                };
+                let mut it = s.split(':');
+                let phase = it.next().and_then(alloc::parse_phase).ok_or("journal: bad inner phase")?;
+                let chunk: u64 = it.next().and_then(|v| v.parse().ok()).ok_or("journal: bad inner chunk")?;
+                let cdone: u64 = it.next().and_then(|v| v.parse().ok()).ok_or("journal: bad inner done")?;
+                let extents = match it.next() {
+                    None | Some("") => None,
+                    Some(v) => Some(engine::parse_extents(v, length).ok_or("journal: bad inner")?),
+                };
+                let j = engine::Journal {
+                    disk,
+                    disk_guid,
+                    part_id: part,
+                    orig_type,
+                    old_start: from,
+                    new_start: to,
+                    length,
+                    chunk,
+                    phase,
+                    done: cdone,
+                    extents,
+                };
+                if it.next().is_some()
+                    || chunk == 0
+                    || cdone > j.copy_total()
+                    || chunk > to - from
+                    || (phase == engine::Phase::Hide && cdone > 0)
+                {
+                    return Err("journal: bad inner".into());
+                }
+                Some(j)
+            }
+        };
+        Ok(Journal { disk, disk_guid, id, steps, done, inner })
+    }
+
+    /// Parse the signed on-disk form: the `sha256=` trailer must be the last
+    /// line and match the body byte-for-byte before the body is even looked at.
+    pub fn from_signed(text: &str) -> Result<Journal, String> {
+        let (body, sig) = text.rsplit_once("sha256=").ok_or("queue has no sha256 line")?;
+        if !body.ends_with('\n') {
+            return Err("queue: sha256 line is not on its own line".into());
+        }
+        let sig = sig.trim_end();
+        if sig.len() != 64 || !sig.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err("queue: bad sha256 line".into());
+        }
+        if !sig.eq_ignore_ascii_case(&sha256_hex(body.as_bytes())) {
+            return Err("queue: sha256 mismatch (the file is corrupt or was edited)".into());
+        }
+        Journal::from_text(body)
+    }
+
+    /// The same state as an allocate composite journal (the runner is shared).
+    /// size/target/donor are allocate's fields, meaningless here.
+    fn as_alloc(&self) -> AllocJournal {
+        AllocJournal {
+            disk: self.disk,
+            disk_guid: self.disk_guid,
+            size: 0,
+            target: Guid([0; 16]),
+            donor: Guid([0; 16]),
+            steps: self.steps.clone(),
+            done: self.done,
+            inner: self.inner.clone(),
+        }
+    }
+
+    fn from_alloc(a: &AllocJournal, id: Guid) -> Journal {
+        Journal { disk: a.disk, disk_guid: a.disk_guid, id, steps: a.steps.clone(), done: a.done, inner: a.inner.clone() }
+    }
+
+    /// The pre-flight check run both when the queue is written and again before
+    /// the first PreOS write: the record must describe this disk exactly —
+    /// every partition GUID present, done steps already at their destination,
+    /// pending steps still at their source (or already finished behind the
+    /// record's back). The engine repeats the checks per step; this refuses a
+    /// stale queue before anything is written.
+    pub fn validate(&self, l: &Layout) -> Result<(), String> {
+        if l.disk_guid != self.disk_guid {
+            return Err(format!("queue belongs to a different disk ({}); refusing", l.disk_guid));
+        }
+        if self.done > self.steps.len() {
+            return Err("journal: done beyond steps".into());
+        }
+        for (i, s) in self.steps.iter().enumerate() {
+            let Step::Move { num, part, orig_type, from, to, length } = *s else {
+                return Err("journal: holds a step PreOS cannot run".into());
+            };
+            let p = l.find_id(&part).ok_or_else(|| format!("queued partition #{num} is gone; refusing"))?;
+            let at_to = p.start == to && p.length == length && p.ptype == orig_type;
+            if i < self.done {
+                if !at_to {
+                    return Err(format!("move #{num} is recorded done but partition #{num} is not at {to}; refusing"));
+                }
+            } else if self.inner.is_some() && i == self.done {
+                // the in-flight move: the engine validates the inner journal itself
+            } else {
+                // MOVING at the source is this move's own interrupted state — the
+                // queue itself carries no inner journal to check it against, the
+                // resume journal does (and the engine re-validates it)
+                let at_from = p.start == from && p.length == length && (p.ptype == orig_type || p.ptype == guid::MOVING);
+                if !at_from && !at_to {
+                    return Err(format!(
+                        "partition #{num} is at {} ({} bytes, type {}), the queue expects {} ({} bytes); refusing",
+                        p.start,
+                        p.length,
+                        p.ptype.type_name(),
+                        from,
+                        length
+                    ));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The journal to start from: `saved` (journal.txt's contents) when it
+    /// belongs to this queue, else the queue's initial state. The id binds
+    /// progress to the plan — a journal left by an older reservation is refused.
+    pub fn resume_from(&self, saved: Option<&str>) -> Result<Journal, String> {
+        match saved {
+            None => Ok(self.clone()),
+            Some(t) => {
+                let j = Journal::from_signed(t)?;
+                if j.id != self.id {
+                    return Err("journal.txt belongs to an older queue; refusing".into());
+                }
+                Ok(j)
+            }
+        }
+    }
+
+    /// Byte ranges the still-pending steps write: each move covers
+    /// [min(from,to), max(from,to)+length). The queue/journal partition and the
+    /// ESP/MSR refusal are checked against these.
+    pub fn written_ranges(&self) -> Vec<(u64, u64)> {
+        write_ranges(&self.steps[self.done.min(self.steps.len())..])
+    }
+}
+
+/// Byte ranges a step list writes (see `Journal::written_ranges`).
+pub fn write_ranges(steps: &[Step]) -> Vec<(u64, u64)> {
+    steps
+        .iter()
+        .filter_map(|s| match s {
+            Step::Move { from, to, length, .. } => {
+                let lo = (*from).min(*to);
+                Some((lo, from.max(to) + length - lo))
+            }
+            _ => None,
+        })
+        .collect()
+}
+
+/// Whether `[start, start+len)` intersects any of the write ranges.
+pub fn overlaps(writes: &[(u64, u64)], start: u64, len: u64) -> bool {
+    writes.iter().any(|&(s, l)| start < s + l && s < start + len)
+}
+
+/// The ESP or MSR partition a write would land on, if any. Queued operations may
+/// never write either (v1 keeps the ESP as a guaranteed safe place for the queue
+/// itself, so an op that touches it is refused rather than relocated).
+pub fn system_part<'a>(l: &'a Layout, writes: &[(u64, u64)]) -> Option<&'a Part> {
+    l.parts.iter().find(|p| (p.ptype == guid::EFI || p.ptype == guid::MSR) && overlaps(writes, p.start, p.length))
+}
+
+/// Which filesystem class a GPT type GUID gives a partition, for the storage
+/// preference order (design 決定事項 3).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Class {
+    Esp,
+    Recovery,
+    Data,
+}
+
+impl Class {
+    pub fn of(t: &Guid) -> Option<Class> {
+        match *t {
+            guid::EFI => Some(Class::Esp),
+            guid::RECOVERY => Some(Class::Recovery),
+            guid::BASIC_DATA => Some(Class::Data),
+            _ => None,
+        }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self {
+            Class::Esp => "esp",
+            Class::Recovery => "recovery",
+            Class::Data => "data",
+        }
+    }
+}
+
+/// A partition that could hold the queue/journal directory.
+#[derive(Clone, Debug)]
+pub struct Site {
+    /// the disk's PhysicalDrive number as the caller enumerated it
+    pub disk: u32,
+    /// that disk's GPT GUID (the number can differ on the next boot)
+    pub disk_guid: Guid,
+    pub class: Class,
+    pub part_id: Guid,
+    pub number: u32,
+    pub start: u64,
+    pub length: u64,
+}
+
+/// ESP < recovery < data on the operation disk; another disk always after all of
+/// them (design order), deterministically by disk number then class.
+fn rank(op_disk: u32, s: &Site) -> (usize, u32, usize) {
+    let cls = match s.class {
+        Class::Esp => 0,
+        Class::Recovery => 1,
+        Class::Data => 2,
+    };
+    if s.disk == op_disk { (0, 0, cls) } else { (1, s.disk, cls) }
+}
+
+/// The preferred queue site: the lowest-ranked candidate whose byte range no
+/// write touches. `None` means the operation cannot be queued (every writable
+/// partition is itself a write target).
+pub fn pick<'a>(op_disk: u32, writes: &[(u64, u64)], sites: &'a [Site]) -> Option<&'a Site> {
+    sites.iter().filter(|s| !overlaps(writes, s.start, s.length)).min_by_key(|s| rank(op_disk, s))
+}
+
+/// result.txt: what a PreOS run recorded for the host to report (`preos
+/// --status` reads it back).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Outcome {
+    /// the queue's id, so a stale result cannot be mistaken for a new queue's
+    pub id: Guid,
+    pub ok: bool,
+    /// UTC, ISO-8601
+    pub time: String,
+    pub steps_done: usize,
+    pub steps_total: usize,
+    pub message: String,
+}
+
+impl Outcome {
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "kind=result");
+        let _ = writeln!(s, "id={}", self.id);
+        let _ = writeln!(s, "status={}", if self.ok { "ok" } else { "error" });
+        let _ = writeln!(s, "time={}", self.time);
+        let _ = writeln!(s, "steps_done={}", self.steps_done);
+        let _ = writeln!(s, "steps_total={}", self.steps_total);
+        // a message is one line; the file stays key=value either way
+        let _ = writeln!(s, "message={}", self.message.replace(['\r', '\n'], " "));
+        s
+    }
+
+    pub fn from_text(text: &str) -> Result<Outcome, String> {
+        let get = |k: &str| -> Result<&str, String> {
+            text.lines()
+                .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
+                .ok_or(format!("result missing {k}"))
+        };
+        if get("kind")? != "result" {
+            return Err("not a result file".into());
+        }
+        let num = |k: &str| get(k)?.parse::<usize>().map_err(|_| format!("bad {k}"));
+        Ok(Outcome {
+            id: Guid::parse(get("id")?).ok_or("bad id")?,
+            ok: match get("status")? {
+                "ok" => true,
+                "error" => false,
+                _ => return Err("bad status".into()),
+            },
+            time: get("time")?.to_string(),
+            steps_done: num("steps_done")?,
+            steps_total: num("steps_total")?,
+            message: get("message").unwrap_or("").to_string(),
+        })
+    }
+}
+
+/// `%ProgramData%\disk-manage\preos-state.txt`: where the host put the queue and
+/// the staged image and which BCD entry it created, so `preos --status` /
+/// `--cancel` find them again after a reboot. Partitions are identified by GUID
+/// plus byte offset — disk numbers can change across boots.
+#[derive(Clone, Debug)]
+pub struct HostState {
+    /// partition GUID + byte range of the partition holding \disk-manage\preos
+    pub queue_part: Guid,
+    pub queue_disk_guid: Guid,
+    pub queue_start: u64,
+    pub queue_length: u64,
+    /// where the staged preos.wim lives: partition identity + volume-relative path
+    pub wim_disk_guid: Guid,
+    pub wim_part: Guid,
+    pub wim_start: u64,
+    pub wim_path: String,
+    /// {guid} of the BCD entry `bcdedit /copy` made ("" before it exists)
+    pub bcd: String,
+}
+
+impl HostState {
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "kind=preos-host");
+        let _ = writeln!(s, "queue_part={}", self.queue_part);
+        let _ = writeln!(s, "queue_disk_guid={}", self.queue_disk_guid);
+        let _ = writeln!(s, "queue_start={}", self.queue_start);
+        let _ = writeln!(s, "queue_length={}", self.queue_length);
+        let _ = writeln!(s, "wim_disk_guid={}", self.wim_disk_guid);
+        let _ = writeln!(s, "wim_part={}", self.wim_part);
+        let _ = writeln!(s, "wim_start={}", self.wim_start);
+        let _ = writeln!(s, "wim_path={}", self.wim_path);
+        let _ = writeln!(s, "bcd={}", self.bcd);
+        s
+    }
+
+    pub fn from_text(text: &str) -> Result<HostState, String> {
+        let get = |k: &str| -> Result<&str, String> {
+            text.lines()
+                .find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('=')))
+                .ok_or(format!("state missing {k}"))
+        };
+        if get("kind")? != "preos-host" {
+            return Err("not a preos state file".into());
+        }
+        let num = |k: &str| get(k)?.parse::<u64>().map_err(|_| format!("bad {k}"));
+        let guid = |k: &str| Guid::parse(get(k)?).ok_or(format!("bad {k}"));
+        Ok(HostState {
+            queue_part: guid("queue_part")?,
+            queue_disk_guid: guid("queue_disk_guid")?,
+            queue_start: num("queue_start")?,
+            queue_length: num("queue_length")?,
+            wim_disk_guid: guid("wim_disk_guid")?,
+            wim_part: guid("wim_part")?,
+            wim_start: num("wim_start")?,
+            wim_path: get("wim_path")?.to_string(),
+            bcd: get("bcd")?.to_string(),
+        })
+    }
+}
+
+/// alloc::Ops unreachable by construction (move-only queues); keeps the shared
+/// runner total even on a hand-written step list that slipped past the parser.
+struct NoOps;
+
+impl alloc::Ops for NoOps {
+    fn resize(&mut self, _: &Guid, _: u64) -> Result<(), String> {
+        Err("Resize-Partition is not available in PreOS".into())
+    }
+    fn winre(&mut self, _: bool, _: u32) -> Result<(), String> {
+        Err("reagentc is not available in PreOS".into())
+    }
+}
+
+/// The AllocStore the shared runner sees: every composite save lands back as the
+/// PreOS journal (id re-attached, the format kept self-contained).
+struct StoreShim<'a, S: Store> {
+    store: &'a mut S,
+    id: Guid,
+}
+
+impl<S: Store> alloc::AllocStore for StoreShim<'_, S> {
+    fn save(&mut self, j: &AllocJournal) -> Result<(), String> {
+        self.store.save(&Journal::from_alloc(j, self.id))
+    }
+    fn remove(&mut self) -> Result<(), String> {
+        self.store.remove()
+    }
+}
+
+/// Run (or resume) the queued moves through the shared composite runner: journal
+/// GUID checks, per-step crash safety and the engine's chunked copy are exactly
+/// `alloc::run`'s — only the host-delegated steps are absent (a move-only queue
+/// never reaches `ops`).
+pub fn run<D: Dev, S: Store>(
+    d: &D,
+    store: &mut S,
+    j: &Journal,
+    crash: alloc::Crash,
+    on_step: &mut dyn FnMut(u32, &Step, bool),
+    on_progress: &mut dyn FnMut(u64, u64, u64),
+) -> Result<(), String> {
+    if j.steps.iter().any(|s| !matches!(s, Step::Move { .. })) {
+        return Err("journal: holds a step PreOS cannot run".into());
+    }
+    let mut shim = StoreShim { store, id: j.id };
+    let mut ops = NoOps;
+    alloc::run(d, &mut shim, &mut ops, j.as_alloc(), crash, on_step, on_progress)
+}
+
+/// Seconds since the Unix epoch as `YYYY-MM-DDThh:mm:ssZ` (for result.txt).
+/// Howard Hinnant's civil-from-days; no system call so the format is testable.
+pub fn iso8601(secs: u64) -> String {
+    let days = (secs / 86400) as i64;
+    let rem = secs % 86400;
+    // days since 1970-01-01 -> (y, m, d)
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let y = if m <= 2 { y + 1 } else { y };
+    format!("{y:04}-{m:02}-{d:02}T{:02}:{:02}:{:02}Z", rem / 3600, rem % 3600 / 60, rem % 60)
+}
+
+// --- SHA-256 (FIPS 180-4). Self-contained so the signed queue is checkable in
+// the Win32-free core — the same bytes are hashed on the host and in PreOS.
+
+const K256: [u32; 64] = [
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5, 0xd807aa98,
+    0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786,
+    0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8,
+    0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13,
+    0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819,
+    0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a,
+    0x5b9cca4f, 0x682e6ff3, 0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
+    0xc67178f2,
+];
+
+fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut h: [u32; 8] =
+        [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
+    let mut msg = data.to_vec();
+    msg.push(0x80);
+    while msg.len() % 64 != 56 {
+        msg.push(0);
+    }
+    msg.extend_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
+    for block in msg.chunks_exact(64) {
+        let mut w = [0u32; 64];
+        for (i, b) in block.chunks_exact(4).enumerate() {
+            w[i] = u32::from_be_bytes(b.try_into().unwrap());
+        }
+        for i in 16..64 {
+            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
+            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
+            w[i] = w[i - 16].wrapping_add(s0).wrapping_add(w[i - 7]).wrapping_add(s1);
+        }
+        let (mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut hh) =
+            (h[0], h[1], h[2], h[3], h[4], h[5], h[6], h[7]);
+        for i in 0..64 {
+            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+            let ch = (e & f) ^ (!e & g);
+            let t1 = hh
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K256[i])
+                .wrapping_add(w[i]);
+            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+            let maj = (a & b) ^ (a & c) ^ (b & c);
+            let t2 = s0.wrapping_add(maj);
+            hh = g;
+            g = f;
+            f = e;
+            e = d.wrapping_add(t1);
+            d = c;
+            c = b;
+            b = a;
+            a = t1.wrapping_add(t2);
+        }
+        for (v, x) in h.iter_mut().zip([a, b, c, d, e, f, g, hh]) {
+            *v = v.wrapping_add(x);
+        }
+    }
+    let mut out = [0u8; 32];
+    for (i, v) in h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+    }
+    out
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    let mut s = String::with_capacity(64);
+    for b in sha256(data) {
+        let _ = write!(s, "{b:02x}");
+    }
+    s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::Part;
+
+    fn g(n: u8) -> Guid {
+        let mut b = [0x33u8; 16];
+        b[0] = n;
+        Guid(b)
+    }
+
+    fn part(num: u32, start: u64, len: u64, ty: Guid) -> Part {
+        Part { number: num, start, length: len, ptype: ty, id: g(num as u8) }
+    }
+
+    /// ESP | MSR | C [20,60) | recovery [70,80) | D [90,140) on a 160-unit disk.
+    fn layout() -> Layout {
+        Layout {
+            disk_guid: g(0),
+            usable_start: 1,
+            usable_end: 159,
+            parts: vec![
+                part(1, 1, 1, guid::EFI),
+                part(2, 2, 16, guid::MSR),
+                part(3, 20, 40, guid::BASIC_DATA),
+                part(4, 70, 10, guid::RECOVERY),
+                part(5, 90, 50, guid::BASIC_DATA),
+            ],
+        }
+    }
+
+    fn queue() -> Journal {
+        Journal::initial(
+            0,
+            g(0),
+            g(9),
+            vec![Step::Move { num: 3, part: g(3), orig_type: guid::BASIC_DATA, from: 20, to: 60, length: 40 }],
+        )
+    }
+
+    #[test]
+    fn sha256_known_vectors() {
+        assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+        assert_eq!(sha256_hex(b"abc"), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert_eq!(
+            sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
+            "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
+        );
+    }
+
+    #[test]
+    fn roundtrip() {
+        let q = queue();
+        assert_eq!(Journal::from_text(&q.to_text()).unwrap().to_text(), q.to_text());
+        assert_eq!(Journal::from_signed(&q.to_signed()).unwrap().to_text(), q.to_text());
+    }
+
+    #[test]
+    fn any_byte_flip_is_rejected() {
+        let signed = queue().to_signed();
+        for i in 0..signed.len() {
+            let mut b = signed.as_bytes().to_vec();
+            b[i] ^= 0x40;
+            let t = String::from_utf8_lossy(&b);
+            assert!(Journal::from_signed(&t).is_err(), "flip at byte {i} parsed");
+        }
+    }
+
+    #[test]
+    fn unsigned_or_torn_is_rejected() {
+        let q = queue();
+        assert!(Journal::from_signed(&q.to_text()).is_err());
+        let signed = q.to_signed();
+        assert!(Journal::from_signed(&signed[..signed.len() - 20]).is_err());
+    }
+
+    #[test]
+    fn guid_mismatch_is_rejected() {
+        let q = queue();
+        let mut l = layout();
+        l.disk_guid = g(8);
+        assert!(q.validate(&l).is_err());
+        // a step's partition vanished since the queue was written
+        let l2 = Layout { parts: layout().parts[..2].to_vec(), ..layout() };
+        assert!(q.validate(&l2).is_err());
+        // the partition is somewhere else now
+        let mut l3 = layout();
+        l3.parts[2].start = 30;
+        assert!(q.validate(&l3).is_err());
+        // ...and a wrong length
+        let mut l4 = layout();
+        l4.parts[2].length = 41;
+        assert!(q.validate(&l4).is_err());
+        assert!(q.validate(&layout()).is_ok());
+    }
+
+    #[test]
+    fn writes_hit_esp_and_msr() {
+        let l = layout();
+        // moving C: to the free gap at 60 does not touch ESP [1,2) or MSR [2,18)
+        assert!(system_part(&l, &queue().written_ranges()).is_none());
+        // sliding a partition over the ESP does
+        let w = write_ranges(&[Step::Move { num: 5, part: g(5), orig_type: guid::BASIC_DATA, from: 90, to: 1, length: 50 }]);
+        assert_eq!(system_part(&l, &w).unwrap().number, 1);
+        let w = write_ranges(&[Step::Move { num: 3, part: g(3), orig_type: guid::BASIC_DATA, from: 20, to: 2, length: 40 }]);
+        assert_eq!(system_part(&l, &w).unwrap().number, 2);
+    }
+
+    #[test]
+    fn pick_order_and_disjointness() {
+        let site = |i: u32, c: Class, num: u32, start: u64, len: u64| Site {
+            disk: i,
+            disk_guid: g(i as u8 + 60),
+            class: c,
+            part_id: g(num as u8 + 40),
+            number: num,
+            start,
+            length: len,
+        };
+        // same-disk order: ESP, recovery, data — first non-written wins
+        let writes = queue().written_ranges(); // [20,100)
+        let sites = vec![
+            site(0, Class::Data, 5, 90, 50),      // overlaps the write
+            site(0, Class::Recovery, 4, 120, 10), // overlaps the write
+            site(0, Class::Esp, 1, 1, 1),
+        ];
+        assert_eq!(pick(0, &writes, &sites).unwrap().class, Class::Esp);
+        // ESP taken by the write -> recovery next
+        let w2 = write_ranges(&[Step::Move { num: 3, part: g(3), orig_type: guid::BASIC_DATA, from: 20, to: 2, length: 2 }]);
+        let sites = vec![site(0, Class::Data, 5, 140, 10), site(0, Class::Esp, 1, 2, 4), site(0, Class::Recovery, 4, 110, 10)];
+        assert_eq!(pick(0, &w2, &sites).unwrap().class, Class::Recovery);
+        // everything on the op disk written -> another disk's partition
+        let w3 = [(0u64, 200u64)];
+        let sites = vec![site(1, Class::Data, 9, 300, 20), site(0, Class::Esp, 1, 1, 1), site(0, Class::Data, 5, 90, 50)];
+        let s = pick(0, &w3, &sites).unwrap();
+        assert_eq!((s.disk, s.number), (1, 9));
+        // nothing free anywhere -> refuse
+        assert!(pick(0, &w3, &sites[..2]).is_none() || pick(0, &[(0, 1000)], &sites).is_none());
+    }
+
+    #[test]
+    fn outcome_roundtrip() {
+        let r = Outcome {
+            id: g(9),
+            ok: false,
+            time: "2026-10-26T12:00:00Z".into(),
+            steps_done: 1,
+            steps_total: 2,
+            message: "disk vanished\nmid-write".into(),
+        };
+        let back = Outcome::from_text(&r.to_text()).unwrap();
+        assert_eq!(back.steps_done, 1);
+        assert!(!back.ok);
+        assert_eq!(back.message, "disk vanished mid-write");
+        assert!(Outcome::from_text("kind=preos\nstatus=ok").is_err());
+    }
+
+    #[test]
+    fn non_move_step_refused() {
+        let mut j = queue();
+        j.steps.push(Step::WinreEnable { num: 4, part: g(4) });
+        assert!(Journal::from_text(&j.to_text()).is_err());
+    }
+}

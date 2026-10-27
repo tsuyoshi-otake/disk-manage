@@ -56,6 +56,12 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     logical sector size on both sides of a clone).
   - `bitlocker.rs`: the `-FVE-FS-` check and the guidance printed when ssdclone refuses.
   - `layout.rs`: `ssdclone --grow-c` placement (`grow_after`) and the NTFS hidden-sectors fix.
+  - `preos.rs`: PreOS execution (issue #14) — the signed queue (`kind=preos` text +
+    SHA-256 trailer), where it may live (ESP → recovery → data → another disk, disjoint
+    from every range the op writes, verified at queue time and again at PreOS start),
+    `result.txt`, and the move-only runner over `alloc::run`. `partmove move --preos`
+    reserves on the host; `partmove preos-run` in the staged WinRE-derived image runs it
+    and `wpeutil reboot`s; `preos --status/--cancel/--rearm` manage the reservation.
   - `confirm.rs`, `runlog.rs`: the `--apply` gate (target identity + typed token, `--yes`)
     and the run log.
 - `src/win.rs`: every Win32 call (disk/volume IOCTLs, volume bitmap, retrieval pointers,
@@ -76,6 +82,9 @@ partmove:
 - chunk <= move distance, so re-copying a torn chunk never clobbers uncopied source;
 - fsync + durable rename (`MoveFileExW` with `MOVEFILE_WRITE_THROUGH`) of the journal after
   every chunk;
+- the journal may live on the same disk as the operation only when its partition is disjoint
+  from every byte range the operation writes (PreOS queues on a single-disk machine rely on
+  this); the disjointness is verified both when the queue is written and again at PreOS start;
 - the type is set to `MOVING` before copying, and start + type are restored in a single
   `IOCTL_DISK_SET_DRIVE_LAYOUT_EX`;
 - resume checks the journal against the disk GUID, partition GUID, position, length and type.

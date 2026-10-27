@@ -784,6 +784,39 @@ an existing warning/error would:
   PowerShell command line) = how to extend C: after booting the target;
   `bitlocker_reenable` = a `--decrypt` clone happened: re-enable BitLocker on the target.
 
+## `partmove move … --preos --json` / `partmove preos … --json`
+
+`move --preos` plans and confirms on the host exactly like `move`, then instead
+of running it writes a signed queue (on a partition disjoint from every range
+the move writes), stages a WinRE-derived image, and arms a one-shot BCD entry.
+JSON Lines — the `plan` event is the move's, then:
+
+```json
+{"event":"queue","id":"7c0…","disk":0,"disk_guid":"…","steps_total":1,"steps_done":0,
+ "steps":[{"n":1,"op":"move","partition":3,"part_id":"…","from":…,"to":…,"length":…}]}
+{"event":"queued","id":"7c0…","site":"recovery","site_disk":0,"site_partition":4,
+ "wim":"\\Recovery\\disk-manage\\preos.wim","bcd":"{…}"}
+```
+
+`partmove preos --status --json` emits one document. `status` is `idle` (no
+reservation), `queued` (queue written, no journal yet), `interrupted` (a journal
+exists but no result — a power loss/reboot mid-run; `preos --rearm` re-arms the
+same image), `done` / `failed` (a `result.txt` exists), or `missing` (the state
+file's queue is gone). `armed` is the one-shot BCD entry guid when set;
+`journal` says a progress journal exists; `queue`/`result` carry the parsed
+files when present:
+
+```json
+{"version":1,"command":"preos","status":"done","armed":null,"journal":false,
+ "queue":{"id":"7c0…","disk_guid":"…","steps_total":1,"steps_done":1,"steps":[…]},
+ "result":{"id":"7c0…","status":"ok","time":"2026-10-27T03:14:15Z",
+   "steps_done":1,"steps_total":1,"message":""}}
+```
+
+`preos --cancel --json` emits `{"event":"cancelled"}`; `preos --rearm --json`
+emits `{"event":"armed","message":"…"}`. A GUI "restart and run" action is just
+`move --preos --apply --yes` followed by a system restart — no extra plumbing.
+
 ## Deviations from GUI-SPEC (authoritative list)
 
 1. `volumes_error` on `disks`/`list` documents (volume enumeration failure reporting).
@@ -821,3 +854,5 @@ an existing warning/error would:
 17. The `blocker_*`/`shrink_offline` check ids and the `hibernate_off` /
     `shadows_delete` action kinds on `allocate`/`resize` plans, and the whole
     `hibernate` / `shadows` sections.
+18. The whole PreOS section: `queue`/`queued` events on `move --preos`, the
+    `preos --status` document, and `cancelled`/`armed` events.

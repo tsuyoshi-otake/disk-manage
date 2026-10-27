@@ -473,32 +473,34 @@ impl World {
         (self.dev.data.borrow().clone(), self.layout().parts, self.winre_on.get())
     }
 
-    /// Partition bytes at `start`, with the NTFS hidden-sector fields blanked
-    /// (they legitimately change in the finish phase).
-    fn part_bytes(&self, start: u64, len: u64, from: &[u8]) -> Vec<u8> {
-        let mut v = from[start as usize..(start + len) as usize].to_vec();
+    /// Blank what legitimately changes in a moved volume's two boot sectors: the
+    /// hidden-sector fields (rewritten in finish) and the OEM IDs (masked from
+    /// hide until finish).
+    fn blank_boot(&self, v: &mut [u8], len: u64) {
         if self.geo.ntfs {
+            v[3..11].fill(0);
             v[0x1C..0x20].fill(0);
             if len >= Geo::SS {
-                let b = (len - Geo::SS) as usize + 0x1C;
-                v[b..b + 4].fill(0);
+                let b = (len - Geo::SS) as usize;
+                v[b + 3..b + 11].fill(0);
+                v[b + 0x1C..b + 0x20].fill(0);
             }
         }
+    }
+
+    /// Partition bytes at `start`, boot-sector fields blanked (`blank_boot`).
+    fn part_bytes(&self, start: u64, len: u64, from: &[u8]) -> Vec<u8> {
+        let mut v = from[start as usize..(start + len) as usize].to_vec();
+        self.blank_boot(&mut v, len);
         v
     }
 
-    /// `len` bytes of partition `num`'s original data (hidden fields blanked).
+    /// `len` bytes of partition `num`'s original data (boot-sector fields blanked).
     fn orig_bytes(&self, num: u32, len: u64) -> Vec<u8> {
         let p = self.orig_parts.iter().find(|p| p.number == num).unwrap();
         let orig = &self.orig_data[&p.id];
         let mut v = orig[..len as usize].to_vec();
-        if self.geo.ntfs {
-            v[0x1C..0x20].fill(0);
-            if len >= Geo::SS {
-                let b = (len - Geo::SS) as usize + 0x1C;
-                v[b..b + 4].fill(0);
-            }
-        }
+        self.blank_boot(&mut v, len);
         v
     }
 
@@ -528,15 +530,28 @@ impl World {
         let Some(Step::Move { from, to, length, .. }) = step else { unreachable!("#{num} has no move step") };
         let (from, to, length) = (*from, *to, *length);
         let mut v = self.orig_disk[to as usize..(to + length) as usize].to_vec();
-        for &(o, l) in &self.move_ranges(num, length).unwrap_or_else(|| vec![(0, length)]) {
+        let ranges = self.move_ranges(num, length).unwrap_or_else(|| vec![(0, length)]);
+        // every move masks its source's boot sectors before copying (this one's own,
+        // or an earlier step's whose vacated range this destination reuses): one in
+        // this destination range where no piece lands stays masked there
+        let olds = self.expected_steps.iter().filter_map(|s| match s {
+            Step::Move { from, length, .. } => Some([*from, *from + *length - Geo::SS]),
+            _ => None,
+        });
+        for at in olds.flatten() {
+            let rel = at.wrapping_sub(to);
+            if at >= to && rel < length && !ranges.iter().any(|&(o, l)| o <= rel && rel < o + l) {
+                let s = &mut v[rel as usize..rel as usize + Geo::SS as usize];
+                if &s[3..11] == b"NTFS    " {
+                    s[3..11].copy_from_slice(engine::MASKED_OEM);
+                }
+            }
+        }
+        for &(o, l) in &ranges {
             let (o, l) = (o as usize, l as usize);
             v[o..o + l].copy_from_slice(&self.orig_disk[from as usize + o..from as usize + o + l]);
         }
-        if self.geo.ntfs {
-            v[0x1C..0x20].fill(0);
-            let b = (length - Geo::SS) as usize + 0x1C;
-            v[b..b + 4].fill(0);
-        }
+        self.blank_boot(&mut v, length);
         v
     }
 

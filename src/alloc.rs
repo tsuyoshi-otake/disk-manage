@@ -479,7 +479,7 @@ impl AllocJournal {
     }
 }
 
-fn phase_tag(p: engine::Phase) -> &'static str {
+pub(crate) fn phase_tag(p: engine::Phase) -> &'static str {
     match p {
         engine::Phase::Hide => "hide",
         engine::Phase::Copy => "copy",
@@ -487,7 +487,7 @@ fn phase_tag(p: engine::Phase) -> &'static str {
     }
 }
 
-fn parse_phase(s: &str) -> Option<engine::Phase> {
+pub(crate) fn parse_phase(s: &str) -> Option<engine::Phase> {
     match s {
         "hide" => Some(engine::Phase::Hide),
         "copy" => Some(engine::Phase::Copy),
@@ -496,7 +496,7 @@ fn parse_phase(s: &str) -> Option<engine::Phase> {
     }
 }
 
-fn step_text(s: &Step) -> String {
+pub(crate) fn step_text(s: &Step) -> String {
     match s {
         Step::WinreDisable { num, part } => format!("winre_disable:{num}:{part}"),
         Step::Shrink { num, part, from_len, new_len } => format!("shrink:{num}:{part}:{from_len}:{new_len}"),
@@ -508,7 +508,7 @@ fn step_text(s: &Step) -> String {
     }
 }
 
-fn parse_step(s: &str) -> Option<Step> {
+pub(crate) fn parse_step(s: &str) -> Option<Step> {
     let mut it = s.split(':');
     let kind = it.next()?;
     let num = it.next().and_then(|v| v.parse::<u32>().ok())?;
