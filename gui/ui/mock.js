@@ -125,8 +125,8 @@ function clonePlan({ source, target, opts = {} }) {
   if (!s.source_ok) return err(s.source_error || 'cannot be a source');
   if (!t.target_ok) return err(t.target_error || 'cannot be a target');
   const encrypted = s.partitions.filter((p) => p.bitlocker);
-  if (encrypted.length && !opts.decrypt) {
-    return err('disk 0 has BitLocker-encrypted partitions; add --decrypt or decrypt them first');
+  if (s.system && !opts.decrypt && encrypted.some((p) => p.volume?.letters?.includes('C:'))) {
+    return err('partition #3 (C:) is BitLocker-encrypted and in use by the running Windows; add --decrypt or decrypt it first');
   }
   if (opts.decrypt && opts.no_vss) {
     return err('--decrypt reads BitLocker volumes through a VSS snapshot; drop --no-vss');
@@ -136,7 +136,7 @@ function clonePlan({ source, target, opts = {} }) {
   const shift = opts.grow_c ? Math.max(0, t.usable_end - lastEnd) : 0;
   const parts = s.partitions.map((p) => {
     const ntfs = p.volume && p.volume.fs === 'NTFS';
-    const method_kind = ntfs ? (p.bitlocker ? 'vss_decrypted' : 'vss') : 'raw';
+    const method_kind = p.bitlocker && !opts.decrypt ? 'raw' : ntfs ? (p.bitlocker ? 'vss_decrypted' : 'vss') : 'raw';
     const moved = opts.grow_c && p.start > cEnd;
     return {
       index: p.number, type_name: p.type_name, kind: p.kind, length: p.length,
@@ -144,7 +144,7 @@ function clonePlan({ source, target, opts = {} }) {
       target_offset: moved ? p.start + shift : p.start,
       method: method_kind === 'raw' ? 'raw copy' : method_kind === 'vss_decrypted' ? 'VSS snapshot, decrypted to plain NTFS' : 'VSS snapshot',
       method_kind,
-      copy_bytes: ntfs ? p.volume.capacity - p.volume.free : p.length,
+      copy_bytes: ntfs && method_kind !== 'raw' ? p.volume.capacity - p.volume.free : p.length,
       left_out: ntfs && p.volume?.letters?.includes('C:') ? ['pagefile.sys', 'hiberfil.sys'] : [],
       moved,
     };
@@ -215,7 +215,7 @@ function allocPlan({ disk: dnum, from, to, size }) {
     ...(need > 0 || demoBlockers
       ? [{ id: 'shrink', status: over ? 'fail' : 'ok', name: '縮小可能量', detail: over ? `${fmtMiBLocal(Math.max(need, room + GiB))} は最大 ${fmtMiBLocal(room)} を超えています` : `${fmtMiBLocal(room)} available, ${fmtMiBLocal(need)} requested`, fix: over ? `サイズを ${fmtMiBLocal(room + free)} 以下にしてください。${REMEDY_HINT}` : '' }]
       : []),
-    { id: 'bitlocker', status: locked.length ? 'fail' : 'ok', name: 'BitLocker', detail: locked.length ? `${locked.join(', ')} で有効です` : 'not present on moved partitions', fix: locked.length ? '移動するボリュームの BitLocker を解除してください' : '' },
+    { id: 'bitlocker', status: locked.length ? 'fail' : 'ok', name: 'BitLocker', detail: locked.length ? `${locked.join(', ')}: ${locked[0]} は BitLocker で暗号化されているため移動できません (Windows の BitLocker ドライバが、暗号化ボリュームの領域への直接の書き込みを止めます)` : 'not present on moved partitions', fix: locked.length ? '移動するボリュームの BitLocker を解除してください (manage-bde -off)' : '' },
     { id: 'system', status: 'ok', name: '実行中の Windows', detail: 'not moved', fix: '' },
     pagefileCheck(d, moved.find((p) => (p.volume?.letters ?? []).length > 0)),
     { id: 'winre', status: 'ok', name: 'WinRE', detail: winre ? `#${winre.number} — 実行中は一時的に無効化します` : 'not on moved partitions', fix: '' },

@@ -10,6 +10,7 @@
 #             -> [PreOS finishes] -> bootlimit-3 -> off
 # cancel-1    -> off
 # cmove-1     -> shrink C:, queue C: +256MiB -> restart -> [PreOS moves C:] -> cmove-2 -> off
+# bde-1       -> encrypt Data, refused moves, resize encrypted, locked refusal, decrypt -> off
 param([string]$Event = 'startup')
 $ErrorActionPreference = 'Continue'
 $dir = 'C:\ssdtest'
@@ -283,7 +284,90 @@ switch ($mode) {
         Pm resize $c.DiskNumber $c.PartitionNumber --by +256M --apply --yes --allow-system-disk
         $scan = Repair-Volume -DriveLetter C -Scan
         if ("$scan" -ne 'NoErrorsFound') { Fail "C: scan after extend: $scan" }
+        Set-Content -Encoding ascii "$dir\mode" 'bde-1'
         Say 'PHASE cmove OK'
+        Off
+    }
+    'bde-1' {
+        # BitLocker on Data: a move is refused before anything is written (fvevol blocks
+        # raw writes into an encrypted volume), Windows resizes it encrypted while it is
+        # unlocked, a locked one refuses the resize; decrypting leaves the files intact
+        if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
+        $dp = DataPart
+        $q = "$($dp.Part.DriveLetter):"
+        $num = $dp.Part.PartitionNumber
+        $v = Get-BitLockerVolume -MountPoint $q -ErrorAction SilentlyContinue
+        if ($v -and $v.VolumeStatus -ne 'FullyDecrypted') {
+            # an earlier failed run left it encrypted (and locked after the reboot): start over
+            Say "$q left $($v.VolumeStatus) / $($v.LockStatus) by an earlier run: recreating it"
+            $o = $dp.Part.Offset; $s = $dp.Part.Size
+            Remove-Partition -DiskNumber $dp.Disk -PartitionNumber $num -Confirm:$false
+            $np = New-Partition -DiskNumber $dp.Disk -Offset $o -Size $s -GptType '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -DriveLetter $dp.Part.DriveLetter
+            $np | Format-Volume -FileSystem NTFS -NewFileSystemLabel Data -Confirm:$false | Out-Null
+            if (-not ('PreosData' -as [type])) { Add-Type -Path "$dir\preos-data.cs" }
+            foreach ($i in 1..4) { [IO.File]::WriteAllBytes("$q\data$i.bin", [PreosData]::Make($i, 32MB)) }
+            $dp = DataPart
+            $num = $dp.Part.PartitionNumber
+        }
+        $was = Hashes $q
+        Say "encrypting $q (disk $($dp.Disk) part #$num)"
+        $kp = Enable-BitLocker -MountPoint $q -EncryptionMethod XtsAes128 -UsedSpaceOnly -RecoveryPasswordProtector -WarningAction SilentlyContinue
+        $key = ($kp.KeyProtector | Where-Object KeyProtectorType -eq 'RecoveryPassword' | Select-Object -First 1).RecoveryPassword
+        if (-not $key) { Fail 'no recovery password after Enable-BitLocker' }
+        Set-Content "$dir\bde-key.txt" $key
+        $t0 = Get-Date
+        while ((Get-BitLockerVolume -MountPoint $q).VolumeStatus -ne 'FullyEncrypted') {
+            if ((Get-Date) - $t0 -gt [timespan]::FromMinutes(30)) { Fail "$q not FullyEncrypted after 30 min" }
+            Start-Sleep 10
+        }
+        Say "$q FullyEncrypted"
+        $off = (DataPart).Part.Offset
+        foreach ($a in @(@('--by', '+128M', '--apply', '--yes'), @('--by', '+128M', '--preos', '--apply', '--yes'), @('--by', '+128M'))) {
+            $o = & $pm move $dp.Disk $num @a --allow-system-disk 2>&1
+            $rc = $LASTEXITCODE
+            Say ($o | Out-String -Width 160)
+            if ($rc -eq 0) { Fail "move $a of an encrypted partition was not refused" }
+            if (($o | Out-String) -notmatch 'manage-bde -off') { Fail "move $a refused for another reason (exit $rc)" }
+        }
+        if ((DataPart).Part.Offset -ne $off) { Fail 'the refused move moved the partition' }
+        if ((Status) -notmatch 'no PreOS queue') { Fail 'the refused --preos move queued something' }
+        Say 'PHASE bde-move-refused OK'
+        $size = (DataPart).Part.Size
+        Pm resize $dp.Disk $num --by -128M --apply --yes --allow-system-disk
+        if ((DataPart).Part.Size -ne $size - 128MB) { Fail "encrypted shrink: size $((DataPart).Part.Size), expected $($size - 128MB)" }
+        Pm resize $dp.Disk $num --by +128M --apply --yes --allow-system-disk
+        if ((DataPart).Part.Size -ne $size) { Fail "encrypted extend: size $((DataPart).Part.Size), expected $size" }
+        # BitLocker then encrypts the space the extend added
+        $t0 = Get-Date
+        while ((Get-BitLockerVolume -MountPoint $q).VolumeStatus -eq 'EncryptionInProgress') {
+            if ((Get-Date) - $t0 -gt [timespan]::FromMinutes(30)) { Fail "$q still encrypting the extended space after 30 min" }
+            Start-Sleep 5
+        }
+        $v = Get-BitLockerVolume -MountPoint $q
+        if ($v.VolumeStatus -ne 'FullyEncrypted' -or $v.LockStatus -ne 'Unlocked') { Fail "after resize: $($v.VolumeStatus) / $($v.LockStatus)" }
+        Say 'PHASE bde-resize OK'
+        Lock-BitLocker -MountPoint $q -ForceDismount | Out-Null
+        $o = & $pm resize $dp.Disk $num --by -128M --apply --yes --allow-system-disk 2>&1
+        $rc = $LASTEXITCODE
+        Say ($o | Out-String -Width 160)
+        if ($rc -eq 0) { Fail 'resize of a locked volume was not refused' }
+        if (($o | Out-String) -notmatch 'manage-bde -unlock') { Fail "locked resize refused for another reason (exit $rc)" }
+        if ((DataPart).Part.Size -ne $size) { Fail 'the refused resize changed the partition' }
+        Unlock-BitLocker -MountPoint $q -RecoveryPassword $key | Out-Null
+        Say 'PHASE bde-locked-refused OK'
+        Disable-BitLocker -MountPoint $q | Out-Null
+        $t0 = Get-Date
+        while ((Get-BitLockerVolume -MountPoint $q).VolumeStatus -ne 'FullyDecrypted') {
+            if ((Get-Date) - $t0 -gt [timespan]::FromMinutes(30)) { Fail "$q not FullyDecrypted after 30 min" }
+            Start-Sleep 10
+        }
+        $a = ($was | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        $b = (Hashes $q | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        if ($a -ne $b) { Fail "files on $q changed across encrypt / resize / lock / decrypt" }
+        $scan = Repair-Volume -DriveLetter $dp.Part.DriveLetter -Scan
+        if ("$scan" -ne 'NoErrorsFound') { Fail "$q scan: $scan" }
+        Say "$q decrypted, $($was.Count) files intact, $scan"
+        Say 'PHASE bde OK'
         Off
     }
     default { Fail "unknown mode $mode" }

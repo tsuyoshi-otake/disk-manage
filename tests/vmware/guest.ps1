@@ -224,6 +224,8 @@ $blank = @($disks | Where-Object { $_.PartitionStyle -eq 'RAW' })
 $data = Get-Volume -FileSystemLabel Data -ErrorAction SilentlyContinue | Select-Object -First 1
 $bde = Test-Path "$dir\bitlocker.flag"
 $bdeOS = $bde -and (Get-Content "$dir\bitlocker.flag" -Raw) -match 'os'
+# keep: Data stays encrypted, cloned without --decrypt (copied whole, locked meanwhile)
+$bdeKeep = $bde -and (Get-Content "$dir\bitlocker.flag" -Raw) -match 'keep'
 
 if ($blank.Count -eq 1) {
     Say 'PHASE clone'
@@ -257,7 +259,12 @@ if ($blank.Count -eq 1) {
     $bdeOSok = $false
     if ($bde) {
         if ($data) {
-            if (Bde-Enable $data.DriveLetter 15) { Bde-Investigate $data.DriveLetter }
+            if (Bde-Enable $data.DriveLetter 15) {
+                Bde-Investigate $data.DriveLetter
+                # the clone gets the same recovery password: the verify stage unlocks with it
+                (Get-BitLockerVolume -MountPoint "$($data.DriveLetter):").KeyProtector | Where-Object KeyProtectorType -eq 'RecoveryPassword' |
+                    Select-Object -First 1 -ExpandProperty RecoveryPassword | Set-Content -Encoding ascii "$dir\bde-key.txt"
+            }
             else { Bde-Off $data.DriveLetter 10 } # mid-encryption would make --decrypt refuse the whole disk
         } else { Say 'bde: no Data volume found' }
         # the OS volume too, if it works without a TPM: password protector + "no TPM" policy.
@@ -279,10 +286,11 @@ if ($blank.Count -eq 1) {
             }
         } catch { Say "bde: OS volume attempt failed: $_" } }
     }
-    if ($bde) { $opt += '--decrypt' }
+    if ($bde -and -not $bdeKeep) { $opt += '--decrypt' }
     & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number @opt 2>&1 | ForEach-Object { Say "$_" }
-    & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number --apply --yes @opt 2>&1 | ForEach-Object { Say "$_" }
+    $out = & "$dir\ssdclone.exe" clone $sys.Number $blank[0].Number --apply --yes @opt 2>&1 | ForEach-Object { Say "$_"; "$_" } | Out-String
     $rc = $LASTEXITCODE
+    if ($bdeKeep -and $rc -eq 0 -and $out -notmatch 'copied whole and stay encrypted') { Say 'ssdclone did not say it kept the BitLocker volume encrypted'; $rc = 99 }
     Remove-ItemProperty -Path $fns -Name ssdtest
     Update-HostStorageCache
     Show (Get-Disk -Number $blank[0].Number | Format-Table Number, PartitionStyle, IsOffline, OfflineReason, Guid -AutoSize)
@@ -307,6 +315,27 @@ if (-not (Test-Path "$dir\before.json")) { Say 'nothing to do (no blank disk, no
 Say 'PHASE verify'
 Start-Sleep 20 # let the first boot of the clone settle
 $fail = @()
+if ($bdeKeep) {
+    # the Data volume came over encrypted: recovery password only, so it is locked until unlocked
+    Show (Get-BitLockerVolume | Format-Table MountPoint, VolumeType, VolumeStatus, EncryptionPercentage, LockStatus, ProtectionStatus -AutoSize)
+    $bv = Get-BitLockerVolume | Where-Object VolumeType -eq 'Data' | Select-Object -First 1
+    if (-not $bv) { $fail += 'keep: no BitLocker Data volume on the clone' }
+    else {
+        Say ("bde {0}: on the clone status={1} lock={2}" -f $bv.MountPoint, $bv.VolumeStatus, $bv.LockStatus)
+        if ("$($bv.LockStatus)" -eq 'Locked') {
+            try {
+                Unlock-BitLocker -MountPoint $bv.MountPoint -RecoveryPassword (Get-Content "$dir\bde-key.txt" -Raw).Trim() -ErrorAction Stop | Out-Null
+                Say "bde $($bv.MountPoint): unlocked with the source's recovery password"
+            } catch { $fail += "keep: unlocking $($bv.MountPoint) with the source's recovery password failed: $_" }
+        }
+        $bv = Get-BitLockerVolume -MountPoint $bv.MountPoint
+        Bde-Status $bv.MountPoint
+        if ("$($bv.VolumeStatus)" -ne 'FullyEncrypted' -or "$($bv.LockStatus)" -ne 'Unlocked') {
+            $fail += "keep: $($bv.MountPoint) is $($bv.VolumeStatus)/$($bv.LockStatus), expected FullyEncrypted/Unlocked"
+        }
+        $data = Get-Volume -FileSystemLabel Data -ErrorAction SilentlyContinue | Select-Object -First 1
+    }
+}
 $before = Get-Content "$dir\before.json" -Raw | ConvertFrom-Json
 if ($disks.Count -ne 1) { $fail += "expected only the clone attached, found $($disks.Count) disks" }
 if ($sys.Guid -ne $before.DiskGuid) { $fail += "boot disk GUID $($sys.Guid), source was $($before.DiskGuid)" }
@@ -400,7 +429,7 @@ Show (Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'volsn
 $unexpected = @(Get-WinEvent -FilterHashtable @{ LogName = 'System'; Id = 41, 6008; StartTime = $os.LastBootUpTime.AddMinutes(-1) } -ErrorAction SilentlyContinue)
 Say "unexpected-shutdown events at this boot: $($unexpected.Count) (expected: the clone is crash-consistent)"
 
-if ($bde) {
+if ($bde -and -not $bdeKeep) {
     # --decrypt wrote plain NTFS: the volumes mount on their own and BitLocker sees them decrypted
     Show (Get-BitLockerVolume | Format-Table MountPoint, VolumeStatus, EncryptionPercentage, LockStatus, ProtectionStatus -AutoSize)
     foreach ($v in @('C') + @($data.DriveLetter | Where-Object { $_ })) {

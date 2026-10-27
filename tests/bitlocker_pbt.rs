@@ -110,6 +110,38 @@ proptest! {
     }
 
     #[test]
+    fn copy_any_lock_resize_unlocked_never_mid_conversion(
+        conversion in prop_oneof![0u32..8, any::<u32>()],
+        percent in 0u32..=100,
+        locked in any::<bool>(),
+        vol in volume(),
+    ) {
+        let s = VolumeState { conversion, percent, locked };
+        let settled = conversion <= 1;
+        // ssdclone copies ciphertext as it is: the lock state never matters
+        prop_assert_eq!(bitlocker::check_stable(&vol, &s).is_ok(), settled);
+        // Windows resizes the file system inside: it must be unlocked
+        let r = bitlocker::check_resizable(&vol, &s);
+        prop_assert_eq!(r.is_ok(), settled && !locked);
+        if let Err(m) = r {
+            prop_assert!(m.contains(&vol), "{}", m);
+            if locked {
+                prop_assert!(m.contains(&format!("manage-bde -unlock {vol}")), "{}", m);
+            } else if conversion == 2 || conversion == 4 {
+                prop_assert!(m.contains("暗号化している途中") && m.contains(&format!("{percent}%")), "{}", m);
+            } else if conversion == 3 || conversion == 5 {
+                prop_assert!(m.contains("解除している途中"), "{}", m);
+            }
+        }
+    }
+
+    #[test]
+    fn move_refusal_says_how_to_decrypt(vol in volume()) {
+        let m = bitlocker::move_refusal(&vol);
+        prop_assert!(m.contains(&format!("manage-bde -off {vol}")) && m.contains(&format!("manage-bde -on {vol}")), "{}", m);
+    }
+
+    #[test]
     fn decrypt_warning_names_every_volume(vols in prop::collection::btree_set(volume(), 1..4)) {
         let parts: Vec<Encrypted> =
             vols.into_iter().enumerate().map(|(i, volume)| Encrypted { partition: i as u32 + 1, volume }).collect();
