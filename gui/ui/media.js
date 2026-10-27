@@ -203,7 +203,8 @@ function mediaPlan(ctx, st) {
       ? [{ id: 'media-dest', status: 'fail', name: '保存先', detail: plan.blocked, fix: mediaFix(plan.blocked) }]
       : [];
     const ok = !plan.blocked;
-    body.replaceChildren(
+    // replaceChildren would print a null child as "null": h() drops them
+    body.replaceChildren(h('div', {},
       h('div', { class: 'j-grid' },
         jrow(o.planSource, `${plan.wim_source} (${fmtBytes(plan.wim_bytes ?? 0)})`),
         jrow('保存先', plan.target),
@@ -221,7 +222,7 @@ function mediaPlan(ctx, st) {
          : callout('danger', 'error', S.alloc.blockedTitle, S.alloc.blockedBody),
       existingRefusal(plan) && !st.overwrite
         ? h('div', { class: 'mt' }, btn('オプションで --overwrite をオンにする', { ic: 'arrowL', onclick: () => ctx.go('media/options') }))
-        : null);
+        : null));
     const gate = plan.target_disk ?? { number: -1, model: '', serial: '', size: 0, bus: '' };
     foot.replaceChildren(...wizNav(ctx, {
       back: () => ctx.go('media/options'),

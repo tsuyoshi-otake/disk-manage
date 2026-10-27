@@ -56,10 +56,13 @@ function scheduledMsg(ctx, text) {
   simpleDialog({ title: S.preos.rebootTitle, ic: 'info', body: text, okLabel: S.common.close, onOk: () => {} });
 }
 
-export function askCancel(ctx, danger) {
+// Never offered while a move is half done (interrupted, or failed with a
+// journal): the CLI refuses that too — the journal is the only record of where
+// the copy stands (spec/PreOS.tla NoOrphanMove). Re-arming is the way out.
+export function askCancel(ctx) {
   simpleDialog({
-    title: danger ? S.preos.cancelDangerTitle : S.preos.cancelTitle, ic: 'warn',
-    body: danger ? S.preos.cancelDangerBody : S.preos.cancelBody,
+    title: S.preos.cancelTitle, ic: 'warn',
+    body: S.preos.cancelBody,
     okLabel: S.preos.cancelBtn, okKind: 'danger',
     onOk: () => invoke('preos_cancel')
       .then(() => restatus(ctx).then(() => scheduledMsg(ctx, S.preos.cancelDone)))
@@ -94,24 +97,22 @@ export function preosBanner(ctx) {
       if (s.armed) {
         kind = 'warn'; ic = 'boot'; title = S.preos.bannerQueuedTitle; body = S.preos.bannerQueuedBody(steps);
         actions = [
-          btn(S.preos.cancelBtn, { kind: 'danger-ghost', ic: 'cancel', test: 'preos-cancel', onclick: () => askCancel(ctx, false) }),
+          btn(S.preos.cancelBtn, { kind: 'danger-ghost', ic: 'cancel', test: 'preos-cancel', onclick: () => askCancel(ctx) }),
           btn(S.preos.rebootNow, { kind: 'danger', ic: 'power', test: 'preos-reboot', onclick: () => askReboot(ctx) }),
         ];
       } else {
         kind = 'warn'; ic = 'boot'; title = S.preos.bannerQueuedTitle; body = S.preos.bannerNotArmed;
         actions = [
-          btn(S.preos.cancelBtn, { kind: 'danger-ghost', ic: 'cancel', test: 'preos-cancel', onclick: () => askCancel(ctx, false) }),
+          btn(S.preos.cancelBtn, { kind: 'danger-ghost', ic: 'cancel', test: 'preos-cancel', onclick: () => askCancel(ctx) }),
           btn(S.preos.rearmBtn, { kind: 'primary', ic: 'resume', test: 'preos-rearm', onclick: () => askRearm(ctx, false) }),
         ];
       }
       break;
     case 'interrupted':
       kind = 'danger'; ic = 'warn'; title = S.preos.bannerInterruptedTitle; body = S.preos.bannerInterruptedBody;
+      // no cancel: the half-done move's journal must survive until it finishes
       actions = [
-        // resume is the default; cancelling a half-moved run sits behind the
-        // strong warning in askCancel, never one click away
         btn(S.preos.rearmBtn, { kind: 'primary', ic: 'resume', test: 'preos-rearm', onclick: () => askRearm(ctx, true) }),
-        btn(S.preos.cancelBtn, { kind: 'danger-ghost', ic: 'cancel', test: 'preos-cancel', onclick: () => askCancel(ctx, true) }),
       ];
       break;
     case 'done': {
@@ -124,13 +125,19 @@ export function preosBanner(ctx) {
     case 'failed': {
       kind = 'danger'; ic = 'error'; title = S.preos.bannerFailedTitle;
       const r = s.result;
-      body = `${r ? `${r.time ?? ''} — ${r.steps_done}/${r.steps_total} ステップ — ` : ''}${r?.message ?? ''} ${S.preos.runlogHint}`;
-      actions = [btn(S.preos.dismiss, { test: 'preos-dismiss', onclick: dismiss })];
+      body = `${r ? `${r.time ?? ''} — ${r.steps_done}/${r.steps_total} ステップ — ` : ''}${r?.message ?? ''} ${s.journal ? S.preos.failedInFlight : S.preos.failedClear} ${S.preos.runlogHint}`;
+      // a journal left behind = a move still half done: fix the cause, then
+      // re-arm (the CLI drops result.txt) — cancelling is refused. Without one
+      // the reservation is only in the way of the next: cancel clears it.
+      actions = s.journal
+        ? [btn(S.preos.rearmBtn, { kind: 'primary', ic: 'resume', test: 'preos-rearm', onclick: () => askRearm(ctx, true) })]
+        : [btn(S.preos.cancelBtn, { kind: 'danger-ghost', ic: 'cancel', test: 'preos-cancel', onclick: () => askCancel(ctx) }),
+           btn(S.preos.dismiss, { test: 'preos-dismiss', onclick: dismiss })];
       break;
     }
     case 'missing':
       kind = 'warn'; ic = 'warn'; title = S.preos.bannerQueuedTitle; body = S.preos.bannerMissingBody;
-      actions = [btn(S.preos.cancelBtn, { kind: 'danger', ic: 'cancel', test: 'preos-cancel', onclick: () => askCancel(ctx, false) })];
+      actions = [btn(S.preos.cancelBtn, { kind: 'danger', ic: 'cancel', test: 'preos-cancel', onclick: () => askCancel(ctx) })];
       break;
     default:
       return null;

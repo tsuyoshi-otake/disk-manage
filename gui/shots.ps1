@@ -25,7 +25,7 @@ $routes = @(
   'recover/scan', 'recover/scan:frozen', 'recover/pick', 'recover/pick:nocand', 'recover/plan', 'recover/run:frozen', 'recover/done',
   'media/dest', 'media/dest:nooscdimg', 'media/options', 'media/plan', 'media/plan:media-exists', 'media/run:frozen', 'media/done',
   'home:misalign',
-  'home:preos-queued', 'home:preos-interrupted', 'home:preos-done', 'home:preos-failed', 'home:preos-missing',
+  'home:preos-queued', 'home:preos-interrupted', 'home:preos-done', 'home:preos-failed', 'home:preos-failed-flying', 'home:preos-missing',
   'logs'
 )
 foreach ($theme in 'light', 'dark') {

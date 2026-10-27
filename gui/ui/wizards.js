@@ -500,7 +500,8 @@ function movePlan(ctx, st) {
     `データを ${diff > 0 ? '右' : '左'} へ ${fmtMiB(Math.abs(diff))} 分、チャンク単位でコピーします (1 チャンクごとにジャーナルへ記録)。`,
     'パーティションの開始位置とタイプを一度に元へ戻します。',
   ];
-  const itemsPreos = [S.preos.planItem1, S.preos.planItem2, S.preos.planItem3, S.preos.planItem4];
+  const itemsPreos = [S.preos.planItem1, S.preos.planItem2, S.preos.planItem3, S.preos.planItem4,
+    ...(movable(d, p) === 'sysvol' ? [S.preos.planItemSys] : [])];
   const content = h('div', {},
     h('div', { class: 'plan-lbl' }, `変更前 — ${S.common.diskN(d.number)}`),
     diskBar(before, {}),

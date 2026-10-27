@@ -82,7 +82,7 @@ let journalState = { version: 1, exists: false };
 export function setJournal(j) { journalState = j; }
 
 // The PreOS reservation the `preos_*` commands answer about. The hash mods
-// `#…:preos-queued|preos-interrupted|preos-done|preos-failed|preos-missing`
+// `#…:preos-queued|preos-interrupted|preos-done|preos-failed|preos-failed-flying|preos-missing`
 // select each status the way journal/blockers pick theirs.
 let preosState = { version: 1, command: 'preos', status: 'idle', armed: null, journal: false };
 export function setPreos(status) {
@@ -99,6 +99,8 @@ export function setPreos(status) {
     interrupted: { ...base, status: 'interrupted', armed: null, journal: true },
     done: { ...base, status: 'done', armed: null, journal: false, result: { id: q.id, status: 'ok', time: '2026-10-27T03:14:15Z', steps_done: 1, steps_total: 1, message: '' } },
     failed: { ...base, status: 'failed', armed: null, journal: false, result: { id: q.id, status: 'error', time: '2026-10-27T03:14:15Z', steps_done: 0, steps_total: 1, message: 'the staged image could not mount the queue volume' } },
+    // failed mid-move: the journal is left behind (--cancel refused, --rearm allowed)
+    'failed-flying': { ...base, status: 'failed', armed: null, journal: true, result: { id: q.id, status: 'error', time: '2026-10-27T03:14:15Z', steps_done: 0, steps_total: 1, message: 'step 1: read error at 123456789' } },
     missing: { version: 1, command: 'preos', status: 'missing', armed: '{12345678-abcd-ef01-2345-6789abcdef01}', journal: false },
   }[status] ?? base;
 }
@@ -681,10 +683,13 @@ export function invoke(cmd, a = {}) {
     case 'preos_status': return P(structuredClone(preosState));
     case 'preos_cancel':
       if (preosState.status === 'idle') return err('no PreOS queue to cancel');
+      // the CLI's preos::cancel_refusal: never delete a half-done move's journal
+      if (preosState.journal) return err('a queued move is half done: its partition stays hidden until the PreOS run finishes it, and cancelling would delete the journal that knows where the copy stands. `partmove preos --rearm` and restart to finish it');
       setPreos('idle');
       return P({ event: 'cancelled' });
     case 'preos_rearm':
       if (preosState.status === 'idle') return err('no PreOS queue to rearm');
+      if (preosState.status === 'failed' && !preosState.journal) return err('the queued run already wrote a result; nothing to rearm');
       setPreos('queued');
       return P({ event: 'armed', message: 'armed again: the next restart resumes the PreOS run at step 0/1' });
     case 'plan_media': return mediaPlanMock(a);

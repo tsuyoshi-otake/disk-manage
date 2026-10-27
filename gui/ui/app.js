@@ -494,8 +494,8 @@ async function applyMockMods(mods, path) {
   if (mods.has('misalign')) window.__MOCK_MISALIGN__ = true;
   if (mods.has('nocand')) window.__MOCK_NOCAND__ = true;
   // PreOS reservation states: #home:preos-queued / preos-interrupted /
-  // preos-done / preos-failed / preos-missing / preos-queued-disarmed
-  for (const m of ['queued', 'queued-disarmed', 'interrupted', 'done', 'failed', 'missing']) {
+  // preos-done / preos-failed / preos-failed-flying / preos-missing / preos-queued-disarmed
+  for (const m of ['queued', 'queued-disarmed', 'interrupted', 'done', 'failed', 'failed-flying', 'missing']) {
     if (mods.has(`preos-${m}`)) {
       setPreos(m);
       try { state.preos = await invoke('preos_status'); } catch (e) { state.preosErr = String(e); }
