@@ -1621,25 +1621,37 @@ fn take_num(s: &str) -> (u32, usize) {
 /// the moved partition here, pinned with `/setreimage`, and the System32 copy is
 /// removed only once `/info` shows WinRE enabled on that partition.
 pub fn winre_set(enable: bool, at: Option<(u32, u32)>) -> Result<(), String> {
+    // alloc::run redoes a WinRE step after a crash between running it and journaling
+    // it (spec/Alloc.tla), and reagentc refuses some no-op requests: so a state that
+    // /info already shows is a success, not a reagentc call
+    let before = winre_location()?;
     if !enable {
-        reagentc(&["/disable"])?;
+        if before.is_some() {
+            reagentc(&["/disable"])?;
+        }
         return Ok(());
     }
     let root = std::env::var("SystemRoot").unwrap_or_else(|_| r"C:\Windows".into());
     let local = Path::new(&root).join(r"System32\Recovery\Winre.wim");
-    let staged = match at {
-        Some((disk, part)) => {
-            if local.is_file() {
-                stage_winre(disk, part, &local)?;
+    // already enabled at the goal: at most the System32 leftover is still to go
+    let done = before.is_some() && (at.is_none() || before == at);
+    let (staged, now) = if done {
+        (at.is_some(), before)
+    } else {
+        let staged = match at {
+            Some((disk, part)) => {
+                if local.is_file() {
+                    stage_winre(disk, part, &local)?;
+                }
+                let path = format!("\\\\?\\GLOBALROOT\\device\\harddisk{disk}\\partition{part}\\Recovery\\WindowsRE");
+                reagentc(&["/setreimage", "/path", &path, "/target", &root])?;
+                local.is_file()
             }
-            let path = format!("\\\\?\\GLOBALROOT\\device\\harddisk{disk}\\partition{part}\\Recovery\\WindowsRE");
-            reagentc(&["/setreimage", "/path", &path, "/target", &root])?;
-            local.is_file()
-        }
-        None => false,
+            None => false,
+        };
+        reagentc(&["/enable"])?;
+        (staged, winre_location()?)
     };
-    reagentc(&["/enable"])?;
-    let now = winre_location()?;
     if now.is_none() {
         return Err("reagentc /enable ran but /info still reports no WinRE location".into());
     }

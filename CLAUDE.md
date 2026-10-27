@@ -82,6 +82,13 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   partition, snapshots all NTFS volumes in one set (src/vss.rs), copies, and writes the GPT.
 - `spec/PartMove.tla` models engine.rs. `tests/pbt.rs` checks the same invariants (JournalSound,
   SourceIntact, MountableIsWhole, Done, termination).
+- `spec/PreOS.tla` models the PreOS session (reserve/cancel/rearm/bootsequence/run/power loss/
+  media boot) with each move abstracted to src/moving/dst. NoOrphanMove is why `preos --cancel`
+  refuses while a move is in flight (`preos::cancel_refusal`); BugSysMoveNoMedia is the known gap
+  (an interrupted C: move needs the `partmove media` WinPE media).
+- `spec/Alloc.tla` models the alloc::run composite: every step can be cut off after its work but
+  before `done` is journaled, so each must accept its own result on redo (resize_step: new length;
+  move_step: already at the goal; win::winre_set: the state `reagentc /info` already shows).
 
 ## Invariants that must not regress
 

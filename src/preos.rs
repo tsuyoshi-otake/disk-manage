@@ -452,6 +452,36 @@ impl Outcome {
     }
 }
 
+/// Whether journal.txt (its text, if the file exists) has a move in flight: a
+/// partition then sits MOVING with masked boot sectors, and only that embedded
+/// engine journal knows where its copy stands. A journal that does not verify
+/// counts as in flight — never guess that deleting it is harmless.
+pub fn move_in_flight(journal: Option<&str>) -> bool {
+    journal.is_some_and(|t| Journal::from_signed(t).map_or(true, |j| j.inner.is_some()))
+}
+
+/// `preos --cancel` removes the whole queue directory, journal included: refused
+/// while a move is in flight (that would strand the partition; spec/PreOS.tla
+/// NoOrphanMove). Re-arming and finishing the run is the way out.
+pub fn cancel_refusal(journal: Option<&str>) -> Option<&'static str> {
+    move_in_flight(journal).then_some(
+        "a queued move is half done: its partition stays hidden until the PreOS run finishes it, and \
+         cancelling would delete the journal that knows where the copy stands. `partmove preos --rearm` and \
+         restart to finish it",
+    )
+}
+
+/// `preos --rearm`: Ok(false) = arm again (no result yet: an interrupted run);
+/// Ok(true) = arm after removing result.txt — a failed run that left a move in
+/// flight must be finishable, since --cancel refuses it.
+pub fn rearm_plan(result: Option<&Outcome>, journal: Option<&str>) -> Result<bool, String> {
+    match result {
+        None => Ok(false),
+        Some(r) if !r.ok && move_in_flight(journal) => Ok(true),
+        Some(_) => Err("the queued run already wrote a result; nothing to rearm".into()),
+    }
+}
+
 /// `%ProgramData%\disk-manage\preos-state.txt`: where the host put the queue and
 /// the staged image and which BCD entry it created, so `preos --status` /
 /// `--cancel` find them again after a reboot. Partitions are identified by GUID
@@ -810,6 +840,38 @@ mod tests {
         assert!(!back.ok);
         assert_eq!(back.message, "disk vanished mid-write");
         assert!(Outcome::from_text("kind=preos\nstatus=ok").is_err());
+    }
+
+    #[test]
+    fn cancel_and_rearm_never_strand_a_move() {
+        let l = layout();
+        let between = {
+            let mut j = queue();
+            j.done = 1;
+            j.to_signed()
+        };
+        let flying = {
+            let mut j = queue();
+            j.inner = Some(engine::plan(0, &l, 1, 3, 25, engine::MAX_CHUNK).unwrap());
+            j.to_signed()
+        };
+        let failed = Outcome { id: g(9), ok: false, time: "t".into(), steps_done: 0, steps_total: 1, message: "x".into() };
+        let ok = Outcome { ok: true, ..failed.clone() };
+        assert!(!move_in_flight(None));
+        assert!(!move_in_flight(Some(&between)));
+        assert!(move_in_flight(Some(&flying)));
+        // unverifiable = assume the worst
+        assert!(move_in_flight(Some("garbage")));
+        assert!(move_in_flight(Some(&flying.replace("done=0", "done=1"))));
+        assert!(cancel_refusal(None).is_none());
+        assert!(cancel_refusal(Some(&between)).is_none());
+        assert!(cancel_refusal(Some(&flying)).is_some());
+        assert_eq!(rearm_plan(None, Some(&flying)), Ok(false));
+        assert_eq!(rearm_plan(None, None), Ok(false));
+        assert_eq!(rearm_plan(Some(&failed), Some(&flying)), Ok(true));
+        assert!(rearm_plan(Some(&failed), Some(&between)).is_err());
+        assert!(rearm_plan(Some(&failed), None).is_err());
+        assert!(rearm_plan(Some(&ok), Some(&flying)).is_err());
     }
 
     #[test]

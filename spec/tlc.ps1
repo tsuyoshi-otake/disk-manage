@@ -1,6 +1,7 @@
-# Model-checks PartMove.tla with every config in this directory. The good configs must pass
-# (all invariants + Terminates); each Bug* config must break the invariant it was written to
-# break, so a spec that silently stopped modelling the bug fails here too.
+# Model-checks every config in this directory against its spec (PartMove.tla: the engine's
+# move; PreOS.tla: the PreOS session around it; Alloc.tla: the allocate composite). The good configs must pass (all invariants +
+# their temporal property); each Bug* config must break the invariant or property it was
+# written to break, so a spec that silently stopped modelling the bug fails here too.
 #   pwsh -File spec/tlc.ps1 [-Jar <tla2tools.jar>]
 param(
     [string]$Jar = $(if ($env:TLA2TOOLS) { $env:TLA2TOOLS } else { Join-Path $HOME 'tools/tla2tools.jar' })
@@ -8,17 +9,30 @@ param(
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $false  # TLC exits non-zero on purpose for Bug*
 
+# config = spec, expected violation ($null = must pass; 'prop:<name>' = a temporal property)
 $expect = [ordered]@{
-    Right           = $null
-    Left            = $null
-    Big             = $null
-    BigLeft         = $null
-    RightSmallChunk = $null
-    BugChunkTooBig  = 'SourceIntact'      # re-copying a torn chunk clobbers uncopied source
-    BugNoHide       = 'MountableIsWhole'  # a crash exposes a half-moved volume to Windows
-    BugTypeOnly     = 'MountableIsWhole'  # MOVING alone: Windows still mounts the NTFS boot sector
-    BugBackupFirst  = 'MountableIsWhole'  # left by len-1: the unmasked backup lands where the GPT points
-    LeftByLenMinus1 = $null
+    Right             = 'PartMove', $null
+    Left              = 'PartMove', $null
+    Big               = 'PartMove', $null
+    BigLeft           = 'PartMove', $null
+    RightSmallChunk   = 'PartMove', $null
+    LeftByLenMinus1   = 'PartMove', $null
+    BugChunkTooBig    = 'PartMove', 'SourceIntact'      # re-copying a torn chunk clobbers uncopied source
+    BugNoHide         = 'PartMove', 'MountableIsWhole'  # a crash exposes a half-moved volume to Windows
+    BugTypeOnly       = 'PartMove', 'MountableIsWhole'  # MOVING alone: Windows still mounts the NTFS boot sector
+    BugBackupFirst    = 'PartMove', 'MountableIsWhole'  # left by len-1: the unmasked backup lands where the GPT points
+    PreOSSafe         = 'PreOS', $null
+    PreOSLive         = 'PreOS', $null
+    PreOSDataLive     = 'PreOS', $null
+    BugCancelOrphan   = 'PreOS', 'NoOrphanMove'         # --cancel deletes the journal of a half-done move
+    BugSysMoveNoMedia = 'PreOS', 'prop:Completes'       # C: cut off mid-move: Windows cannot boot to --rearm
+    AllocSafe         = 'Alloc', $null
+    AllocLive         = 'Alloc', $null
+    AllocMoveFirst    = 'Alloc', $null
+    BugJournalAfter   = 'Alloc', 'NoOrphan'             # the first move hides its partition before any journal
+    BugResizeNoRedo   = 'Alloc', 'NeverRefused'         # a resize done but not journaled refuses the resume
+    BugMoveNoRedo     = 'Alloc', 'NeverRefused'         # a move finished but not journaled refuses the resume
+    BugWinreNoRedo    = 'Alloc', 'NeverRefused'         # reagentc refusing a no-op /disable or /enable on redo
 }
 $known = Get-ChildItem $PSScriptRoot -Filter *.cfg | ForEach-Object BaseName
 $unlisted = $known | Where-Object { -not $expect.Contains($_) }
@@ -34,15 +48,20 @@ $bad = 0
 Push-Location $work
 try {
     foreach ($cfg in $expect.Keys) {
-        $inv = $expect[$cfg]
+        $spec, $inv = $expect[$cfg]
         $sw = [Diagnostics.Stopwatch]::StartNew()
         $out = & java -XX:+UseParallelGC -cp $Jar tlc2.TLC -metadir (Join-Path $work "meta-$cfg") `
-            -config "$cfg.cfg" PartMove.tla 2>&1 | Out-String
+            -config "$cfg.cfg" "$spec.tla" 2>&1 | Out-String
         $rc = $LASTEXITCODE
         $secs = '{0,5:N1}s' -f $sw.Elapsed.TotalSeconds
         $m = [regex]::Matches($out, '([\d,]+) distinct states found')
         $states = if ($m.Count) { "$($m[$m.Count - 1].Groups[1].Value) states" } else { '' }
-        if ($inv) {
+        if ($inv -like 'prop:*') {
+            # 13 = TLC's liveness-violation exit status
+            $p = $inv.Substring(5)
+            $ok = $rc -eq 13 -and $out -match "Error: Temporal propert(y $p was|ies were) violated"
+            $want = "violates $p"
+        } elseif ($inv) {
             # 12 = TLC's safety-violation exit status
             $ok = $rc -eq 12 -and $out -match "Error: Invariant $inv is violated\."
             $want = "violates $inv"
@@ -50,12 +69,12 @@ try {
             $ok = $rc -eq 0 -and $out -match 'Model checking completed\. No error has been found\.'
             $want = 'passes'
         }
-        $got = if ($out -match 'Error: (Invariant \w+ is violated|Temporal properties were violated)') { $Matches[1] } else { "exit $rc" }
+        $got = if ($out -match 'Error: (Invariant \w+ is violated|Temporal propert(y \w+ was|ies were) violated)') { $Matches[1] } else { "exit $rc" }
         if ($ok) {
-            Write-Host ("ok    {0,-16} {1}  {2,-26} {3}" -f $cfg, $secs, $want, $states)
+            Write-Host ("ok    {0,-18} {1}  {2,-26} {3}" -f $cfg, $secs, $want, $states)
         } else {
             $bad++
-            Write-Host ("FAIL  {0,-16} {1}  expected: {2}, got: {3}" -f $cfg, $secs, $want, $got)
+            Write-Host ("FAIL  {0,-18} {1}  expected: {2}, got: {3}" -f $cfg, $secs, $want, $got)
             Write-Host $out
         }
     }

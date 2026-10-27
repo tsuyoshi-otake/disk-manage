@@ -320,10 +320,10 @@ impl World {
             for b in boot_sectors(g) {
                 let at = old + b + 3;
                 disk[at..at + 8].copy_from_slice(engine::MASKED_OEM);
-                if let Some(rel) = at.checked_sub(g.new() as usize).filter(|&r| r < n) {
-                    if !ranges.iter().any(|&(o, l)| o as usize <= rel && rel < (o + l) as usize) {
-                        expect_new[rel..rel + 8].copy_from_slice(engine::MASKED_OEM);
-                    }
+                if let Some(rel) = at.checked_sub(g.new() as usize).filter(|&r| r < n)
+                    && !ranges.iter().any(|&(o, l)| o as usize <= rel && rel < (o + l) as usize)
+                {
+                    expect_new[rel..rel + 8].copy_from_slice(engine::MASKED_OEM);
                 }
             }
         }
