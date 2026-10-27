@@ -10,8 +10,9 @@ Windows 用のディスク操作 CLI 2 本と、それを包む GUI (Rust)。
 
 > [!WARNING]
 > **実験段階です (v0.x)。** 正しさはモデル検査・プロパティベーステスト・ミューテーションテスト・
-> VHDX・VMware で検証していますが、**物理ディスクでの実績は `allocate` (C: を広げる) の 2 件だけです**
-> (下記「検証」の「実機」)。
+> VHDX・VMware で検証していますが、**物理ディスクでの実績はまだ少数です** (システムディスクでの
+> `allocate` (C: を広げる) 2 件と、USB の SD カードでの `move`・`allocate`・`ssdclone`。起動時実行と
+> WinPE ブートメディアは VMware のみ。下記「検証」の「実機」)。
 > 使う前に必ずバックアップを取ってください。既知の制限は [Issues](../../issues) にあります。
 >
 > **本ソフトウェアは無保証です。データ消失を含め、使用によって生じたいかなる損害についても
@@ -790,9 +791,9 @@ ssdclone clone 0 N --decrypt --apply
 | MBR ディスク | **拒否** (移動・複製・作成など)。`disk N is an MBR disk` と分かりやすく失敗する。ただしデータディスクなら `partmove convert --to gpt` で中身を消さずに GPT 化できる ([convert](#convert-mbr--gpt-変換)。システムディスクの変換は未対応) |
 | ダイナミックディスク (LDM)・Storage Spaces | **拒否**。GPT タイプ GUID / MBR タイプバイトで検出し `dynamic disks are not supported` / `Storage Spaces are not supported`。ボリュームが他のディスクにまたがりうるメタデータをツールが解釈しないため (単体テストで網羅。実ディスクでの確認はこの Windows では `convert dynamic` が使えず未実施) |
 | 論理セクタサイズが違う複製 (512 ↔ 4Kn) | **拒否**。GPT と NTFS ブートセクタの LBA は論理セクタ単位のため |
-| Windows 10 | **未検証** (拒否はしない)。Microsoft が Windows 10 評価版 ISO の公開を終了しており、検証用イメージを公式に入手できなかった |
+| Windows 10 | **一部のみ確認** (拒否はしない)。Windows 10 22H2 評価版は、デュアルブート VM の 2 つ目の OS として、partmove で動かしたパーティションからそのまま起動することを確認 (下記「デュアルブート」)。Windows 10 上で partmove・ssdclone・GUI を実行するのは未検証 |
 | Intel RST / VMD (RAID モード) 配下の NVMe | **未検証**。ディスク番号の列挙や IOCTL が通るか未確認 |
-| 物理ディスク全般 | **実績 2 件**。SATA SSD 480 GB のシステムディスクで `allocate` が GUI (D: → C: 19 GiB) と CLI (20 GiB) で完了 (下記「実機」)。`ssdclone` と `partmove move` 単体は物理ディスクで未検証。VHDX と VMware 仮想ディスクでは検証済み |
+| 物理ディスク全般 | **実績は少数**。SATA SSD 480 GB のシステムディスクで `allocate` が GUI (D: → C: 19 GiB) と CLI (20 GiB) で完了。USB カードリーダーの 32 GB SD カードで `partmove move`・`allocate`・`ssdclone` (宛先、データの複製のみ) が完了 (下記「実機」)。起動時実行と WinPE ブートメディア、`ssdclone` で複製したシステムディスクからの起動、NVMe は物理環境で未検証 (#57)。VHDX と VMware 仮想ディスクでは検証済み |
 
 # 検証
 
@@ -825,6 +826,10 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | MBR ⇔ GPT 変換 (`convert`) | ✅ 512e / 4Kn | — | — | プライマリ + 論理 ×2 の往復、両方向の途中クラッシュ → 再実行で完了、ハッシュ + chkdsk。クラッシュ安全性と変換規則は PBT でも検証 (下記) |
 | パーティション/ディスクの消去 (`wipe`)、削除パーティションの復旧 (`recover`) | ✅ | — | — | 削除した NTFS を速い/deep スキャンで検出 (信頼度 high・ラベル) → 新 GUID で復旧 → ハッシュ + chkdsk。パーティションの `wipe --verify --trim` (VHDX で TRIM 実行)、ディスク全体の wipe でテーブルも消滅。消去範囲・検出・拒否ルールは PBT でも検証 |
 | 4Kn ディスク | ✅ | — | — | |
+| 起動時実行 (`move --preos`、データパーティション) | — | ✅ | — | 予約 → 再起動 → WinRE 由来のイメージで移動 → Windows に戻る。予約の取り消し (`--cancel`) で bootsequence も消える |
+| 起動時実行で C: 自体を移動 | — | ✅ | — | 移動した C: から Windows が起動し、ハッシュ・`Repair-Volume`・WinRE・BCD が正常 |
+| 起動時実行の電源断と自動再開 | — | ✅ | — | コピー途中の電源断 → PreOS が自分を再武装していて自動で再開・完了。3 回続けた電源断で再武装が止まり、`--cancel` の拒否 → `--rearm` で完了 |
+| WinPE ブートメディア (`partmove media`) | ✅ | ✅ | — | VHDX は書いたファイルと BCD の中身、VMware はメディアだけで起動して partmove が動くこと |
 
 ## テストの種類
 
