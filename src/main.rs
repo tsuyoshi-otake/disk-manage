@@ -651,12 +651,25 @@ fn cmd_move(args: &[String]) -> Result<(), String> {
     let d = Disk::open(disk, false)?;
     let l = d.layout()?;
     let p = l.parts.iter().find(|p| p.number == pnum).ok_or(format!("partition {pnum} not found"))?;
-    // BitLocker's driver blocks raw writes into an encrypted volume (bitlocker::move_refusal);
-    // an unreadable first sector fails closed
+    // BitLocker's driver blocks raw writes into an encrypted volume: only the PreOS image,
+    // which runs without it, moves one (bitlocker::move_refusal). An unreadable first
+    // sector fails closed
     let mut boot = [0u8; 512];
     Dev::read_at(&d, p.start, &mut boot).map_err(|e| format!("partition #{pnum}: first sector unreadable ({e})"))?;
     if bitlocker::is_encrypted(&boot) {
-        return Err(bitlocker::move_refusal(&format!("#{pnum}")));
+        let dev = win::volume_at(disk, p.start)?;
+        let name = dev.as_ref().and_then(|v| win::volume_letters(v).into_iter().next()).unwrap_or(format!("#{pnum}"));
+        if !kv.iter().any(|(k, _)| k == "--preos") {
+            return Err(bitlocker::move_refusal(&name));
+        }
+        // a settled volume only: mid-conversion BitLocker keeps rewriting it
+        let dev = dev.ok_or(format!("{name}: BitLocker の状態を確認できませんでした (ボリュームがありません)"))?;
+        bitlocker::check_stable(&name, &win::bde_state(&dev)?)?;
+        // the running Windows' own volume must unlock at the next boot without a prompt
+        if win::system_partition() == Some((disk, p.start)) && win::bde_protected(&dev)? == Some(true) {
+            return Err(bitlocker::protection_refusal(&name));
+        }
+        json::info(&format!("{name} は BitLocker で暗号化されています: 起動時実行で、暗号化したまま丸ごと移動します"));
     }
     let new_start = match (kv.iter().find(|(k, _)| k == "--to"), kv.iter().find(|(k, _)| k == "--by")) {
         (Some((_, v)), None) => parse_size(v).filter(|v| *v >= 0).ok_or("bad --to")? as u64,
@@ -3779,10 +3792,19 @@ fn preos_reserve(j: &Journal, l: &engine::Layout, pnum: u32) -> Result<(), Strin
         ));
     }
     let layouts = all_layouts()?;
-    let site = preos::pick(j.disk, &writes, &preos_sites(&layouts))
-        .ok_or("no partition is outside the move's write ranges: nowhere safe to keep the queue")?
+    // the PreOS image has no BitLocker driver: an encrypted partition cannot hold the queue
+    // (an unreadable first sector counts as one)
+    let sites: Vec<preos::Site> = preos_sites(&layouts)
+        .into_iter()
+        .filter(|s| {
+            let mut b = [0u8; 512];
+            Disk::open(s.disk, false).and_then(|d| Dev::read_at(&d, s.start, &mut b)).is_ok_and(|_| !bitlocker::is_encrypted(&b))
+        })
+        .collect();
+    let site = preos::pick(j.disk, &writes, &sites)
+        .ok_or("no partition is outside the move's write ranges and unencrypted: nowhere safe to keep the queue")?
         .clone();
-    // an encrypted C: never gets here: cmd_move refuses BitLocker volumes (move_refusal)
+    // an encrypted C: gets here only with its protectors suspended (cmd_move)
     match preos_reserve_inner(&q, &site) {
         Err(e) => {
             if let Ok(Some(st)) = load_state() {
@@ -4160,6 +4182,17 @@ fn inject_preos(mnt: &Path) -> Result<(), String> {
     // the fallback launcher: if winpeshl.ini is ignored startnet.cmd
     // runs instead, and a dead end still reboots back to Windows
     std::fs::write(sys32.join("startnet.cmd"), preos::STARTNET_CMD).map_err(|e| format!("startnet.cmd: {e}"))?;
+    pe_without_fvevol(mnt)
+}
+
+/// Both images run moves of BitLocker partitions, which BitLocker's own driver would
+/// refuse (see win::pe_disable_fvevol).
+fn pe_without_fvevol(mnt: &Path) -> Result<(), String> {
+    let changed = win::pe_disable_fvevol(mnt)?;
+    json::info(&format!(
+        "image: BitLocker driver (fvevol) disabled{}",
+        if changed.is_empty() { String::new() } else { format!(", filter removed from {}", changed.join(", ")) }
+    ));
     Ok(())
 }
 
@@ -4851,7 +4884,8 @@ fn inject_media(mnt: &Path) -> Result<(), String> {
     let hook = std::env::var_os("PARTMOVE_MEDIA_TEST_HOOK").is_some_and(|v| v == "1");
     std::fs::write(mnt.join("media-banner.cmd"), media::banner_cmd(env!("CARGO_PKG_VERSION"), hook))
         .map_err(|e| format!("media-banner.cmd: {e}"))?;
-    Ok(())
+    // the media resumes moves PreOS left half done, BitLocker ones included
+    pe_without_fvevol(mnt)
 }
 
 /// `partmove media` (issue #14): hand-booted WinPE media — the file tree onto a

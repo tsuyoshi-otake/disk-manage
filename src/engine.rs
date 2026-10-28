@@ -432,7 +432,7 @@ pub fn run<D: Dev, S: JournalStore>(
         // copy already moved. Mask both boot sectors so no file system claims the source
         // while it is half moved; Finish restores them at the destination. Done before
         // Copy is durable, so an unmasked source never has a byte copied out of it.
-        mask_ntfs_boot(d, j.old_start, j.length)?;
+        mask_boot(d, j.old_start, j.length)?;
         j.phase = Phase::Copy;
         store.save(&j)?;
     }
@@ -506,18 +506,20 @@ fn copy<D: Dev, S: JournalStore>(
 /// read it for data volumes (mount, chkdsk and Repair-Volume all accept a wrong value), but the
 /// boot code of a BIOS-booted volume does. format writes the low 32 bits of the start LBA, so do
 /// the same for both copies (`at` is one of them).
-/// Also unmasks the boot sector `mask_ntfs_boot` disguised (it arrives masked with the copy).
+/// Also unmasks the boot sector `mask_boot` disguised (it arrives masked with the copy); a
+/// BitLocker header only gets its signature back (its metadata offsets are volume-relative).
 fn finish_boot_sector<D: Dev>(d: &D, j: &Journal, at: u64) -> Result<(), String> {
     let ss = d.sector_size();
     let lba32 = (j.new_start / ss) as u32;
     let mut buf = d.buffer(ss as usize);
     let b = &mut buf.as_mut()[..ss as usize];
     d.read_at(at, b)?;
-    if &b[3..11] == MASKED_OEM {
-        b[3..11].copy_from_slice(NTFS_OEM);
-    }
+    let was_masked = &b[3..11] == MASKED_FVE;
+    unmask(b);
     if &b[3..11] == NTFS_OEM {
         b[0x1C..0x20].copy_from_slice(&lba32.to_le_bytes());
+        d.write_at(at, b)?;
+    } else if was_masked {
         d.write_at(at, b)?;
     }
     Ok(())
@@ -527,18 +529,23 @@ const NTFS_OEM: &[u8; 8] = b"NTFS    ";
 /// Stands in for "NTFS    " in a moving partition's boot sectors: no file system
 /// recognizes it, so Windows cannot mount (and "repair") the half-moved source.
 pub const MASKED_OEM: &[u8; 8] = b"PARTMOVE";
+/// Stands in for a BitLocker volume's "-FVE-FS-" the same way: with it Windows would
+/// open the half-moved volume (and could auto-unlock and repair it).
+pub const MASKED_FVE: &[u8; 8] = b"PARTMVFV";
+/// (signature, its mask) for every volume header a move disguises
+const MASKS: [(&[u8; 8], &[u8; 8]); 2] = [(NTFS_OEM, MASKED_OEM), (crate::bitlocker::FVE_SIGNATURE, MASKED_FVE)];
 
-/// Replace the OEM ID of the NTFS boot sectors at the start and end of the
-/// partition at `start` with `MASKED_OEM` (non-NTFS sectors are left alone);
+/// Replace the OEM ID of the NTFS or BitLocker boot sectors at the start and end of
+/// the partition at `start` with its mask (other sectors are left alone);
 /// idempotent, and flushed before returning.
-fn mask_ntfs_boot<D: Dev>(d: &D, start: u64, length: u64) -> Result<(), String> {
+fn mask_boot<D: Dev>(d: &D, start: u64, length: u64) -> Result<(), String> {
     let ss = d.sector_size();
     let mut buf = d.buffer(ss as usize);
     for at in [start, start + length - ss] {
         let b = &mut buf.as_mut()[..ss as usize];
         d.read_at(at, b)?;
-        if &b[3..11] == NTFS_OEM {
-            b[3..11].copy_from_slice(MASKED_OEM);
+        if let Some((_, m)) = MASKS.iter().find(|(s, _)| &b[3..11] == *s) {
+            b[3..11].copy_from_slice(*m);
             d.write_at(at, b)?;
         }
     }
@@ -547,8 +554,10 @@ fn mask_ntfs_boot<D: Dev>(d: &D, start: u64, length: u64) -> Result<(), String> 
 
 /// A boot sector read back while it may be masked: what it says unmasked.
 fn unmask(b: &mut [u8]) {
-    if b.len() >= 11 && &b[3..11] == MASKED_OEM {
-        b[3..11].copy_from_slice(NTFS_OEM);
+    if b.len() >= 11
+        && let Some((s, _)) = MASKS.iter().find(|(_, m)| &b[3..11] == *m)
+    {
+        b[3..11].copy_from_slice(*s);
     }
 }
 
