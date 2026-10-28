@@ -449,8 +449,8 @@ mod tests {
         raw_bitmap(&mut read, SS)
     }
 
-    fn patch(img: &mut Vec<u8>, rec: usize, f: impl FnOnce(&mut [u8])) {
-        let at = 1 * 512 + rec * 1024;
+    fn patch(img: &mut [u8], rec: usize, f: impl FnOnce(&mut [u8])) {
+        let at = 512 + rec * 1024;
         f(&mut img[at..at + 1024]);
         // redo the fixup: every 512-byte stride's tail must carry the USN again
         let usn = le(&img[at..], 0x04, 2).unwrap() as usize;
@@ -463,7 +463,7 @@ mod tests {
     }
 
     /// Rebuild record 6 holding `attrs`.
-    fn image_with6(img: &mut Vec<u8>, attrs: &[Vec<u8>]) {
+    fn image_with6(img: &mut [u8], attrs: &[Vec<u8>]) {
         let r = test_record(1024, attrs);
         patch(img, 6, |s| s.copy_from_slice(&r));
     }

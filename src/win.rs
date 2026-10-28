@@ -790,7 +790,7 @@ pub fn fix_hidden_sectors(dst: &Disk, e: &partmove::gpt::Entry, ss: u64) -> Resu
     let Some(geom) = NtfsGeom::parse(&read_sector(dst, start, ss)?) else { return Ok(()) };
     let mut at = vec![start, e.last_lba * ss];
     let backup = start + geom.total_sectors * geom.bytes_per_sector;
-    if backup % ss == 0 && backup < e.last_lba * ss {
+    if backup.is_multiple_of(ss) && backup < e.last_lba * ss {
         at.push(backup);
     }
     for off in at {
@@ -805,6 +805,9 @@ pub fn fix_hidden_sectors(dst: &Disk, e: &partmove::gpt::Entry, ss: u64) -> Resu
     Ok(())
 }
 
+/// (name, runs, zero on target)
+pub type UnstableFile = (String, Vec<(u64, u64)>, bool);
+
 /// Files whose clusters a VSS snapshot does not freeze, so two reads through the snapshot can
 /// differ: VSS does not copy-on-write its own store (System Volume Information\
 /// *{3808876b-c176-4e48-b7ae-04046e6cc752}, which may also hold other volumes' stores), and
@@ -812,7 +815,7 @@ pub fn fix_hidden_sectors(dst: &Disk, e: &partmove::gpt::Entry, ss: u64) -> Resu
 /// store and hiberfil.sys are zeroed on the target (no stale shadow copies, no stale resume
 /// image); the paging files are left as they are (Windows never reads old contents back).
 /// Returns (name, runs, zero on target).
-pub fn unstable_files(dev: &str) -> Result<Vec<(String, Vec<(u64, u64)>, bool)>, String> {
+pub fn unstable_files(dev: &str) -> Result<Vec<UnstableFile>, String> {
     const VSS_STORE: &str = "{3808876b-c176-4e48-b7ae-04046e6cc752}";
     let mut names: Vec<(String, bool)> =
         vec![("pagefile.sys".into(), false), ("swapfile.sys".into(), false), ("hiberfil.sys".into(), true)];
@@ -1389,11 +1392,10 @@ pub fn pagefile_state() -> Result<(Vec<String>, Vec<String>), String> {
     for l in out.lines() {
         if let Some(p) = l.strip_prefix("U|") {
             active.push(p.trim().to_string());
-        } else if let Some(e) = l.strip_prefix("R|") {
-            if !e.trim().is_empty() {
+        } else if let Some(e) = l.strip_prefix("R|")
+            && !e.trim().is_empty() {
                 configured.push(e.trim().to_string());
             }
-        }
     }
     Ok((active, configured))
 }

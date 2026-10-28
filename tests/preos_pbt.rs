@@ -140,7 +140,7 @@ impl Dev for MemDev {
     }
 
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
-        assert!(off % SS == 0 && buf.len() as u64 % SS == 0 && !buf.is_empty(), "unaligned read");
+        assert!(off.is_multiple_of(SS) && (buf.len() as u64).is_multiple_of(SS) && !buf.is_empty(), "unaligned read");
         if self.fault.tick() {
             return Err(CRASH.into());
         }
@@ -150,7 +150,7 @@ impl Dev for MemDev {
     }
 
     fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String> {
-        assert!(off % SS == 0 && buf.len() as u64 % SS == 0 && !buf.is_empty(), "unaligned write");
+        assert!(off.is_multiple_of(SS) && (buf.len() as u64).is_multiple_of(SS) && !buf.is_empty(), "unaligned write");
         let crash = self.fault.tick();
         let mut d = self.data.borrow_mut();
         for (i, sector) in buf.chunks(SS as usize).enumerate() {
@@ -650,8 +650,8 @@ proptest! {
             ],
         );
         q.done = q.steps.len() * done_frac / 100;
-        if inner && done_frac < 100 {
-            if let Some(Step::Move { part, orig_type, from, to, length, .. }) = q.steps.get(q.done).cloned() {
+        if inner && done_frac < 100
+            && let Some(Step::Move { part, orig_type, from, to, length, .. }) = q.steps.get(q.done).cloned() {
                 let chunk = (to - from).min(MIB);
                 q.inner = Some(engine::Journal {
                     disk: DISK,
@@ -667,7 +667,6 @@ proptest! {
                     extents: None,
                 });
             }
-        }
         prop_assert_eq!(preos::Journal::from_signed(&q.to_signed()).unwrap().to_text(), q.to_text());
     }
 }

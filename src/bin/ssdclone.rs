@@ -232,7 +232,7 @@ fn plan_partition(
         // cluster: a read past it fails, and a plain target must not get the FVE metadata that
         // fills the rest anyway. Zero all of it, and write the backup boot sector (a copy of
         // the boot sector, kept at the NTFS volume's last sector) ourselves.
-        zero.extend(raw_tail.drain(..));
+        zero.append(&mut raw_tail);
         let ntfs_end = (geom.total_sectors + 1) * geom.bytes_per_sector;
         let back = ntfs_end.checked_sub(geom.bytes_per_sector);
         if let Some(back) = back.filter(|b| *b <= len && b % ss == 0 && geom.bytes_per_sector as usize <= boot.len()) {
@@ -285,7 +285,7 @@ fn grow_layout(src_no: u32, hdr: &gpt::Header, entries: &[gpt::Entry], ss: u64, 
     let placed = layout::grow_after(entries, c.index, MIB / ss, hdr.last_usable, first, last)?;
     let after = |es: &[gpt::Entry]| es.iter().filter(|e| e.first_lba > c.first_lba).map(|e| e.first_lba).min();
     let free = after(&placed).unwrap_or(last + 1) - (c.last_lba + 1);
-    match (after(&entries), after(&placed)) {
+    match (after(entries), after(&placed)) {
         (Some(a), Some(b)) if a != b => json::info(&format!(
             "--grow-c: the partitions after C: (#{}) move {} towards the end; {} free right after C:",
             c.index + 1,
@@ -525,7 +525,7 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
         let mut prog = |done: u64| {
             if json::enabled() {
                 // ~4 progress events per second per the protocol, plus the final 100 % one
-                if done == part_total || last_emit.map_or(true, |x| x.elapsed().as_millis() >= 250) {
+                if done == part_total || last_emit.is_none_or(|x| x.elapsed().as_millis() >= 250) {
                     last_emit = Some(std::time::Instant::now());
                     let rate = (done as f64 / t.elapsed().as_secs_f64().max(0.001)) as u64;
                     json::emit(&json::clone_progress(pnum, done, part_total, overall_base + done, overall_total, rate));
@@ -614,6 +614,7 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
 /// The `plan` event: source/target identities, the flags, encrypted volumes and the
 /// per-partition plan. `copy_bytes` is the live-bitmap estimate for VSS partitions and the
 /// exact extent sum for raw ones (null when the bitmap could not be read).
+#[allow(clippy::too_many_arguments)]
 fn plan_event(
     src_id: &confirm::DiskIdentity,
     dst_id: &confirm::DiskIdentity,
@@ -649,7 +650,7 @@ fn plan_event(
     let enc: Vec<(u32, String, Vec<String>)> = encrypted
         .iter()
         .map(|e| {
-            let letters = (e.volume.len() == 2 && e.volume.ends_with(':')).then(|| vec![e.volume.clone()]).unwrap_or_default();
+            let letters = if e.volume.len() == 2 && e.volume.ends_with(':') { vec![e.volume.clone()] } else { Default::default() };
             (e.partition, e.volume.clone(), letters)
         })
         .collect();

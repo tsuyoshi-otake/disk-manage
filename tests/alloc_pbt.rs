@@ -216,7 +216,7 @@ impl Dev for MemDev {
 
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
         let ss = self.ss;
-        assert!(off % ss == 0 && buf.len() as u64 % ss == 0 && !buf.is_empty(), "unaligned read {off}+{}", buf.len());
+        assert!(off.is_multiple_of(ss) && (buf.len() as u64).is_multiple_of(ss) && !buf.is_empty(), "unaligned read {off}+{}", buf.len());
         if self.fault.tick() {
             return Err(CRASH.into());
         }
@@ -227,7 +227,7 @@ impl Dev for MemDev {
 
     fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String> {
         let ss = self.ss;
-        assert!(off % ss == 0 && buf.len() as u64 % ss == 0 && !buf.is_empty(), "unaligned write {off}+{}", buf.len());
+        assert!(off.is_multiple_of(ss) && (buf.len() as u64).is_multiple_of(ss) && !buf.is_empty(), "unaligned write {off}+{}", buf.len());
         let crash = self.fault.tick();
         let mut d = self.data.borrow_mut();
         for (i, sector) in buf.chunks(ss as usize).enumerate() {
@@ -903,8 +903,8 @@ proptest! {
         let w = World::new(&g);
         let mut j = alloc::plan(&w.layout(), g.donor_num(), 2, g.size, g.winre).journal(DISK);
         j.done = j.steps.len() * done_frac / 100;
-        if inner {
-            if let Some(Step::Move { part, orig_type, from, to, length, .. }) = j.steps.get(j.done).cloned() {
+        if inner
+            && let Some(Step::Move { part, orig_type, from, to, length, .. }) = j.steps.get(j.done).cloned() {
                 let extents = (inner && done_frac % 2 == 0).then(|| vec![(0, MIB.min(length))]);
                 let total = extents.as_ref().map_or(length, |e| e.iter().map(|r| r.1).sum());
                 j.inner = Some(partmove::engine::Journal {
@@ -914,7 +914,6 @@ proptest! {
                     extents,
                 });
             }
-        }
         prop_assert_eq!(AllocJournal::from_text(&j.to_text()).unwrap().steps, j.steps);
     }
 }

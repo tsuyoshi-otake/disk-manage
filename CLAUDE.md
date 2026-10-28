@@ -183,23 +183,22 @@ Installer (local): `winget install JRSoftware.InnoSetup` (6.6+), build both crat
 restricts the install dir to Program Files (the elevated GUI runs the CLIs from its folder) and refuses
 to install/uninstall while partmove/ssdclone run.
 
-Automated by `.github/workflows/release.yml`. Bump `version` in Cargo.toml and merge to main, then
-push an annotated tag that matches it: `git tag -a vX.Y.Z --cleanup=verbatim -F notes.md && git push origin vX.Y.Z`
-(the release notes are the tag message after its first line; `--cleanup=verbatim` keeps `## ` headings).
-The workflow fails if the tag and Cargo.toml disagree, runs `cargo test --release`, builds both exes
-with the static CRT (`RUSTFLAGS=-C target-feature=+crt-static`) and rejects them if they import the
-VC++ runtime (the GUI may import the Universal CRT, which Windows 10/11 ship), zips `partmove.exe`,
-`ssdclone.exe`, `disk-manage-gui.exe` and README.md as
-`disk-manage-vX.Y.Z-windows-x64.zip` (folder inside named the same), builds the installer
-`disk-manage-vX.Y.Z-setup.exe` (`scripts/build-installer.ps1`, Inno Setup pinned by `scripts/ensure-inno.ps1`),
-writes `SHA256SUMS.txt` (zip, installer and the three exes), and creates a GitHub **pre-release** `vX.Y.Z (実験版)` whose notes are the tag
-message. Keep releases pre-releases while there is no real-hardware track record.
-`gh workflow run release.yml --ref <branch>` runs the same build and only uploads the zip, the
-installer and `SHA256SUMS.txt` as a workflow artifact (no release); use it to test workflow changes.
+There is no CI (GitHub Actions were retired, #59); both steps run locally.
 
-CI (`.github/workflows/ci.yml`, push/PR): `cargo test --release` and clippy on windows-latest
-(clippy is non-blocking until the existing warnings are fixed), and `spec/tlc.ps1` on Linux with a
-pinned tla2tools.jar.
+Before merging: `pwsh -File scripts\check.ps1` — `cargo test --release`, `cargo clippy -D warnings`
+(the code base is clippy-clean; keep it so), the same two for gui\, and `spec\tlc.ps1`. Paste its
+summary into the PR.
+
+Release: bump `version` in Cargo.toml, gui\Cargo.toml, gui\tauri.conf.json (and the two lockfiles)
+and merge to main, then `pwsh -File scripts\release.ps1 -Publish -Notes notes.md`. It builds
+`origin/main` in a clean temp worktree: check.ps1, both crates with the static CRT
+(`RUSTFLAGS=-C target-feature=+crt-static`), rejects exes that import the VC++ runtime (the GUI may
+import the Universal CRT, which Windows 10/11 ship), zips `partmove.exe`, `ssdclone.exe`,
+`disk-manage-gui.exe` and README.md as `disk-manage-vX.Y.Z-windows-x64.zip` (folder inside named the
+same), builds the installer `disk-manage-vX.Y.Z-setup.exe`, writes `SHA256SUMS.txt` (zip, installer
+and the three exes), tags the commit (annotated, the notes as its message) and creates a GitHub
+**pre-release** `vX.Y.Z (実験版)`. Without `-Publish` it only builds. Keep releases pre-releases
+while there is no real-hardware track record.
 
 ## Style
 

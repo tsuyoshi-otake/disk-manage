@@ -59,7 +59,7 @@ impl Header {
         }
         let num_entries = u32_at(sector, 80);
         let entry_size = u32_at(sector, 84);
-        if entry_size < 128 || entry_size % 8 != 0 || num_entries == 0 || num_entries > 1024 {
+        if entry_size < 128 || !entry_size.is_multiple_of(8) || num_entries == 0 || num_entries > 1024 {
             return Err(format!("unsupported GPT entry layout {num_entries} x {entry_size}"));
         }
         Ok(Header {
