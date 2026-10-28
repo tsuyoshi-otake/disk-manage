@@ -584,6 +584,13 @@ PreOS の WinPE 自体の起動中 (再武装より前、一度きりのエン�
 (`spec/PreOS.tla` の BugSysMoveNoMedia / BugSysMoveBootLimit / BugSysMoveBootWindow
 がこれらの状況。`{default}` を書き換えない限り最後の窓は閉じられない)
 
+**注意 (v0.3.9 時点):** 回復パーティションに PreOS のイメージを置く空きがないと
+(回復パーティションが winre.wim ぎりぎりの大きさのときによくある)、イメージは C: の
+`\disk-manage` に置かれる。その状態で C: の移動中に電源が落ちると、自己再武装も効かない。
+bootmgr が半分動いた C: からイメージを読めず (0xc000000f)、WinRE の自動修復に落ちる。
+この場合もメディアから `partmove preos-run` で続きを実行する。イメージを C: の外に置き、
+移動中は起動の既定を PreOS に固定する対策を #63 で進めている
+
 BitLocker: 暗号化されたパーティション (C: を含む) は起動時実行なら暗号化したまま移動できる
 (イメージでは BitLocker のドライバ fvevol を無効にしてある)。起動中の Windows の C: は、保護を
 一時停止してから予約する (`manage-bde -protectors -disable C: -RebootCount 2`。保護が有効なら
