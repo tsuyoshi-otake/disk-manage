@@ -43,6 +43,8 @@ fn last_err(what: &str) -> String {
 }
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_SHARING_VIOLATION: u32 = 32;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_NO_MORE_FILES: u32 = 18;
@@ -678,8 +680,19 @@ fn lock_volumes_overlapping(disk: u32, start: u64, len: u64) -> Result<Vec<Handl
             continue;
         }
         let h = Handle::open(&dev, true, 0)?;
-        h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut [])
-            .map_err(|e| format!("cannot lock {dev} (files open? pagefile?): {e}"))?;
+        // a lock refused while something still holds the volume open can be momentary
+        // (seen in PreOS right after WinPE starts): retry for a few seconds first
+        let mut tries = 0;
+        loop {
+            match h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut []) {
+                Ok(_) => break,
+                Err(e) if tries < 20 && matches!(err_code(&e), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)) => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                Err(e) => return Err(format!("cannot lock {dev} (files open? pagefile?): {e}")),
+            }
+        }
         h.ioctl(FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
         out.push(h);
     }
@@ -1365,17 +1378,30 @@ impl Disk {
 /// trimmed stdout; stderr on failure. How the tools delegate NTFS-aware work
 /// (Resize-Partition, supported-size queries) to Windows itself.
 pub fn powershell(script: &str) -> Result<String, String> {
+    powershell_within(script, None)
+}
+
+/// `powershell`, killed after `limit` (a query, not long work like Resize-Partition).
+pub fn powershell_within(script: &str, limit: Option<std::time::Duration>) -> Result<String, String> {
     use std::process::Command;
     let mut last = String::new();
     for exe in ["pwsh", "powershell"] {
-        match Command::new(exe).args(["-NoProfile", "-NonInteractive", "-Command", script]).output() {
+        match partmove::deadline::output(Command::new(exe).args(["-NoProfile", "-NonInteractive", "-Command", script]), limit) {
             Ok(o) if o.status.success() => return Ok(String::from_utf8_lossy(&o.stdout).trim().to_string()),
             Ok(o) => return Err(format!("{exe}: {}", String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) if e.kind() == std::io::ErrorKind::TimedOut => return Err(e.to_string()),
             Err(e) => last = format!("{exe}: {e}"),
         }
     }
     Err(last)
 }
+
+/// bcdedit and reg answer in well under a second; a minute means they are stuck
+const QUICK_TOOL: std::time::Duration = std::time::Duration::from_secs(60);
+/// reagentc /enable copies winre.wim around; give it time, but not forever
+const REAGENTC: std::time::Duration = std::time::Duration::from_secs(600);
+/// mounting the ESP to a folder (Add-/Remove-PartitionAccessPath)
+const MOUNT: std::time::Duration = std::time::Duration::from_secs(120);
 
 const MEMORY_MANAGEMENT: &str = "HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Memory Management";
 
@@ -1542,7 +1568,7 @@ pub fn winre_location() -> Result<Option<(u32, u32)>, String> {
 /// text otherwise.
 fn reagentc(args: &[&str]) -> Result<String, String> {
     use std::process::Command;
-    match Command::new("reagentc").args(args).output() {
+    match partmove::deadline::output(Command::new("reagentc").args(args), Some(REAGENTC)) {
         Ok(o) if o.status.success() => Ok(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
         Ok(o) => Err(format!("reagentc {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())),
         Err(e) => Err(format!("reagentc: {e}")),
@@ -1774,7 +1800,7 @@ pub fn assign_letter(dev: &str, letter: char) -> Result<(), String> {
 /// bcdedit with args; stdout on success, the output as the error text otherwise.
 fn bcdedit(args: &[&str]) -> Result<String, String> {
     use std::process::Command;
-    match Command::new("bcdedit").args(args).output() {
+    match partmove::deadline::output(Command::new("bcdedit").args(args), Some(QUICK_TOOL)) {
         Ok(o) if o.status.success() => Ok(format!("{}{}", String::from_utf8_lossy(&o.stdout), String::from_utf8_lossy(&o.stderr))),
         Ok(o) => Err(format!("bcdedit {}: {}", args.join(" "), String::from_utf8_lossy(&o.stderr).trim())),
         Err(e) => Err(format!("bcdedit: {e}")),
@@ -2033,7 +2059,7 @@ pub fn pe_disable_fvevol(mnt: &Path) -> Result<Vec<String>, String> {
     const KEY: &str = r"HKLM\partmove-pe";
     let hive = mnt.join(r"Windows\System32\config\SYSTEM");
     let reg = |args: &[&str]| -> Result<(), String> {
-        match Command::new("reg").args(args).output() {
+        match partmove::deadline::output(Command::new("reg").args(args), Some(QUICK_TOOL)) {
             Ok(o) if o.status.success() => Ok(()),
             Ok(o) => Err(format!("reg {}: {}{}", args[0], String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim())),
             Err(e) => Err(format!("reg: {e}")),
@@ -2073,25 +2099,31 @@ pub fn pe_disable_fvevol(mnt: &Path) -> Result<Vec<String>, String> {
 /// the same mechanism stage_winre uses); drop it with `unmount_dir`.
 pub fn mount_dir(disk: u32, part: u32, dir: &Path) -> Result<(), String> {
     let q = |p: &Path| p.display().to_string().replace('\'', "''");
-    powershell(&format!(
-        "$ErrorActionPreference = 'Stop'; \
-         $p = Get-Partition -DiskNumber {disk} -PartitionNumber {part} -ErrorAction Stop; \
-         New-Item -ItemType Directory -Force '{d}' | Out-Null; \
-         $p | Add-PartitionAccessPath -AccessPath '{d}\\'",
-        d = q(dir)
-    ))
+    powershell_within(
+        &format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $p = Get-Partition -DiskNumber {disk} -PartitionNumber {part} -ErrorAction Stop; \
+             New-Item -ItemType Directory -Force '{d}' | Out-Null; \
+             $p | Add-PartitionAccessPath -AccessPath '{d}\\'",
+            d = q(dir)
+        ),
+        Some(MOUNT),
+    )
     .map(|_| ())
 }
 
 /// Remove the access path `mount_dir` added (the mount point dir may remain).
 pub fn unmount_dir(disk: u32, part: u32, dir: &Path) -> Result<(), String> {
     let q = |p: &Path| p.display().to_string().replace('\'', "''");
-    powershell(&format!(
-        "$ErrorActionPreference = 'Stop'; \
-         $p = Get-Partition -DiskNumber {disk} -PartitionNumber {part} -ErrorAction Stop; \
-         $p | Remove-PartitionAccessPath -AccessPath '{d}\\'",
-        d = q(dir)
-    ))
+    powershell_within(
+        &format!(
+            "$ErrorActionPreference = 'Stop'; \
+             $p = Get-Partition -DiskNumber {disk} -PartitionNumber {part} -ErrorAction Stop; \
+             $p | Remove-PartitionAccessPath -AccessPath '{d}\\'",
+            d = q(dir)
+        ),
+        Some(MOUNT),
+    )
     .map(|_| ())
 }
 

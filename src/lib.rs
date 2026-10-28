@@ -6,6 +6,8 @@ pub mod alloc;
 /// the pure rules behind `letter` / `label` / `set-type` / `set-attr` / `align-check`
 pub mod attr;
 pub mod bitlocker;
+/// bounded waits: steps that can hang on a busy system give up with an error (#60)
+pub mod deadline;
 pub mod clone;
 pub mod engine;
 pub mod gpt;

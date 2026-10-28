@@ -55,6 +55,19 @@ function DataPart {
     if (-not $p) { Fail 'no Data partition found' }
     return @{ Disk = $d; Part = $p }
 }
+# DataPart with room behind it to move right: each pass moves Data right (+512M,
+# +256M, ...), so once the tail runs out it slides back online over the gap in front
+function RoomyDataPart {
+    $dp = DataPart
+    $tail = (Get-Disk -Number $dp.Disk).Size - $dp.Part.Offset - $dp.Part.Size
+    if ($tail -ge 1GB) { return $dp }
+    $prev = Get-Partition -DiskNumber $dp.Disk | Where-Object { $_.Offset -lt $dp.Part.Offset } |
+        Sort-Object Offset | Select-Object -Last 1
+    $gap = [math]::Floor(($dp.Part.Offset - $prev.Offset - $prev.Size) / 1MB)
+    Say "only $([math]::Floor($tail / 1MB)) MiB behind Data: moving it back by $gap MiB first"
+    Pm move $dp.Disk $dp.Part.PartitionNumber --by "-${gap}M" --apply --yes --allow-system-disk | Out-Null
+    return DataPart
+}
 function Hashes([string]$root) {
     $sha = [Security.Cryptography.SHA256]::Create()
     # Windows rewrites System Volume Information on its own between boots
@@ -135,7 +148,7 @@ switch ($mode) {
     'queue-run-1' {
         # a re-run after a failed one may find that run's queue: start clean
         if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
-        $dp = DataPart
+        $dp = RoomyDataPart
         Set-Content "$dir\moved-offset.txt" $dp.Part.Offset
         Hashes "$($dp.Part.DriveLetter):" | Export-Csv -NoTypeInformation "$dir\hashes.csv"
         Say "queueing: move disk $($dp.Disk) part #$($dp.Part.PartitionNumber) by +512MiB"
@@ -155,7 +168,7 @@ switch ($mode) {
         Off
     }
     'crash-1' {
-        $dp = DataPart
+        $dp = RoomyDataPart
         Set-Content "$dir\moved-offset.txt" $dp.Part.Offset
         Say "queueing: move disk $($dp.Disk) part #$($dp.Part.PartitionNumber) by +256MiB"
         Pm move $dp.Disk $dp.Part.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
@@ -197,6 +210,20 @@ switch ($mode) {
         Set-Content -Encoding ascii "$dir\mode" 'crash-3'
         Restart
     }
+    # by hand (not part of a stage): a failed test left a move half done — --rearm,
+    # let PreOS finish it, report, power off
+    'fix-1' {
+        $null = Status
+        Pm preos --rearm
+        Set-Content -Encoding ascii "$dir\mode" 'fix-2'
+        Restart
+    }
+    'fix-2' {
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "not finished after --rearm: $st" }
+        Say 'PHASE fix OK'
+        Off
+    }
     'crash-3' {
         $off = [int64](Get-Content "$dir\moved-offset.txt")
         # status first: it prints PreOS's run.log, wanted even when the check fails
@@ -210,7 +237,7 @@ switch ($mode) {
     'bootlimit-1' {
         # the boot limit: the host kills PreOS on every boot; after MAX_BOOTS (3)
         # PreOS stops re-arming and Windows comes up with the run interrupted
-        $dp = DataPart
+        $dp = RoomyDataPart
         Set-Content "$dir\moved-offset.txt" $dp.Part.Offset
         Say "queueing: move disk $($dp.Disk) part #$($dp.Part.PartitionNumber) by +256MiB (boot-limit test)"
         Pm move $dp.Disk $dp.Part.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
