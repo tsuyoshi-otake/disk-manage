@@ -318,7 +318,7 @@ pub fn plan(disk: u32, l: &Layout, sector: u64, pnum: u32, new_start: u64, max_c
     if new_start == p.start {
         return Err("partition is already there".into());
     }
-    if new_start % sector != 0 {
+    if !new_start.is_multiple_of(sector) {
         return Err("target not sector aligned".into());
     }
     let end = new_start.checked_add(p.length).ok_or("target out of range")?;

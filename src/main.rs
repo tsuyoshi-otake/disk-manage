@@ -353,15 +353,12 @@ fn cmd_disks() -> Result<(), String> {
         return Ok(());
     }
     for n in 0..=63 {
-        match Disk::open_if_exists(n)? {
-            Some(d) => {
-                let id = d.identity();
-                println!("{}", id.summary("disk"));
-                for p in &id.parts {
-                    println!("    #{:<3} {:<8} {:>11} @ {:>11}  {}", p.number, p.kind, mib(p.length), mib(p.start), p.mount);
-                }
+        if let Some(d) = Disk::open_if_exists(n)? {
+            let id = d.identity();
+            println!("{}", id.summary("disk"));
+            for p in &id.parts {
+                println!("    #{:<3} {:<8} {:>11} @ {:>11}  {}", p.number, p.kind, mib(p.length), mib(p.start), p.mount);
             }
-            None => {}
         }
     }
     Ok(())
@@ -4502,10 +4499,8 @@ fn preos_run_inner() -> Result<(), String> {
     // the run ended (either way) — no more boots into PreOS: disarm before the
     // result, so a result is never followed by a stray re-run
     let end = || {
-        if armed {
-            if let Err(e) = win::bcd_disarm() {
-                preos_log(&dir, &format!("could not disarm the next boot: {e}"));
-            }
+        if armed && let Err(e) = win::bcd_disarm() {
+            preos_log(&dir, &format!("could not disarm the next boot: {e}"));
         }
         let _ = std::fs::remove_file(dir.join(preos::BOOTS_FILE));
     };
@@ -4644,7 +4639,7 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path) -> Res
             last = pct;
             println!("copy {pct}%");
             // coarse: each line is a synced write next to the journal
-            if pct % 5 == 0 {
+            if pct.is_multiple_of(5) {
                 preos_log(dir, &format!("copy {pct}% ({done}/{total})"));
             }
         }

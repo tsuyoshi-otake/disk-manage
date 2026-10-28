@@ -68,7 +68,7 @@ impl Sectors for MemSectors {
     }
 
     fn read_at(&self, lba: u64, buf: &mut [u8]) -> Result<(), String> {
-        assert!(buf.len() as u64 % self.ss == 0 && !buf.is_empty(), "unaligned read at lba {lba}");
+        assert!((buf.len() as u64).is_multiple_of(self.ss) && !buf.is_empty(), "unaligned read at lba {lba}");
         assert!(lba * self.ss + buf.len() as u64 <= self.total * self.ss, "read past the disk");
         let d = self.data.borrow();
         let at = (lba * self.ss) as usize;
@@ -77,7 +77,7 @@ impl Sectors for MemSectors {
     }
 
     fn write_at(&self, lba: u64, buf: &[u8]) -> Result<(), String> {
-        assert!(buf.len() as u64 % self.ss == 0 && !buf.is_empty(), "unaligned write at lba {lba}");
+        assert!((buf.len() as u64).is_multiple_of(self.ss) && !buf.is_empty(), "unaligned write at lba {lba}");
         assert!(lba * self.ss + buf.len() as u64 <= self.total * self.ss, "write past the disk");
         let crash = self.fault.tick();
         let mut d = self.data.borrow_mut();
@@ -235,10 +235,8 @@ impl World {
         {
             let s0 = &mut disk[..ss as usize];
             s0[440..444].copy_from_slice(&0xABCD_1234u32.to_le_bytes());
-            let mut slot = 0;
-            for &(s, l, t) in &parts {
+            for (slot, &(s, l, t)) in parts.iter().enumerate() {
                 mbr_entry(s0, slot, t, s as u32, l as u32);
-                slot += 1;
             }
             s0[510] = 0x55;
             s0[511] = 0xAA;

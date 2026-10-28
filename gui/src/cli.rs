@@ -505,7 +505,7 @@ pub fn resize_args(disk: u32, partition: u32, size: Option<u64>, apply: bool, al
 }
 
 /// `partmove copy` options (from the copy wizard).
-#[derive(serde::Deserialize)]
+#[derive(serde::Deserialize, Default)]
 #[serde(default)]
 pub struct CopyOpts {
     /// grow the copy to this length; None = same as source
@@ -518,12 +518,6 @@ pub struct CopyOpts {
     pub no_verify: bool,
     #[serde(rename = "strictWriters")]
     pub strict_writers: bool,
-}
-
-impl Default for CopyOpts {
-    fn default() -> Self {
-        Self { size: None, letter: None, no_vss: false, no_verify: false, strict_writers: false }
-    }
 }
 
 /// `partmove copy <src-disk> <src-part> <dst-disk> [--size N] [--letter X] [--no-vss] [--no-verify] [--strict-writers]`

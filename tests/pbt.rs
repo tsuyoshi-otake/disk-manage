@@ -93,6 +93,7 @@ impl Geo {
     fn old(&self) -> u64 {
         (Self::LEAD + if self.right { 0 } else { self.dist }) * self.ss
     }
+    #[allow(clippy::new_ret_no_self, clippy::wrong_self_convention)] // the new offset, paired with old()
     fn new(&self) -> u64 {
         (Self::LEAD + if self.right { self.dist } else { 0 }) * self.ss
     }
@@ -218,7 +219,7 @@ impl Dev for MemDev {
 
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
         let ss = self.geo.ss;
-        assert!(off % ss == 0 && buf.len() as u64 % ss == 0 && !buf.is_empty(), "unaligned read {off}+{}", buf.len());
+        assert!(off.is_multiple_of(ss) && (buf.len() as u64).is_multiple_of(ss) && !buf.is_empty(), "unaligned read {off}+{}", buf.len());
         if self.fault.tick() {
             return Err(CRASH.into());
         }
@@ -229,7 +230,7 @@ impl Dev for MemDev {
 
     fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String> {
         let ss = self.geo.ss;
-        assert!(off % ss == 0 && buf.len() as u64 % ss == 0 && !buf.is_empty(), "unaligned write {off}+{}", buf.len());
+        assert!(off.is_multiple_of(ss) && (buf.len() as u64).is_multiple_of(ss) && !buf.is_empty(), "unaligned write {off}+{}", buf.len());
         let (lo, hi) = self.geo.region();
         assert!(off >= lo && off + buf.len() as u64 <= hi, "write {off}+{} outside move region {lo}..{hi}", buf.len());
         let crash = self.fault.tick();
@@ -519,7 +520,7 @@ impl World {
         }
         // 5. Done
         if self.done() {
-            assert!(&disk[g.new() as usize..(g.new() + g.bytes()) as usize] == &self.expect_new[..]);
+            assert!(disk[g.new() as usize..(g.new() + g.bytes()) as usize] == self.expect_new[..]);
         }
     }
 }
@@ -736,9 +737,7 @@ fn sparse_geo(right: bool) -> Geo {
 /// more than a merge gap apart, so the copy list really skips free space.
 fn big_sparse_geo(right: bool) -> Geo {
     let mut used = vec![false; 1024];
-    for i in 0..40usize {
-        used[i] = true;
-    }
+    used[..40].fill(true);
     for i in [400usize, 700, 1000] {
         used[i] = true;
     }
