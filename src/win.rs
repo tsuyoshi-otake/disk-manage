@@ -1845,15 +1845,22 @@ pub fn bcd_arm(entry: &str) -> Result<(), String> {
     bcdedit(&["/bootsequence", entry]).map(|_| ())
 }
 
-/// Inside the staged image: arm the entry this boot came from for the next
-/// restart too — only when that entry is ours (`desc`), so `preos-run` from the
-/// WinPE media or any other boot never writes a one-shot. Returns its {guid}.
-pub fn bcd_arm_self(desc: &str) -> Result<String, String> {
+/// The {guid} of the entry this boot came from — only when that entry is ours
+/// (`desc`): `preos-run` from the WinPE media or any other boot gets an error.
+pub fn bcd_self_entry(desc: &str) -> Result<String, String> {
     let out = bcdedit(&["/enum", "{current}", "/v"])?;
     let id = bcd_field(&out, "identifier").ok_or("no {current} boot entry")?;
     if bcd_field(&out, "description").as_deref() != Some(desc) {
         return Err(format!("this boot ({id}) is not the staged PreOS entry"));
     }
+    Ok(id)
+}
+
+/// Inside the staged image: arm the entry this boot came from for the next
+/// restart too, so the media or any other boot never writes a one-shot.
+/// Returns its {guid}.
+pub fn bcd_arm_self(desc: &str) -> Result<String, String> {
+    let id = bcd_self_entry(desc)?;
     bcd_arm(&id)?;
     Ok(id)
 }
@@ -1862,6 +1869,17 @@ pub fn bcd_arm_self(desc: &str) -> Result<String, String> {
 /// ({default} itself is never touched).
 pub fn bcd_disarm() -> Result<(), String> {
     bcdedit(&["/deletevalue", "{bootmgr}", "bootsequence"]).map(|_| ())
+}
+
+/// {bootmgr}'s default entry as a raw `{guid}` (`/v`), if it has one.
+pub fn bcd_default() -> Result<Option<String>, String> {
+    Ok(bcd_field(&bcdedit(&["/enum", "{bootmgr}", "/v"])?, "default"))
+}
+
+/// Make `entry` {bootmgr}'s default. Only the PreOS pin uses it: our staged entry while
+/// C: is in flight, and back to the saved (or the running Windows') entry after.
+pub fn bcd_set_default(entry: &str) -> Result<(), String> {
+    bcdedit(&["/default", entry]).map(|_| ())
 }
 
 /// The currently armed one-shot entry, if any (for --status).

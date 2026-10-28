@@ -557,7 +557,8 @@ partmove preos --rearm      # 電源断などで中断、または途中で失�
    手順を案内する)
 4. 登録済み WinRE エントリをコピーした一時 BCD エントリを作り、
    `bcdedit /bootsequence` で「次の 1 回だけ」起動するよう武装する
-   (`{default}` も登録済み WinRE エントリも書き換えない。`reagentc /boottore` は使わない)
+   (登録済み WinRE エントリは書き換えない。`reagentc /boottore` は使わない。
+   `{bootmgr}` の既定は、C: の移動中だけ PreOS が一時的に書き換える — 下記 6)
 5. **自動では再起動しない**。次の再起動で PreOS がキューを実行し、結果を
    `result.txt` に残して Windows に戻る。各ステップと 5% ごとのコピー進捗は
    `run.log` に追記され、`partmove preos --status` で表示される。`--status` は読み取りだけで、
@@ -569,8 +570,12 @@ partmove preos --rearm      # 電源断などで中断、または途中で失�
    自分自身を次の 1 回だけ起動するよう武装し直す (`bcdedit /bootsequence`、
    実行の終わりで解除)。電源断の後はそのまま PreOS に戻って続きを実行するので、
    C: の移動でも人手は要らない。3 回目の起動では武装しない (起動ループ防止):
-   それも途中で落ちたら Windows (C: の移動ならメディア) から `--rearm` する
-   (回数は 0 から数え直し)
+   それも途中で落ちたら Windows から `--rearm` する (回数は 0 から数え直し)。
+   C: を動かすステップの直前には、PreOS が `{bootmgr}` の既定を自分のエントリに
+   切り替える (元の既定はキューの `default.txt` に保存)。そのステップが終わるか、
+   実行が (成功・失敗どちらでも) 終わると元に戻す。C: が半分動いている間は、
+   電源がどこで落ちても (WinPE の起動中、3 回目以降でも) 次の起動は PreOS に戻る。
+   Windows 側の `--cancel` などの後始末も、既定が残っていれば元に戻す
 7. 移動が途中の間 (`interrupted`、または途中で `failed`) は `--cancel` を拒否する。
    そのジャーナルだけがコピーの進み具合を知っていて、消すとパーティションが MOVING・
    隠したまま取り残されるため。原因を直して `--rearm` → 再起動で最後まで実行する
@@ -578,11 +583,13 @@ partmove preos --rearm      # 電源断などで中断、または途中で失�
 
 **C: を動かす前に `partmove media` で WinPE メディアを作っておくこと。** C: の移動が
 途中で止まると、Windows は半分動いた C: から起動できないので `--rearm` もできない。
-自己再武装があっても残る場合: ステップが失敗した、3 回続けて電源が落ちた、または
-PreOS の WinPE 自体の起動中 (再武装より前、一度きりのエントリは消費済み) に落ちた。
-その場合はメディアから起動して `partmove preos-run` で続きを実行する
-(`spec/PreOS.tla` の BugSysMoveNoMedia / BugSysMoveBootLimit / BugSysMoveBootWindow
-がこれらの状況。`{default}` を書き換えない限り最後の窓は閉じられない)
+電源断は既定の切り替え (上記 6) で PreOS に戻るが、ステップが失敗した場合、または
+既定を書き換えられなかった場合 (`run.log` に `not pinning` と出る) は、メディアから
+起動して `partmove preos-run` で続きを実行する。`spec/PreOS.tla` では
+BugSysMoveBootLimit / BugSysMoveBootWindow (既定を切り替えない場合の 3 回目の電源断と
+WinPE 起動中の電源断) が SysMoveFallback / SysMoveFallbackDeep で解消されることを確かめている。
+代償: その間に WinPE が毎回同じ所で落ちるなら、起動回数の上限を越えても PreOS に
+戻り続ける (半分動いた C: からは Windows も起動できないので、メディアで直すことになる)
 
 **注意 (v0.3.9 時点):** 回復パーティションに PreOS のイメージを置く空きがないと
 (回復パーティションが winre.wim ぎりぎりの大きさのときによくある)、イメージは C: の
@@ -667,7 +674,8 @@ FAT32 ボリューム (システムディスク以外のものだけ選べる)�
 | 開始位置とタイプは 1 回の `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` で同時に戻す | 中間状態が存在しない |
 | PreOS キューは SHA-256 + GUID 検証、署名なし・管理者保護の場所 | 改ざん・別ディスクのキューで書き込まない |
 | キュー/ジャーナルの置き場は全書き込み範囲と非交差、キュー時と PreOS 起動時に再検証 | 単一ディスクでもジャーナルを壊さず置ける |
-| BCD は WinRE エントリのコピー + ワンショット bootsequence | `{default}` に触れず、失敗しても必ず通常ブートに戻る |
+| BCD は WinRE エントリのコピー + ワンショット bootsequence | データの移動では既定に触れず、失敗しても必ず通常ブートに戻る |
+| C: の移動中だけ `{bootmgr}` の既定を PreOS エントリへ (元の値を先に保存、終了・失敗・後始末で戻す) | 半分動いた C: の Windows を起動しない |
 
 # ssdclone
 

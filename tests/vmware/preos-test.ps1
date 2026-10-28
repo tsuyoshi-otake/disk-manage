@@ -6,7 +6,7 @@
 # part; its serial output lands in <Dir>\serial-preos-*.log as `guest | ...`.
 #
 # Elevated, from the repo root:  pwsh -File tests\vmware\preos-test.ps1 [-Stage <stage>[,<stage>...]]
-#   all (default): build, provision, payload, queue-run, crash, bootlimit, cancel, cmove, bde, bdemove, bdec
+#   all (default): build, provision, payload, queue-run, crash, bootlimit, cancel, cmove, cfall, bde, bdemove, bdec
 #   build:     fixed VHD (ESP, MSR, Windows, Recovery, Data + free tail) + DISM apply, then provision
 #   provision: boot files, WinRE, payload, unattend; detach -> VMDK descriptor
 #   payload:   new partmove.exe + preos-guest.ps1 into the installed disk (re-test after a change)
@@ -26,6 +26,10 @@
 #              restarts; Windows must then boot from the moved C: and the guest verifies its
 #              offset, the files, `Repair-Volume -Scan`, WinRE and the BCD, then extends C:
 #              back into the free space behind it
+#   cfall:     the C: move again, but the host powers off 3 PreOS boots mid-copy: the third
+#              does not re-arm (boot limit), and only the boot default PreOS pinned to its
+#              entry (#63) brings a 4th boot back into PreOS instead of a Windows on a
+#              half-moved C:; afterwards the default is the one from before the move
 #   bde:       BitLocker on Data: the online move (and its dry run) must refuse with the
 #              decrypt steps and write nothing; resize -128M/+128M works encrypted while it is
 #              unlocked and refuses while it is locked; decrypting leaves the files intact
@@ -40,7 +44,7 @@ param(
     [int]$ImageIndex = 1,
     [string]$Dir = 'X:\Virtual Machines\preos-test',
     [int]$SourceGB = 40,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'cmove', 'bde', 'bdemove', 'bdec')] [string[]]$Stage = 'all',
+    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 120,
     # seconds to wait after the guest's restart-for-PreOS line before the hard
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
@@ -282,7 +286,7 @@ function Payload {
         }
         Write-TestData "$($data.DriveLetter):"
         # a re-test starts the guest's phases over, at the first stage asked for
-        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'cmove', 'bde', 'bdemove', 'bdec') | Where-Object { Has $_ } | Select-Object -First 1
+        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec') | Where-Object { Has $_ } | Select-Object -First 1
         if (-not $first) { $first = 'queue-run' }
         Set-Content -Encoding ascii "$($win.DriveLetter):\ssdtest\mode" "$first-1"
         Write-Host "refreshed $($win.DriveLetter):\ssdtest"
@@ -385,6 +389,10 @@ if (Has 'all', 'cancel') {
 if (Has 'all', 'cmove') {
     Write-Vmx 'serial-preos-cmove.log'
     Start-Vm 'serial-preos-cmove.log' 'PHASE cmove OK'
+}
+if (Has 'all', 'cfall') {
+    Write-Vmx 'serial-preos-cfall.log'
+    Start-Vm 'serial-preos-cfall.log' 'PHASE cfall OK' 'restart for PreOS' 3
 }
 if (Has 'all', 'bde') {
     Write-Vmx 'serial-preos-bde.log'

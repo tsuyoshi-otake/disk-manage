@@ -10,6 +10,8 @@
 #             -> [PreOS finishes] -> bootlimit-3 -> off
 # cancel-1    -> off
 # cmove-1     -> shrink C:, queue C: +256MiB -> restart -> [PreOS moves C:] -> cmove-2 -> off
+# cfall-1     -> as cmove-1 -> restart -> [host powers off 3 PreOS boots mid-copy; the pinned
+#                boot default brings a 4th] -> cfall-2 (as cmove-2 + default given back) -> off
 # bde-1       -> encrypt Data, refused moves, resize encrypted, locked refusal, decrypt -> off
 # bdemove-1   -> encrypt Data, online move refused, queue +256MiB --preos -> restart -> [PreOS] -> bdemove-2 -> off
 # bdec-1      -> encrypt C:, shrink it, move refused while protected, suspend, queue C: +256MiB -> restart
@@ -108,6 +110,11 @@ function CheckMoved([int64]$offset, [int64]$by, [string]$why) {
     Say "$why : Data at $($dp.Part.Offset) (+$by), $($now.Count) files intact"
 }
 function Status() { $o = & $pm preos --status 2>&1; Say ($o | Out-String -Width 160); return ($o | Out-String) }
+# {bootmgr}'s default as a raw {guid}
+function BootDefault {
+    $l = & bcdedit.exe /enum '{bootmgr}' /v | Where-Object { $_ -match '^default\s' }
+    return ("$l" -replace '^default\s+', '').Trim()
+}
 # wait until BitLocker reports $want on $mp (FullyEncrypted / FullyDecrypted)
 function Wait-Bde([string]$mp, [string]$want, [int]$min) {
     $t0 = Get-Date
@@ -290,10 +297,12 @@ switch ($mode) {
         Say 'PHASE cancel OK'
         Off
     }
-    'cmove-1' {
+    { $_ -in 'cmove-1', 'cfall-1' } {
         # the running Windows' own partition: tagged files on it, then make room
         # behind it (online shrink) and queue the move into that room
         if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
+        # cfall: the boot default the pin (#63) must give back afterwards
+        Set-Content -Encoding ascii "$dir\bootdefault.txt" (BootDefault)
         $c = Get-Partition -DriveLetter C
         New-Item -ItemType Directory -Force "$dir\cdata" | Out-Null
         if (-not ('PreosData' -as [type])) { Add-Type -Path "$dir\preos-data.cs" }
@@ -306,13 +315,25 @@ switch ($mode) {
         Say "queueing: move C: (offset $($c.Offset)) by +256MiB"
         Pm move $c.DiskNumber $c.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
         if ((Status) -notmatch 'queued') { Fail "C: move not queued" }
-        Set-Content -Encoding ascii "$dir\mode" 'cmove-2'
+        Set-Content -Encoding ascii "$dir\mode" ($mode -replace '-1$', '-2')
         Restart
     }
-    'cmove-2' {
+    { $_ -in 'cmove-2', 'cfall-2' } {
         # this boot itself is the main check: Windows came up from the moved C:
         $st = Status
         if ($st -notmatch 'finished') { Fail "status not done after the C: move: $st" }
+        if ($mode -eq 'cfall-2') {
+            # the host cut 3 PreOS boots off mid-copy: the third did not re-arm (limit),
+            # and only the pinned boot default brought the 4th back into PreOS
+            if ($st -notmatch 'boot 3/3: not re-arming \(limit\)') { Fail 'the boot limit was not reached (retune -KillWriteMB)' }
+            if ($st -notmatch 'boot 4/3') { Fail 'no 4th PreOS boot: the pinned default did not boot' }
+            if ($st -notmatch 'while C: moves') { Fail 'PreOS did not pin the boot default' }
+            if ($st -notmatch 'boot default back to') { Fail 'PreOS did not give the boot default back' }
+            $want = (Get-Content "$dir\bootdefault.txt").Trim()
+            $now = BootDefault
+            if ($now -ne $want) { Fail "boot default is $now, was $want before the move" }
+            Say "boot default back to $now"
+        }
         $off = [int64](Get-Content "$dir\c-offset.txt")
         $c = Get-Partition -DriveLetter C
         if ($c.Offset -ne $off + 268435456) { Fail "C: is at $($c.Offset), expected $($off + 268435456)" }
@@ -336,8 +357,13 @@ switch ($mode) {
         Pm resize $c.DiskNumber $c.PartitionNumber --by +256M --apply --yes --allow-system-disk
         $scan = Repair-Volume -DriveLetter C -Scan
         if ("$scan" -ne 'NoErrorsFound') { Fail "C: scan after extend: $scan" }
-        Set-Content -Encoding ascii "$dir\mode" 'bde-1'
-        Say 'PHASE cmove OK'
+        if ($mode -eq 'cmove-2') {
+            Set-Content -Encoding ascii "$dir\mode" 'cfall-1'
+            Say 'PHASE cmove OK'
+        } else {
+            Set-Content -Encoding ascii "$dir\mode" 'bde-1'
+            Say 'PHASE cfall OK'
+        }
         Off
     }
     'bde-1' {

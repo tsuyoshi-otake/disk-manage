@@ -44,6 +44,12 @@ pub const BOOTS_FILE: &str = "boots.txt";
 /// PreOS boots one run may take without a person stepping in: the host's arm
 /// gives the first, PreOS's own re-arm the rest (spec/PreOS.tla MaxBoots).
 pub const MAX_BOOTS: u32 = 3;
+/// Written by the host when the queued move is the running Windows' own C:: that
+/// partition's GUID. PreOS pins the boot default to itself around that step (#63).
+pub const SYSTEM_FILE: &str = "system.txt";
+/// The {bootmgr} default PreOS replaced while C: is in flight (a `{guid}`), to put
+/// back when the step is done, when the run ends either way, or by the host.
+pub const PIN_FILE: &str = "default.txt";
 /// Name of the staged WIM on its partition (ramdisk path in the BCD entry).
 pub const WIM_NAME: &str = "preos.wim";
 /// `bcdedit /copy /d` description of the one-shot boot entry.
