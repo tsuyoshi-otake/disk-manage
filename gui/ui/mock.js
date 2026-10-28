@@ -333,6 +333,7 @@ function movePlan({ disk: dnum, partition, to, allowSystem, preos }) {
   if (!p) return err(`partition ${partition} not found`);
   if (d.system && !allowSystem) return err(`disk ${dnum} holds the running Windows; refusing without --allow-system-disk`);
   if (d.system && (p.volume?.letters ?? []).includes('C:') && !preos) return err(`cannot lock or dismount volume C:\\ (it holds the running Windows)`);
+  if (p.bitlocker && !preos) return err(`#${p.number} は BitLocker で暗号化されているため、Windows の実行中は移動できません。パーティションの移動を起動時実行で行えば (--preos、GUI では「再起動して実行」)、暗号化したまま移動できます`);
   const distance = Math.abs(to - p.start);
   return P({
     event: 'plan', disk: dnum, partition, part_id: p.id, type_name: p.kind,

@@ -565,6 +565,8 @@ function movePlan(ctx, st) {
 function moveNeedsPreos(d, p, msg) {
   const m = movable(d, p);
   if (m === 'sysvol') return true;
+  // BitLocker: only the PreOS image (no BitLocker driver) writes into an encrypted volume
+  if (m === true && p.bitlocker) return true;
   return m === true && /cannot lock|cannot dismount|in use|files open/i.test(msg ?? '');
 }
 

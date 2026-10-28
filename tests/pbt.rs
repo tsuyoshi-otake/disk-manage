@@ -6,6 +6,7 @@
 //! re-plan are checked against the same invariants as spec/PartMove.tla after every step, and
 //! every sequence must still finish correctly when finally run without crashing.
 
+use partmove::bitlocker;
 use partmove::clone::NtfsGeom;
 use partmove::engine::{self, Dev, Journal, JournalStore, Layout, Part, Phase};
 use partmove::guid::{self, Guid};
@@ -33,6 +34,9 @@ struct Geo {
     /// a copy list the journal already decided (trusted only past Hide): seeded
     /// into a Copy-phase journal on a MOVING-typed partition
     extents: Option<Vec<(u64, u64)>>,
+    /// a BitLocker volume instead (never with ntfs/sparse): only its first sector carries a
+    /// signature, "-FVE-FS-", which Hide masks and Finish restores; it is copied whole
+    fve: bool,
 }
 
 /// A fake NTFS volume's allocation bitmap: `used[i]` = cluster i allocated; the
@@ -305,6 +309,9 @@ impl World {
                 s[0x1C..0x20].copy_from_slice(&((g.old() / g.ss) as u32).to_le_bytes());
             }
         }
+        if g.fve {
+            disk[old + 3..old + 11].copy_from_slice(bitlocker::FVE_SIGNATURE);
+        }
         // unused space keeps whatever the destination held; copied ranges get the
         // source's bytes
         let mut expect_new = disk[g.new() as usize..g.new() as usize + n].to_vec();
@@ -437,6 +444,9 @@ impl World {
                 v[b + 0x1C..b + 0x20].fill(0);
             }
         }
+        if g.fve {
+            v[3..11].fill(0);
+        }
         v
     }
 
@@ -462,7 +472,7 @@ impl World {
         assert!(p.start == g.old() || p.start == g.new(), "start {}", p.start);
         assert!(p.ptype == g.ptype || p.ptype == guid::MOVING);
         let at = &disk[p.start as usize..(p.start + g.bytes()) as usize];
-        if p.ptype != guid::MOVING || (g.fs() && &at[3..11] == b"NTFS    ") {
+        if p.ptype != guid::MOVING || (g.fs() && &at[3..11] == b"NTFS    ") || (g.fve && &at[3..11] == bitlocker::FVE_SIGNATURE) {
             let want = if p.start == g.old() {
                 &self.orig_disk[g.old() as usize..(g.old() + g.bytes()) as usize]
             } else {
@@ -545,7 +555,8 @@ impl ReferenceStateMachine for Model {
             1u64..30,
             any::<bool>(),
             1u64..8,
-            any::<bool>(),
+            // (ntfs, fve): a plain partition, an NTFS volume or a BitLocker one
+            prop_oneof![Just((false, false)), Just((true, false)), Just((false, true))],
             prop_oneof![Just(guid::BASIC_DATA), Just(guid::RECOVERY)],
             any::<u64>(),
             prop_oneof![
@@ -555,8 +566,9 @@ impl ReferenceStateMachine for Model {
             ],
             proptest::collection::vec((0u64..24, 1u64..24), 0..6),
         )
-            .prop_map(|(ss, len, dist, right, max_chunk, ntfs, ptype, seed, sp, raw_ext)| {
-                let sparse = sp.and_then(|(spc, tail_secs, used)| {
+            .prop_map(|(ss, len, dist, right, max_chunk, (ntfs, fve), ptype, seed, sp, raw_ext)| {
+                // a BitLocker volume has no readable bitmap: always a whole copy
+                let sparse = sp.filter(|_| !fve).and_then(|(spc, tail_secs, used)| {
                     let clusters = len.saturating_sub(tail_secs) / spc;
                     let sp = (clusters >= 1 && clusters <= used.len() as u64)
                         .then(|| Sparse { spc, tail_secs, used: used[..clusters as usize].to_vec() })?;
@@ -571,7 +583,7 @@ impl ReferenceStateMachine for Model {
                     None
                 };
                 RefState {
-                    geo: Geo { ss, len, dist, right, max_chunk, ntfs, ptype, seed, sparse, extents },
+                    geo: Geo { ss, len, dist, right, max_chunk, ntfs, ptype, seed, sparse, extents, fve },
                     finished: false,
                 }
             })
@@ -708,7 +720,7 @@ proptest! {
 }
 
 fn simple_geo(right: bool) -> Geo {
-    Geo { ss: 512, len: 8, dist: 3, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: None }
+    Geo { ss: 512, len: 8, dist: 3, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: None, fve: false }
 }
 
 /// A volume with a real allocation bitmap: 16 clusters of 1 sector + 1 tail sector.
@@ -717,7 +729,7 @@ fn sparse_geo(right: bool) -> Geo {
     for i in [0usize, 2, 3, 10, 14] {
         used[i] = true;
     }
-    Geo { ss: 512, len: 17, dist: 4, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: Some(Sparse { spc: 1, tail_secs: 1, used }), extents: None }
+    Geo { ss: 512, len: 17, dist: 4, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: Some(Sparse { spc: 1, tail_secs: 1, used }), extents: None, fve: false }
 }
 
 /// A sparse 4 MiB NTFS volume (4 KiB clusters like a real one): used clusters sit
@@ -731,13 +743,13 @@ fn big_sparse_geo(right: bool) -> Geo {
         used[i] = true;
     }
     // 1024 clusters of 8 sectors + 8 tail sectors (backup boot sector)
-    Geo { ss: 512, len: 8200, dist: 4, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: Some(Sparse { spc: 8, tail_secs: 8, used }), extents: None }
+    Geo { ss: 512, len: 8200, dist: 4, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: Some(Sparse { spc: 8, tail_secs: 8, used }), extents: None, fve: false }
 }
 
 /// A journal that already carries a decided, multi-run copy list: boot sector, a
 /// middle run and the tail over an otherwise garbage partition.
 fn extents_geo(right: bool) -> Geo {
-    Geo { ss: 512, len: 17, dist: 4, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: Some(vec![(0, 3 * 512), (8 * 512, 2 * 512), (15 * 512, 2 * 512)]) }
+    Geo { ss: 512, len: 17, dist: 4, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: Some(vec![(0, 3 * 512), (8 * 512, 2 * 512), (15 * 512, 2 * 512)]), fve: false }
 }
 
 #[test]
@@ -858,7 +870,7 @@ fn resume_rejects_occupied_destination() {
 fn resume_ignores_partition_adjacent_to_destination() {
     // a partition that ends exactly where the destination begins does NOT overlap it;
     // the gap needs room, so dist is larger than in simple_geo
-    let g = Geo { ss: 512, len: 8, dist: 10, right: true, max_chunk: 4, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: None };
+    let g = Geo { ss: 512, len: 8, dist: 10, right: true, max_chunk: 4, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: None, fve: false };
     let w = World::new(&g);
     let j = w.plan().unwrap();
     w.dev.layout.borrow_mut().parts.push(Part {
@@ -871,6 +883,35 @@ fn resume_ignores_partition_adjacent_to_destination() {
     let mut store = MemStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
     engine::run(&w.dev, &mut store, j, None, &mut |_, _| {}).unwrap();
     assert!(w.done());
+}
+
+#[test]
+fn bitlocker_header_hidden_while_moving_and_restored() {
+    // the -FVE-FS- header is masked from Hide until Finish, so a crash never leaves a
+    // half-moved BitLocker volume Windows could open; crash at every operation, both ways
+    for right in [true, false] {
+        let mut g = simple_geo(right);
+        (g.ntfs, g.fve) = (false, true);
+        for budget in 0.. {
+            let w = World::new(&g);
+            let r = w.attempt(Some(budget));
+            w.check();
+            if r.is_ok() {
+                break;
+            }
+            w.attempt(None).unwrap();
+            w.check();
+            assert!(w.done());
+        }
+        let w = World::new(&g);
+        w.attempt(None).unwrap();
+        let d = w.dev.data.borrow();
+        let at = g.new() as usize;
+        assert_eq!(&d[at + 3..at + 11], bitlocker::FVE_SIGNATURE);
+        // the old place never keeps a header Windows would open (the copy may overwrite it)
+        let old = g.old() as usize;
+        assert_ne!(&d[old + 3..old + 11], bitlocker::FVE_SIGNATURE);
+    }
 }
 
 #[test]
@@ -1008,7 +1049,7 @@ fn left_move_by_len_minus_one_never_exposes_the_source() {
     // the destination's backup boot sector is the very sector the GPT entry
     // points at until Finish moves it: unmasked there before the GPT moves, it
     // makes the half-moved source mountable. Crash at every operation.
-    let g = Geo { ss: 512, len: 8, dist: 7, right: false, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: None };
+    let g = Geo { ss: 512, len: 8, dist: 7, right: false, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 42, sparse: None, extents: None, fve: false };
     for budget in 0.. {
         let w = World::new(&g);
         let r = w.attempt(Some(budget));

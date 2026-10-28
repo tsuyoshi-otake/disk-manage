@@ -11,6 +11,9 @@
 # cancel-1    -> off
 # cmove-1     -> shrink C:, queue C: +256MiB -> restart -> [PreOS moves C:] -> cmove-2 -> off
 # bde-1       -> encrypt Data, refused moves, resize encrypted, locked refusal, decrypt -> off
+# bdemove-1   -> encrypt Data, online move refused, queue +256MiB --preos -> restart -> [PreOS] -> bdemove-2 -> off
+# bdec-1      -> encrypt C:, shrink it, move refused while protected, suspend, queue C: +256MiB -> restart
+#             -> [PreOS moves the encrypted C:] -> bdec-2 (boots from it, extend, decrypt) -> off
 param([string]$Event = 'startup')
 $ErrorActionPreference = 'Continue'
 $dir = 'C:\ssdtest'
@@ -92,6 +95,28 @@ function CheckMoved([int64]$offset, [int64]$by, [string]$why) {
     Say "$why : Data at $($dp.Part.Offset) (+$by), $($now.Count) files intact"
 }
 function Status() { $o = & $pm preos --status 2>&1; Say ($o | Out-String -Width 160); return ($o | Out-String) }
+# wait until BitLocker reports $want on $mp (FullyEncrypted / FullyDecrypted)
+function Wait-Bde([string]$mp, [string]$want, [int]$min) {
+    $t0 = Get-Date
+    while ("$((Get-BitLockerVolume -MountPoint $mp).VolumeStatus)" -ne $want) {
+        if ((Get-Date) - $t0 -gt [timespan]::FromMinutes($min)) { Fail "$mp not $want after $min min ($((Get-BitLockerVolume -MountPoint $mp).VolumeStatus))" }
+        Start-Sleep 10
+    }
+}
+
+# partmove output as one line: Out-String wraps long errors at the console width, splitting a wanted phrase
+function Flat($o) { (($o | ForEach-Object { "$_" }) -join ' ') -replace '\s+', ' ' }
+
+# a command that must be refused, with $want in its message
+function Refused {
+    # (no declared parameters: partmove's --options must reach $args untouched, as in Pm)
+    $why, $want, $rest = $args
+    $o = & $pm @rest 2>&1
+    $rc = $LASTEXITCODE
+    Say ($o | Out-String -Width 160)
+    if ($rc -eq 0) { Fail "$why was not refused" }
+    if ((Flat $o) -notmatch [regex]::Escape($want)) { Fail "$why refused for another reason (exit $rc)" }
+}
 
 if ($Event -eq 'register') {
     schtasks.exe /create /tn ssdtest-onlogon /sc onstart /ru SYSTEM /rl HIGHEST `
@@ -164,7 +189,7 @@ switch ($mode) {
             $rc = $LASTEXITCODE
             Say ($o | Out-String -Width 160)
             if ($rc -eq 0) { Fail "--cancel deleted the queue of a half-done move" }
-            if (($o | Out-String) -notmatch 'half done') { Fail "--cancel failed for another reason (exit $rc)" }
+            if ((Flat $o) -notmatch 'half done') { Fail "--cancel failed for another reason (exit $rc)" }
             if ((Status) -notmatch 'interrupted') { Fail "the refused --cancel changed the status" }
             Say 'PHASE cancel-refused OK'
         }
@@ -207,7 +232,7 @@ switch ($mode) {
         $rc = $LASTEXITCODE
         Say ($o | Out-String -Width 160)
         if ($rc -eq 0) { Fail '--cancel deleted the queue of a half-done move' }
-        if (($o | Out-String) -notmatch 'half done') { Fail "--cancel failed for another reason (exit $rc)" }
+        if ((Flat $o) -notmatch 'half done') { Fail "--cancel failed for another reason (exit $rc)" }
         Say 'PHASE cancel-refused OK'
         Pm preos --rearm
         Set-Content -Encoding ascii "$dir\mode" 'bootlimit-3'
@@ -322,15 +347,16 @@ switch ($mode) {
         }
         Say "$q FullyEncrypted"
         $off = (DataPart).Part.Offset
-        foreach ($a in @(@('--by', '+128M', '--apply', '--yes'), @('--by', '+128M', '--preos', '--apply', '--yes'), @('--by', '+128M'))) {
+        # online only: with --preos the move is allowed (bdemove)
+        foreach ($a in @(@('--by', '+128M', '--apply', '--yes'), @('--by', '+128M'))) {
             $o = & $pm move $dp.Disk $num @a --allow-system-disk 2>&1
             $rc = $LASTEXITCODE
             Say ($o | Out-String -Width 160)
             if ($rc -eq 0) { Fail "move $a of an encrypted partition was not refused" }
-            if (($o | Out-String) -notmatch 'manage-bde -off') { Fail "move $a refused for another reason (exit $rc)" }
+            if ((Flat $o) -notmatch 'manage-bde -off') { Fail "move $a refused for another reason (exit $rc)" }
         }
         if ((DataPart).Part.Offset -ne $off) { Fail 'the refused move moved the partition' }
-        if ((Status) -notmatch 'no PreOS queue') { Fail 'the refused --preos move queued something' }
+        if ((Status) -notmatch 'no PreOS queue') { Fail 'the refused move queued something' }
         Say 'PHASE bde-move-refused OK'
         $size = (DataPart).Part.Size
         Pm resize $dp.Disk $num --by -128M --apply --yes --allow-system-disk
@@ -351,7 +377,7 @@ switch ($mode) {
         $rc = $LASTEXITCODE
         Say ($o | Out-String -Width 160)
         if ($rc -eq 0) { Fail 'resize of a locked volume was not refused' }
-        if (($o | Out-String) -notmatch 'manage-bde -unlock') { Fail "locked resize refused for another reason (exit $rc)" }
+        if ((Flat $o) -notmatch 'manage-bde -unlock') { Fail "locked resize refused for another reason (exit $rc)" }
         if ((DataPart).Part.Size -ne $size) { Fail 'the refused resize changed the partition' }
         Unlock-BitLocker -MountPoint $q -RecoveryPassword $key | Out-Null
         Say 'PHASE bde-locked-refused OK'
@@ -367,7 +393,119 @@ switch ($mode) {
         $scan = Repair-Volume -DriveLetter $dp.Part.DriveLetter -Scan
         if ("$scan" -ne 'NoErrorsFound') { Fail "$q scan: $scan" }
         Say "$q decrypted, $($was.Count) files intact, $scan"
+        Start-Sleep 30
+        Set-Content -Encoding ascii "$dir\mode" 'bdemove-1'
         Say 'PHASE bde OK'
+        Off
+    }
+    'bdemove-1' {
+        # an encrypted Data partition moved by PreOS: refused online, queued with --preos;
+        # the PreOS image runs without BitLocker's driver, so the raw copy goes through
+        if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
+        $dp = DataPart
+        $q = "$($dp.Part.DriveLetter):"
+        if ("$((Get-BitLockerVolume -MountPoint $q).VolumeStatus)" -ne 'FullyDecrypted') { Fail "$q is not decrypted at the start" }
+        $kp = Enable-BitLocker -MountPoint $q -EncryptionMethod XtsAes128 -UsedSpaceOnly -RecoveryPasswordProtector -WarningAction SilentlyContinue
+        $key = ($kp.KeyProtector | Where-Object KeyProtectorType -eq 'RecoveryPassword' | Select-Object -First 1).RecoveryPassword
+        if (-not $key) { Fail 'no recovery password after Enable-BitLocker' }
+        Set-Content "$dir\bde-key.txt" $key
+        Wait-Bde $q 'FullyEncrypted' 30
+        Say "$q FullyEncrypted"
+        Set-Content "$dir\moved-offset.txt" $dp.Part.Offset
+        Hashes $q | Export-Csv -NoTypeInformation "$dir\hashes.csv"
+        Refused 'online move of an encrypted partition' '--preos' move $dp.Disk $dp.Part.PartitionNumber --by +256M --apply --yes --allow-system-disk
+        $o = Pm move $dp.Disk $dp.Part.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
+        if ((Flat $o) -notmatch 'fvevol') { Fail 'the staged image did not report fvevol disabled' }
+        if ((Status) -notmatch 'queued') { Fail 'not queued after move --preos' }
+        Set-Content -Encoding ascii "$dir\mode" 'bdemove-2'
+        Restart
+    }
+    'bdemove-2' {
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "status not done after the encrypted move: $st" }
+        $dp = DataPart
+        $q = "$($dp.Part.DriveLetter):"
+        $v = Get-BitLockerVolume -MountPoint $q
+        Say "after PreOS: $q $($v.VolumeStatus) / $($v.LockStatus)"
+        if ($v.LockStatus -eq 'Locked') { Unlock-BitLocker -MountPoint $q -RecoveryPassword (Get-Content "$dir\bde-key.txt") | Out-Null }
+        $v = Get-BitLockerVolume -MountPoint $q
+        if ($v.VolumeStatus -ne 'FullyEncrypted' -or $v.LockStatus -ne 'Unlocked') { Fail "moved volume: $($v.VolumeStatus) / $($v.LockStatus)" }
+        CheckMoved ([int64](Get-Content "$dir\moved-offset.txt")) 268435456 'encrypted Data after PreOS'
+        $scan = Repair-Volume -DriveLetter $dp.Part.DriveLetter -Scan
+        Say "Repair-Volume -Scan ${q}: $scan"
+        if ("$scan" -ne 'NoErrorsFound') { Fail "$q scan: $scan" }
+        # leave it decrypted for the next stage (and give fvevol time to commit)
+        Disable-BitLocker -MountPoint $q | Out-Null
+        Wait-Bde $q 'FullyDecrypted' 30
+        Start-Sleep 30
+        Set-Content -Encoding ascii "$dir\mode" 'bdec-1'
+        Say 'PHASE bdemove OK'
+        Off
+    }
+    'bdec-1' {
+        # the running Windows' own C:, encrypted (password protector: the eval VM has no TPM)
+        if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
+        New-Item -ItemType Directory -Force "$dir\cdata" | Out-Null
+        if (-not ('PreosData' -as [type])) { Add-Type -Path "$dir\preos-data.cs" }
+        foreach ($i in 101..104) { [IO.File]::WriteAllBytes("$dir\cdata\data$i.bin", [PreosData]::Make($i, 64MB)) }
+        Hashes "$dir\cdata" | Export-Csv -NoTypeInformation "$dir\chashes.csv"
+        $pol = 'HKLM:\SOFTWARE\Policies\Microsoft\FVE'
+        New-Item $pol -Force | Out-Null
+        Set-ItemProperty $pol UseAdvancedStartup -Value 1
+        Set-ItemProperty $pol EnableBDEWithNoTPM -Value 1
+        if ("$((Get-BitLockerVolume -MountPoint C:).VolumeStatus)" -eq 'FullyDecrypted') {
+            Enable-BitLocker -MountPoint C: -EncryptionMethod XtsAes128 -UsedSpaceOnly -SkipHardwareTest `
+                -PasswordProtector -Password (ConvertTo-SecureString 'preos-bde-test' -AsPlainText -Force) -WarningAction SilentlyContinue | Out-Null
+            $kp = Add-BitLockerKeyProtector -MountPoint C: -RecoveryPasswordProtector -WarningAction SilentlyContinue
+            Set-Content "$dir\c-key.txt" (($kp.KeyProtector | Where-Object KeyProtectorType -eq 'RecoveryPassword' | Select-Object -First 1).RecoveryPassword)
+        }
+        Wait-Bde 'C:' 'FullyEncrypted' 60
+        Say "C: FullyEncrypted, protection $((Get-BitLockerVolume -MountPoint C:).ProtectionStatus)"
+        $c = Get-Partition -DriveLetter C
+        Say "shrinking the encrypted C: (disk $($c.DiskNumber) part #$($c.PartitionNumber)) by 512MiB"
+        Pm resize $c.DiskNumber $c.PartitionNumber --by -512M --apply --yes --allow-system-disk
+        $c = Get-Partition -DriveLetter C
+        Set-Content "$dir\c-offset.txt" $c.Offset
+        # protectors on: the boot after the move would stop at the password prompt
+        if ("$((Get-BitLockerVolume -MountPoint C:).ProtectionStatus)" -eq 'On') {
+            Refused 'C: move with protection on' 'manage-bde -protectors -disable' move $c.DiskNumber $c.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
+        } else { Say 'C: protection is not on yet: the refusal is not exercised' }
+        Suspend-BitLocker -MountPoint C: -RebootCount 2 | Out-Null
+        Say "C: protection $((Get-BitLockerVolume -MountPoint C:).ProtectionStatus) (suspended for 2 restarts)"
+        $o = Pm move $c.DiskNumber $c.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
+        if ((Status) -notmatch 'queued') { Fail 'C: move not queued' }
+        Set-Content -Encoding ascii "$dir\mode" 'bdec-2'
+        Restart
+    }
+    'bdec-2' {
+        # this boot is the main check: Windows came up from the moved, encrypted C:
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "status not done after the C: move: $st" }
+        $off = [int64](Get-Content "$dir\c-offset.txt")
+        $c = Get-Partition -DriveLetter C
+        if ($c.Offset -ne $off + 268435456) { Fail "C: is at $($c.Offset), expected $($off + 268435456)" }
+        $v = Get-BitLockerVolume -MountPoint C:
+        Say "C: $($v.VolumeStatus), protection $($v.ProtectionStatus)"
+        if ($v.VolumeStatus -ne 'FullyEncrypted') { Fail "C: is $($v.VolumeStatus) after the move" }
+        $a = (Hashes "$dir\cdata" | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        $b = (Import-Csv "$dir\chashes.csv" | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        if ($a -ne $b) { Fail 'files on C: changed' }
+        Say "C: at $($c.Offset) (+268435456), files intact"
+        $scan = Repair-Volume -DriveLetter C -Scan
+        Say "Repair-Volume -Scan C: $scan"
+        if ("$scan" -ne 'NoErrorsFound') { Fail "C: scan: $scan" }
+        $re = (& reagentc.exe /info | Out-String)
+        if ($re -notmatch 'Enabled') { Say $re; Fail 'WinRE not enabled after the C: move' }
+        # extend back, encrypted; BitLocker then encrypts the added space
+        Pm resize $c.DiskNumber $c.PartitionNumber --by +256M --apply --yes --allow-system-disk
+        Wait-Bde 'C:' 'FullyEncrypted' 30
+        Say 'PHASE bdec-move OK'
+        # restore the VM: decrypt C:, drop the no-TPM policy
+        Disable-BitLocker -MountPoint C: | Out-Null
+        Wait-Bde 'C:' 'FullyDecrypted' 90
+        Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\FVE' -Recurse -Force -ErrorAction SilentlyContinue
+        Start-Sleep 30
+        Say 'PHASE bdec OK'
         Off
     }
     default { Fail "unknown mode $mode" }

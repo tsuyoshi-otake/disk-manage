@@ -138,7 +138,15 @@ proptest! {
     #[test]
     fn move_refusal_says_how_to_decrypt(vol in volume()) {
         let m = bitlocker::move_refusal(&vol);
-        prop_assert!(m.contains(&format!("manage-bde -off {vol}")) && m.contains(&format!("manage-bde -on {vol}")), "{}", m);
+        // online refused: points at the PreOS move, or at decrypting first
+        prop_assert!(m.contains("--preos") && m.contains(&format!("manage-bde -off {vol}")), "{}", m);
+    }
+
+    #[test]
+    fn protection_refusal_says_how_to_suspend(vol in volume()) {
+        let m = bitlocker::protection_refusal(&vol);
+        prop_assert!(m.contains(&format!("manage-bde -protectors -disable {vol} -RebootCount 2")), "{}", m);
+        prop_assert!(m.contains(&format!("manage-bde -protectors -get {vol}")), "{}", m);
     }
 
     #[test]

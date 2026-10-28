@@ -73,16 +73,28 @@ pub fn check_stable(v: &str, s: &VolumeState) -> Result<(), String> {
     }
 }
 
-/// Why partmove does not move a BitLocker partition, and what to do instead. BitLocker's
-/// driver (fvevol, also in WinRE / the PreOS image) guards the disk range of an encrypted
-/// volume: raw writes into it fail (metadata blocks, a locked volume) or are silently
-/// dropped (the volume header), even with the volume locked and dismounted or the
-/// partition retyped — seen in the VMware test, so a raw move cannot work.
+/// Why partmove does not move a BitLocker partition while Windows runs, and what to do
+/// instead. BitLocker's driver (fvevol) guards the disk range of an encrypted volume: raw
+/// writes into it fail (metadata blocks, a locked volume) or are silently dropped (the
+/// volume header), even with the volume locked and dismounted or the partition retyped —
+/// seen in the VMware test. The PreOS image runs without fvevol, so it can.
 pub fn move_refusal(v: &str) -> String {
     format!(
-        "{v} は BitLocker で暗号化されているため移動できません (Windows の BitLocker ドライバが、暗号化ボリュームの領域への直接の書き込みを止めます)。\
-         先に解除してください: manage-bde -off {v} を実行し、manage-bde -status {v} が「暗号化は完全に解除されています」になるまで待つ。\
-         移動後に manage-bde -on {v} -RecoveryPassword で暗号化し直せます"
+        "{v} は BitLocker で暗号化されているため、Windows の実行中は移動できません (Windows の BitLocker ドライバが、暗号化ボリュームの領域への直接の書き込みを止めます)。\
+         パーティションの移動を起動時実行で行えば (partmove move <ディスク> <パーティション> --to/--by … --preos、GUI では「パーティションを移動」→「再起動して実行」)、暗号化したまま移動できます。\
+         または先に解除してください: manage-bde -off {v} を実行し、manage-bde -status {v} が「暗号化は完全に解除されています」になるまで待つ"
+    )
+}
+
+/// Why the running Windows' encrypted volume is not queued for PreOS while its protectors
+/// are on: the boot after the move must unlock it without asking (TPM protectors are
+/// sealed to the boot state, a password one would wait at the prompt). Suspending them is
+/// the user's call; partmove never does it.
+pub fn protection_refusal(v: &str) -> String {
+    format!(
+        "{v} の BitLocker の保護が有効です。移動のあとの起動で回復キーを求められないように、先に保護を一時停止してください: \
+         manage-bde -protectors -disable {v} -RebootCount 2 (2 回の再起動のあと Windows が自動で保護を戻します。\
+         回復キーは manage-bde -protectors -get {v} で控えておいてください)"
     )
 }
 

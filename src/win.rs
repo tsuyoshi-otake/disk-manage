@@ -2004,6 +2004,69 @@ pub fn bde_state(vol: &str) -> Result<partmove::bitlocker::VolumeState, String> 
         .ok_or_else(|| format!("BitLocker state of {vol}: unexpected output {out:?}"))
 }
 
+/// GetProtectionStatus of a volume: Some(true) protectors on, Some(false) off (decrypted or
+/// suspended — a clear key unlocks it), None when it is not a BitLocker volume at all.
+pub fn bde_protected(vol: &str) -> Result<Option<bool>, String> {
+    let out = powershell(&format!(
+        "{}if (-not $v) {{ 'none' }} else {{ \"$((Invoke-CimMethod -InputObject $v -MethodName GetProtectionStatus).ProtectionStatus)\" }}",
+        bde_volume(vol)
+    ))
+    .map_err(|e| format!("BitLocker protection of {vol}: {e}"))?;
+    match out.lines().last().unwrap_or("").trim() {
+        "none" => Ok(None),
+        "0" => Ok(Some(false)),
+        "1" => Ok(Some(true)),
+        s => Err(format!("BitLocker protection of {vol}: status {s:?}")),
+    }
+}
+
+/// Take BitLocker's driver out of a mounted WinPE / WinRE image (`mnt`, its SYSTEM hive
+/// edited offline): fvevol refuses raw writes into an encrypted volume's range, which a
+/// move of one is made of. Its service is disabled and it is dropped from the class
+/// filter lists (a filter that does not load would keep every volume from starting).
+/// The image then cannot unlock BitLocker volumes — nothing in it needs to.
+/// Returns the filter lists it changed, for the log.
+pub fn pe_disable_fvevol(mnt: &Path) -> Result<Vec<String>, String> {
+    use std::process::Command;
+    const KEY: &str = r"HKLM\partmove-pe";
+    let hive = mnt.join(r"Windows\System32\config\SYSTEM");
+    let reg = |args: &[&str]| -> Result<(), String> {
+        match Command::new("reg").args(args).output() {
+            Ok(o) if o.status.success() => Ok(()),
+            Ok(o) => Err(format!("reg {}: {}{}", args[0], String::from_utf8_lossy(&o.stdout).trim(), String::from_utf8_lossy(&o.stderr).trim())),
+            Err(e) => Err(format!("reg: {e}")),
+        }
+    };
+    reg(&["load", KEY, &hive.display().to_string()])?;
+    let edit = powershell(
+        "$ErrorActionPreference = 'Stop'; $root = 'HKLM:\\partmove-pe'; \
+         $sets = @(Get-ChildItem $root | Where-Object PSChildName -like 'ControlSet*'); \
+         if (-not $sets) { throw 'no ControlSet in the image hive' }; \
+         foreach ($cs in $sets) { \
+           $svc = Join-Path $cs.PSPath 'Services\\fvevol'; \
+           if (Test-Path $svc) { Set-ItemProperty $svc Start 4 -Type DWord }; \
+           foreach ($c in Get-ChildItem (Join-Path $cs.PSPath 'Control\\Class')) { \
+             foreach ($n in 'LowerFilters', 'UpperFilters') { \
+               $f = (Get-ItemProperty $c.PSPath -Name $n -ErrorAction SilentlyContinue).$n; \
+               if ($f -and ($f -contains 'fvevol')) { \
+                 Set-ItemProperty $c.PSPath $n -Type MultiString -Value ([string[]]@($f | Where-Object { $_ -ne 'fvevol' })); \
+                 \"$($cs.PSChildName)\\$($c.PSChildName) $n\" } } } }; \
+         [GC]::Collect()",
+    );
+    // the hive must be unloaded whatever happened; a handle the shell kept can delay it
+    let mut un = reg(&["unload", KEY]);
+    for _ in 0..5 {
+        if un.is_ok() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        un = reg(&["unload", KEY]);
+    }
+    let out = edit.map_err(|e| format!("disable fvevol in the image: {e}"))?;
+    un?;
+    Ok(out.lines().map(|l| l.trim().to_string()).filter(|l| !l.is_empty()).collect())
+}
+
 /// Mount a letterless partition's volume at `dir` (Add-PartitionAccessPath —
 /// the same mechanism stage_winre uses); drop it with `unmount_dir`.
 pub fn mount_dir(disk: u32, part: u32, dir: &Path) -> Result<(), String> {
