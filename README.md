@@ -560,7 +560,10 @@ partmove preos --rearm      # 電源断などで中断、または途中で失�
    (`{default}` も登録済み WinRE エントリも書き換えない。`reagentc /boottore` は使わない)
 5. **自動では再起動しない**。次の再起動で PreOS がキューを実行し、結果を
    `result.txt` に残して Windows に戻る。各ステップと 5% ごとのコピー進捗は
-   `run.log` に追記され、`partmove preos --status` で表示される
+   `run.log` に追記され、`partmove preos --status` で表示される。`--status` は読み取りだけで、
+   全体を 5 分で打ち切る (ESP のマウントは 2 分、`bcdedit` は 1 分)。予期しない電源断の直後は
+   Windows が ESP の修復などでまだ忙しいことがあり、そこで待ち続けずに、どの段階で止まったかを
+   示すエラーで返る (#60)。環境変数 `PARTMOVE_TRACE=1` を付けると各段階を時刻つきで stderr に出す
 6. 途中で落ちてもジャーナルで再開する (PreOS 側は `wpeutil reboot` で必ず戻る)。
    PreOS は起動のたびに回数を `boots.txt` に記録し、3 回目までは開始直後に
    自分自身を次の 1 回だけ起動するよう武装し直す (`bcdedit /bootsequence`、
