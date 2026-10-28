@@ -4293,7 +4293,9 @@ fn cmd_preos(args: &[String]) -> Result<(), String> {
     let (_o, kv) = parse_opts(args)?;
     let has = |k: &str| kv.iter().any(|(f, _)| f == k);
     match (has("--status"), has("--cancel"), has("--rearm")) {
-        (true, false, false) => preos_status(),
+        // read-only, and the GUI waits on it: it must answer even while Windows is still busy
+        // after a power loss (#60)
+        (true, false, false) => partmove::deadline::within("preos --status", std::time::Duration::from_secs(300), preos_status),
         (false, true, false) => preos_cancel(),
         (false, false, true) => preos_rearm(),
         _ => Err("usage: partmove preos (--status | --cancel | --rearm)".into()),
@@ -4319,6 +4321,8 @@ fn read_queue_dir(dir: &Path) -> (Option<preos::Journal>, bool, Option<preos::Ou
 }
 
 fn preos_status() -> Result<(), String> {
+    use partmove::deadline::stage;
+    stage("reading the PreOS state file");
     let Some(st) = load_state()? else {
         if json::enabled() {
             json::emit(&json::preos_status("idle", None, false, None, None));
@@ -4327,8 +4331,11 @@ fn preos_status() -> Result<(), String> {
         }
         return Ok(());
     };
+    stage("bcdedit /enum {bootmgr}");
     let armed = win::bcd_bootsequence()?;
+    stage("finding and mounting the queue partition");
     let mounted = mount_queue(&st).ok();
+    stage("reading the queue files");
     let (queue, journal, result) = match &mounted {
         Some((dir, _, _)) => read_queue_dir(dir),
         None => (None, false, None),
@@ -4338,8 +4345,10 @@ fn preos_status() -> Result<(), String> {
         mounted.as_ref().and_then(|(dir, _, _)| std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok()).as_deref(),
     );
     if let Some((_, d, p)) = &mounted {
+        stage("unmounting the queue partition");
         unmount_queue(*d, *p);
     }
+    stage("printing the status");
     // a result ends the story; a journal means a run started and never finished
     let status = match (&queue, journal, &result) {
         (_, _, Some(r)) if r.ok => "done",
