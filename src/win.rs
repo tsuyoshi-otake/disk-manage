@@ -43,6 +43,8 @@ fn last_err(what: &str) -> String {
 }
 
 const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_ACCESS_DENIED: u32 = 5;
+const ERROR_SHARING_VIOLATION: u32 = 32;
 const ERROR_PATH_NOT_FOUND: u32 = 3;
 const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_NO_MORE_FILES: u32 = 18;
@@ -678,8 +680,19 @@ fn lock_volumes_overlapping(disk: u32, start: u64, len: u64) -> Result<Vec<Handl
             continue;
         }
         let h = Handle::open(&dev, true, 0)?;
-        h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut [])
-            .map_err(|e| format!("cannot lock {dev} (files open? pagefile?): {e}"))?;
+        // a lock refused while something still holds the volume open can be momentary
+        // (seen in PreOS right after WinPE starts): retry for a few seconds first
+        let mut tries = 0;
+        loop {
+            match h.ioctl(FSCTL_LOCK_VOLUME, &[], &mut []) {
+                Ok(_) => break,
+                Err(e) if tries < 20 && matches!(err_code(&e), Some(ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION)) => {
+                    tries += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(500));
+                }
+                Err(e) => return Err(format!("cannot lock {dev} (files open? pagefile?): {e}")),
+            }
+        }
         h.ioctl(FSCTL_DISMOUNT_VOLUME, &[], &mut [])?;
         out.push(h);
     }
