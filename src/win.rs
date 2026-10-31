@@ -1882,6 +1882,27 @@ pub fn bcd_set_default(entry: &str) -> Result<(), String> {
     bcdedit(&["/default", entry]).map(|_| ())
 }
 
+/// The PreOS pin: `entry` first in {bootmgr}'s displayorder, then the default — a
+/// default missing from displayorder is passed over (seen in VMware: it booted the
+/// Windows entry instead).
+pub fn bcd_pin(entry: &str) -> Result<(), String> {
+    bcdedit(&["/displayorder", entry, "/addfirst"])?;
+    bcd_set_default(entry)
+}
+
+/// Undo bcd_pin: `old` is the default again, and the entry that was the default
+/// leaves displayorder — only when it is ours (`desc`), never someone else's entry.
+pub fn bcd_unpin(old: &str, desc: &str) -> Result<(), String> {
+    let cur = bcd_default()?;
+    bcd_set_default(old)?;
+    if let Some(cur) = cur.filter(|c| !c.eq_ignore_ascii_case(old))
+        && bcd_field(&bcdedit(&["/enum", &cur, "/v"])?, "description").as_deref() == Some(desc)
+    {
+        bcdedit(&["/displayorder", &cur, "/remove"])?;
+    }
+    Ok(())
+}
+
 /// The currently armed one-shot entry, if any (for --status).
 pub fn bcd_bootsequence() -> Result<Option<String>, String> {
     Ok(bcdedit(&["/enum", "{bootmgr}"]).ok().and_then(|o| bcd_field(&o, "bootsequence")))

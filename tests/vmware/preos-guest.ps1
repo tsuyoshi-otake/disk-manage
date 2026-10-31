@@ -312,9 +312,20 @@ switch ($mode) {
         Pm resize $c.DiskNumber $c.PartitionNumber --by -512M --apply --yes --allow-system-disk
         $c = Get-Partition -DriveLetter C
         Set-Content "$dir\c-offset.txt" $c.Offset
+        if ($mode -eq 'cfall-1') {
+            # the image must go outside C: to survive the power losses, and the recovery
+            # partition is sized for WinRE alone: make room for it on Data
+            $dp = DataPart
+            Get-ChildItem "$($dp.Part.DriveLetter):\data*.bin" | Select-Object -First 16 | Remove-Item
+        }
         Say "queueing: move C: (offset $($c.Offset)) by +256MiB"
-        Pm move $c.DiskNumber $c.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
+        $o = Pm move $c.DiskNumber $c.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
         if ((Status) -notmatch 'queued') { Fail "C: move not queued" }
+        if ($mode -eq 'cfall-1' -and (Flat $o) -match 'no room for the PreOS image outside') {
+            # cut off with the image on C:, the VM could not boot again: do not start
+            Pm preos --cancel
+            Fail 'the PreOS image went onto C: (no room elsewhere)'
+        }
         Set-Content -Encoding ascii "$dir\mode" ($mode -replace '-1$', '-2')
         Restart
     }
