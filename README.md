@@ -910,6 +910,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | BitLocker のデータボリュームを暗号化したまま複製 (`ssdclone`) | — | ✅ データ | — | 実験的。ロックして丸ごとコピー → 複製から起動し、元の回復キーでロック解除・ハッシュ一致 (`boot-test.ps1 -BitLocker keep`) |
 | BitLocker ボリュームの縮小・拡張、Windows 実行中の移動の拒否 | — | ✅ データ | — | 実験的。暗号化したまま -128M/+128M、ロック中は拒否、実行中の移動 (dry run も) は何も書かずに拒否、解除後にハッシュ一致 (`preos-test.ps1 -Stage bde`)。fvevol が生書き込みを止めることも VMware で確認 |
 | BitLocker ボリュームを暗号化したまま起動時実行で移動 | — | ✅ データ / C: | — | 実験的。Data (回復パスワード) を +256 MiB → 元の回復キーでロック解除・ハッシュ一致・NoErrorsFound (`-Stage bdemove`)。C: (パスワード保護、TPM なし) を暗号化したまま縮小 → 保護が有効な間は拒否 → 一時停止して +256 MiB → 移動後の C: から起動・FullyEncrypted・ハッシュ一致・NoErrorsFound・WinRE 有効 → 拡張して暗号化完了 → 解除 (`-Stage bdec`) |
+| 診断情報の収集 (`diag`) | — | ✅ | — | 起動時実行を予約した状態で zip を作成 → 一覧・ログ・BCD・PreOS のキューが揃い、集められなかったファイルなし、ディスクのシリアル番号・コンピューター名が残っていない、`--json`、既存の `--out` は上書きせず拒否 (`-Stage diag`)。伏せ字の規則は PBT でも検証 |
 | VSS スナップショット | ✅ | ✅ | ✅ 読み取りのみ | 実機は X: (HDD) で `examples/vss_probe.rs` |
 | MBR ⇔ GPT 変換 (`convert`) | ✅ 512e / 4Kn | — | — | プライマリ + 論理 ×2 の往復、両方向の途中クラッシュ → 再実行で完了、ハッシュ + chkdsk。クラッシュ安全性と変換規則は PBT でも検証 (下記) |
 | パーティション/ディスクの消去 (`wipe`)、削除パーティションの復旧 (`recover`) | ✅ | — | — | 削除した NTFS を速い/deep スキャンで検出 (信頼度 high・ラベル) → 新 GUID で復旧 → ハッシュ + chkdsk。パーティションの `wipe --verify --trim` (VHDX で TRIM 実行)、ディスク全体の wipe でテーブルも消滅。消去範囲・検出・拒否ルールは PBT でも検証 |

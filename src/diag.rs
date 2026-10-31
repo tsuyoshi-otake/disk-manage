@@ -109,7 +109,7 @@ pub fn redact(text: &str, s: &Secrets) -> String {
     }
     known.retain(|(v, _)| v.len() >= MIN_SECRET);
     // longest first, so a secret inside a longer one cannot leave the rest of it behind
-    known.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    known.sort_by_key(|k| std::cmp::Reverse(k.0.len()));
     let mut t = text.to_string();
     for (v, with) in &known {
         t = replace_ci(&t, v, with);
