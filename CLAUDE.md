@@ -86,9 +86,12 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   media boot) with each move abstracted to src/moving/dst. NoOrphanMove is why `preos --cancel`
   refuses while a move is in flight (`preos::cancel_refusal`). SelfArm: each PreOS boot counts
   itself in boots.txt and re-arms its own next boot below `preos::MAX_BOOTS` (`preos_self_arm`;
-  NoLoop, SysMoveSelfArm). Known gaps, kept as violating configs: BugSysMoveNoMedia (no self-arm),
-  BugSysMoveBootLimit (MAX_BOOTS losses in a row) and BugSysMoveBootWindow (a loss while WinPE
-  boots, before it re-arms) — an interrupted C: move then needs the `partmove media` WinPE media.
+  NoLoop, SysMoveSelfArm). Without the pin, BugSysMoveNoMedia (no self-arm), BugSysMoveBootLimit
+  (MAX_BOOTS losses in a row) and BugSysMoveBootWindow (a loss while WinPE boots) leave a C: move
+  needing the WinPE media; Pin (#63): while C: moves, the boot default is the staged entry (first
+  in displayorder too), restored when the run ends (PinScoped; SysMoveFallback, SysMoveFallbackDeep).
+  It only helps when the image is not on the C: being moved (`preos_stage_wim` places it elsewhere,
+  and skips the pin with a warning when it cannot).
 - `spec/Alloc.tla` models the alloc::run composite: every step can be cut off after its work but
   before `done` is journaled, so each must accept its own result on redo (resize_step: new length;
   move_step: already at the goal; win::winre_set: the state `reagentc /info` already shows).
