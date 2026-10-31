@@ -3801,8 +3801,10 @@ fn preos_reserve(j: &Journal, l: &engine::Layout, pnum: u32) -> Result<(), Strin
     let site = preos::pick(j.disk, &writes, &sites)
         .ok_or("no partition is outside the move's write ranges and unencrypted: nowhere safe to keep the queue")?
         .clone();
+    // a C: move gets the boot default pinned while it is in flight (#63)
+    let system = win::system_partition() == Some((j.disk, j.old_start));
     // an encrypted C: gets here only with its protectors suspended (cmd_move)
-    match preos_reserve_inner(&q, &site) {
+    match preos_reserve_inner(&q, &site, system.then_some(&j.part_id), &writes, &sites) {
         Err(e) => {
             if let Ok(Some(st)) = load_state() {
                 let _ = preos_cleanup(&st);
@@ -3815,7 +3817,13 @@ fn preos_reserve(j: &Journal, l: &engine::Layout, pnum: u32) -> Result<(), Strin
     }
 }
 
-fn preos_reserve_inner(q: &preos::Journal, site: &preos::Site) -> Result<(), String> {
+fn preos_reserve_inner(
+    q: &preos::Journal,
+    site: &preos::Site,
+    system: Option<&guid::Guid>,
+    writes: &[(u64, u64)],
+    sites: &[preos::Site],
+) -> Result<(), String> {
     let mut st = preos::HostState {
         queue_part: site.part_id,
         queue_disk_guid: site.disk_guid,
@@ -3842,12 +3850,26 @@ fn preos_reserve_inner(q: &preos::Journal, site: &preos::Site) -> Result<(), Str
     let _ = win::unmount_dir(site.disk, site.number, &mp);
     let _ = std::fs::remove_dir_all(&mp);
     r?;
-    let (wpart, wdguid, wstart, wpath) = preos_stage_wim()?;
+    let (wpart, wdguid, wstart, wpath, resumable) = preos_stage_wim(q.disk, writes, sites)?;
     st.wim_disk_guid = wdguid;
     st.wim_part = wpart;
     st.wim_start = wstart;
     st.wim_path = wpath;
     save_state(&st)?;
+    // a C: move gets the boot default pinned while it is in flight (#63) — only when
+    // the image is somewhere a half-moved C: does not take with it
+    if let Some(g) = system {
+        if resumable {
+            with_part_mounted(site.disk, site.number, "preos-qmount", |m| {
+                write_journal(&m.join(preos::DIR).join(preos::SYSTEM_FILE), &g.to_string())
+            })?;
+        } else {
+            json::warn(&format!(
+                "no room for the PreOS image outside {}: a power loss while it moves needs the WinPE media (`partmove media`) to finish",
+                win::system_drive()?
+            ));
+        }
+    }
     let (wd, _pn, woff) = find_part(&st.wim_disk_guid, &st.wim_part)?.ok_or("the staged image's partition is gone")?;
     let loc = win::volume_device(wd, woff)?.ok_or("the staged image's volume has no device path")?;
     st.bcd = preos_arm(&loc, &st.wim_path)?;
@@ -4193,50 +4215,71 @@ fn pe_without_fvevol(mnt: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// Copy the local winre.wim, mount it with DISM, inject the static partmove.exe
-/// and the launch files, commit, and place it durably — on the recovery partition
-/// when it has room, else under %SystemDrive%\disk-manage (bootmgr loads the
-/// whole image into a ramdisk before the queue runs) — rebuilt every
-/// reservation (a stale image must never run an old queue).
-/// Returns (partition guid, partition disk GUID, byte offset, volume-relative path).
-fn preos_stage_wim() -> Result<(guid::Guid, guid::Guid, u64, String), String> {
+/// Stage the PreOS image where the queue never writes, so a power loss mid-move
+/// can still boot it (#63): the WinRE partition, else the Windows volume, else
+/// another NTFS/FAT data partition (the operation's disk first). Returns (partition,
+/// disk GUID, offset, path, resumable); not resumable = only the C: being moved had
+/// room — it is used anyway, and a run cut off mid-move then needs the media.
+fn preos_stage_wim(op_disk: u32, writes: &[(u64, u64)], sites: &[preos::Site]) -> Result<(guid::Guid, guid::Guid, u64, String, bool), String> {
     let work = programdata_dir().join("preos-wim");
     let (staged, re) = stage_wim(&work, preos::WIM_NAME, inject_preos)?;
     let sysdrive = win::system_drive()?;
     let need = std::fs::metadata(&staged).map_err(|e| format!("{}: {e}", staged.display()))?.len() + 64 * MIB;
-    if let Some((disk, part)) = re {
-        let d = Disk::open(disk, false)?;
-        let l = d.layout()?;
-        let p = l.parts.iter().find(|p| p.number == part).ok_or("the WinRE partition vanished")?;
-        let rel = PathBuf::from(r"Recovery\disk-manage");
-        let placed = with_part_mounted(disk, part, "preos-dst", |m| {
+    let written = |disk: u32, start: u64, len: u64| disk == op_disk && preos::overlaps(writes, start, len);
+    // a mounted candidate: a filesystem bootmgr reads a ramdisk from, and the room
+    let place = |disk: u32, part: u32, rel: &Path| {
+        with_part_mounted(disk, part, "preos-dst", |m| {
+            let root = m.display().to_string();
             // a recovery partition is often sized for winre.wim alone
-            if win::volume_space(&m.display().to_string()).is_none_or(|(_, free)| free < need) {
+            if !win::volume_info(&root).is_some_and(|(_, fs)| matches!(fs.as_str(), "NTFS" | "FAT32" | "FAT"))
+                || win::volume_space(&root).is_none_or(|(_, free)| free < need)
+            {
                 return Ok(false);
             }
-            std::fs::create_dir_all(m.join(&rel)).map_err(|e| format!("{e}"))?;
+            std::fs::create_dir_all(m.join(rel)).map_err(|e| format!("{e}"))?;
             copy_durable(&staged, &m.join(rel.join(preos::WIM_NAME)))?;
             Ok(true)
-        })?;
-        if placed {
-            return Ok((p.id, l.disk_guid, p.start, format!("\\{}", rel.join(preos::WIM_NAME).display())));
+        })
+    };
+    if let Some((disk, part)) = re {
+        let l = Disk::open(disk, false)?.layout()?;
+        let p = l.parts.iter().find(|p| p.number == part).ok_or("the WinRE partition vanished")?;
+        let rel = PathBuf::from(r"Recovery\disk-manage");
+        if !written(disk, p.start, p.length) && place(disk, part, &rel)? {
+            return Ok((p.id, l.disk_guid, p.start, format!("\\{}", rel.join(preos::WIM_NAME).display()), true));
         }
     }
-    // no room there: the Windows volume. A crash while the queue moves that
-    // volume itself cannot be resumed from it
-    let (disk, start) = win::system_partition().ok_or("cannot find the partition of the running Windows")?;
-    let d = Disk::open(disk, false)?;
-    let l = d.layout()?;
-    let p = l.parts.iter().find(|p| p.start == start).ok_or("the Windows partition is not in the layout")?;
-    let free = win::volume_space(&sysdrive).map_or(0, |(_, f)| f);
-    if free < need {
-        return Err(format!("no room for the PreOS image ({} MiB) on the recovery partition or {sysdrive}", need / MIB));
-    }
+    let (sdisk, sstart) = win::system_partition().ok_or("cannot find the partition of the running Windows")?;
+    let sl = Disk::open(sdisk, false)?.layout()?;
+    let sp = sl.parts.iter().find(|p| p.start == sstart).ok_or("the Windows partition is not in the layout")?;
     let rel = PathBuf::from("disk-manage");
-    let dir = PathBuf::from(format!("{sysdrive}\\")).join(&rel);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    copy_durable(&staged, &dir.join(preos::WIM_NAME))?;
-    Ok((p.id, l.disk_guid, p.start, format!("\\{}", rel.join(preos::WIM_NAME).display())))
+    let on_c = || -> Result<bool, String> {
+        if win::volume_space(&sysdrive).is_none_or(|(_, f)| f < need) {
+            return Ok(false);
+        }
+        let dir = PathBuf::from(format!("{sysdrive}\\")).join(&rel);
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        copy_durable(&staged, &dir.join(preos::WIM_NAME))?;
+        Ok(true)
+    };
+    let c_written = written(sdisk, sp.start, sp.length);
+    if !c_written && on_c()? {
+        return Ok((sp.id, sl.disk_guid, sp.start, format!("\\{}", rel.join(preos::WIM_NAME).display()), true));
+    }
+    let mut others: Vec<&preos::Site> = sites
+        .iter()
+        .filter(|s| s.class == preos::Class::Data && !(s.disk == sdisk && s.start == sstart) && !written(s.disk, s.start, s.length))
+        .collect();
+    others.sort_by_key(|s| (s.disk != op_disk, s.disk, s.start));
+    for s in others {
+        if place(s.disk, s.number, &rel)? {
+            return Ok((s.part_id, s.disk_guid, s.start, format!("\\{}", rel.join(preos::WIM_NAME).display()), true));
+        }
+    }
+    if c_written && on_c()? {
+        return Ok((sp.id, sl.disk_guid, sp.start, format!("\\{}", rel.join(preos::WIM_NAME).display()), false));
+    }
+    Err(format!("no room for the PreOS image ({} MiB) on the recovery partition, {sysdrive} or another partition", need / MIB))
 }
 
 /// Run `f` with partition `part` of `disk` mounted at a scratch folder under
@@ -4263,6 +4306,16 @@ fn preos_cleanup(st: &preos::HostState) -> Result<(), String> {
     // missing value is a no-op we do not surface
     let _ = win::bcd_disarm();
     if !st.bcd.is_empty() {
+        // a run cut off with C: in flight left the default pinned to our entry (#63):
+        // give it back (saved default, else the running Windows) before the entry goes
+        if win::bcd_default().ok().flatten().is_some_and(|d| d.eq_ignore_ascii_case(&st.bcd)) {
+            let saved = mount_queue(st).ok().and_then(|(dir, d, p)| {
+                let t = std::fs::read_to_string(dir.join(preos::PIN_FILE)).ok();
+                unmount_queue(d, p);
+                t
+            });
+            let _ = win::bcd_set_default(saved.as_deref().map_or("{current}", str::trim));
+        }
         let _ = win::bcd_delete(&st.bcd);
     }
     if !st.wim_path.is_empty()
@@ -4333,6 +4386,8 @@ fn preos_status() -> Result<(), String> {
     };
     stage("bcdedit /enum {bootmgr}");
     let armed = win::bcd_bootsequence()?;
+    // C: in flight: PreOS made its entry the boot default (#63)
+    let pinned = !st.bcd.is_empty() && win::bcd_default().ok().flatten().is_some_and(|d| d.eq_ignore_ascii_case(&st.bcd));
     stage("finding and mounting the queue partition");
     let mounted = mount_queue(&st).ok();
     stage("reading the queue files");
@@ -4374,6 +4429,8 @@ fn preos_status() -> Result<(), String> {
             println!("the PreOS run was interrupted (power loss or reboot); the journal is intact");
             if armed.is_some() {
                 println!("PreOS re-armed itself: the next restart resumes it");
+            } else if pinned {
+                println!("the boot default points at the PreOS image while C: moves: the next restart resumes it");
             } else {
                 println!("run `partmove preos --rearm` and restart again to resume it");
             }
@@ -4496,6 +4553,14 @@ fn preos_run_inner() -> Result<(), String> {
         .collect();
     match queues.len() {
         0 => {
+            // a pin that outlived its run (cut off between the result and the unpin)
+            // must not send every later boot back here
+            for (_, root) in &roots {
+                let d = PathBuf::from(root).join(preos::DIR);
+                if d.join(preos::PIN_FILE).exists() {
+                    preos_unpin(&d);
+                }
+            }
             println!("preos-run: no queue found; rebooting");
             return Ok(());
         }
@@ -4505,14 +4570,21 @@ fn preos_run_inner() -> Result<(), String> {
     let (vol, dir) = (&roots[queues[0]].0, PathBuf::from(&roots[queues[0]].1).join(preos::DIR));
     let result_at = dir.join(preos::RESULT_FILE);
     let armed = preos_self_arm(&dir);
-    // the run ended (either way) — no more boots into PreOS: disarm before the
-    // result, so a result is never followed by a stray re-run
+    // the run ended (either way) — no more boots into PreOS: disarm and give the
+    // boot default back before the result, so a result is never followed by a
+    // stray re-run
     let end = || {
         if armed && let Err(e) = win::bcd_disarm() {
             preos_log(&dir, &format!("could not disarm the next boot: {e}"));
         }
+        preos_unpin(&dir);
         let _ = std::fs::remove_file(dir.join(preos::BOOTS_FILE));
     };
+    // a C: move pins the boot default to this entry while it is in flight (#63) —
+    // past the boot limit too: a Windows on a half-moved C: cannot start anyway.
+    // Only the staged image pins (the media has no entry of its own)
+    let system = std::fs::read_to_string(dir.join(preos::SYSTEM_FILE)).ok().and_then(|t| guid::Guid::parse(t.trim()));
+    let pin = system.map(|s| (s, win::bcd_self_entry(preos::BCD_DESC).ok()));
     // a rejected queue still leaves result.txt so `preos --status` reports it
     let fail = |msg: String| -> Result<(), String> {
         end();
@@ -4535,7 +4607,7 @@ fn preos_run_inner() -> Result<(), String> {
         Ok(q) => q,
         Err(e) => return fail(format!("queue rejected: {e}")),
     };
-    let r = preos_run_validated(&q, vol, &dir);
+    let r = preos_run_validated(&q, vol, &dir, pin);
     let (ok, msg) = match &r {
         Ok(()) => (true, String::new()),
         Err(e) => (false, e.clone()),
@@ -4573,7 +4645,7 @@ fn preos_self_arm(dir: &Path) -> bool {
     if !arm {
         preos_log(
             dir,
-            &format!("boot {n}/{max}: not re-arming (limit); if this run is cut off too, `partmove preos --rearm` from Windows (or `partmove preos-run` from the WinPE media when C: is moving)"),
+            &format!("boot {n}/{max}: not re-arming (limit); if this run is cut off too, `partmove preos --rearm` from Windows (a C: move in flight keeps booting here: the boot default stays pinned)"),
         );
         return false;
     }
@@ -4589,9 +4661,54 @@ fn preos_self_arm(dir: &Path) -> bool {
     }
 }
 
+/// Before the step that moves C:, make the staged entry {bootmgr}'s default (the old
+/// default saved first, durably): a power loss while WinPE itself boots — after the
+/// one-shot is consumed, before preos-run re-arms — then still comes back here instead
+/// of to a Windows that cannot start from a half-moved C: (spec/PreOS.tla PinBoot,
+/// #63). A resumed step finds the pin in place. Best effort: without it the run goes
+/// on as before.
+fn preos_pin(dir: &Path, entry: &str) {
+    if dir.join(preos::PIN_FILE).exists() {
+        return;
+    }
+    let old = match win::bcd_default() {
+        Ok(Some(old)) => old,
+        Ok(None) => return preos_log(dir, "boot default: none set; not pinning"),
+        Err(e) => return preos_log(dir, &format!("boot default unreadable ({e}); not pinning")),
+    };
+    if old.eq_ignore_ascii_case(entry) {
+        return;
+    }
+    if let Err(e) = write_journal(&dir.join(preos::PIN_FILE), &old) {
+        return preos_log(dir, &format!("cannot save the boot default ({e}); not pinning"));
+    }
+    match win::bcd_pin(entry) {
+        Ok(()) => preos_log(dir, &format!("boot default {old} -> {entry} while C: moves")),
+        Err(e) => {
+            let _ = std::fs::remove_file(dir.join(preos::PIN_FILE));
+            preos_log(dir, &format!("could not pin the boot default: {e}"));
+        }
+    }
+}
+
+/// Put the boot default `preos_pin` saved back (spec/PreOS.tla Unpin). The file goes
+/// only once that worked, so a later PreOS boot or the host can try again.
+fn preos_unpin(dir: &Path) {
+    let Ok(old) = std::fs::read_to_string(dir.join(preos::PIN_FILE)) else { return };
+    let old = old.trim();
+    match win::bcd_unpin(old, preos::BCD_DESC) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(dir.join(preos::PIN_FILE));
+            preos_log(dir, &format!("boot default back to {old}"));
+        }
+        Err(e) => preos_log(dir, &format!("could not restore the boot default {old}: {e}")),
+    }
+}
+
 /// Everything after the queue parsed: match the disk by GUID, re-verify the
-/// journal partition's disjointness, resume or start the moves.
-fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path) -> Result<(), String> {
+/// journal partition's disjointness, resume or start the moves. `pin`: the C:
+/// partition the queue moves and this boot's staged entry, for preos_pin.
+fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path, pin: Option<(guid::Guid, Option<String>)>) -> Result<(), String> {
     let disks = all_layouts()?;
     let (dnum, l) = disks
         .iter()
@@ -4640,6 +4757,18 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path) -> Res
         let line = format!("step {i}/{n}: {} {}", step_desc(s), if done { "done" } else { "running" });
         println!("{line}");
         preos_log(dir, &line);
+        // spec/PreOS.tla PinBoot / Unpin: the boot default is ours while C: is in flight
+        if let Some((sys, entry)) = &pin
+            && s.part_guid() == sys
+        {
+            if !done {
+                if let Some(entry) = entry {
+                    preos_pin(dir, entry);
+                }
+            } else {
+                preos_unpin(dir);
+            }
+        }
     };
     let mut last = u64::MAX;
     let mut on_progress = |_i: u64, done: u64, total: u64| {

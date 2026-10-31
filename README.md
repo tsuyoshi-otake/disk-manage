@@ -552,12 +552,15 @@ partmove preos --rearm      # 電源断などで中断、または途中で失�
    パーティションを ESP → 回復 → データ → 別ディスクの順で選択。重なりチェックは
    キュー時と PreOS 起動時の両方で行う)
 3. ローカルの `winre.wim` を元に、partmove.exe と起動スクリプトを注入した
-   WinRE 派生イメージを毎回作り直して回復パーティションに置く
+   WinRE 派生イメージを毎回作り直し、操作が書き込まないパーティションに置く
+   (回復パーティション → C: → 他の NTFS/FAT パーティションの順。動かす C: しか
+   空きがないときだけ C: に置き、電源断に WinPE メディアが要ると警告する)
    (winre.wim がない環境では拒否し、ADK の `copype` + `MakeWinPEMedia` で作る
    手順を案内する)
 4. 登録済み WinRE エントリをコピーした一時 BCD エントリを作り、
    `bcdedit /bootsequence` で「次の 1 回だけ」起動するよう武装する
-   (`{default}` も登録済み WinRE エントリも書き換えない。`reagentc /boottore` は使わない)
+   (登録済み WinRE エントリは書き換えない。`reagentc /boottore` は使わない。
+   `{bootmgr}` の既定は、C: の移動中だけ PreOS が一時的に書き換える — 下記 6)
 5. **自動では再起動しない**。次の再起動で PreOS がキューを実行し、結果を
    `result.txt` に残して Windows に戻る。各ステップと 5% ごとのコピー進捗は
    `run.log` に追記され、`partmove preos --status` で表示される。`--status` は読み取りだけで、
@@ -569,8 +572,12 @@ partmove preos --rearm      # 電源断などで中断、または途中で失�
    自分自身を次の 1 回だけ起動するよう武装し直す (`bcdedit /bootsequence`、
    実行の終わりで解除)。電源断の後はそのまま PreOS に戻って続きを実行するので、
    C: の移動でも人手は要らない。3 回目の起動では武装しない (起動ループ防止):
-   それも途中で落ちたら Windows (C: の移動ならメディア) から `--rearm` する
-   (回数は 0 から数え直し)
+   それも途中で落ちたら Windows から `--rearm` する (回数は 0 から数え直し)。
+   C: を動かすステップの直前には、PreOS が `{bootmgr}` の既定を自分のエントリに
+   切り替える (元の既定はキューの `default.txt` に保存)。そのステップが終わるか、
+   実行が (成功・失敗どちらでも) 終わると元に戻す。C: が半分動いている間は、
+   電源がどこで落ちても (WinPE の起動中、3 回目以降でも) 次の起動は PreOS に戻る。
+   Windows 側の `--cancel` などの後始末も、既定が残っていれば元に戻す
 7. 移動が途中の間 (`interrupted`、または途中で `failed`) は `--cancel` を拒否する。
    そのジャーナルだけがコピーの進み具合を知っていて、消すとパーティションが MOVING・
    隠したまま取り残されるため。原因を直して `--rearm` → 再起動で最後まで実行する
@@ -578,18 +585,21 @@ partmove preos --rearm      # 電源断などで中断、または途中で失�
 
 **C: を動かす前に `partmove media` で WinPE メディアを作っておくこと。** C: の移動が
 途中で止まると、Windows は半分動いた C: から起動できないので `--rearm` もできない。
-自己再武装があっても残る場合: ステップが失敗した、3 回続けて電源が落ちた、または
-PreOS の WinPE 自体の起動中 (再武装より前、一度きりのエントリは消費済み) に落ちた。
-その場合はメディアから起動して `partmove preos-run` で続きを実行する
-(`spec/PreOS.tla` の BugSysMoveNoMedia / BugSysMoveBootLimit / BugSysMoveBootWindow
-がこれらの状況。`{default}` を書き換えない限り最後の窓は閉じられない)
+電源断は既定の切り替え (上記 6) で PreOS に戻るが、ステップが失敗した場合、または
+既定を書き換えられなかった場合 (`run.log` に `not pinning` と出る) は、メディアから
+起動して `partmove preos-run` で続きを実行する。`spec/PreOS.tla` では
+BugSysMoveBootLimit / BugSysMoveBootWindow (既定を切り替えない場合の 3 回目の電源断と
+WinPE 起動中の電源断) が SysMoveFallback / SysMoveFallbackDeep で解消されることを確かめている。
+代償: その間に WinPE が毎回同じ所で落ちるなら、起動回数の上限を越えても PreOS に
+戻り続ける (半分動いた C: からは Windows も起動できないので、メディアで直すことになる)
 
-**注意 (v0.3.9 時点):** 回復パーティションに PreOS のイメージを置く空きがないと
-(回復パーティションが winre.wim ぎりぎりの大きさのときによくある)、イメージは C: の
-`\disk-manage` に置かれる。その状態で C: の移動中に電源が落ちると、自己再武装も効かない。
-bootmgr が半分動いた C: からイメージを読めず (0xc000000f)、WinRE の自動修復に落ちる。
-この場合もメディアから `partmove preos-run` で続きを実行する。イメージを C: の外に置き、
-移動中は起動の既定を PreOS に固定する対策を #63 で進めている
+**注意:** C: を動かすとき、PreOS のイメージは C: の外 (回復パーティション、
+なければ D: などのデータパーティション) に置く。回復パーティションは winre.wim
+ぎりぎりの大きさのことが多いので、別のパーティションに 1 GB 程度の空きを作っておくこと。
+C: しか空きがないと、イメージは動かす C: に置かれ (`no room for the PreOS image outside`
+の警告)、移動中の電源断では bootmgr が半分動いた C: からイメージを読めない (0xc000000f)。
+その場合はメディアから `partmove preos-run` で続きを実行する。v0.3.9 以前は回復
+パーティションに空きがないと常に C: に置いていたため、C: の移動中の自動再開は効かなかった (#63)
 
 BitLocker: 暗号化されたパーティション (C: を含む) は起動時実行なら暗号化したまま移動できる
 (イメージでは BitLocker のドライバ fvevol を無効にしてある)。起動中の Windows の C: は、保護を
@@ -667,7 +677,8 @@ FAT32 ボリューム (システムディスク以外のものだけ選べる)�
 | 開始位置とタイプは 1 回の `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` で同時に戻す | 中間状態が存在しない |
 | PreOS キューは SHA-256 + GUID 検証、署名なし・管理者保護の場所 | 改ざん・別ディスクのキューで書き込まない |
 | キュー/ジャーナルの置き場は全書き込み範囲と非交差、キュー時と PreOS 起動時に再検証 | 単一ディスクでもジャーナルを壊さず置ける |
-| BCD は WinRE エントリのコピー + ワンショット bootsequence | `{default}` に触れず、失敗しても必ず通常ブートに戻る |
+| BCD は WinRE エントリのコピー + ワンショット bootsequence | データの移動では既定に触れず、失敗しても必ず通常ブートに戻る |
+| C: の移動中だけ `{bootmgr}` の既定を PreOS エントリへ (元の値を先に保存、終了・失敗・後始末で戻す) | 半分動いた C: の Windows を起動しない |
 
 # ssdclone
 
@@ -873,7 +884,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | 4Kn ディスク | ✅ | — | — | |
 | 起動時実行 (`move --preos`、データパーティション) | — | ✅ | — | 予約 → 再起動 → WinRE 由来のイメージで移動 → Windows に戻る。予約の取り消し (`--cancel`) で bootsequence も消える |
 | 起動時実行で C: 自体を移動 | — | ✅ | — | 移動した C: から Windows が起動し、ハッシュ・`Repair-Volume`・WinRE・BCD が正常 |
-| 起動時実行の電源断と自動再開 | — | ✅ | — | コピー途中の電源断 → PreOS が自分を再武装していて自動で再開・完了。3 回続けた電源断で再武装が止まり、`--cancel` の拒否 → `--rearm` で完了 |
+| 起動時実行の電源断と自動再開 | — | ✅ | — | コピー途中の電源断 → PreOS が自分を再武装していて自動で再開・完了。3 回続けた電源断で再武装が止まり、`--cancel` の拒否 → `--rearm` で完了。C: の移動中に 3 回続けて電源断 → 起動の既定の固定で 4 回目も PreOS → 完了 → 既定が元に戻る (`-Stage cfall`) |
 | WinPE ブートメディア (`partmove media`) | ✅ | ✅ | — | VHDX は書いたファイルと BCD の中身、VMware はメディアだけで起動して partmove が動くこと |
 
 ## テストの種類
@@ -905,7 +916,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (wipe/recover) | `tests/wipe-recover-vhdx-test.ps1`: NTFS ×2 とファイル/ハッシュの VHDX で、片方を delete → recover が検出 (速い/deep 両方、生きているパーティションの内側には候補なし) → `--apply --pick` で GPT エントリを新 GUID で再作成 → マウント → ハッシュ + chkdsk → もう片方を `wipe --verify --trim` → 範囲はゼロで復旧側は無傷 → 最後にディスク全体を wipe してテーブルも消滅 | 管理者 pwsh で `pwsh -File tests\wipe-recover-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
 | PBT (PreOS) | `tests/preos_pbt.rs`: キューの実行をランダムな位置で電源断 → 再開する状態機械。どの時点でも書き込み範囲の外 (キューのあるパーティション含む) は不変、ジャーナルは常に署名付きで読めて同じキューに属し進捗がピース境界にある、パーティションは重ならず MOVING 以外は元の内容のまま、完了後は移動先に元の内容がある。改ざんしたキュー/ジャーナルはディスクに触れずに拒否。ほかにキュー/ジャーナルの置き場 (`pick`) が書き込み範囲と重ならないこと、キューのテキスト形式の往復 | `cargo test --release` |
-| VMware (PreOS) | `tests/vmware/preos-test.ps1`: DISM 展開した Windows 11 を VMware で起動し、ゲストが Data パーティションの `move --preos` を予約 → 再起動 → WinRE 由来のイメージが実行して Windows に戻る → 配置・ハッシュ・`preos --status` を確認。次に予約 → 再起動 → コピー途中でホストが電源を切る → PreOS が自分を再武装しているのでそのまま PreOS で再開して完了 (`boot 2/3: armed`)、ハッシュ照合 (PreOS 開始前に落ちた場合は `interrupted` → `--rearm`)。続いて予約 → PreOS の起動ごとにコピー中 (VM プロセスの書き込み量 `-KillWriteMB` で判定) に 3 回電源を切る → 3 回目は再武装せず Windows が `interrupted` で起動 → `--cancel` の拒否 → `--rearm` (回数が 1 から) → 完了・ハッシュ照合。予約 → `--cancel` で bootsequence も消えることを確認。最後に稼働中の C: 自体を扱う: C: にファイルを書き、512 MiB オンライン縮小 → C: の `+256M` 移動を予約 → 再起動 → 移動した C: から Windows が起動し、位置・ハッシュ・`Repair-Volume -Scan`・WinRE (Enabled)・BCD (`partition=C:`) を確認、後ろの空きへ拡張して再スキャン。データファイルは位置から再計算できる内容 (`preos-data.cs`) で、不一致なら壊れたセクタとその由来を表示 | 管理者 pwsh で `pwsh -File tests\vmware\preos-test.ps1`。修正後は `pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,queue-run,crash,bootlimit,cancel,cmove"` (payload は指定した最初の段からやり直す。C: だけなら `-Stage payload,cmove`。`-KillAfterSec` で電源断の時刻、`-MemMB` で VM のメモリを調整) |
+| VMware (PreOS) | `tests/vmware/preos-test.ps1`: DISM 展開した Windows 11 を VMware で起動し、ゲストが Data パーティションの `move --preos` を予約 → 再起動 → WinRE 由来のイメージが実行して Windows に戻る → 配置・ハッシュ・`preos --status` を確認。次に予約 → 再起動 → コピー途中でホストが電源を切る → PreOS が自分を再武装しているのでそのまま PreOS で再開して完了 (`boot 2/3: armed`)、ハッシュ照合 (PreOS 開始前に落ちた場合は `interrupted` → `--rearm`)。続いて予約 → PreOS の起動ごとにコピー中 (VM プロセスの書き込み量 `-KillWriteMB` で判定) に 3 回電源を切る → 3 回目は再武装せず Windows が `interrupted` で起動 → `--cancel` の拒否 → `--rearm` (回数が 1 から) → 完了・ハッシュ照合。予約 → `--cancel` で bootsequence も消えることを確認。最後に稼働中の C: 自体を扱う: C: にファイルを書き、512 MiB オンライン縮小 → C: の `+256M` 移動を予約 → 再起動 → 移動した C: から Windows が起動し、位置・ハッシュ・`Repair-Volume -Scan`・WinRE (Enabled)・BCD (`partition=C:`) を確認、後ろの空きへ拡張して再スキャン。続いて C: の移動をもう一度予約し (イメージは C: の外)、PreOS の起動ごとにコピー中に 3 回電源を切る → 3 回目は再武装しないが、固定した起動の既定で 4 回目も PreOS → 完了 → 既定が元に戻ることを確認 (`cfall`)。ホストのメモリ不足で途中で止められないよう、`cargo mutants` や別の VM が動いている間、または空きメモリが `-MemMB` + 2 GB に満たないときは開始せず、実行中の空きメモリの最低値をログに出す。データファイルは位置から再計算できる内容 (`preos-data.cs`) で、不一致なら壊れたセクタとその由来を表示 | 管理者 pwsh で `pwsh -File tests\vmware\preos-test.ps1`。修正後は `pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,queue-run,crash,bootlimit,cancel,cmove,cfall"` (payload は指定した最初の段からやり直す。C: だけなら `-Stage payload,cmove`。`-KillAfterSec` で電源断の時刻、`-MemMB` で VM のメモリを調整) |
 | PBT (media) | `tests/media_pbt.rs`: ランダムなボリューム/フォルダの条件で、拒否されるはずの対象 (非 FAT32・システムディスク上・キュー保持・空き不足・既存ファイル) に計画が立たないこと、計画の書き込み先が常に 4 つのメディアパスとその `.tmp` に収まること、生成するすべての bcdedit 引数列が `/store <一時パス>` で始まり `{current}`/`{default}` を含まないこと、PreOS の注入セットがリファクタ後もバイト単位で不変なことを確認 | `cargo test --release` |
 | VHDX (media) | `tests/media-vhdx-test.ps1`: FAT32 ボリュームの 2 GB VHDX に `media --to` → 4 ファイルと BCD の中身 (`bcdedit /store ... /enum all` に ramdisk エントリ) を確認 → NTFS・小さすぎるボリューム・既存ファイルあり (`--overwrite` なし) の拒否 → `--dir` の作成と拒否まで確認 | 管理者 pwsh で `pwsh -File tests\media-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VMware (media) | `tests/vmware/media-test.ps1`: メディアを書いた VHD を UEFI VM の唯一のブートディスクにして起動 → WinPE のシェルが起動し、イメージ内で `partmove disks` / `partmove list 0` / ssdclone が PATH から動くことを確認 (メディアは `PARTMOVE_MEDIA_TEST_HOOK=1` で作り、起動時にメディア上の `media-test.cmd` が結果を `media-test.log` に書いて電源を切る。WinRE にはシリアルポートのドライバーがないため。ホストは停止後に VHD を読み取り専用でつないで確認) (注入される exe は静的 CRT ビルド。スクリプトが `target\guest` に作る) | 管理者 pwsh で `pwsh -File tests\vmware\media-test.ps1` (`-Stage media,boot` で分けられる) |

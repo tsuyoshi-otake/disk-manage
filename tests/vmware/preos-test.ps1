@@ -6,7 +6,7 @@
 # part; its serial output lands in <Dir>\serial-preos-*.log as `guest | ...`.
 #
 # Elevated, from the repo root:  pwsh -File tests\vmware\preos-test.ps1 [-Stage <stage>[,<stage>...]]
-#   all (default): build, provision, payload, queue-run, crash, bootlimit, cancel, cmove, bde, bdemove, bdec
+#   all (default): build, provision, payload, queue-run, crash, bootlimit, cancel, cmove, cfall, bde, bdemove, bdec
 #   build:     fixed VHD (ESP, MSR, Windows, Recovery, Data + free tail) + DISM apply, then provision
 #   provision: boot files, WinRE, payload, unattend; detach -> VMDK descriptor
 #   payload:   new partmove.exe + preos-guest.ps1 into the installed disk (re-test after a change)
@@ -26,6 +26,10 @@
 #              restarts; Windows must then boot from the moved C: and the guest verifies its
 #              offset, the files, `Repair-Volume -Scan`, WinRE and the BCD, then extends C:
 #              back into the free space behind it
+#   cfall:     the C: move again, but the host powers off 3 PreOS boots mid-copy: the third
+#              does not re-arm (boot limit), and only the boot default PreOS pinned to its
+#              entry (#63) brings a 4th boot back into PreOS instead of a Windows on a
+#              half-moved C:; afterwards the default is the one from before the move
 #   bde:       BitLocker on Data: the online move (and its dry run) must refuse with the
 #              decrypt steps and write nothing; resize -128M/+128M works encrypted while it is
 #              unlocked and refuses while it is locked; decrypting leaves the files intact
@@ -39,8 +43,11 @@ param(
     [string]$Iso = 'X:\Download\win11eval\win11-26h2-enterprise-eval-en-us.iso',
     [int]$ImageIndex = 1,
     [string]$Dir = 'X:\Virtual Machines\preos-test',
+    # host drive letters the build and payload stages give the test disk's ESP, Windows,
+    # Recovery and Data volumes (Esp,Win,Rec,Data)
+    [string[]]$Letters = @('V', 'W', 'Y', 'Q'),
     [int]$SourceGB = 40,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'cmove', 'bde', 'bdemove', 'bdec')] [string[]]$Stage = 'all',
+    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 120,
     # seconds to wait after the guest's restart-for-PreOS line before the hard
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
@@ -48,7 +55,7 @@ param(
     # bootlimit: power off once the VM process has written this much since the
     # restart for PreOS / since power-on: PreOS is then copying (the copy writes
     # ~1.6 GB; booting WinPE writes next to nothing)
-    [int]$KillWriteMB = 250,
+    [int]$KillWriteMB = 200,
 
     # guest RAM; the VMware process takes well over this on the host, and the
     # PreOS boot also holds the whole staged image in a ramdisk
@@ -62,19 +69,42 @@ $vhd = Join-Path $Dir 'source.vhd'
 $vmx = Join-Path $Dir 'preos-test.vmx'
 $tag = Join-Path $Dir '.preos-test'
 $exe = "$repo\target\guest\release\partmove.exe"
-$L = @{ Esp = 'V'; Win = 'W'; Rec = 'Y'; Data = 'Q' }
+$L = @{ Esp = $Letters[0]; Win = $Letters[1]; Rec = $Letters[2]; Data = $Letters[3] }
 
 function Invoke-DP([string]$script) {
     $f = Join-Path $env:TEMP 'preostest-dp.txt'
     Set-Content -Encoding ascii $f $script
-    $out = diskpart /s $f
-    if ($LASTEXITCODE -ne 0) { $out; throw "diskpart failed" }
+    # VDS on the host is sometimes not ready (no output at all, or a semaphore
+    # timeout): those are retried; a real refusal is not
+    foreach ($try in 1..3) {
+        $out = diskpart /s $f
+        if ($LASTEXITCODE -eq 0) { return }
+        if ("$out".Trim() -and "$out" -notmatch 'semaphore|セマフォ') { break }
+        Write-Host "diskpart failed without a reason (try $try); retrying in 15 s"
+        Start-Sleep 15
+    }
+    $out; throw "diskpart failed"
 }
 function Exec([string]$exe) {
     & $exe @args
     if ($LASTEXITCODE -ne 0) { throw "$exe $args failed (exit $LASTEXITCODE)" }
 }
 function Test-Running { [bool]((& $vmrun -T ws list) -match [regex]::Escape($vmx)) }
+
+function Get-AvailMB { [int]((Get-CimInstance Win32_OperatingSystem).FreePhysicalMemory / 1KB) }
+
+# a host short of memory kills the run halfway (cargo mutants or another VM next to
+# it did): refuse to start next to them, and with less free RAM than the VM needs
+function Assert-HostMemory([int]$needMB) {
+    $heavy = Get-CimInstance Win32_Process | Where-Object {
+        $_.Name -eq 'cargo-mutants.exe' -or
+        ($_.Name -eq 'vmware-vmx.exe' -and $_.CommandLine -notlike "*$vmx*")
+    }
+    if ($heavy) { throw "refusing to start next to $(($heavy.Name | Sort-Object -Unique) -join ', '): the host runs out of memory" }
+    $avail = Get-AvailMB
+    if ($avail -lt $needMB) { throw "only $avail MB of host RAM free, $needMB MB needed; close something first" }
+    Write-Host "host RAM free: $avail MB (need $needMB MB)"
+}
 # ~1.5 GB of test data on Data: the moved partition's contents to verify, and
 # enough copy work that a hard power-off lands mid-run. Content per sector is
 # recomputable (preos-data.cs), so the guest pinpoints damage and its source
@@ -146,6 +176,7 @@ $unattend = @'
 '@
 
 function Build-Guest {
+    Assert-HostMemory 2048
     # static CRT: WinPE (and a fresh Windows) has no VC++ runtime
     $env:RUSTFLAGS = '-C target-feature=+crt-static'
     try { Exec cargo build --release --bin partmove --manifest-path "$repo\Cargo.toml" --target-dir "$repo\target\guest" }
@@ -157,6 +188,8 @@ function Build {
         throw "$Dir exists and is not a test VM directory; refusing to touch it"
     }
     if (Test-Running) { throw "the test VM is running" }
+    # a build cut short leaves the VHD attached, its volumes holding our letters
+    if ((Test-Path $tag) -and (Test-Path $vhd)) { Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk noerr" }
     foreach ($letter in $L.Values) { if (Test-Path "${letter}:\") { throw "drive ${letter}: is in use (change `$L in this script)" } }
     if (-not (Test-Path $Iso)) { throw "no ISO at $Iso" }
     Build-Guest
@@ -176,7 +209,6 @@ function Build {
 select disk $n
 create partition efi size=260
 format fs=fat32 quick label=System
-assign letter=$($L.Esp)
 $(if (-not $msr) { 'create partition msr size=16' })
 create partition primary size=$cMB
 format fs=ntfs quick label=Windows
@@ -188,6 +220,7 @@ create partition primary size=2048
 format fs=ntfs quick label=Data
 assign letter=$($L.Data)
 "@
+    Set-EspLetter $n
     Get-Partition -DiskNumber $n | Format-Table PartitionNumber, DriveLetter, Offset, Size, GptType -AutoSize
 
     $w = "$($L.Win):"
@@ -201,8 +234,26 @@ assign letter=$($L.Data)
     } finally { Dismount-DiskImage $Iso | Out-Null }
 }
 
+# the ESP's letter: mountmgr can keep an ESP letter of a deleted VHD reserved until the
+# host restarts (no registry entry, yet `assign` refuses it), so the first one that
+# assigns wins, starting at $L.Esp
+function Set-EspLetter([int]$n) {
+    $esp = Get-Partition -DiskNumber $n | Where-Object GptType -eq '{c12a7328-f81f-11d2-ba4b-00a0c93ec93b}'
+    if ($esp.DriveLetter) { $L.Esp = "$($esp.DriveLetter)"; return }
+    $taken = @($L.Win, $L.Rec, $L.Data)
+    $cands = @($L.Esp) + ([char[]](68..90) | ForEach-Object { "$_" } | Where-Object { $_ -ne $L.Esp })
+    foreach ($c in $cands | Where-Object { $taken -notcontains $_ -and -not (Get-PSDrive $_ -ErrorAction SilentlyContinue) }) {
+        $f = Join-Path $env:TEMP 'preostest-esp.txt'
+        Set-Content -Encoding ascii $f "select disk $n`nselect partition $($esp.PartitionNumber)`nassign letter=$c"
+        $null = diskpart /s $f
+        if ($LASTEXITCODE -eq 0) { $L.Esp = $c; Write-Host "ESP at ${c}:"; return }
+    }
+    throw 'no drive letter could be assigned to the ESP'
+}
+
 function Provision {
     $n = Get-VhdDisk
+    Set-EspLetter $n
     $w = "$($L.Win):"
     Exec bcdboot.exe "$w\Windows" /s "$($L.Esp):" /f UEFI
     # WinRE on its own partition — partmove's PreOS staging derives its image from it
@@ -232,6 +283,10 @@ remove letter=$($L.Rec)
 set id=de94bba4-06d1-4d40-a16a-bfd50179d6ac
 gpt attributes=0x8000000000000001
 "@
+    # letters left on a detached disk stay reserved on the host: give them back
+    foreach ($p in Get-Partition -DiskNumber $n | Where-Object DriveLetter) {
+        Invoke-DP "select disk $n`nselect partition $($p.PartitionNumber)`nremove letter=$($p.DriveLetter)"
+    }
     Get-Partition -DiskNumber $n | Format-Table PartitionNumber, DriveLetter, Offset, Size, GptType -AutoSize
     Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk"
 
@@ -282,7 +337,7 @@ function Payload {
         }
         Write-TestData "$($data.DriveLetter):"
         # a re-test starts the guest's phases over, at the first stage asked for
-        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'cmove', 'bde', 'bdemove', 'bdec') | Where-Object { Has $_ } | Select-Object -First 1
+        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec') | Where-Object { Has $_ } | Select-Object -First 1
         if (-not $first) { $first = 'queue-run' }
         Set-Content -Encoding ascii "$($win.DriveLetter):\ssdtest\mode" "$first-1"
         Write-Host "refreshed $($win.DriveLetter):\ssdtest"
@@ -305,11 +360,26 @@ function Write-Vmx([string]$serial) {
 
 # boot the VM, stream the serial log as `guest | ...`, stop when it powers off;
 # throw unless the log holds $expect
-# the vmware-vmx process running this VM's .vmx: its write counter
+# the vmware-vmx process running this VM's .vmx: its write counter. Read straight from
+# GetProcessIoCounters — a WMI query per poll lagged PreOS's copy by hundreds of MB, and
+# the last power loss of bootlimit came after the copy had already finished
+Add-Type -Namespace PreosTest -Name Io -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)] public struct IO_COUNTERS {
+    public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes; }
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool GetProcessIoCounters(IntPtr h, out IO_COUNTERS c);
+'@
+$script:vmProc = $null
 function Vm-Written {
-    $p = Get-CimInstance Win32_Process -Filter "Name='vmware-vmx.exe'" |
-        Where-Object { $_.CommandLine -like "*$vmx*" } | Select-Object -First 1
-    if ($p) { [int64]$p.WriteTransferCount } else { $null }
+    if (-not $script:vmProc -or $script:vmProc.HasExited) {
+        $p = Get-CimInstance Win32_Process -Filter "Name='vmware-vmx.exe'" |
+            Where-Object { $_.CommandLine -like "*$vmx*" } | Select-Object -First 1
+        $script:vmProc = if ($p) { Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue } else { $null }
+        if (-not $script:vmProc) { return $null }
+    }
+    $c = New-Object PreosTest.Io+IO_COUNTERS
+    if (-not [PreosTest.Io]::GetProcessIoCounters($script:vmProc.Handle, [ref]$c)) { return $null }
+    [int64]$c.WriteBytes
 }
 
 # $copyKills: instead, after $killAfterLine power off as soon as the VM has written
@@ -317,11 +387,20 @@ function Vm-Written {
 function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int]$copyKills = 0) {
     $log = Join-Path $Dir $serial
     Remove-Item -ErrorAction SilentlyContinue $log
+    # guest RAM + the VMware process's own overhead + the PreOS ramdisk's slack
+    Assert-HostMemory ($MemMB + 2048)
     $t0 = Get-Date
     Exec $vmrun -T ws start $vmx nogui
-    $seen = 0; $armed = $false; $killed = 0
+    $seen = 0; $armed = $false; $killed = 0; $lowMB = [int]::MaxValue; $memAt = $t0
     do {
-        Start-Sleep $(if ($copyKills) { 1 } else { 5 })
+        # PreOS copies ~300 MB/s: a coarse poll overshoots a whole boot's share
+        if ($copyKills) { Start-Sleep -Milliseconds 200 } else { Start-Sleep 5 }
+        # a run the host killed for memory should say so in its log
+        if ((Get-Date) - $memAt -gt [timespan]::FromSeconds(30)) {
+            $memAt = Get-Date; $avail = Get-AvailMB
+            if ($avail -lt $lowMB) { $lowMB = $avail }
+            if ($avail -lt 1024) { Write-Host "  host  | WARNING: only $avail MB of host RAM free" }
+        }
         if (Test-Path $log) {
             $lines = @(Get-Content $log)
             $new = @($lines | Select-Object -Skip $seen)
@@ -356,9 +435,9 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
             & $vmrun -T ws stop $vmx hard
             throw "VM still running after $TimeoutMin minutes"
         }
-    } while (Test-Running)
+    } while (($script:vmProc -and -not $script:vmProc.HasExited) -or (Test-Running))
     if (Test-Path $log) { Get-Content $log | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" } }
-    Write-Host ("VM powered off after {0:N0} min" -f ((Get-Date) - $t0).TotalMinutes)
+    Write-Host ("VM powered off after {0:N0} min (host RAM free, lowest: {1} MB)" -f ((Get-Date) - $t0).TotalMinutes, $lowMB)
     if (-not ((Test-Path $log) -and (Select-String -Quiet -SimpleMatch $expect $log))) { throw "the guest did not report '$expect' (see $log)" }
 }
 
@@ -385,6 +464,10 @@ if (Has 'all', 'cancel') {
 if (Has 'all', 'cmove') {
     Write-Vmx 'serial-preos-cmove.log'
     Start-Vm 'serial-preos-cmove.log' 'PHASE cmove OK'
+}
+if (Has 'all', 'cfall') {
+    Write-Vmx 'serial-preos-cfall.log'
+    Start-Vm 'serial-preos-cfall.log' 'PHASE cfall OK' 'restart for PreOS' 3
 }
 if (Has 'all', 'bde') {
     Write-Vmx 'serial-preos-bde.log'
