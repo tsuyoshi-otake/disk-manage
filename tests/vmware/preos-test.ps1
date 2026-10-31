@@ -55,7 +55,7 @@ param(
     # bootlimit: power off once the VM process has written this much since the
     # restart for PreOS / since power-on: PreOS is then copying (the copy writes
     # ~1.6 GB; booting WinPE writes next to nothing)
-    [int]$KillWriteMB = 250,
+    [int]$KillWriteMB = 200,
 
     # guest RAM; the VMware process takes well over this on the host, and the
     # PreOS boot also holds the whole staged image in a ramdisk
@@ -360,11 +360,26 @@ function Write-Vmx([string]$serial) {
 
 # boot the VM, stream the serial log as `guest | ...`, stop when it powers off;
 # throw unless the log holds $expect
-# the vmware-vmx process running this VM's .vmx: its write counter
+# the vmware-vmx process running this VM's .vmx: its write counter. Read straight from
+# GetProcessIoCounters — a WMI query per poll lagged PreOS's copy by hundreds of MB, and
+# the last power loss of bootlimit came after the copy had already finished
+Add-Type -Namespace PreosTest -Name Io -MemberDefinition @'
+[StructLayout(LayoutKind.Sequential)] public struct IO_COUNTERS {
+    public ulong ReadOps, WriteOps, OtherOps, ReadBytes, WriteBytes, OtherBytes; }
+[DllImport("kernel32.dll", SetLastError = true)]
+public static extern bool GetProcessIoCounters(IntPtr h, out IO_COUNTERS c);
+'@
+$script:vmProc = $null
 function Vm-Written {
-    $p = Get-CimInstance Win32_Process -Filter "Name='vmware-vmx.exe'" |
-        Where-Object { $_.CommandLine -like "*$vmx*" } | Select-Object -First 1
-    if ($p) { [int64]$p.WriteTransferCount } else { $null }
+    if (-not $script:vmProc -or $script:vmProc.HasExited) {
+        $p = Get-CimInstance Win32_Process -Filter "Name='vmware-vmx.exe'" |
+            Where-Object { $_.CommandLine -like "*$vmx*" } | Select-Object -First 1
+        $script:vmProc = if ($p) { Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue } else { $null }
+        if (-not $script:vmProc) { return $null }
+    }
+    $c = New-Object PreosTest.Io+IO_COUNTERS
+    if (-not [PreosTest.Io]::GetProcessIoCounters($script:vmProc.Handle, [ref]$c)) { return $null }
+    [int64]$c.WriteBytes
 }
 
 # $copyKills: instead, after $killAfterLine power off as soon as the VM has written
@@ -378,7 +393,8 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
     Exec $vmrun -T ws start $vmx nogui
     $seen = 0; $armed = $false; $killed = 0; $lowMB = [int]::MaxValue; $memAt = $t0
     do {
-        Start-Sleep $(if ($copyKills) { 1 } else { 5 })
+        # PreOS copies ~300 MB/s: a coarse poll overshoots a whole boot's share
+        if ($copyKills) { Start-Sleep -Milliseconds 200 } else { Start-Sleep 5 }
         # a run the host killed for memory should say so in its log
         if ((Get-Date) - $memAt -gt [timespan]::FromSeconds(30)) {
             $memAt = Get-Date; $avail = Get-AvailMB
@@ -419,7 +435,7 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
             & $vmrun -T ws stop $vmx hard
             throw "VM still running after $TimeoutMin minutes"
         }
-    } while (Test-Running)
+    } while (($script:vmProc -and -not $script:vmProc.HasExited) -or (Test-Running))
     if (Test-Path $log) { Get-Content $log | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" } }
     Write-Host ("VM powered off after {0:N0} min (host RAM free, lowest: {1} MB)" -f ((Get-Date) - $t0).TotalMinutes, $lowMB)
     if (-not ((Test-Path $log) -and (Select-String -Quiet -SimpleMatch $expect $log))) { throw "the guest did not report '$expect' (see $log)" }
