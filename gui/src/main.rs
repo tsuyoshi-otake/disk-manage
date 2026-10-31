@@ -48,6 +48,7 @@ fn main() {
             backend::resume_move,
             backend::cancel_run,
             backend::open_logs,
+            backend::make_diag,
             backend::fix_pagefile,
             backend::fix_hibernation,
             backend::delete_shadows,

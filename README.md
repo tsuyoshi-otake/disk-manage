@@ -663,6 +663,36 @@ FAT32 ボリューム (システムディスク以外のものだけ選べる)�
 を付けて作ったときだけ、起動時に全ドライブの `\media-test.cmd` を探して実行する
 テスト用フックが入る (VMware テスト専用。普段使いのメディアでは付けないこと)。
 
+## 診断情報 (`partmove diag`) — バグ報告用
+
+```
+partmove diag [--out <zip>] [--json]
+```
+
+調べるだけで何も書き換えない (ディスク・BCD・回復環境のどれにも書き込まない)。
+管理者で実行すると、次をまとめた zip を作る (既定はカレントフォルダの
+`disk-manage-diag-<日時>.zip`。GUI ではログ画面「問題を報告」の「診断ファイルを作る」から
+`%ProgramData%\disk-manage\diag\` に作られ、エクスプローラーで表示される)。
+
+| ファイル | 内容 |
+|---|---|
+| `manifest.txt` | partmove のバージョン、作成日時、各ファイルの説明と大きさ (取れなかったものは理由) |
+| `system.txt` | Windows のエディション・ビルド、ファームウェア (UEFI/BIOS)、WinPE か、管理者か、ロケール |
+| `disks.txt` / `disks.json` / `list-<N>.txt` | `partmove disks` (`--json`) と各ディスクの `partmove list` |
+| `preos-status.txt` | `partmove preos --status` (実行ログ込み) |
+| `bcdedit-enum-all.txt` / `reagentc-info.txt` / `manage-bde-status.txt` | BCD・回復環境・BitLocker の状態 |
+| `partitions.txt` / `volumes.txt` | `Get-Partition` / `Get-Volume` |
+| `logs/`・`programdata/` | `%ProgramData%\disk-manage` の実行ログ、ジャーナル、状態ファイル (8 MiB を超えるものは末尾だけ) |
+| `cwd/partmove.journal` | カレントフォルダのジャーナル (あれば) |
+| `preos-queue/` | PreOS キュー (ESP 上の queue / journal / result / run.log など。予約があるときだけ) |
+
+**伏せ字:** ディスクのシリアル番号は `<serial-1>` などに、ユーザー名 (`\Users\<名前>` を含む)
+は `<user>` に、コンピューター名は `<computer>` に置き換えてから zip に入れる。ボリュームの
+GUID やパーティションの大きさ、BitLocker の保護機能の ID などはそのまま残るので、気になる
+場合は貼る前に zip の中身を確かめてほしい (回復パスワードそのものは含まれない)。
+各コマンドには時間制限があり (Windows のツールは 2 分、partmove 自身の一覧は約 7 分)、
+固まったものはエラーとして manifest に書かれ、残りはそのまま集める。
+
 ## 安全設計
 
 | 仕組み | 理由 |
@@ -1048,9 +1078,10 @@ tests/                         PBT (Rust) と VHDX / VMware の結合テスト (
 
 バグ報告・機能の要望・プルリクエストを歓迎します。日本語でも英語でも構いません。
 
-- **バグ報告:** [Issues](../../issues) へ。実行ログ (`%ProgramData%\disk-manage\logs\*.log`)、
-  `partmove disks` の出力、GUI ならスクリーンショットを添えてもらえると原因を追いやすくなります。
-  シリアル番号など伏せたい情報は消してから貼ってください。
+- **バグ報告:** [Issues](../../issues) へ。管理者の PowerShell で `partmove diag` を実行
+  (GUI ならログ画面の「診断ファイルを作る」) してできた zip を添えてもらえると原因を追いやすくなります
+  (シリアル番号・ユーザー名・コンピューター名は伏せ字済み。中身は上記「診断情報」)。
+  GUI ならスクリーンショットも。
 - **実機での結果:** 物理ディスクでの実績がまだ少ないので、成功・失敗どちらの報告も助かります
   (ディスクの種類、パーティションの並び、使った機能、所要時間)。
 - **プルリクエスト:** 小さな修正はそのまま、大きな変更は先に Issue で方針を相談してください。

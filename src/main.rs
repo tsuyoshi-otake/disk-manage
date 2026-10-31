@@ -121,6 +121,7 @@ fn main() {
         Some("pagefile") => cmd_pagefile(&args[1..]),
         Some("hibernate") => cmd_hibernate(&args[1..]),
         Some("shadows") => cmd_shadows(&args[1..]),
+        Some("diag") => cmd_diag(&args[1..]),
         _ => {
             eprintln!(
                 "usage:\n  partmove disks [--json]\n  partmove list <disk#> [--json]\n  \
@@ -163,6 +164,7 @@ fn main() {
                  partmove pagefile [--off <drive>]... [--apply] [--json] [--yes] [--log <file>]\n\
                  partmove hibernate [--off] [--apply] [--json] [--yes] [--log <file>]\n\
                  partmove shadows [--delete <volume>]... [--apply] [--json] [--yes] [--log <file>]\n\
+                 partmove diag [--out <zip>] [--json]   (problem-report bundle; read-only)\n\
                  sizes: bytes or with K/M/G/T suffix (binary). Dry run unless --apply.\n\
                  allocate takes --size bytes of free space off --from and gives them to --to \
                  (unallocated space in between counts first; Windows shrinks and extends, \
@@ -282,7 +284,7 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             }
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
             | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount" | "--pick"
-            | "--dir" | "--iso") =>
+            | "--dir" | "--iso" | "--out") =>
             {
                 let v = args.get(i + 1).ok_or(format!("{k} needs a value"))?.clone();
                 match k {
@@ -323,6 +325,164 @@ fn room_short(system: &str, need: u64, free: u64) -> String {
         gib(pagefile::ROOM_MARGIN),
         gib(free)
     )
+}
+
+/// `diag [--out <zip>]` (#62): what a problem report needs, in one zip. Read-only: it runs
+/// listings (its own `disks`/`list`/`preos --status`, bcdedit /enum all, reagentc /info,
+/// manage-bde -status, Get-Partition/Get-Volume) and copies the run logs, the journals and the
+/// PreOS queue files. Every file passes through partmove::diag::redact before it is written.
+fn cmd_diag(args: &[String]) -> Result<(), String> {
+    use partmove::diag::{self, Entry, Secrets};
+    use std::process::Command;
+    use std::time::Duration;
+    let (_o, kv) = parse_opts(args)?;
+    if let Some((k, v)) = kv.iter().find(|(k, _)| k != "--out") {
+        return Err(format!("diag: unexpected {}", if k.is_empty() { v } else { k }));
+    }
+    let time = now_iso();
+    let out = kv.iter().find(|(k, _)| k == "--out").map_or_else(|| PathBuf::from(diag::zip_name(&time)), |(_, v)| PathBuf::from(v));
+    let out = std::path::absolute(&out).map_err(|e| format!("{}: {e}", out.display()))?;
+    if out.exists() {
+        return Err(format!("{} exists: choose another --out", out.display()));
+    }
+    let mut secrets = Secrets { user: std::env::var("USERNAME").ok(), computer: std::env::var("COMPUTERNAME").ok(), ..Default::default() };
+    let mut disks = Vec::new();
+    for n in 0..=63 {
+        if let Ok(Some(d)) = Disk::open_if_exists(n) {
+            disks.push(n);
+            let s = d.identity().serial.trim().to_string();
+            if !s.is_empty() {
+                secrets.serials.push(s);
+            }
+        }
+    }
+    let tmp = std::env::temp_dir().join(format!("disk-manage-diag-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp);
+    std::fs::create_dir_all(&tmp).map_err(|e| format!("{}: {e}", tmp.display()))?;
+
+    let mut entries: Vec<Entry> = Vec::new();
+    let mut put = |name: &str, what: &str, text: Result<String, String>| {
+        let result = text.and_then(|t| {
+            let t = diag::redact(&t, &secrets);
+            let p = tmp.join(name);
+            if let Some(d) = p.parent() {
+                std::fs::create_dir_all(d).map_err(|e| e.to_string())?;
+            }
+            std::fs::write(&p, &t).map(|_| t.len() as u64).map_err(|e| e.to_string())
+        });
+        entries.push(Entry { name: name.into(), what: what.into(), result });
+    };
+    // our own listings: UTF-8 already
+    let me = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    let own = |a: &[&str]| -> Result<String, String> {
+        let o = partmove::deadline::output(Command::new(&me).args(a), Some(Duration::from_secs(400))).map_err(|e| e.to_string())?;
+        let mut t = String::from_utf8_lossy(&o.stdout).into_owned();
+        t += &String::from_utf8_lossy(&o.stderr);
+        if !o.status.success() {
+            t += &format!("\n(exit {})\n", o.status.code().unwrap_or(-1));
+        }
+        Ok(t)
+    };
+    // Windows' tools write the OEM code page: PowerShell decodes it and writes UTF-8 to a file
+    let scratch = tmp.join("~out.txt");
+    let ps = |body: &str| -> Result<String, String> {
+        let f = scratch.display().to_string().replace('\'', "''");
+        win::powershell_within(
+            &format!("$t = & {{ {body} }} 2>&1 | Out-String -Width 300; [IO.File]::WriteAllText('{f}', $t)"),
+            Some(Duration::from_secs(120)),
+        )?;
+        let t = std::fs::read_to_string(&scratch).map_err(|e| e.to_string());
+        let _ = std::fs::remove_file(&scratch);
+        t
+    };
+
+    let system = format!(
+        "$cv = Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion'; \
+         'partmove: {}'; \"windows: $($cv.ProductName) $($cv.DisplayVersion) build $($cv.CurrentBuild).$($cv.UBR)\"; \
+         'winpe: {}'; \"firmware: $env:firmware_type\"; \
+         \"elevated: $(([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole('Administrators'))\"; \
+         \"culture: $((Get-Culture).Name)\"",
+        env!("CARGO_PKG_VERSION"),
+        win::is_winpe()
+    );
+    put("system.txt", "partmove version, Windows build, firmware, elevation", ps(&system));
+    put("disks.txt", "partmove disks", own(&["disks"]));
+    put("disks.json", "partmove disks --json", own(&["disks", "--json"]));
+    for n in &disks {
+        put(&format!("list-{n}.txt"), &format!("partmove list {n}"), own(&["list", &n.to_string()]));
+    }
+    put("preos-status.txt", "partmove preos --status", own(&["preos", "--status"]));
+    put("bcdedit-enum-all.txt", "bcdedit /enum all", ps("bcdedit /enum all"));
+    put("reagentc-info.txt", "reagentc /info", ps("reagentc /info"));
+    put("manage-bde-status.txt", "manage-bde -status (BitLocker)", ps("manage-bde -status"));
+    put(
+        "partitions.txt",
+        "Get-Partition",
+        ps("Get-Partition | Format-Table -AutoSize DiskNumber, PartitionNumber, DriveLetter, Offset, Size, Type, GptType, IsSystem, IsBoot, IsHidden"),
+    );
+    put(
+        "volumes.txt",
+        "Get-Volume",
+        ps("Get-Volume | Format-Table -AutoSize DriveLetter, FileSystemLabel, FileSystem, DriveType, HealthStatus, SizeRemaining, Size"),
+    );
+
+    // files: the logs, the journals and state next to them, and the PreOS queue
+    const MAX: u64 = 8 << 20;
+    let mut copy = |src: &Path, name: String, what: &str| {
+        let text = match std::fs::metadata(src) {
+            Ok(m) if m.len() > MAX => std::fs::read(src).map(|b| {
+                // a long log: its end is what matters
+                let cut = b.len() - MAX as usize;
+                format!("(first {cut} bytes left out)\n{}", String::from_utf8_lossy(&b[cut..]))
+            }),
+            Ok(_) => std::fs::read(src).map(|b| String::from_utf8_lossy(&b).into_owned()),
+            Err(e) => Err(e),
+        };
+        put(&name, what, text.map_err(|e| format!("{}: {e}", src.display())));
+    };
+    let pd = programdata_dir();
+    for (dir, prefix, what) in [(pd.join("logs"), "logs", "run log"), (pd.clone(), "programdata", "journal / state file")] {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for e in rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
+            copy(&e.path(), format!("{prefix}/{}", e.file_name().to_string_lossy()), what);
+        }
+    }
+    if Path::new("partmove.journal").is_file() {
+        copy(Path::new("partmove.journal"), "cwd/partmove.journal".into(), "journal in the current folder");
+    }
+    match load_state() {
+        Ok(Some(st)) => match mount_queue(&st) {
+            Ok((dir, d, p)) => {
+                if let Ok(rd) = std::fs::read_dir(&dir) {
+                    for e in rd.flatten().filter(|e| e.file_type().is_ok_and(|t| t.is_file())) {
+                        copy(&e.path(), format!("preos-queue/{}", e.file_name().to_string_lossy()), "PreOS queue file (ESP)");
+                    }
+                }
+                unmount_queue(d, p);
+            }
+            Err(e) => put("preos-queue", "PreOS queue folder (ESP)", Err(e)),
+        },
+        Ok(None) => {}
+        Err(e) => put("preos-queue", "PreOS queue folder (ESP)", Err(e)),
+    }
+
+    let manifest = diag::manifest(env!("CARGO_PKG_VERSION"), &time, &entries);
+    std::fs::write(tmp.join("manifest.txt"), &manifest).map_err(|e| format!("manifest: {e}"))?;
+    let q = |p: &Path| p.display().to_string().replace('\'', "''");
+    let zipped = win::powershell_within(
+        &format!("Compress-Archive -Path '{}\\*' -DestinationPath '{}'", q(&tmp), q(&out)),
+        Some(Duration::from_secs(300)),
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+    zipped.map_err(|e| format!("zip {}: {e}", out.display()))?;
+    if json::enabled() {
+        json::emit(&json::diag_event(&out.display().to_string(), &entries));
+    } else {
+        print!("{manifest}");
+        println!("\nwritten: {}", out.display());
+        println!("attach it to a new issue: https://github.com/tsuyoshi-otake/disk-manage/issues/new");
+    }
+    Ok(())
 }
 
 /// Every PhysicalDrive number that answers, for `disks`. Human mode renders the identity

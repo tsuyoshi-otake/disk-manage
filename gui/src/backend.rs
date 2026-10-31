@@ -631,6 +631,32 @@ pub async fn open_logs() -> Result<(), String> {
     Ok(())
 }
 
+/// 「問題を報告」: `partmove diag` into `%ProgramData%\disk-manage\diag\`, then Explorer
+/// with the zip selected. Returns the `diag` event (zip path and the files in it).
+#[tauri::command]
+pub async fn make_diag(state: State<'_, AppState>) -> Result<Value, String> {
+    if running(&state) {
+        return Err("ほかの操作を実行中です".into());
+    }
+    let dir = program_data_dir().join("diag");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{} を作れません: {e}", dir.display()))?;
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    let out = dir.join(format!("disk-manage-diag-{secs}.zip"));
+    let args = cli::diag_args(&out);
+    let ev = tauri::async_runtime::spawn_blocking(move || run_oneshot_with("partmove.exe", args, cli::event_or_doc))
+        .await
+        .map_err(|e| e.to_string())??;
+    let mut cmd = Command::new("explorer.exe");
+    cmd.arg(format!("/select,{}", out.display()));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(NO_WINDOW);
+    }
+    let _ = cmd.spawn();
+    Ok(ev)
+}
+
 /// Whether a run is in flight — used by the window close handler.
 pub fn run_in_progress(state: &State<'_, AppState>) -> bool {
     running(state)

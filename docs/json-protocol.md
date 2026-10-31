@@ -853,6 +853,32 @@ without `--overwrite`, a non-empty `--dir`, a missing oscdimg/efisys.bin for
 `--iso`, a non-elevated shell, a non-x64 build, and a missing winre.wim all
 fail before anything is staged or written.
 
+## `partmove diag [--out <zip>] --json`
+
+Read-only: collects a problem-report bundle and emits one `diag` event when
+the zip is written (there is no `plan` / `--apply`: nothing on any disk, the
+BCD or WinRE is changed). `zip` is the absolute path written (default:
+`disk-manage-diag-<time>.zip` in the current folder; an existing `--out` is
+refused). `files[]` lists every entry in manifest order: `name` is its path
+inside the zip, `what` a description, and either `bytes` (its size after
+redaction) or `error` (why it could not be collected — a tool that failed or
+hit its deadline). Serial numbers, the user name (also inside
+`\Users\<name>` paths) and the computer name are replaced with
+`<serial-N>`, `<user>` and `<computer>` before anything is written.
+
+```json
+{"event":"diag","zip":"D:\\reports\\disk-manage-diag-20261028-120000.zip",
+ "files":[
+  {"name":"system.txt","what":"partmove version, Windows build, firmware, elevation","bytes":182,"error":null},
+  {"name":"disks.txt","what":"partmove disks","bytes":2410,"error":null},
+  {"name":"reagentc-info.txt","what":"reagentc /info","bytes":null,"error":"powershell did not finish within 120 s"}]}
+```
+
+Failures that stop the whole bundle (an existing
+`--out`, the zip itself failing) are `error` events like everywhere. A
+non-elevated shell is not refused: what needs elevation lands as `error`
+entries, and `system.txt` says `elevated: False`.
+
 ## Deviations from GUI-SPEC (authoritative list)
 
 1. `volumes_error` on `disks`/`list` documents (volume enumeration failure reporting).

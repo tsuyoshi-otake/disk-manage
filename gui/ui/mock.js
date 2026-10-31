@@ -839,6 +839,7 @@ export function invoke(cmd, a = {}) {
       });
     case 'cancel_run': cancelTimers(); emit('run-exit', { code: 1, stderr: '' }); return P(true);
     case 'open_logs': return P(null);
+    case 'make_diag': return P({ event: 'diag', zip: 'C:\\ProgramData\\disk-manage\\diag\\disk-manage-diag-1761670000.zip', files: [{ name: 'disks.txt', what: 'partmove disks', bytes: 1200, error: null }, { name: 'reagentc-info.txt', what: 'reagentc /info', bytes: null, error: 'access denied' }] });
     case 'force_exit': return P(null);
     default: return err(`unknown command ${cmd}`);
   }

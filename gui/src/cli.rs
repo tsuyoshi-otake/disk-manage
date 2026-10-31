@@ -84,6 +84,11 @@ pub fn preos_args(action: &str) -> Vec<String> {
     vec!["preos".into(), flag.into(), "--json".into()]
 }
 
+/// `partmove diag --out <zip> --json`: the problem-report bundle (one `diag` event).
+pub fn diag_args(out: &Path) -> Vec<String> {
+    vec!["diag".into(), "--out".into(), path_arg(out), "--json".into()]
+}
+
 /// Where `partmove media` writes its bootable tree.
 #[derive(serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -761,6 +766,16 @@ mod tests {
             ["/r", "/t", "10", "/d", "p:2:4", "/c", "disk-manage: preos"]
         );
         assert_eq!(restart_args(60, "x")[2], "60");
+    }
+
+    #[test]
+    fn diag_argv() {
+        assert_eq!(
+            diag_args(Path::new(r"C:\ProgramData\disk-manage\diag\x.zip")),
+            ["diag", "--out", r"C:\ProgramData\disk-manage\diag\x.zip", "--json"]
+        );
+        let lines = vec![Line::Event(json!({"event":"diag","zip":"x.zip","files":[]}))];
+        assert_eq!(event_or_doc(lines).unwrap()["zip"], "x.zip");
     }
 
     #[test]

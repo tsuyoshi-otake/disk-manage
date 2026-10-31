@@ -353,5 +353,32 @@ export function logsScreen(ctx) {
     pageHeader(S.logs.title, S.logs.body),
     h('div', { class: 'dcard-home' },
       h('div', { class: 'jrow' }, h('div', { class: 'j-k' }, S.logs.path), h('div', { class: 'j-v mono' }, ctx.state.info?.logs ?? '—')),
-      h('div', { class: 'j-btns' }, btn(S.logs.open, { kind: 'primary', ic: 'folder', onclick: () => invoke('open_logs') }))));
+      h('div', { class: 'j-btns' }, btn(S.logs.open, { kind: 'primary', ic: 'folder', onclick: () => invoke('open_logs') }))),
+    diagCard());
+}
+
+// 「問題を報告」: partmove diag → the zip, selected in Explorer
+function diagCard() {
+  const out = h('div', { class: 'j-v' });
+  const make = btn(S.diag.make, {
+    kind: 'primary', ic: 'folder', test: 'make-diag',
+    onclick: () => {
+      make.disabled = true;
+      out.replaceChildren(S.diag.busy);
+      invoke('make_diag')
+        .then((ev) => {
+          const missing = (ev.files ?? []).filter((f) => f.error).length;
+          out.replaceChildren(
+            h('div', { class: 'mono' }, ev.zip),
+            h('div', null, S.diag.done(ev.files?.length ?? 0, missing)),
+            h('div', null, S.diag.attach, ' ', h('span', { class: 'mono' }, S.diag.issueUrl)));
+        })
+        .catch((e) => out.replaceChildren(callout('danger', 'error', S.diag.failed, String(e))))
+        .finally(() => { make.disabled = false; });
+    },
+  });
+  return h('div', { class: 'dcard-home' },
+    h('div', { class: 'jrow' }, h('div', { class: 'j-k' }, S.diag.title), h('div', { class: 'j-v' }, S.diag.body)),
+    h('div', { class: 'jrow' }, h('div', { class: 'j-k' }, ''), out),
+    h('div', { class: 'j-btns' }, make));
 }
