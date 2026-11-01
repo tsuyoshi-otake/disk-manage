@@ -1,5 +1,5 @@
 // Home (disk list), resume and logs screens.
-import { S } from './strings.js';
+import { S, T, LANG } from './strings.js';
 import { icon } from './icons.js';
 import { fmtBytes, fmtMiB, pct } from './fmt.js';
 import * as guide from './guide.js';
@@ -24,7 +24,7 @@ function resizable(d, p) {
   if (d.style !== 'gpt') return S.home.noMbr;
   if (p.kind === 'moving') return S.home.noMoving;
   if (p.kind !== 'basic' && p.kind !== 'recovery') return S.home.noKindOp;
-  if (p.volume?.fs !== 'NTFS') return 'NTFS ボリュームだけが対象です';
+  if (p.volume?.fs !== 'NTFS') return T('NTFS ボリュームだけが対象です', 'Only NTFS volumes can be resized');
   return null;
 }
 function destructible(d, p) {
@@ -45,17 +45,17 @@ function copyable(ctx, d, p) {
 export function homeScreen(ctx) {
   const st = ctx.state;
   guide.stick(
-    guide.section('この画面について', 'PC に接続されているディスクと、その中のパーティションを一覧しています。', 'disks') +
-    guide.section('ここからできること', guide.list([
-      'パーティションを選ぶと、下に「できること」が出ます。',
-      'ディスクやパーティションにカーソルを合わせると、このパネルが説明します。',
+    guide.section(T('この画面について', 'About this screen'), T('PC に接続されているディスクと、その中のパーティションを一覧しています。', 'Lists the disks connected to this PC and the partitions on them.'), 'disks') +
+    guide.section(T('ここからできること', 'What you can do here'), guide.list([
+      T('パーティションを選ぶと、下に「できること」が出ます。', 'Select a partition to see below what you can do with it.'),
+      T('ディスクやパーティションにカーソルを合わせると、このパネルが説明します。', 'Hover over a disk or partition and this panel explains it.'),
     ]), 'check')
   );
   const wrap = h('div', { class: 'home' });
   wrap.append(
     h('div', { class: 'home-head' },
       pageHeader(S.home.title, S.home.sub),
-      h('div', { class: 'upd' }, `${S.home.updated}: ${st.disksAt ? st.disksAt.toLocaleTimeString('ja-JP') : '—'}`)));
+      h('div', { class: 'upd' }, `${S.home.updated}: ${st.disksAt ? st.disksAt.toLocaleTimeString(LANG === 'en' ? 'en-US' : 'ja-JP') : '—'}`)));
   if (st.disksError) {
     wrap.append(callout('danger', 'error', S.errors.loadFailed, String(st.disksError)),
       btn(S.common.retry, { ic: 'refresh', onclick: () => ctx.refresh(), cls: 'mt' }));
@@ -112,7 +112,7 @@ function diskCard(ctx, d) {
     d.virtual ? chip(S.badge.virtual) : null,
     d.removable ? chip(S.badge.removable, 'warn') : null,
     parts.some((p) => p.bitlocker) ? chip(S.badge.bitlocker, 'lock') : null,
-    parts.some((p) => p.kind === 'moving') ? chip('移動が中断', 'warn') : null,
+    parts.some((p) => p.kind === 'moving') ? chip(T('移動が中断', 'Move interrupted'), 'warn') : null,
   ];
   const card = h('div', {
     class: 'dcard-home',
@@ -121,7 +121,7 @@ function diskCard(ctx, d) {
   },
     h('div', { class: 'dc-head' },
       h('div', { class: 'dc-title' },
-        h('span', { class: 'dc-n' }, `ディスク ${d.number}`),
+        h('span', { class: 'dc-n' }, T(`ディスク ${d.number}`, `Disk ${d.number}`)),
         h('span', { class: 'dc-model' }, d.model)),
       h('div', { class: 'dc-meta' },
         h('span', {}, fmtBytes(d.size)),
@@ -164,7 +164,7 @@ function diskActions(ctx, d) {
     btn(d.style === 'gpt' ? S.home.diskConvertM : S.home.diskConvertG, {
       kind: 'ghost sm', ic: 'swap', test: `dact-convert-${d.number}`,
       disabled: d.system || d.error || (d.style !== 'gpt' && d.style !== 'mbr'),
-      title: d.system ? S.home.noSystemDiskOp : d.style !== 'gpt' && d.style !== 'mbr' ? '不明な形式のディスクです' : '',
+      title: d.system ? S.home.noSystemDiskOp : d.style !== 'gpt' && d.style !== 'mbr' ? T('不明な形式のディスクです', 'Unknown disk format') : '',
       onclick: () => { ctx.state.convert = { disk: d.number, to: convTo, plan: null }; ctx.go('convert/plan'); },
     }),
     btn(S.home.diskRecover, {
@@ -224,11 +224,11 @@ function actionBar(ctx) {
   const propsWhy = d.style !== 'gpt' ? S.home.noMbr : p.kind === 'moving' ? S.home.noMoving : null;
   const label = `#${p.number} ${p.volume?.letters?.[0] ?? p.type_name} (${fmtBytes(p.length)})`;
   return h('div', { class: 'actbar' },
-    h('div', { class: 'act-sel' }, '選択中: ', h('b', {}, `ディスク ${d.number} ${label}`)),
+    h('div', { class: 'act-sel' }, T('選択中: ', 'Selected: '), h('b', {}, T(`ディスク ${d.number} ${label}`, `Disk ${d.number} ${label}`))),
     h('div', { class: 'act-btns' },
       btn(S.home.actionAlloc, {
         ic: 'resize', kind: 'primary', test: 'act-alloc',
-        disabled: !growable(d, p), title: growable(d, p) ? '' : '後ろに縮小できる NTFS ボリュームがありません',
+        disabled: !growable(d, p), title: growable(d, p) ? '' : T('後ろに縮小できる NTFS ボリュームがありません', 'No shrinkable NTFS volume after it'),
         onclick: () => { ctx.state.alloc = { disk: d.number, target: p.number, donor: null, size: null, plan: null, probe: null }; ctx.go('alloc/donor'); },
       }),
       btn(S.home.actResize, {
@@ -279,11 +279,11 @@ export function resumeScreen(ctx) {
   const st = ctx.state;
   const j = st.journal;
   guide.stick(
-    guide.section('中断した作業の再開', '移動・容量移動の途中で PC が止まると、ジャーナルに進捗が残り、ここから安全に続きを実行できます。', 'resume') +
-    guide.section('仕組み', guide.list([
-      'コピーは 1 チャンクごとにジャーナルへ記録されています。',
-      '途中のパーティションは専用タイプのままで、Windows からは見えません。',
-      '再開はジャーナルの内容とディスクを照合してから行われます。',
+    guide.section(T('中断した作業の再開', 'Resuming an interrupted operation'), T('移動・容量移動の途中で PC が止まると、ジャーナルに進捗が残り、ここから安全に続きを実行できます。', 'If the PC stops in the middle of a move or a space reallocation, the journal keeps the progress and you can safely continue from here.'), 'resume') +
+    guide.section(T('仕組み', 'How it works'), guide.list([
+      T('コピーは 1 チャンクごとにジャーナルへ記録されています。', 'Every copied chunk is recorded in the journal.'),
+      T('途中のパーティションは専用タイプのままで、Windows からは見えません。', 'A partition in mid-move keeps a special type and is hidden from Windows.'),
+      T('再開はジャーナルの内容とディスクを照合してから行われます。', 'Resume checks the journal against the disk before it continues.'),
     ]), 'info')
   );
   const wrap = h('div', { class: 'home' }, pageHeader(S.resume.title, ''));
@@ -347,7 +347,7 @@ function jrow(k, v) {
 // ---------------- logs --------------------
 
 export function logsScreen(ctx) {
-  guide.stick(guide.section('実行ログについて', '書き込みを伴う実行 (--apply) はすべてここに記録されます。確認した内容・計画・結果が残るので、あとから何を実行したか追えます。', 'logs'));
+  guide.stick(guide.section(T('実行ログについて', 'About run logs'), T('書き込みを伴う実行 (--apply) はすべてここに記録されます。確認した内容・計画・結果が残るので、あとから何を実行したか追えます。', 'Every run that writes (--apply) is logged here with what was confirmed, the plan and the result, so you can trace later what was run.'), 'logs'));
   invoke('open_logs').catch(() => {});
   return h('div', { class: 'home' },
     pageHeader(S.logs.title, S.logs.body),

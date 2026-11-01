@@ -479,7 +479,7 @@ fn already_mbr(m: MbrTable, d: &dyn Sectors) -> Plan {
         signature: m.signature,
         parts: m.parts,
         dropped: Vec::new(),
-        checks: vec![Check::new("style", Status::Ok, "パーティション形式", detail)],
+        checks: vec![Check::new("style", Status::Ok, crate::lang::t("パーティション形式", "Partition style"), detail)],
         writes,
     }
 }
@@ -506,7 +506,7 @@ fn already_gpt(g: GptTable) -> Plan {
         signature: 0,
         parts,
         dropped: Vec::new(),
-        checks: vec![Check::new("style", Status::Ok, "パーティション形式", "the disk is already GPT")],
+        checks: vec![Check::new("style", Status::Ok, crate::lang::t("パーティション形式", "Partition style"), "the disk is already GPT")],
         writes: Vec::new(),
     }
 }
@@ -514,8 +514,9 @@ fn already_gpt(g: GptTable) -> Plan {
 /// The exact `partmove move` command a GPT-area overlap refusal suggests
 /// (`left`: slide it towards the start of the disk).
 fn move_fix(disk: u32, number: u32, by: u64, left: bool) -> String {
-    format!(
+    crate::tr!(
         "先に `partmove move {disk} {number} --by {}{by}` でこのパーティションをずらしてください",
+        "first slide this partition with `partmove move {disk} {number} --by {}{by}`",
         if left { "-" } else { "+" }
     )
 }
@@ -535,7 +536,7 @@ fn plan_to_gpt(
     checks.push(Check::new(
         "style",
         Status::Ok,
-        "パーティション形式",
+        crate::lang::t("パーティション形式", "Partition style"),
         format!("{} partition(s) convert MBR -> GPT keeping every byte range", m.parts.len()),
     ));
 
@@ -544,7 +545,7 @@ fn plan_to_gpt(
             checks.push(Check::new(
                 "contents",
                 Status::Fail,
-                "サポート外の形式",
+                crate::lang::t("サポート外の形式", "Unsupported format"),
                 format!("partition #{} is {what}", p.number),
             ));
         }
@@ -552,7 +553,7 @@ fn plan_to_gpt(
             checks.push(Check::new(
                 "boot",
                 Status::Fail,
-                "起動パーティション",
+                crate::lang::t("起動パーティション", "Boot partition"),
                 format!("partition #{} has the active/boot flag — the disk is a boot disk", p.number),
             ));
         }
@@ -561,7 +562,7 @@ fn plan_to_gpt(
             None => checks.push(Check::new(
                 "type",
                 Status::Fail,
-                "未対応のパーティション種別",
+                crate::lang::t("未対応のパーティション種別", "Unsupported partition type"),
                 format!("partition #{} has MBR type 0x{:02x}, which has no GPT mapping", p.number, p.mbr_type),
             )),
         }
@@ -571,7 +572,7 @@ fn plan_to_gpt(
             checks.push(Check::new(
                 "gpt-area",
                 Status::Fail,
-                "GPT 領域との重複",
+                crate::lang::t("GPT 領域との重複", "Overlap with GPT areas"),
                 format!(
                     "partition #{} starts at sector {}, inside the GPT's first {first} sectors",
                     p.number, p.start_lba
@@ -582,7 +583,7 @@ fn plan_to_gpt(
             checks.push(Check::new(
                 "gpt-area",
                 Status::Fail,
-                "GPT 領域との重複",
+                crate::lang::t("GPT 領域との重複", "Overlap with GPT areas"),
                 format!(
                     "partition #{} ends at sector {}, inside the backup GPT's {} sectors",
                     p.number,
@@ -597,7 +598,7 @@ fn plan_to_gpt(
             checks.push(Check::new(
                 "gpt-area",
                 Status::Fail,
-                "GPT 領域との重複",
+                crate::lang::t("GPT 領域との重複", "Overlap with GPT areas"),
                 format!("an extended-partition record sits at sector {ebr}, inside the GPT areas"),
             ));
         }
@@ -606,7 +607,7 @@ fn plan_to_gpt(
         checks.push(Check::new(
             "count",
             Status::Fail,
-            "パーティション数",
+            crate::lang::t("パーティション数", "Partition count"),
             format!("{} partitions, but a GPT holds at most 128", m.parts.len()),
         ));
     }
@@ -717,7 +718,7 @@ fn plan_to_mbr(g: GptTable, d: &dyn Sectors) -> Result<Plan, String> {
             checks.push(Check::new(
                 "contents",
                 Status::Fail,
-                "移動中のパーティション",
+                crate::lang::t("移動中のパーティション", "Partition mid-move"),
                 format!("partition #{} is mid-move (MOVING type): run `partmove resume` first", e.index + 1),
             ));
             continue;
@@ -726,7 +727,7 @@ fn plan_to_mbr(g: GptTable, d: &dyn Sectors) -> Result<Plan, String> {
             checks.push(Check::new(
                 "contents",
                 Status::Fail,
-                "サポート外の形式",
+                crate::lang::t("サポート外の形式", "Unsupported format"),
                 format!("partition #{} is {what}", e.index + 1),
             ));
             continue;
@@ -736,7 +737,7 @@ fn plan_to_mbr(g: GptTable, d: &dyn Sectors) -> Result<Plan, String> {
             checks.push(Check::new(
                 "gpt-area",
                 Status::Fail,
-                "GPT 領域との重複",
+                crate::lang::t("GPT 領域との重複", "Overlap with GPT areas"),
                 format!("partition #{} overlaps the GPT areas — the disk's GPT is malformed", e.index + 1),
             ));
             continue;
@@ -745,7 +746,7 @@ fn plan_to_mbr(g: GptTable, d: &dyn Sectors) -> Result<Plan, String> {
             checks.push(Check::new(
                 "limit",
                 Status::Fail,
-                "2 TiB 制限",
+                crate::lang::t("2 TiB 制限", "2 TiB limit"),
                 format!(
                     "partition #{} ends at sector {}, past the MBR limit of {}",
                     e.index + 1,
@@ -763,14 +764,14 @@ fn plan_to_mbr(g: GptTable, d: &dyn Sectors) -> Result<Plan, String> {
                 checks.push(Check::new(
                     "msr",
                     Status::Fail,
-                    "MSR の内容",
+                    crate::lang::t("MSR の内容", "MSR contents"),
                     format!("MSR partition #{} contains {fs}: refusing to drop it", e.index + 1),
                 ));
             } else {
                 checks.push(Check::new(
                     "msr",
                     Status::Warn,
-                    "MSR の削除",
+                    crate::lang::t("MSR の削除", "MSR removal"),
                     format!("MSR partition #{} holds no filesystem and is dropped (MBR has no MSR)", e.index + 1),
                 ));
                 dropped.push(part.clone());
@@ -786,7 +787,7 @@ fn plan_to_mbr(g: GptTable, d: &dyn Sectors) -> Result<Plan, String> {
             None => checks.push(Check::new(
                 "type",
                 Status::Fail,
-                "未対応のパーティション種別",
+                crate::lang::t("未対応のパーティション種別", "Unsupported partition type"),
                 format!(
                     "partition #{} has GPT type {}, which has no MBR mapping",
                     e.index + 1,
@@ -803,7 +804,7 @@ fn plan_to_mbr(g: GptTable, d: &dyn Sectors) -> Result<Plan, String> {
         checks.push(Check::new(
             "count",
             Status::Fail,
-            "パーティション数",
+            crate::lang::t("パーティション数", "Partition count"),
             format!(
                 "{} partitions, but an MBR holds at most 4 (no logical-drive synthesis in this version)",
                 parts.len()
@@ -813,7 +814,7 @@ fn plan_to_mbr(g: GptTable, d: &dyn Sectors) -> Result<Plan, String> {
     checks.push(Check::new(
         "style",
         Status::Ok,
-        "パーティション形式",
+        crate::lang::t("パーティション形式", "Partition style"),
         format!("{} partition(s) convert GPT -> MBR keeping every byte range", parts.len()),
     ));
     if checks.iter().any(|c| c.status == Status::Fail) {

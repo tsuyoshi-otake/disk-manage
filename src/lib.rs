@@ -51,5 +51,7 @@ pub mod blockers;
 /// destination identity + typed confirmation before `--apply` writes, and the run log
 pub mod confirm;
 pub mod runlog;
+/// the message language, ja or en (#64)
+pub mod lang;
 /// the `--json` machine interface used by the GUI (docs/json-protocol.md)
 pub mod json;

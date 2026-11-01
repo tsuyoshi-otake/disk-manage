@@ -27,7 +27,8 @@
 #          with its remedy; cdp-pf.ps1 clicks 「ページファイルを移す」 and 「今すぐ再起動」 (issue #24)
 #   diaggui: on the GUI copy: cdp-diag.ps1 clicks 「診断ファイルを作る」 on the logs screen; the
 #          zip the GUI names must hold the listings + run log, nothing uncollected, and no
-#          serial / computer / user name (issue #62)
+#          serial / computer / user name (issue #62). -GuiLang en runs it in English and
+#          fails on any Japanese left in the window (#64)
 #   winre: on the GUI copy: WinRE staged by reagentc itself (as on a Setup install), v0.3.2
 #          allocate 128M (D: shrinks on every run; Windows could release only ~0.14 GiB of it by now) must fail at /setreimage (the user's host), the current build resumes
 #          it (-OldPartmove: the v0.3.2 partmove.exe)
@@ -46,6 +47,9 @@ param(
     [int]$AllocGB = 30,
     [ValidateSet('all', 'build', 'provision', 'payload', 'oobe11', 'oobe10', 'bcdexp', 'bcdfin', 'alloccli', 'mkcopy', 'allocgui', 'pfgui', 'diaggui', 'winre')] [string[]]$Stage = 'all',
     [string]$OldPartmove = 'X:\rel032\partmove-0.3.2.exe',
+    # the GUI stages' language (#64); the drivers match Japanese text, and only
+    # diaggui knows the English strings (it also fails on any Japanese left)
+    [ValidateSet('ja', 'en')] [string]$GuiLang = 'ja',
     [int]$WinreMemMB = 3072,
     [int]$TimeoutMin = 150,
     [int]$LockWaitMin = 300
@@ -398,6 +402,7 @@ function Payload {
         $w = Vol-Letter $n $ids.win11part $L.Win
         $u = Vol-Letter $n $ids.win10part $L.Win10
         Copy-Item -Force $exe, "$PSScriptRoot\guest11.ps1", "$PSScriptRoot\cdp-gui.ps1", "$PSScriptRoot\gui-launch.ps1", $idsFile "${w}:\ssdtest\"
+        Set-Content "${w}:\ssdtest\gui-lang.txt" $GuiLang
         if (Test-Path "$repo\gui\target\debug\disk-manage-gui.exe") { Copy-Item -Force "$repo\gui\target\debug\disk-manage-gui.exe" "${w}:\ssdtest\" }
         Copy-Item -Force "$PSScriptRoot\guest10.ps1", $idsFile "${u}:\ssdtest\"
         Write-Host "refreshed ${w}:\ssdtest and ${u}:\ssdtest"
@@ -585,6 +590,7 @@ try {
             # along in the payload (find_cli looks next to disk-manage-gui.exe)
             Copy-Item -Force $exe, "$PSScriptRoot\cdp-gui.ps1", "$PSScriptRoot\gui-launch.ps1", "$PSScriptRoot\guest10.ps1",
                 "$PSScriptRoot\guest11.ps1", $idsFile "${w}:\ssdtest\"
+            Set-Content "${w}:\ssdtest\gui-lang.txt" $GuiLang
             Copy-Item -Force "$repo\gui\target\debug\disk-manage-gui.exe" "${w}:\ssdtest\"
             Copy-Item -Force "$PSScriptRoot\guest10.ps1", $idsFile "${u}:\ssdtest\"
             Set-BcdDefault 'win11'
@@ -622,6 +628,7 @@ try {
                 "${w}:\ssdtest\pf-fix.txt", "${w}:\ssdtest\pf-verify.txt", "${w}:\ssdtest\cdp-pf.log"
             Remove-Item -ErrorAction SilentlyContinue "${w}:\ssdtest\shots\vm-pf-*.png"
             Copy-Item -Force $exe, "$PSScriptRoot\cdp-pf.ps1", "$PSScriptRoot\gui-launch.ps1", "$PSScriptRoot\guest11.ps1", $idsFile "${w}:\ssdtest\"
+            Set-Content "${w}:\ssdtest\gui-lang.txt" $GuiLang
             Copy-Item -Force "$repo\gui\target\debug\disk-manage-gui.exe" "${w}:\ssdtest\"
             Set-BcdDefault 'win11'
         } finally { Dismount-Vhd $gvhd }
@@ -657,6 +664,7 @@ try {
             Remove-Item -ErrorAction SilentlyContinue "${w}:\ssdtest\step.txt", "${w}:\ssdtest\diag-gui.txt", "${w}:\ssdtest\cdp-diag.log"
             Remove-Item -ErrorAction SilentlyContinue "${w}:\ssdtest\shots\vm-diag-*.png"
             Copy-Item -Force $exe, "$PSScriptRoot\cdp-diag.ps1", "$PSScriptRoot\gui-launch.ps1", "$PSScriptRoot\guest11.ps1", $idsFile "${w}:\ssdtest\"
+            Set-Content "${w}:\ssdtest\gui-lang.txt" $GuiLang
             Copy-Item -Force "$repo\gui\target\debug\disk-manage-gui.exe" "${w}:\ssdtest\"
             Set-BcdDefault 'win11'
         } finally { Dismount-Vhd $gvhd }

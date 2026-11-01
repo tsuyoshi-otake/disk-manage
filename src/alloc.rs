@@ -209,19 +209,19 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
 
     let size_ok = if size == 0 || !size.is_multiple_of(MIB) {
         checks.push(
-            Check::new("size", Status::Fail, "サイズ", format!("{size} bytes is not a whole number of MiB"))
-                .fix("サイズは 1 MiB の倍数で指定してください"),
+            Check::new("size", Status::Fail, crate::lang::t("サイズ", "Size"),format!("{size} bytes is not a whole number of MiB"))
+                .fix(crate::lang::t("サイズは 1 MiB の倍数で指定してください", "give a size that is a multiple of 1 MiB")),
         );
         false
     } else {
-        checks.push(Check::new("size", Status::Ok, "サイズ", format!("{} MiB", size / MIB)));
+        checks.push(Check::new("size", Status::Ok, crate::lang::t("サイズ", "Size"), format!("{} MiB", size / MIB)));
         true
     };
 
     let (a, b) = match (l.find_num(target_num), l.find_num(donor_num)) {
         (Some(a), Some(b)) => (a, b),
         _ => {
-            checks.push(Check::new("parts", Status::Fail, "パーティション", "partition not found"));
+            checks.push(Check::new("parts", Status::Fail, crate::lang::t("パーティション", "Partitions"),"partition not found"));
             plan.checks = checks;
             return plan;
         }
@@ -229,26 +229,26 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
     plan.target_id = a.id;
     plan.donor_id = b.id;
     if a.id == b.id {
-        checks.push(Check::new("parts", Status::Fail, "パーティション", "donor and target are the same partition"));
+        checks.push(Check::new("parts", Status::Fail, crate::lang::t("パーティション", "Partitions"),"donor and target are the same partition"));
         plan.checks = checks;
         return plan;
     }
     if a.start > b.start {
         checks.push(
-            Check::new("parts", Status::Fail, "パーティション", "the donor is before the target on the disk")
-                .fix("--from には --to より後ろにあるパーティションを指定してください"),
+            Check::new("parts", Status::Fail, crate::lang::t("パーティション", "Partitions"),"the donor is before the target on the disk")
+                .fix(crate::lang::t("--from には --to より後ろにあるパーティションを指定してください", "give --from a partition that lies after the --to partition")),
         );
         plan.checks = checks;
         return plan;
     }
-    checks.push(Check::new("parts", Status::Ok, "パーティション", format!("#{target_num} <- #{donor_num}")));
+    checks.push(Check::new("parts", Status::Ok, crate::lang::t("パーティション", "Partitions"),format!("#{target_num} <- #{donor_num}")));
 
     for (num, name) in [(target_num, "target"), (donor_num, "donor")] {
         let p = if num == target_num { a } else { b };
         let good = p.ptype == guid::BASIC_DATA || p.ptype == guid::RECOVERY;
         if !good {
             checks.push(Check::new(
-                "kinds", Status::Fail, "対象の種類",
+                "kinds", Status::Fail, crate::lang::t("対象の種類", "Target kind"),
                 format!("the {name} partition (type {}) cannot hold an NTFS volume that Windows resizes", p.ptype.type_name()),
             ));
         }
@@ -275,11 +275,14 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
     }
     if blocked.is_empty() {
         let what: Vec<String> = moving.iter().map(|p| format!("#{}", p.number)).collect();
-        checks.push(Check::new("movable", Status::Ok, "移動するパーティション", what.join(", ")));
+        checks.push(Check::new("movable", Status::Ok, crate::lang::t("移動するパーティション", "Partitions to move"),what.join(", ")));
     } else {
         checks.push(
-            Check::new("movable", Status::Fail, "移動するパーティション", format!("{blocked} cannot be moved"))
-                .fix("EFI システムパーティション・MSR・不明な種類のパーティションは起動中に動かせません"),
+            Check::new("movable", Status::Fail, crate::lang::t("移動するパーティション", "Partitions to move"),format!("{blocked} cannot be moved"))
+                .fix(crate::lang::t(
+                    "EFI システムパーティション・MSR・不明な種類のパーティションは起動中に動かせません",
+                    "an EFI system partition, an MSR or a partition of unknown type cannot be moved while Windows runs",
+                )),
         );
     }
     plan.moves.sort_unstable_by(|x, y| y.cmp(x)); // move order: nearest the disk end first
@@ -287,7 +290,7 @@ pub fn plan(l: &Layout, donor_num: u32, target_num: u32, size: u64, winre: Optio
     let donor_len_ok = size_ok && b.length > donor_shift;
     if !donor_len_ok && size_ok {
         checks.push(
-            Check::new("donor_len", Status::Fail, "縮小側の容量", format!("the donor is {} bytes, smaller than the request", b.length)),
+            Check::new("donor_len", Status::Fail, crate::lang::t("縮小側の容量", "Shrink side size"),format!("the donor is {} bytes, smaller than the request", b.length)),
         );
     }
 

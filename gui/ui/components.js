@@ -1,5 +1,5 @@
 // Small DOM helpers and shared widgets (no framework).
-import { S } from './strings.js';
+import { S, T } from './strings.js';
 import { icon } from './icons.js';
 import { fmtBytes, fmtMiB, pct, confirmToken, tokenMatches } from './fmt.js';
 import * as guide from './guide.js';
@@ -79,7 +79,7 @@ export function segmentsOf(disk, override) {
     const gap = p.start - cur;
     const inner = cur > (disk.usable_start ?? 0);
     if (gap > 0 && gap >= (inner ? 16 * MiB : MiB)) {
-      segs.push({ kind: 'free', start: cur, length: gap, label: '空き', sub: fmtBytes(gap) });
+      segs.push({ kind: 'free', start: cur, length: gap, label: T('空き', 'Free'), sub: fmtBytes(gap) });
     }
     const v = p.volume;
     const letter = v?.letters?.[0] ?? '';
@@ -91,7 +91,7 @@ export function segmentsOf(disk, override) {
     cur = Math.max(cur, p.start + p.length);
   }
   const tail = (disk.usable_end ?? 0) - cur;
-  if (tail >= MiB) segs.push({ kind: 'free', start: cur, length: tail, label: '空き', sub: fmtBytes(tail) });
+  if (tail >= MiB) segs.push({ kind: 'free', start: cur, length: tail, label: T('空き', 'Free'), sub: fmtBytes(tail) });
   return segs;
 }
 
@@ -131,7 +131,7 @@ export function partTable(disk, { selected, onPick, movable } = {}) {
   }
   if (!(disk.partitions ?? []).length) {
     tb.append(h('tr', {}, h('td', { colspan: '8', class: 'empty-row' },
-      disk.style === 'gpt' ? 'パーティションはありません (空のディスク)' : `${disk.style.toUpperCase()} ディスク — パーティションを表示できません`)));
+      disk.style === 'gpt' ? T('パーティションはありません (空のディスク)', 'No partitions (empty disk)') : T(`${disk.style.toUpperCase()} ディスク — パーティションを表示できません`, `${disk.style.toUpperCase()} disk — partitions cannot be shown`))));
   }
   t.append(tb);
   return t;
@@ -185,7 +185,7 @@ export function radioDiskCard(disk, { checked, disabled, reason, onclick, extra 
     h('span', { class: 'radio' }),
     h('span', { class: 'dc-i' },
       h('span', { class: 'dc-t' },
-        h('b', {}, `ディスク ${disk.number}`),
+        h('b', {}, T(`ディスク ${disk.number}`, `Disk ${disk.number}`)),
         h('span', { class: 'dc-model' }, disk.model),
         h('span', { class: 'dc-size' }, fmtBytes(disk.size)),
         disk.bus ? chip(disk.bus, 'bus') : null,
@@ -199,22 +199,22 @@ export function radioDiskCard(disk, { checked, disabled, reason, onclick, extra 
 
 export function diskMeta(d) {
   return `${d.model} · ${fmtBytes(d.size)} · ${d.bus}` +
-    (d.serial ? ` · S/N …${String(d.serial).slice(-4)}` : ' · シリアルなし');
+    (d.serial ? ` · S/N …${String(d.serial).slice(-4)}` : T(' · シリアルなし', ' · no serial'));
 }
 
 // The typed-confirmation dialog shown before any run.
 export function confirmDialog({ disk, warnText, onOk, onCancel }) {
   const token = confirmToken(disk);
-  const input = h('input', { class: 'cf-input', autocomplete: 'off', spellcheck: 'false', 'data-test': 'confirm-input', placeholder: token.kind === 'serial' ? '末尾 4 文字' : `容量 (${token.unit})` });
+  const input = h('input', { class: 'cf-input', autocomplete: 'off', spellcheck: 'false', 'data-test': 'confirm-input', placeholder: token.kind === 'serial' ? T('末尾 4 文字', 'Last 4 characters') : T(`容量 (${token.unit})`, `Size (${token.unit})`) });
   const msg = h('div', { class: 'cf-msg' });
   const okBtn = btn(S.common.run, { kind: 'danger', onclick: tryOk, test: 'confirm-ok' });
   const overlay = h('div', { class: 'overlay' },
     h('div', { class: 'dialog', role: 'dialog' },
       h('div', { class: 'dlg-t' }, icon('shield', 18), S.confirm.title),
       h('div', { class: 'cf-disk' },
-        h('div', { class: 'cf-dn' }, `ディスク ${disk.number}`),
+        h('div', { class: 'cf-dn' }, T(`ディスク ${disk.number}`, `Disk ${disk.number}`)),
         h('div', { class: 'cf-dm' }, disk.model),
-        h('div', { class: 'cf-meta' }, `${fmtBytes(disk.size)} · ${disk.bus} · S/N ${disk.serial?.trim() || 'なし'}`)),
+        h('div', { class: 'cf-meta' }, `${fmtBytes(disk.size)} · ${disk.bus} · S/N ${disk.serial?.trim() || T('なし', 'none')}`)),
       callout('danger', 'warn', warnText),
       h('div', { class: 'cf-p' },
         token.kind === 'serial' ? S.confirm.serialPrompt : S.confirm.sizePrompt,
@@ -241,15 +241,15 @@ export function confirmDialog({ disk, warnText, onOk, onCancel }) {
 export function confirmDiskDialog({ disk, onOk, onCancel }) {
   const token = confirmToken(disk);
   const numInput = h('input', { class: 'cf-input', autocomplete: 'off', spellcheck: 'false', 'data-test': 'confirm-num', placeholder: String(disk.number) });
-  const tokInput = h('input', { class: 'cf-input', autocomplete: 'off', spellcheck: 'false', 'data-test': 'confirm-input', placeholder: token.kind === 'serial' ? '末尾 4 文字' : `容量 (${token.unit})` });
+  const tokInput = h('input', { class: 'cf-input', autocomplete: 'off', spellcheck: 'false', 'data-test': 'confirm-input', placeholder: token.kind === 'serial' ? T('末尾 4 文字', 'Last 4 characters') : T(`容量 (${token.unit})`, `Size (${token.unit})`) });
   const msg = h('div', { class: 'cf-msg' });
   const overlay = h('div', { class: 'overlay' },
     h('div', { class: 'dialog', role: 'dialog' },
       h('div', { class: 'dlg-t' }, icon('shield', 18), S.confirm.diskWipeTitle),
       h('div', { class: 'cf-disk' },
-        h('div', { class: 'cf-dn' }, `ディスク ${disk.number}`),
+        h('div', { class: 'cf-dn' }, T(`ディスク ${disk.number}`, `Disk ${disk.number}`)),
         h('div', { class: 'cf-dm' }, disk.model),
-        h('div', { class: 'cf-meta' }, `${fmtBytes(disk.size)} · ${disk.bus} · S/N ${disk.serial?.trim() || 'なし'}`)),
+        h('div', { class: 'cf-meta' }, `${fmtBytes(disk.size)} · ${disk.bus} · S/N ${disk.serial?.trim() || T('なし', 'none')}`)),
       callout('danger', 'warn', S.confirm.diskWipeBody),
       h('div', { class: 'cf-p' }, S.confirm.diskWipeQ),
       h('div', { class: 'cf-p' }, '1. ', S.confirm.diskNumPrompt(disk.number)),

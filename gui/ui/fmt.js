@@ -1,4 +1,6 @@
 // Formatting helpers. Sizes come from the CLIs as integer bytes.
+
+import { T } from './strings.js';
 export function fmtBytes(b) {
   if (b == null) return '—';
   b = Number(b);
@@ -24,9 +26,9 @@ export function fmtDuration(sec) {
   if (sec == null || !isFinite(sec)) return '—';
   sec = Math.max(0, Math.round(sec));
   const h = Math.floor(sec / 3600), m = Math.floor((sec % 3600) / 60), s = sec % 60;
-  if (h) return `${h} 時間 ${m} 分`;
-  if (m) return `${m} 分 ${s} 秒`;
-  return `${s} 秒`;
+  if (h) return T(`${h} 時間 ${m} 分`, `${h} h ${m} min`);
+  if (m) return T(`${m} 分 ${s} 秒`, `${m} min ${s} s`);
+  return T(`${s} 秒`, `${s} s`);
 }
 export function eta(rate, left) {
   if (!rate || rate <= 0) return null;

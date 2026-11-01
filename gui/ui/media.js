@@ -1,7 +1,7 @@
 // WinPE ブートメディア (partmove media): destination -> options -> plan ->
 // run -> done. partmove never formats — the destination is a FAT32 volume the
 // user prepared, an empty folder, or an .iso built via the ADK's oscdimg.
-import { S } from './strings.js';
+import { S, T } from './strings.js';
 import { icon } from './icons.js';
 import { fmtBytes } from './fmt.js';
 import * as guide from './guide.js';
@@ -52,11 +52,11 @@ function destReady(st) {
 function mediaDest(ctx, st) {
   const o = S.op.media;
   guide.stick(
-    guide.section('ブートメディアとは', 'Windows が起動しなくても使える rescue 環境です。回復パーティションが壊れたとき、起動時実行の途中で止まったときにここから partmove / ssdclone を実行できます。', 'boot') +
-    guide.section('保存先について', guide.list([
-      'partmove はフォーマットしません — FAT32 の USB メモリは自分で用意してください。',
-      'システムディスク上のボリューム (ESP など) は選べません。',
-      '.iso は CD イメージです。USB メモリへ書くにはフォルダまたは FAT32 ボリュームを選んでください。',
+    guide.section(T('ブートメディアとは', 'What is boot media?'), T('Windows が起動しなくても使える rescue 環境です。回復パーティションが壊れたとき、起動時実行の途中で止まったときにここから partmove / ssdclone を実行できます。', 'A rescue environment that works even when Windows does not start. If the recovery partition is broken or a boot-time run stopped halfway, you can run partmove / ssdclone from it.'), 'boot') +
+    guide.section(T('保存先について', 'About the destination'), guide.list([
+      T('partmove はフォーマットしません — FAT32 の USB メモリは自分で用意してください。', 'partmove does not format anything — prepare a FAT32 USB drive yourself.'),
+      T('システムディスク上のボリューム (ESP など) は選べません。', 'Volumes on the system disk (such as the ESP) cannot be chosen.'),
+      T('.iso は CD イメージです。USB メモリへ書くにはフォルダまたは FAT32 ボリュームを選んでください。', 'An .iso is a CD image. To write to a USB drive, choose a folder or a FAT32 volume.'),
     ]), 'info')
   );
 
@@ -98,7 +98,7 @@ function mediaDest(ctx, st) {
           h('span', { class: 'radio' }),
           h('span', { class: 'dc-n' }, v.letter),
           h('span', { class: 'dc-model' }, `${v.p.volume?.label ?? ''} ${v.p.volume?.fs ?? ''} — ${fmtBytes(v.p.length)} (${fmtBytes(v.p.volume?.free ?? 0)} ${S.common.free})`)),
-        h('div', { class: 'dc-meta' }, `ディスク ${v.d.number} — ${v.d.model}`, why ? h('span', { class: 'dc-why' }, why) : null));
+        h('div', { class: 'dc-meta' }, T(`ディスク ${v.d.number} — ${v.d.model}`, `Disk ${v.d.number} — ${v.d.model}`), why ? h('span', { class: 'dc-why' }, why) : null));
     })) : null;
 
   const pathInput = st.kind !== 'volume' ? h('div', { class: 'pos-row' },
@@ -124,7 +124,7 @@ function mediaDest(ctx, st) {
     foot: wizNav(ctx, {
       next: () => ctx.go('media/options'),
       nextDisabled: !destReady(st),
-      nextTitle: st.kind === 'volume' ? '保存先のボリュームを選んでください' : 'パスを入力してください',
+      nextTitle: st.kind === 'volume' ? T('保存先のボリュームを選んでください', 'Choose the destination volume') : T('パスを入力してください', 'Enter a path'),
     }),
   });
 }
@@ -135,7 +135,7 @@ function existingRefusal(plan) {
 
 function mediaOptions(ctx, st) {
   const o = S.op.media;
-  guide.stick(guide.section('上書きについて', '保存先に前回作ったメディアファイルが残っているときだけ必要です。計画で「すでにあります」と言われたらここでオンにしてください。', 'info'));
+  guide.stick(guide.section(T('上書きについて', 'About overwriting'), T('保存先に前回作ったメディアファイルが残っているときだけ必要です。計画で「すでにあります」と言われたらここでオンにしてください。', 'Needed only when media files from an earlier run are still at the destination. Turn it on here if the plan says they already exist.'), 'info'));
   const canOverwrite = existingRefusal(st.plan);
   return wizFrame(ctx, o.steps, 1, {
     title: o.optTitle, why: o.optWhy,
@@ -143,7 +143,7 @@ function mediaOptions(ctx, st) {
       toggleCard({
         title: o.overwrite, desc: o.overwriteDesc, flag: 'overwrite',
         checked: !!st.overwrite, disabled: !canOverwrite,
-        reason: canOverwrite ? null : '計画で「すでにあります」と言われたときだけ選べます',
+        reason: canOverwrite ? null : T('計画で「すでにあります」と言われたときだけ選べます', 'Available only when the plan says the files already exist'),
         onchange: (v) => { st.overwrite = v; st.plan = null; st.planErr = null; ctx.rerender(); },
       })),
     foot: wizNav(ctx, {
@@ -170,9 +170,9 @@ function mediaFix(blocked) {
 function mediaPlan(ctx, st) {
   const o = S.op.media;
   guide.stick(
-    guide.section('計画の見方', guide.list([
-      '書き込むファイルとサイズ、保存先の空きを確認してください。',
-      '「実行する」を押すと、確認のあと実際に書き込みます。',
+    guide.section(T('計画の見方', 'Reading the plan'), guide.list([
+      T('書き込むファイルとサイズ、保存先の空きを確認してください。', 'Check the files to be written, their sizes and the free space at the destination.'),
+      T('「実行する」を押すと、確認のあと実際に書き込みます。', '"Run" writes them after a confirmation.'),
     ]), 'info')
   );
   const body = h('div', {}, h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.common.loading));
@@ -200,36 +200,36 @@ function mediaPlan(ctx, st) {
       h('td', { class: 'c-num' }, f.bytes ? fmtBytes(f.bytes) : '—'),
       h('td', { style: 'color:var(--ink-3);font-size:12px' }, f.src)));
     const checks = plan.blocked
-      ? [{ id: 'media-dest', status: 'fail', name: '保存先', detail: plan.blocked, fix: mediaFix(plan.blocked) }]
+      ? [{ id: 'media-dest', status: 'fail', name: T('保存先', 'Destination'), detail: plan.blocked, fix: mediaFix(plan.blocked) }]
       : [];
     const ok = !plan.blocked;
     // replaceChildren would print a null child as "null": h() drops them
     body.replaceChildren(h('div', {},
       h('div', { class: 'j-grid' },
         jrow(o.planSource, `${plan.wim_source} (${fmtBytes(plan.wim_bytes ?? 0)})`),
-        jrow('保存先', plan.target),
+        jrow(T('保存先', 'Destination'), plan.target),
         plan.iso ? jrow(o.planIso, plan.iso) : null,
         plan.iso ? jrow(o.planOscdimg, plan.oscdimg ?? o.oscdimgMissing) : null,
         jrow(o.planTotal, fmtBytes(plan.bytes ?? 0)),
         jrow(o.planFree, fmtBytes(plan.free ?? 0))),
       h('div', { class: 'plan-lbl' }, o.planFiles),
       h('table', { class: 'ptable mfiles' },
-        h('thead', {}, h('tr', {}, h('th', {}, 'パス'), h('th', {}, 'サイズ'), h('th', {}, '元'))),
+        h('thead', {}, h('tr', {}, h('th', {}, T('パス', 'Path')), h('th', {}, T('サイズ', 'Size')), h('th', {}, T('元', 'Source')))),
         h('tbody', {}, rows)),
-      checks.length ? h('div', { class: 'plan-lbl' }, '実行前のチェック') : null,
+      checks.length ? h('div', { class: 'plan-lbl' }, T('実行前のチェック', 'Pre-run checks')) : null,
       checks.length ? h('div', { class: 'ck-list' }, checkRows(ctx, checks, () => { st.plan = null; st.planKey = null; ctx.rerender(); })) : null,
       ok ? callout('safe', 'shield', S.alloc.chkOkAll)
          : callout('danger', 'error', S.alloc.blockedTitle, S.alloc.blockedBody),
       existingRefusal(plan) && !st.overwrite
-        ? h('div', { class: 'mt' }, btn('オプションで --overwrite をオンにする', { ic: 'arrowL', onclick: () => ctx.go('media/options') }))
+        ? h('div', { class: 'mt' }, btn(T('オプションで --overwrite をオンにする', 'Turn on --overwrite in the options'), { ic: 'arrowL', onclick: () => ctx.go('media/options') }))
         : null));
     const gate = plan.target_disk ?? { number: -1, model: '', serial: '', size: 0, bus: '' };
     foot.replaceChildren(...wizNav(ctx, {
       back: () => ctx.go('media/options'),
-      nextLabel: '確認へ進む',
+      nextLabel: T('確認へ進む', 'Continue to confirmation'),
       next: () => askConfirm(ctx, gate, o.confirm, startRun),
       nextDisabled: !ok,
-      nextTitle: ok ? '' : '赤い項目を直してから進んでください',
+      nextTitle: ok ? '' : T('赤い項目を直してから進んでください', 'Fix the red items before continuing'),
     }));
   };
 

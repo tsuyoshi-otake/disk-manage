@@ -127,8 +127,11 @@ pub fn plan(
     // the same disk cannot be both ends of a copy (that is a `partmove move`)
     if src_disk == dst_disk {
         checks.push(
-            Check::new("same_disk", Status::Fail, "コピー元とコピー先", "source and target are the same disk")
-                .fix("別のディスクをコピー先に指定してください (同一ディスク内の移動は partmove move です)"),
+            Check::new("same_disk", Status::Fail, crate::lang::t("コピー元とコピー先", "Source and target"), "source and target are the same disk")
+                .fix(crate::lang::t(
+                    "別のディスクをコピー先に指定してください (同一ディスク内の移動は partmove move です)",
+                    "give another disk as the target (a move within one disk is partmove move)",
+                )),
         );
     }
     // every LBA in the GPT and the NTFS boot sector is in units of the logical
@@ -137,7 +140,7 @@ pub fn plan(
         checks.push(Check::new(
             "sector_size",
             Status::Fail,
-            "セクタサイズ",
+            crate::lang::t("セクタサイズ", "Sector size"),
             format!(
                 "logical sector sizes differ (source {}, target {})",
                 host.src_sector, host.dst_sector
@@ -151,10 +154,13 @@ pub fn plan(
             Check::new(
                 "moving",
                 Status::Fail,
-                "移動中のパーティション",
-                "partmove の移動が中断したままのパーティションのため、コピーできません",
+                crate::lang::t("移動中のパーティション", "Partition mid-move"),
+                crate::lang::t(
+                    "partmove の移動が中断したままのパーティションのため、コピーできません",
+                    "a partmove move of this partition was interrupted, so it cannot be copied",
+                ),
             )
-            .fix("partmove resume --apply で移動を終わらせてください"),
+            .fix(crate::lang::t("partmove resume --apply で移動を終わらせてください", "finish the move with partmove resume --apply")),
         );
     }
     if host.bitlocker {
@@ -163,23 +169,26 @@ pub fn plan(
                 "bitlocker",
                 Status::Fail,
                 "BitLocker",
-                "BitLocker で暗号化されたパーティションはコピーできません (暗号化されたままの領域を読むと破損したコピーになります)",
+                crate::lang::t(
+                    "BitLocker で暗号化されたパーティションはコピーできません (暗号化されたままの領域を読むと破損したコピーになります)",
+                    "a BitLocker-encrypted partition cannot be copied (reading its still-encrypted range gives a broken copy)",
+                ),
             )
-            .fix("暗号化を解除してからコピーしてください"),
+            .fix(crate::lang::t("暗号化を解除してからコピーしてください", "decrypt it first, then copy")),
         );
     }
     if host.src_sector != 0 && !src.length.is_multiple_of(host.src_sector) {
         checks.push(Check::new(
             "source",
             Status::Fail,
-            "コピー元",
+            crate::lang::t("コピー元", "Source"),
             "the source partition's length is not a whole number of sectors",
         ));
     }
     if matches!(letter, Letter::At(_)) && src.ptype == guid::MSR {
         checks.push(
-            Check::new("letter", Status::Fail, "ドライブ文字", "an MSR partition has no volume and takes no letter")
-                .fix("MSR のコピーでは --letter は付けられません"),
+            Check::new("letter", Status::Fail, crate::lang::t("ドライブ文字", "Drive letter"), "an MSR partition has no volume and takes no letter")
+                .fix(crate::lang::t("MSR のコピーでは --letter は付けられません", "--letter cannot be used when copying an MSR")),
         );
     }
 
@@ -187,11 +196,19 @@ pub fn plan(
     // Bigger than the source is a grow (the NTFS is extended after the copy).
     plan.length = match size {
         None => {
-            checks.push(Check::new("size", Status::Ok, "サイズ", format!("{} (コピー元と同じ)", partops::mib(src.length))));
+            checks.push(Check::new(
+                "size",
+                Status::Ok,
+                crate::lang::t("サイズ", "Size"),
+                crate::tr!("{} (コピー元と同じ)", "{} (same as the source)", partops::mib(src.length)),
+            ));
             src.length
         }
         Some(0) => {
-            checks.push(Check::new("size", Status::Fail, "サイズ", "size is 0").fix("サイズはコピー元以上で指定してください"));
+            checks.push(
+                Check::new("size", Status::Fail, crate::lang::t("サイズ", "Size"), "size is 0")
+                    .fix(crate::lang::t("サイズはコピー元以上で指定してください", "give a size of at least the source's")),
+            );
             0
         }
         Some(v) if v < src.length => {
@@ -199,10 +216,10 @@ pub fn plan(
                 Check::new(
                     "size",
                     Status::Fail,
-                    "サイズ",
+                    crate::lang::t("サイズ", "Size"),
                     format!("--size {v} is smaller than the source partition ({})", partops::mib(src.length)),
                 )
-                .fix("コピー元より小さいサイズにはコピーできません"),
+                .fix(crate::lang::t("コピー元より小さいサイズにはコピーできません", "a copy cannot be smaller than the source")),
             );
             0
         }
@@ -212,11 +229,11 @@ pub fn plan(
                 checks.push(Check::new(
                     "size",
                     Status::Warn,
-                    "サイズ",
+                    crate::lang::t("サイズ", "Size"),
                     format!("{v} bytes is not a whole MiB; rounded up to {}", partops::mib(length)),
                 ));
             } else {
-                checks.push(Check::new("size", Status::Ok, "サイズ", partops::mib(length)));
+                checks.push(Check::new("size", Status::Ok, crate::lang::t("サイズ", "Size"), partops::mib(length)));
             }
             length
         }
@@ -226,15 +243,22 @@ pub fn plan(
             checks.push(Check::new(
                 "grow",
                 Status::Ok,
-                "拡張",
-                format!("コピー後に NTFS を {} へ拡張します (Resize-Partition)", partops::mib(plan.length)),
+                crate::lang::t("拡張", "Grow"),
+                crate::tr!(
+                    "コピー後に NTFS を {} へ拡張します (Resize-Partition)",
+                    "extends the NTFS to {} after the copy (Resize-Partition)",
+                    partops::mib(plan.length)
+                ),
             ));
         } else {
             checks.push(Check::new(
                 "grow",
                 Status::Warn,
-                "拡張",
-                "コピー元より大きなパーティションを作りますが、ファイルシステムが NTFS ではないため拡張されません",
+                crate::lang::t("拡張", "Grow"),
+                crate::lang::t(
+                    "コピー元より大きなパーティションを作りますが、ファイルシステムが NTFS ではないため拡張されません",
+                    "the partition is made bigger than the source, but its filesystem is not NTFS, so it is not extended",
+                ),
             ));
         }
     }
@@ -247,7 +271,7 @@ pub fn plan(
         checks.push(Check::new(
             "slot",
             Status::Fail,
-            "GPT スロット",
+            crate::lang::t("GPT スロット", "GPT slot"),
             format!("all {} partition entries are in use", partops::MAX_SLOTS),
         ));
     }
@@ -256,8 +280,11 @@ pub fn plan(
     checks.push(Check::new(
         "commit",
         Status::Ok,
-        "コミットの順序",
-        "GPT エントリはデータのコピーと検証が終わってから書き込まれます。途中で止まっても中途半端なパーティションは公開されず、未割り当て領域にコピー途中のデータが残るだけです",
+        crate::lang::t("コミットの順序", "Commit order"),
+        crate::lang::t(
+            "GPT エントリはデータのコピーと検証が終わってから書き込まれます。途中で止まっても中途半端なパーティションは公開されず、未割り当て領域にコピー途中のデータが残るだけです",
+            "the GPT entry is written only after the data is copied and verified; a run cut off midway publishes no half-done partition and only leaves partly copied data in unallocated space",
+        ),
     ));
 
     plan.checks = checks;

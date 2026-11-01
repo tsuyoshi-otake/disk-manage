@@ -79,10 +79,13 @@ pub fn check_stable(v: &str, s: &VolumeState) -> Result<(), String> {
 /// volume header), even with the volume locked and dismounted or the partition retyped —
 /// seen in the VMware test. The PreOS image runs without fvevol, so it can.
 pub fn move_refusal(v: &str) -> String {
-    format!(
+    crate::tr!(
         "{v} は BitLocker で暗号化されているため、Windows の実行中は移動できません (Windows の BitLocker ドライバが、暗号化ボリュームの領域への直接の書き込みを止めます)。\
          パーティションの移動を起動時実行で行えば (partmove move <ディスク> <パーティション> --to/--by … --preos、GUI では「パーティションを移動」→「再起動して実行」)、暗号化したまま移動できます。\
-         または先に解除してください: manage-bde -off {v} を実行し、manage-bde -status {v} が「暗号化は完全に解除されています」になるまで待つ"
+         または先に解除してください: manage-bde -off {v} を実行し、manage-bde -status {v} が「暗号化は完全に解除されています」になるまで待つ",
+        "{v} is encrypted with BitLocker, so it cannot be moved while Windows runs (the Windows BitLocker driver stops direct writes into an encrypted volume's range). \
+         Moved as a boot-time run (partmove move <disk> <partition> --to/--by … --preos; in the GUI \"Move partition\" -> \"Restart and run\"), it moves still encrypted. \
+         Or decrypt it first: run manage-bde -off {v} and wait until manage-bde -status {v} shows \"Fully Decrypted\""
     )
 }
 
@@ -91,10 +94,13 @@ pub fn move_refusal(v: &str) -> String {
 /// sealed to the boot state, a password one would wait at the prompt). Suspending them is
 /// the user's call; partmove never does it.
 pub fn protection_refusal(v: &str) -> String {
-    format!(
+    crate::tr!(
         "{v} の BitLocker の保護が有効です。移動のあとの起動で回復キーを求められないように、先に保護を一時停止してください: \
          manage-bde -protectors -disable {v} -RebootCount 2 (2 回の再起動のあと Windows が自動で保護を戻します。\
-         回復キーは manage-bde -protectors -get {v} で控えておいてください)"
+         回復キーは manage-bde -protectors -get {v} で控えておいてください)",
+        "BitLocker protection is on for {v}. So that the boot after the move does not ask for the recovery key, suspend it first: \
+         manage-bde -protectors -disable {v} -RebootCount 2 (Windows turns protection back on by itself after 2 restarts; \
+         note down the recovery key with manage-bde -protectors -get {v})"
     )
 }
 
@@ -102,8 +108,9 @@ pub fn protection_refusal(v: &str) -> String {
 /// an unlocked BitLocker volume like on plain NTFS): unlocked, and not mid-conversion.
 pub fn check_resizable(v: &str, s: &VolumeState) -> Result<(), String> {
     if s.locked {
-        return Err(format!(
-            "{v} の BitLocker がロックされています。ロックを解除してください (manage-bde -unlock {v} -RecoveryPassword <回復キー>)"
+        return Err(crate::tr!(
+            "{v} の BitLocker がロックされています。ロックを解除してください (manage-bde -unlock {v} -RecoveryPassword <回復キー>)",
+            "{v} is locked by BitLocker; unlock it (manage-bde -unlock {v} -RecoveryPassword <recovery key>)"
         ));
     }
     check_stable(v, s)
@@ -111,13 +118,15 @@ pub fn check_resizable(v: &str, s: &VolumeState) -> Result<(), String> {
 
 fn converting(v: &str, c: u32, pct: u32) -> String {
     match c {
-        2 | 4 => format!(
-            "{v} は BitLocker で暗号化している途中です ({pct}%)。manage-bde -status {v} が「完全に暗号化されています」になるまで待ってください (一時停止中なら manage-bde -resume {v})"
+        2 | 4 => crate::tr!(
+            "{v} は BitLocker で暗号化している途中です ({pct}%)。manage-bde -status {v} が「完全に暗号化されています」になるまで待ってください (一時停止中なら manage-bde -resume {v})",
+            "{v} is being encrypted by BitLocker ({pct}%); wait until manage-bde -status {v} shows \"Fully Encrypted\" (if paused, manage-bde -resume {v})"
         ),
-        3 | 5 => format!(
-            "{v} は BitLocker を解除している途中です (残り {pct}%)。manage-bde -status {v} が「暗号化は完全に解除されています」になるまで待ってください (一時停止中なら manage-bde -resume {v})"
+        3 | 5 => crate::tr!(
+            "{v} は BitLocker を解除している途中です (残り {pct}%)。manage-bde -status {v} が「暗号化は完全に解除されています」になるまで待ってください (一時停止中なら manage-bde -resume {v})",
+            "{v} is being decrypted by BitLocker ({pct}% left); wait until manage-bde -status {v} shows \"Fully Decrypted\" (if paused, manage-bde -resume {v})"
         ),
-        c => format!("{v} の BitLocker の変換状態が不明です ({c})"),
+        c => crate::tr!("{v} の BitLocker の変換状態が不明です ({c})", "{v} has an unknown BitLocker conversion status ({c})"),
     }
 }
 

@@ -878,6 +878,9 @@ ssdclone clone 0 N --decrypt --apply
 | 論理セクタサイズが違う複製 (512 ↔ 4Kn) | **拒否**。GPT と NTFS ブートセクタの LBA は論理セクタ単位のため |
 | Windows 10 | **一部のみ確認** (拒否はしない)。Windows 10 22H2 評価版は、デュアルブート VM の 2 つ目の OS として、partmove で動かしたパーティションからそのまま起動することを確認 (下記「デュアルブート」)。Windows 10 上で partmove・ssdclone・GUI を実行するのは未検証 |
 | Intel RST / VMD (RAID モード) 配下の NVMe | **未検証**。ディスク番号の列挙や IOCTL が通るか未確認 |
+| 表示言語 | **日本語・英語**。GUI と CLI のメッセージ (事前チェックの項目名・理由・対処、エラー) は Windows の表示言語が日本語なら日本語、それ以外は英語。環境変数 `DISK_MANAGE_LANG=ja` / `en` で固定できる (GUI は自分の言語をこの変数で CLI に渡す)。`--json` のキー・チェックの `id`・`code` は言語によらず同じ |
+| BIOS (レガシー) 起動の PC | **起動時実行と WinPE ブートメディアは対応しない** (UEFI のみ)。BIOS で起動するシステムディスクは MBR で、MBR ディスクはそもそも移動・複製の対象外のため、BIOS 用の起動経路だけ用意しても使える場面がない。Windows 11 は UEFI 必須でもある。稼働中の Windows からデータディスクを操作する機能は、ファームウェアによらず使える |
+| ARM64 (Windows on ARM) | **対応しない** (x64 バイナリのみ配布)。ARM64 の実機・VM での試験環境がなく、WinRE / ブートファイル (`bootaa64.efi`) の扱いも別になるため。x64 エミュレーションでの動作も未検証。要望があれば Issue へ |
 | 物理ディスク全般 | **実績は少数**。SATA SSD 480 GB のシステムディスクで `allocate` が GUI (D: → C: 19 GiB) と CLI (20 GiB) で完了。USB カードリーダーの 32 GB SD カードで `partmove move`・`allocate`・`ssdclone` (宛先、データの複製のみ) が完了 (下記「実機」)。起動時実行と WinPE ブートメディア、`ssdclone` で複製したシステムディスクからの起動、NVMe は物理環境で未検証 (#57)。VHDX と VMware 仮想ディスクでは検証済み |
 
 # 検証
@@ -911,6 +914,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | BitLocker ボリュームの縮小・拡張、Windows 実行中の移動の拒否 | — | ✅ データ | — | 実験的。暗号化したまま -128M/+128M、ロック中は拒否、実行中の移動 (dry run も) は何も書かずに拒否、解除後にハッシュ一致 (`preos-test.ps1 -Stage bde`)。fvevol が生書き込みを止めることも VMware で確認 |
 | BitLocker ボリュームを暗号化したまま起動時実行で移動 | — | ✅ データ / C: | — | 実験的。Data (回復パスワード) を +256 MiB → 元の回復キーでロック解除・ハッシュ一致・NoErrorsFound (`-Stage bdemove`)。C: (パスワード保護、TPM なし) を暗号化したまま縮小 → 保護が有効な間は拒否 → 一時停止して +256 MiB → 移動後の C: から起動・FullyEncrypted・ハッシュ一致・NoErrorsFound・WinRE 有効 → 拡張して暗号化完了 → 解除 (`-Stage bdec`) |
 | 診断情報の収集 (`diag`) | — | ✅ | — | 起動時実行を予約した状態で zip を作成 → 一覧・ログ・BCD・PreOS のキューが揃い、集められなかったファイルなし、ディスクのシリアル番号・コンピューター名が残っていない、`--json`、既存の `--out` は上書きせず拒否 (`-Stage diag`)。GUI でもログ画面の「診断ファイルを作る」→ 管理者として実行され、zip のパスと件数が表示され、ユーザー名も残らないことを確認 (`dualboot-test.ps1 -Stage diaggui`)。伏せ字の規則は PBT でも検証 |
+| 表示言語 (日本語・英語) | — | ✅ | — | 英語版 Windows 11 の VM で、GUI がそのまま英語で起動し、ログ画面の「診断ファイルを作る」が通って画面に日本語が残っていない (`-Stage diaggui -GuiLang en`)。`DISK_MANAGE_LANG=ja` では同じ VM で日本語になる (GUI の VM テストはこれで日本語の文言を照合)。モック UI の全 82 画面を英語で表示して日本語が残らないこと、英語モードの CLI のチェック・BitLocker の案内に日本語が残らないこと (`tests/lang_en.rs`) も確認 |
 | VSS スナップショット | ✅ | ✅ | ✅ 読み取りのみ | 実機は X: (HDD) で `examples/vss_probe.rs` |
 | MBR ⇔ GPT 変換 (`convert`) | ✅ 512e / 4Kn | — | — | プライマリ + 論理 ×2 の往復、両方向の途中クラッシュ → 再実行で完了、ハッシュ + chkdsk。クラッシュ安全性と変換規則は PBT でも検証 (下記) |
 | パーティション/ディスクの消去 (`wipe`)、削除パーティションの復旧 (`recover`) | ✅ | — | — | 削除した NTFS を速い/deep スキャンで検出 (信頼度 high・ラベル) → 新 GUID で復旧 → ハッシュ + chkdsk。パーティションの `wipe --verify --trim` (VHDX で TRIM 実行)、ディスク全体の wipe でテーブルも消滅。消去範囲・検出・拒否ルールは PBT でも検証 |
@@ -1090,7 +1094,7 @@ tests/                         PBT (Rust) と VHDX / VMware の結合テスト (
   (上記「検証」) で確かめたことを書き添えてください。
 - **手伝ってほしいこと:** 「まだできないこと」に挙げた機能 (システムディスクの MBR ⇔ GPT 変換など)、
   コード署名 ([#8](../../issues/8))、
-  Windows 10・NVMe (RST / VMD)・4Kn の物理ディスクでの検証、英語版の README と GUI。
+  Windows 10・NVMe (RST / VMD)・4Kn の物理ディスクでの検証、英語版の README、英語 UI の文言の改善。
 
 # ライセンス
 

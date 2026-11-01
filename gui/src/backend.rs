@@ -81,7 +81,7 @@ fn find_cli(name: &str) -> Option<PathBuf> {
 
 fn spawn(exe: &str, args: &[String]) -> Result<Child, String> {
     let path = find_cli(exe).ok_or_else(|| {
-        format!("{exe} が見つかりません (disk-manage-gui.exe と同じフォルダに置いてください)")
+        crate::tr!("{exe} が見つかりません (disk-manage-gui.exe と同じフォルダに置いてください)", "{exe} not found (put it in the same folder as disk-manage-gui.exe)")
     })?;
     let mut cmd = Command::new(path);
     cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::piped());
@@ -90,7 +90,7 @@ fn spawn(exe: &str, args: &[String]) -> Result<Child, String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(NO_WINDOW);
     }
-    cmd.spawn().map_err(|e| format!("{exe} の起動に失敗しました: {e}"))
+    cmd.spawn().map_err(|e| crate::tr!("{exe} の起動に失敗しました: {e}", "could not start {exe}: {e}"))
 }
 
 /// Run a command to completion and reduce its stdout lines into one answer:
@@ -102,7 +102,7 @@ where
 {
     let out = spawn(exe, &args)?
         .wait_with_output()
-        .map_err(|e| format!("{exe} の出力の読み取りに失敗しました: {e}"))?;
+        .map_err(|e| crate::tr!("{exe} の出力の読み取りに失敗しました: {e}", "could not read the output of {exe}: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
     let lines: Vec<Line> = text.lines().map(cli::parse_line).collect();
     match reduce(lines) {
@@ -129,7 +129,7 @@ fn run_oneshot(exe: &str, args: Vec<String>) -> Result<Value, String> {
 fn start_run(app: &AppHandle, state: &State<'_, AppState>, exe: &str, args: Vec<String>) -> Result<(), String> {
     let mut guard = state.child.lock().unwrap();
     if guard.is_some() {
-        return Err("ほかの操作を実行中です".into());
+        return Err(crate::lang::t("ほかの操作を実行中です", "another operation is running").into());
     }
     // the journal's parent dir: a mid-run journal write must not fail because
     // %ProgramData%\disk-manage does not exist yet
@@ -237,7 +237,7 @@ pub async fn preos_status() -> Result<Value, String> {
 #[tauri::command]
 pub async fn preos_cancel(state: State<'_, AppState>) -> Result<Value, String> {
     if running(&state) {
-        return Err("ほかの操作を実行中です".into());
+        return Err(crate::lang::t("ほかの操作を実行中です", "another operation is running").into());
     }
     tauri::async_runtime::spawn_blocking(|| run_oneshot_with("partmove.exe", cli::preos_args("cancel"), cli::event_or_doc))
         .await
@@ -249,7 +249,7 @@ pub async fn preos_cancel(state: State<'_, AppState>) -> Result<Value, String> {
 #[tauri::command]
 pub async fn preos_rearm(state: State<'_, AppState>) -> Result<Value, String> {
     if running(&state) {
-        return Err("ほかの操作を実行中です".into());
+        return Err(crate::lang::t("ほかの操作を実行中です", "another operation is running").into());
     }
     tauri::async_runtime::spawn_blocking(|| run_oneshot_with("partmove.exe", cli::preos_args("rearm"), cli::event_or_doc))
         .await
@@ -440,7 +440,7 @@ pub async fn plan_recover(disk: u32, deep: bool, pick: u64, allow_system: Option
 #[tauri::command]
 pub async fn align_check(state: State<'_, AppState>, disk: u32) -> Result<Value, String> {
     if running(&state) {
-        return Err("ほかの操作を実行中です".into());
+        return Err(crate::lang::t("ほかの操作を実行中です", "another operation is running").into());
     }
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", cli::align_check_args(disk)))
         .await
@@ -461,7 +461,7 @@ pub async fn plan_prop(disk: u32, partition: u32, op: cli::PropOp, allow_system:
 #[tauri::command]
 pub async fn run_prop(state: State<'_, AppState>, disk: u32, partition: u32, op: cli::PropOp, allow_system: Option<bool>) -> Result<Value, String> {
     if running(&state) {
-        return Err("ほかの操作を実行中です".into());
+        return Err(crate::lang::t("ほかの操作を実行中です", "another operation is running").into());
     }
     let args = cli::prop_args(disk, partition, &op, true, allow_system.unwrap_or(false))?;
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
@@ -521,7 +521,7 @@ pub async fn force_exit(app: AppHandle, state: State<'_, AppState>) -> Result<()
 #[tauri::command]
 pub async fn fix_pagefile(state: State<'_, AppState>, letters: Vec<String>) -> Result<Value, String> {
     if running(&state) {
-        return Err("ほかの操作を実行中です".into());
+        return Err(crate::lang::t("ほかの操作を実行中です", "another operation is running").into());
     }
     let args = cli::pagefile_off_args(&letters)?;
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
@@ -535,7 +535,7 @@ pub async fn fix_pagefile(state: State<'_, AppState>, letters: Vec<String>) -> R
 #[tauri::command]
 pub async fn fix_hibernation(state: State<'_, AppState>) -> Result<Value, String> {
     if running(&state) {
-        return Err("ほかの操作を実行中です".into());
+        return Err(crate::lang::t("ほかの操作を実行中です", "another operation is running").into());
     }
     tauri::async_runtime::spawn_blocking(|| run_oneshot("partmove.exe", cli::hibernate_off_args()))
         .await
@@ -548,7 +548,7 @@ pub async fn fix_hibernation(state: State<'_, AppState>) -> Result<Value, String
 #[tauri::command]
 pub async fn delete_shadows(state: State<'_, AppState>, volume: String) -> Result<Value, String> {
     if running(&state) {
-        return Err("ほかの操作を実行中です".into());
+        return Err(crate::lang::t("ほかの操作を実行中です", "another operation is running").into());
     }
     let args = cli::shadows_delete_args(&volume)?;
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
@@ -568,10 +568,10 @@ fn shutdown_exe(args: &[String], what: &str) -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(NO_WINDOW);
     }
-    let out = cmd.output().map_err(|e| format!("shutdown.exe を起動できません: {e}"))?;
+    let out = cmd.output().map_err(|e| crate::tr!("shutdown.exe を起動できません: {e}", "could not start shutdown.exe: {e}"))?;
     if !out.status.success() {
         let why = String::from_utf8_lossy(&out.stderr);
-        return Err(format!("{what}できませんでした: {}", why.trim()));
+        return Err(crate::tr!("{what}できませんでした: {}", "could not {what}: {}", why.trim()));
     }
     Ok(())
 }
@@ -581,11 +581,14 @@ fn shutdown_exe(args: &[String], what: &str) -> Result<(), String> {
 #[tauri::command]
 pub async fn reboot(state: State<'_, AppState>) -> Result<u32, String> {
     if running(&state) {
-        return Err("実行中の操作があるため再起動できません".into());
+        return Err(crate::lang::t("実行中の操作があるため再起動できません", "cannot restart while an operation is running").into());
     }
     shutdown_exe(
-        &cli::restart_args(REBOOT_DELAY_S, "disk-manage: ページファイルの設定を反映するため再起動します"),
-        "再起動",
+        &cli::restart_args(REBOOT_DELAY_S, crate::lang::t(
+            "disk-manage: ページファイルの設定を反映するため再起動します",
+            "disk-manage: restarting to apply the pagefile setting",
+        )),
+        crate::lang::t("再起動", "restart"),
     )?;
     Ok(REBOOT_DELAY_S)
 }
@@ -601,11 +604,14 @@ pub const PREOS_REBOOT_DELAY_S: u32 = 10;
 #[tauri::command]
 pub async fn reboot_preos(state: State<'_, AppState>) -> Result<u32, String> {
     if running(&state) {
-        return Err("実行中の操作があるため再起動できません".into());
+        return Err(crate::lang::t("実行中の操作があるため再起動できません", "cannot restart while an operation is running").into());
     }
     shutdown_exe(
-        &cli::restart_args(PREOS_REBOOT_DELAY_S, "disk-manage: 起動時実行 (PreOS) のため再起動します"),
-        "再起動",
+        &cli::restart_args(PREOS_REBOOT_DELAY_S, crate::lang::t(
+            "disk-manage: 起動時実行 (PreOS) のため再起動します",
+            "disk-manage: restarting for the boot-time run (PreOS)",
+        )),
+        crate::lang::t("再起動", "restart"),
     )?;
     Ok(PREOS_REBOOT_DELAY_S)
 }
@@ -613,13 +619,13 @@ pub async fn reboot_preos(state: State<'_, AppState>) -> Result<u32, String> {
 /// Take back a restart `reboot` scheduled (`shutdown /a`).
 #[tauri::command]
 pub async fn cancel_reboot() -> Result<(), String> {
-    shutdown_exe(&["/a".to_string()], "再起動の取り消し")
+    shutdown_exe(&["/a".to_string()], crate::lang::t("再起動の取り消し", "cancel the restart"))
 }
 
 #[tauri::command]
 pub async fn open_logs() -> Result<(), String> {
     let dir = logs_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| format!("ログフォルダを作れません: {e}"))?;
+    std::fs::create_dir_all(&dir).map_err(|e| crate::tr!("ログフォルダを作れません: {e}", "could not create the log folder: {e}"))?;
     let mut cmd = Command::new("explorer.exe");
     cmd.arg(&dir);
     #[cfg(windows)]
@@ -627,7 +633,7 @@ pub async fn open_logs() -> Result<(), String> {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(NO_WINDOW);
     }
-    cmd.spawn().map_err(|e| format!("ログフォルダを開けません: {e}"))?;
+    cmd.spawn().map_err(|e| crate::tr!("ログフォルダを開けません: {e}", "could not open the log folder: {e}"))?;
     Ok(())
 }
 
@@ -636,10 +642,10 @@ pub async fn open_logs() -> Result<(), String> {
 #[tauri::command]
 pub async fn make_diag(state: State<'_, AppState>) -> Result<Value, String> {
     if running(&state) {
-        return Err("ほかの操作を実行中です".into());
+        return Err(crate::lang::t("ほかの操作を実行中です", "another operation is running").into());
     }
     let dir = program_data_dir().join("diag");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("{} を作れません: {e}", dir.display()))?;
+    std::fs::create_dir_all(&dir).map_err(|e| crate::tr!("{} を作れません: {e}", "could not create {}: {e}", dir.display()))?;
     let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
     let out = dir.join(format!("disk-manage-diag-{secs}.zip"));
     let args = cli::diag_args(&out);

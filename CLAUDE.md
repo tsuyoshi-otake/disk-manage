@@ -69,6 +69,11 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     reach the system store — and the launch files open an interactive shell, never run
     a queue or reboot. main.rs shares the PreOS copy -> mount -> inject -> commit WIM
     staging, and writes every payload via `<dest>.tmp` + durable rename, BCD last.
+  - `lang.rs`: the message language (#64): `DISK_MANAGE_LANG=ja|en`, else the Windows
+    display language; Japanese until `init` (so tests run in Japanese). User-visible text is
+    `lang::t("ja", "en")` / `tr!("ja {x}", "en {x}")`; ids, codes and machine formats
+    (journals, queues) never go through it. The GUI (gui/src/lang.rs, gui/ui/strings.js `T`)
+    uses the same rule and exports the variable to the CLIs it starts.
   - `confirm.rs`, `runlog.rs`: the `--apply` gate (target identity + typed token, `--yes`)
     and the run log.
 - `src/win.rs`: every Win32 call (disk/volume IOCTLs, volume bitmap, retrieval pointers,

@@ -8,6 +8,10 @@
 # C:\ssdtest\shots\vm-diag-*.png. Windows PowerShell 5.1.
 $dir = 'C:\ssdtest'
 $shots = "$dir\shots"
+# gui-launch.ps1 starts the GUI in this language (#64); 'en' also checks that no
+# Japanese is left on the screens the run visits
+$lang = 'ja'
+if (Test-Path "$dir\gui-lang.txt") { $lang = (Get-Content "$dir\gui-lang.txt" -Raw).Trim() }
 New-Item -ItemType Directory -Force $shots | Out-Null
 $com = $null
 try { $com = New-Object System.IO.Ports.SerialPort 'COM1', 115200; $com.Open() } catch { $com = $null }
@@ -104,7 +108,11 @@ try {
     Start-Sleep 1
     Shot 'vm-diag-1-logs'
     Click 'make-diag' | Out-Null
-    $ok = '個のファイルをまとめました'; $bad = '診断ファイルを作れませんでした'
+    if ($lang -eq 'en') {
+        $ok = 'The zip is selected in File Explorer'; $bad = 'Could not create the diagnostics file'; $missing = 'could not be collected'
+    } else {
+        $ok = '個のファイルをまとめました'; $bad = '診断ファイルを作れませんでした'; $missing = '集められず'
+    }
     if (-not (Wait-Expr "document.body.innerText.includes('$ok') || document.body.innerText.includes('$bad')" 300)) {
         Shot 'vm-diag-9-stuck'
         Done "FAILED: no result after 5 min. Page: $(Text '#app')"
@@ -117,7 +125,14 @@ try {
     if ($zip.Count -ne 1) { Done "FAILED: expected one new zip in $out, found $($zip.Count)" }
     $zip = $zip[0]
     if ($page -notmatch [regex]::Escape($zip.Name)) { Done "FAILED: the GUI does not name $($zip.Name)" }
-    if ($page -match '集められず') { Done "FAILED: the GUI reports files not collected: $page" }
+    if ($page -match $missing) { Done "FAILED: the GUI reports files not collected: $page" }
+    if ($lang -eq 'en') {
+        # the whole window: nav, title bar, logs screen, the result line
+        $all = Eval 'document.body.innerText'
+        $jp = [regex]::Matches($all, '[぀-ヿ㐀-鿿ｦ-ﾟ]+') | ForEach-Object Value | Select-Object -Unique
+        if ($jp) { Done "FAILED: Japanese left in the English UI: $($jp -join ' | ')" }
+        Say 'en: no Japanese in the window'
+    }
     Say "zip: $($zip.FullName) ($($zip.Length) bytes)"
     $x = "$dir\diag-gui"
     Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $x

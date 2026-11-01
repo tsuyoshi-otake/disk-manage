@@ -2183,6 +2183,11 @@ pub fn volume_device(disk: u32, start: u64) -> Result<Option<String>, String> {
     Ok(None)
 }
 
+/// The user's Windows display language (a LANGID), for `lang::init`.
+pub fn ui_language() -> u16 {
+    unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

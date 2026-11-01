@@ -2,7 +2,7 @@
 // rearm actions behind their confirmations, and the restart choice shared by
 // the banner and the move wizard's queued screen. Every action re-reads the
 // status afterwards — the CLI's doc stays the one source of truth.
-import { S } from './strings.js';
+import { S, T } from './strings.js';
 import { icon } from './icons.js';
 import { h, btn, callout, simpleDialog } from './components.js';
 import { invoke, isMock } from './backend.js';
@@ -118,14 +118,14 @@ export function preosBanner(ctx) {
     case 'done': {
       kind = 'ok'; ic = 'check'; title = S.preos.bannerDoneTitle;
       const r = s.result;
-      body = r ? `${r.time ?? ''} — ${r.steps_done}/${r.steps_total} ステップ${r.message ? ` — ${r.message}` : ''}` : '';
+      body = r ? `${r.time ?? ''} — ${r.steps_done}/${r.steps_total} ${T('ステップ', 'steps')}${r.message ? ` — ${r.message}` : ''}` : '';
       actions = [btn(S.preos.dismiss, { test: 'preos-dismiss', onclick: dismiss })];
       break;
     }
     case 'failed': {
       kind = 'danger'; ic = 'error'; title = S.preos.bannerFailedTitle;
       const r = s.result;
-      body = `${r ? `${r.time ?? ''} — ${r.steps_done}/${r.steps_total} ステップ — ` : ''}${r?.message ?? ''} ${s.journal ? S.preos.failedInFlight : S.preos.failedClear} ${S.preos.runlogHint}`;
+      body = `${r ? `${r.time ?? ''} — ${r.steps_done}/${r.steps_total} ${T('ステップ', 'steps')} — ` : ''}${r?.message ?? ''} ${s.journal ? S.preos.failedInFlight : S.preos.failedClear} ${S.preos.runlogHint}`;
       // a journal left behind = a move still half done: fix the cause, then
       // re-arm (the CLI drops result.txt) — cancelling is refused. Without one
       // the reservation is only in the way of the next: cancel clears it.
