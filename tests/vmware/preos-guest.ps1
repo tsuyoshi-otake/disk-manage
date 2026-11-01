@@ -16,6 +16,7 @@
 # bdemove-1   -> encrypt Data, online move refused, queue +256MiB --preos -> restart -> [PreOS] -> bdemove-2 -> off
 # bdec-1      -> encrypt C:, shrink it, move refused while protected, suspend, queue C: +256MiB -> restart
 #             -> [PreOS moves the encrypted C:] -> bdec-2 (boots from it, extend, decrypt) -> off
+# diag-1      -> queue a move, `partmove diag` (files present, secrets gone, --json, no overwrite), cancel -> off
 param([string]$Event = 'startup')
 $ErrorActionPreference = 'Continue'
 $dir = 'C:\ssdtest'
@@ -583,7 +584,52 @@ switch ($mode) {
         Wait-Bde 'C:' 'FullyDecrypted' 90
         Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\FVE' -Recurse -Force -ErrorAction SilentlyContinue
         Start-Sleep 30
+        Set-Content -Encoding ascii "$dir\mode" 'diag-1'
         Say 'PHASE bdec OK'
+        Off
+    }
+    'diag-1' {
+        # with a queue on the ESP, so the bundle carries the PreOS files too
+        $dp = DataPart
+        Pm move $dp.Disk $dp.Part.PartitionNumber --by +128M --preos --apply --yes --allow-system-disk
+        if ((Status) -notmatch 'queued') { Fail "not queued" }
+        $zip = "$dir\diag.zip"; $out = "$dir\diag"
+        Remove-Item -Recurse -Force -ErrorAction SilentlyContinue $zip, $out, "$dir\diag2.zip"
+        $o = & $pm diag --out $zip 2>&1
+        if ($LASTEXITCODE -ne 0 -or -not (Test-Path $zip)) { Show $o; Fail "diag failed (exit $LASTEXITCODE)" }
+        Show $o
+        Expand-Archive -Path $zip -DestinationPath $out
+        $files = @(Get-ChildItem -Recurse -File $out | ForEach-Object { $_.FullName.Substring($out.Length + 1) })
+        Say "bundle: $($files -join ', ')"
+        $want = 'manifest.txt', 'system.txt', 'disks.txt', 'disks.json', 'list-0.txt', 'preos-status.txt',
+            'bcdedit-enum-all.txt', 'reagentc-info.txt', 'manage-bde-status.txt', 'partitions.txt', 'volumes.txt',
+            'logs\partmove.log'
+        foreach ($w in $want) { if ($files -notcontains $w) { Fail "bundle lacks $w" } }
+        if (-not ($files -like 'preos-queue\*')) { Fail 'bundle lacks the PreOS queue files' }
+        $man = Get-Content -Raw "$out\manifest.txt"
+        if ($man -match 'not collected') { Fail "files not collected:`n$man" }
+        if ((Get-Content -Raw "$out\preos-status.txt") -notmatch 'queued') { Fail 'preos-status.txt does not show the queue' }
+        if ((Get-Content -Raw "$out\system.txt") -notmatch 'elevated: True') { Fail 'system.txt: not elevated?' }
+        # what must not leave the machine
+        $serials = @(Get-PhysicalDisk | ForEach-Object { "$($_.SerialNumber)".Trim() } | Where-Object { $_.Length -ge 3 })
+        $secrets = $serials + @($env:COMPUTERNAME)
+        foreach ($s in $secrets) {
+            $hit = Get-ChildItem -Recurse -File $out | Select-String -SimpleMatch -List $s
+            if ($hit) { Fail "secret '$s' left in $($hit.Path -join ', ')" }
+        }
+        if (-not (Select-String -Quiet -SimpleMatch '<serial' "$out\disks.txt")) { Fail 'disks.txt: serial not replaced' }
+        Say "no serial ($($serials -join ', ')) or computer name in the bundle"
+        # --json: one diag event naming the zip
+        $j = & $pm diag --out "$dir\diag2.zip" --json 2>&1
+        $ev = $j | ForEach-Object { try { $_ | ConvertFrom-Json } catch { } } | Where-Object { $_.event -eq 'diag' }
+        if (-not $ev -or -not (Test-Path "$dir\diag2.zip") -or $ev.files.Count -lt $want.Count) { Show $j; Fail 'diag --json: no diag event' }
+        # an existing --out is refused, nothing overwritten
+        $len = (Get-Item $zip).Length
+        $null = & $pm diag --out $zip 2>&1
+        if ($LASTEXITCODE -eq 0 -or (Get-Item $zip).Length -ne $len) { Fail 'diag overwrote an existing --out' }
+        Pm preos --cancel
+        if ((Status) -notmatch 'no PreOS queue') { Fail 'still queued after --cancel' }
+        Say 'PHASE diag OK'
         Off
     }
     default { Fail "unknown mode $mode" }

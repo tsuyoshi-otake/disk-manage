@@ -588,6 +588,16 @@ export const S = {
     open: 'ログフォルダを開く',
     path: '場所',
   },
+  diag: {
+    title: '問題を報告',
+    body: '調査に必要な情報 (ディスクの配置・実行ログ・ジャーナル・起動時実行の記録・BCD・回復環境の状態) を 1 つの zip にまとめます。ディスクのシリアル番号・ユーザー名・コンピューター名は伏せ字にします。ディスクには何も書き込みません。',
+    make: '診断ファイルを作る',
+    busy: '集めています (1 分ほどかかります)…',
+    done: (n, missing) => `${n} 個のファイルをまとめました${missing ? ` (${missing} 個は集められず、理由を manifest.txt に記録)` : ''}。エクスプローラーで zip を選んだ状態にしてあります。`,
+    attach: 'GitHub の Issue に添付してください:',
+    issueUrl: 'https://github.com/tsuyoshi-otake/disk-manage/issues/new',
+    failed: '診断ファイルを作れませんでした',
+  },
   errors: {
     loadFailed: 'ディスク情報を読み取れませんでした',
     cliMissing: 'partmove.exe / ssdclone.exe が見つかりません。disk-manage-gui.exe と同じフォルダに置いてください。',

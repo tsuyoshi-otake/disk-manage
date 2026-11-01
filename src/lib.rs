@@ -9,6 +9,8 @@ pub mod bitlocker;
 /// bounded waits: steps that can hang on a busy system give up with an error (#60)
 pub mod deadline;
 pub mod clone;
+/// `diag`: the problem-report bundle and its redaction (#62)
+pub mod diag;
 pub mod engine;
 pub mod gpt;
 pub mod guid;

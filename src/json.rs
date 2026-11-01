@@ -177,6 +177,26 @@ pub fn event(name: &str) -> Obj {
     o
 }
 
+/// `{"event":"diag","zip":…,"files":[{"name","what","bytes","error"}]}` — the bundle `diag`
+/// wrote (#62); `bytes` is null and `error` says why for a file that could not be collected.
+pub fn diag_event(zip: &str, entries: &[crate::diag::Entry]) -> Obj {
+    let files = entries
+        .iter()
+        .map(|e| {
+            let mut o = Obj::new();
+            o.str("name", &e.name).str("what", &e.what);
+            match &e.result {
+                Ok(n) => o.num("bytes", *n).opt_str("error", None),
+                Err(w) => o.opt_num("bytes", None).str("error", w),
+            };
+            Val::Obj(o.0)
+        })
+        .collect();
+    let mut o = event("diag");
+    o.str("zip", zip).arr("files", files);
+    o
+}
+
 /// `{"version":1,"error":"…"}` — how a listing command reports a failure.
 pub fn error_doc(msg: &str) -> Obj {
     let mut o = doc();

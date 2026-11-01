@@ -663,6 +663,36 @@ FAT32 ボリューム (システムディスク以外のものだけ選べる)�
 を付けて作ったときだけ、起動時に全ドライブの `\media-test.cmd` を探して実行する
 テスト用フックが入る (VMware テスト専用。普段使いのメディアでは付けないこと)。
 
+## 診断情報 (`partmove diag`) — バグ報告用
+
+```
+partmove diag [--out <zip>] [--json]
+```
+
+調べるだけで何も書き換えない (ディスク・BCD・回復環境のどれにも書き込まない)。
+管理者で実行すると、次をまとめた zip を作る (既定はカレントフォルダの
+`disk-manage-diag-<日時>.zip`。GUI ではログ画面「問題を報告」の「診断ファイルを作る」から
+`%ProgramData%\disk-manage\diag\` に作られ、エクスプローラーで表示される)。
+
+| ファイル | 内容 |
+|---|---|
+| `manifest.txt` | partmove のバージョン、作成日時、各ファイルの説明と大きさ (取れなかったものは理由) |
+| `system.txt` | Windows のエディション・ビルド、ファームウェア (UEFI/BIOS)、WinPE か、管理者か、ロケール |
+| `disks.txt` / `disks.json` / `list-<N>.txt` | `partmove disks` (`--json`) と各ディスクの `partmove list` |
+| `preos-status.txt` | `partmove preos --status` (実行ログ込み) |
+| `bcdedit-enum-all.txt` / `reagentc-info.txt` / `manage-bde-status.txt` | BCD・回復環境・BitLocker の状態 |
+| `partitions.txt` / `volumes.txt` | `Get-Partition` / `Get-Volume` |
+| `logs/`・`programdata/` | `%ProgramData%\disk-manage` の実行ログ、ジャーナル、状態ファイル (8 MiB を超えるものは末尾だけ) |
+| `cwd/partmove.journal` | カレントフォルダのジャーナル (あれば) |
+| `preos-queue/` | PreOS キュー (ESP 上の queue / journal / result / run.log など。予約があるときだけ) |
+
+**伏せ字:** ディスクのシリアル番号は `<serial-1>` などに、ユーザー名 (`\Users\<名前>` を含む)
+は `<user>` に、コンピューター名は `<computer>` に置き換えてから zip に入れる。ボリュームの
+GUID やパーティションの大きさ、BitLocker の保護機能の ID などはそのまま残るので、気になる
+場合は貼る前に zip の中身を確かめてほしい (回復パスワードそのものは含まれない)。
+各コマンドには時間制限があり (Windows のツールは 2 分、partmove 自身の一覧は約 7 分)、
+固まったものはエラーとして manifest に書かれ、残りはそのまま集める。
+
 ## 安全設計
 
 | 仕組み | 理由 |
@@ -880,6 +910,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | BitLocker のデータボリュームを暗号化したまま複製 (`ssdclone`) | — | ✅ データ | — | 実験的。ロックして丸ごとコピー → 複製から起動し、元の回復キーでロック解除・ハッシュ一致 (`boot-test.ps1 -BitLocker keep`) |
 | BitLocker ボリュームの縮小・拡張、Windows 実行中の移動の拒否 | — | ✅ データ | — | 実験的。暗号化したまま -128M/+128M、ロック中は拒否、実行中の移動 (dry run も) は何も書かずに拒否、解除後にハッシュ一致 (`preos-test.ps1 -Stage bde`)。fvevol が生書き込みを止めることも VMware で確認 |
 | BitLocker ボリュームを暗号化したまま起動時実行で移動 | — | ✅ データ / C: | — | 実験的。Data (回復パスワード) を +256 MiB → 元の回復キーでロック解除・ハッシュ一致・NoErrorsFound (`-Stage bdemove`)。C: (パスワード保護、TPM なし) を暗号化したまま縮小 → 保護が有効な間は拒否 → 一時停止して +256 MiB → 移動後の C: から起動・FullyEncrypted・ハッシュ一致・NoErrorsFound・WinRE 有効 → 拡張して暗号化完了 → 解除 (`-Stage bdec`) |
+| 診断情報の収集 (`diag`) | — | ✅ | — | 起動時実行を予約した状態で zip を作成 → 一覧・ログ・BCD・PreOS のキューが揃い、集められなかったファイルなし、ディスクのシリアル番号・コンピューター名が残っていない、`--json`、既存の `--out` は上書きせず拒否 (`-Stage diag`)。GUI でもログ画面の「診断ファイルを作る」→ 管理者として実行され、zip のパスと件数が表示され、ユーザー名も残らないことを確認 (`dualboot-test.ps1 -Stage diaggui`)。伏せ字の規則は PBT でも検証 |
 | VSS スナップショット | ✅ | ✅ | ✅ 読み取りのみ | 実機は X: (HDD) で `examples/vss_probe.rs` |
 | MBR ⇔ GPT 変換 (`convert`) | ✅ 512e / 4Kn | — | — | プライマリ + 論理 ×2 の往復、両方向の途中クラッシュ → 再実行で完了、ハッシュ + chkdsk。クラッシュ安全性と変換規則は PBT でも検証 (下記) |
 | パーティション/ディスクの消去 (`wipe`)、削除パーティションの復旧 (`recover`) | ✅ | — | — | 削除した NTFS を速い/deep スキャンで検出 (信頼度 high・ラベル) → 新 GUID で復旧 → ハッシュ + chkdsk。パーティションの `wipe --verify --trim` (VHDX で TRIM 実行)、ディスク全体の wipe でテーブルも消滅。消去範囲・検出・拒否ルールは PBT でも検証 |
@@ -1048,9 +1079,10 @@ tests/                         PBT (Rust) と VHDX / VMware の結合テスト (
 
 バグ報告・機能の要望・プルリクエストを歓迎します。日本語でも英語でも構いません。
 
-- **バグ報告:** [Issues](../../issues) へ。実行ログ (`%ProgramData%\disk-manage\logs\*.log`)、
-  `partmove disks` の出力、GUI ならスクリーンショットを添えてもらえると原因を追いやすくなります。
-  シリアル番号など伏せたい情報は消してから貼ってください。
+- **バグ報告:** [Issues](../../issues) へ。管理者の PowerShell で `partmove diag` を実行
+  (GUI ならログ画面の「診断ファイルを作る」) してできた zip を添えてもらえると原因を追いやすくなります
+  (シリアル番号・ユーザー名・コンピューター名は伏せ字済み。中身は上記「診断情報」)。
+  GUI ならスクリーンショットも。
 - **実機での結果:** 物理ディスクでの実績がまだ少ないので、成功・失敗どちらの報告も助かります
   (ディスクの種類、パーティションの並び、使った機能、所要時間)。
 - **プルリクエスト:** 小さな修正はそのまま、大きな変更は先に Issue で方針を相談してください。
