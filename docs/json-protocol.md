@@ -12,6 +12,10 @@ The machine interface of `partmove` and `ssdclone`, for the GUI (`GUI-SPEC.md`, 
 - Every document has `"version": 1`. Every event has `"event": "<name>"`.
 - No human text on stdout in `--json` mode. Text that cannot be a protocol event (the run-log
   path, disk identity blocks) goes to stderr.
+- Human-readable strings (`message`, a check's `name`/`detail`/`fix`, warnings) are in the
+  message language: `DISK_MANAGE_LANG=ja|en`, else the Windows display language (Japanese ->
+  ja, anything else -> en). Keys, check `id`s, `code` values and enum strings never change with
+  it; consumers must match on those, not on text.
 - Sizes, offsets and byte counts are integers in **bytes**. Never formatted strings.
 - Durations are integer seconds; `rate` fields are integer bytes/second.
 - Field order is fixed as documented here (the emitter keeps insertion order), but consumers

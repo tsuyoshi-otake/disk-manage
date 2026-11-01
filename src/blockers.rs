@@ -73,16 +73,27 @@ pub struct Facts {
 /// The remedy the shrink check's fix text points at, shared by allocate and
 /// resize: removing a blocker only *may* lower the floor — NTFS metadata the
 /// diagnosis cannot see can still hold it.
-pub const REMEDY_HINT: &str =
-    "下の一覧の移動できないものを取り除くと、縮められる量が増えることがあります (取り除いたらもう一度チェックします)";
+/// A Display value, not a &str, so callers' `{}` picks the language at format time.
+pub const REMEDY_HINT: RemedyHint = RemedyHint;
+
+pub struct RemedyHint;
+
+impl std::fmt::Display for RemedyHint {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        f.write_str(crate::lang::t(
+            "下の一覧の移動できないものを取り除くと、縮められる量が増えることがあります (取り除いたらもう一度チェックします)",
+            "removing the immovable items listed below may let it shrink further (check again after removing them)",
+        ))
+    }
+}
 
 fn pagefile_check(f: &Facts) -> Option<Check> {
     match &f.pagefile {
         Err(e) => Some(Check::new(
             "blocker_pagefile",
             Status::Warn,
-            "ページファイル",
-            format!("ページファイルの設定を読めませんでした ({e})"),
+            crate::lang::t("ページファイル", "Pagefile"),
+            crate::tr!("ページファイルの設定を読めませんでした ({e})", "could not read the pagefile settings ({e})"),
         )),
         Ok(pagefile::State::Clear) => None,
         // off the config but still in use: the pending reboot releases it
@@ -90,32 +101,38 @@ fn pagefile_check(f: &Facts) -> Option<Check> {
             Check::new(
                 "blocker_pagefile",
                 Status::Fail,
-                "ページファイル",
-                format!(
+                crate::lang::t("ページファイル", "Pagefile"),
+                crate::tr!(
                     "{} に使用中のページファイルがあります{}。設定からは外れていますが再起動するまでは残り、移動できないファイルとして縮小を止めています",
+                    "{} hold(s) a pagefile in use{}. It is no longer configured, but stays until Windows restarts and blocks the shrink as an immovable file",
                     ls.join(", "),
-                    f.pagefile_bytes.map(|b| format!(" (使用中 {})", gib(b))).unwrap_or_default(),
+                    f.pagefile_bytes.map(|b| crate::tr!(" (使用中 {})", " ({} in use)", gib(b))).unwrap_or_default(),
                 ),
             )
-            .fix("Windows を再起動してから、もう一度チェックしてください")
+            .fix(crate::lang::t("Windows を再起動してから、もう一度チェックしてください", "restart Windows, then check again"))
             .action(Action::Reboot),
         ),
         Ok(pagefile::State::Configured(ls)) => {
             let in_use = f.pagefile_bytes.is_some_and(|b| b > 0);
             let what = if in_use {
-                format!("使用中のページファイル (約 {})", gib(f.pagefile_bytes.unwrap()))
+                crate::tr!("使用中のページファイル (約 {})", "a pagefile in use (about {})", gib(f.pagefile_bytes.unwrap()))
             } else {
-                "ページファイル (次の起動からここに作られます)".to_string()
+                crate::lang::t("ページファイル (次の起動からここに作られます)", "a pagefile (created here from the next boot)").to_string()
             };
             Some(
                 Check::new(
                     "blocker_pagefile",
                     Status::Fail,
-                    "ページファイル",
-                    format!("{} に{what}。開かれているページファイルは移動できず、縮小を止めています", ls.join(", ")),
+                    crate::lang::t("ページファイル", "Pagefile"),
+                    crate::tr!(
+                        "{} に{what}。開かれているページファイルは移動できず、縮小を止めています",
+                        "{} hold(s) {what}; an open pagefile cannot be moved and blocks the shrink",
+                        ls.join(", ")
+                    ),
                 )
-                .fix(format!(
+                .fix(crate::tr!(
                     "ページファイルを {0} へ移して Windows を再起動してください (GUI では下のボタン、コマンドでは partmove pagefile --off {1} --apply)",
+                    "move the pagefile to {0} and restart Windows (in the GUI the button below, on the command line partmove pagefile --off {1} --apply)",
                     f.system_drive,
                     ls.join(" --off "),
                 ))
@@ -123,6 +140,20 @@ fn pagefile_check(f: &Facts) -> Option<Check> {
             )
         }
     }
+}
+
+fn hibernate_off_fix() -> &'static str {
+    crate::lang::t(
+        "休止状態を無効にして hiberfil.sys を削除してください (高速スタートアップも無効になります。GUI では下のボタン、コマンドでは partmove hibernate --off --apply)",
+        "turn hibernation off and delete hiberfil.sys (this also turns Fast Startup off; in the GUI the button below, on the command line partmove hibernate --off --apply)",
+    )
+}
+
+fn other_windows_hiber_fix() -> &'static str {
+    crate::lang::t(
+        "その Windows で休止状態を無効にするか、hiberfil.sys を削除してください",
+        "turn hibernation off in that Windows, or delete hiberfil.sys",
+    )
 }
 
 fn hiberfil_check(f: &Facts) -> Option<Check> {
@@ -134,25 +165,34 @@ fn hiberfil_check(f: &Facts) -> Option<Check> {
             let file = format!("{letter}\\hiberfil.sys ({})", gib(*bytes));
             let (what, fix, action) = if on_system(letter) {
                 (
-                    format!("{file} は実行中の Windows の休止状態用ファイルで、縮小を止めています"),
-                    "休止状態を無効にして hiberfil.sys を削除してください (高速スタートアップも無効になります。GUI では下のボタン、コマンドでは partmove hibernate --off --apply)"
-                        .to_string(),
+                    crate::tr!(
+                        "{file} は実行中の Windows の休止状態用ファイルで、縮小を止めています",
+                        "{file} is the running Windows' hibernation file and blocks the shrink"
+                    ),
+                    hibernate_off_fix().to_string(),
                     Some(Action::HibernateOff),
                 )
             } else if *live {
                 (
-                    format!("{file} に別の Windows の休止イメージがあります"),
-                    "その Windows を起動して完全にシャットダウンするか、休止状態を無効にしてください".to_string(),
+                    crate::tr!("{file} に別の Windows の休止イメージがあります", "{file} holds another Windows' hibernation image"),
+                    crate::lang::t(
+                        "その Windows を起動して完全にシャットダウンするか、休止状態を無効にしてください",
+                        "boot that Windows and shut it down fully, or turn its hibernation off",
+                    )
+                    .to_string(),
                     None,
                 )
             } else {
                 (
-                    format!("{file} は別の Windows が置いた休止状態ファイルです (休止中のイメージではありません)"),
-                    "その Windows で休止状態を無効にするか、hiberfil.sys を削除してください".to_string(),
+                    crate::tr!(
+                        "{file} は別の Windows が置いた休止状態ファイルです (休止中のイメージではありません)",
+                        "{file} is a hibernation file left by another Windows (not a hibernated image)"
+                    ),
+                    other_windows_hiber_fix().to_string(),
                     None,
                 )
             };
-            let c = Check::new("blocker_hibernation", Status::Fail, "休止状態ファイル", what).fix(fix);
+            let c = Check::new("blocker_hibernation", Status::Fail, crate::lang::t("休止状態ファイル", "Hibernation file"), what).fix(fix);
             Some(match action {
                 Some(a) => c.action(a),
                 None => c,
@@ -162,16 +202,17 @@ fn hiberfil_check(f: &Facts) -> Option<Check> {
             let c = Check::new(
                 "blocker_hibernation",
                 Status::Fail,
-                "休止状態ファイル",
-                format!("{letter}\\hiberfil.sys{} を読めません。使用中の休止状態ファイルと思われ、縮小を止めています", size(*bytes)),
+                crate::lang::t("休止状態ファイル", "Hibernation file"),
+                crate::tr!(
+                    "{letter}\\hiberfil.sys{} を読めません。使用中の休止状態ファイルと思われ、縮小を止めています",
+                    "{letter}\\hiberfil.sys{} cannot be read; it is likely a hibernation file in use and blocks the shrink",
+                    size(*bytes)
+                ),
             );
             Some(if on_system(letter) {
-                c.fix(
-                    "休止状態を無効にして hiberfil.sys を削除してください (高速スタートアップも無効になります。GUI では下のボタン、コマンドでは partmove hibernate --off --apply)",
-                )
-                .action(Action::HibernateOff)
+                c.fix(hibernate_off_fix()).action(Action::HibernateOff)
             } else {
-                c.fix("その Windows で休止状態を無効にするか、hiberfil.sys を削除してください")
+                c.fix(other_windows_hiber_fix())
             })
         }
     }
@@ -186,16 +227,18 @@ fn shadow_check(f: &Facts) -> Option<Check> {
                 Check::new(
                     "blocker_shadow",
                     Status::Fail,
-                    "復元ポイント (シャドウ コピー)",
-                    format!(
+                    crate::lang::t("復元ポイント (シャドウ コピー)", "Restore points (shadow copies)"),
+                    crate::tr!(
                         "このボリュームにシステムの復元ポイントの記憶域があります ({} 個、使用中 {} / 上限 {})。記憶域のファイルは移動できません",
+                        "this volume holds system restore point storage ({} snapshot(s), {} used / limit {}); the storage files cannot be moved",
                         s.snapshots,
                         gib(s.used),
-                        if s.maximum == u64::MAX { "なし".to_string() } else { gib(s.maximum) },
+                        if s.maximum == u64::MAX { crate::lang::t("なし", "none").to_string() } else { gib(s.maximum) },
                     ),
                 )
-                .fix(format!(
-                    "このボリュームの復元ポイントをすべて削除してください — 削除した復元ポイントは元に戻せません (GUI では下のボタン、コマンドでは partmove shadows --delete {name} --apply)"
+                .fix(crate::tr!(
+                    "このボリュームの復元ポイントをすべて削除してください — 削除した復元ポイントは元に戻せません (GUI では下のボタン、コマンドでは partmove shadows --delete {name} --apply)",
+                    "delete all restore points of this volume — deleted restore points cannot be brought back (in the GUI the button below, on the command line partmove shadows --delete {name} --apply)"
                 ))
                 .action(Action::DeleteShadows(f.volume.clone())),
             )
@@ -204,10 +247,13 @@ fn shadow_check(f: &Facts) -> Option<Check> {
             Check::new(
                 "blocker_shadow",
                 Status::Warn,
-                "復元ポイント (シャドウ コピー)",
-                format!("復元ポイントの記憶域を確認できませんでした ({e})"),
+                crate::lang::t("復元ポイント (シャドウ コピー)", "Restore points (shadow copies)"),
+                crate::tr!("復元ポイントの記憶域を確認できませんでした ({e})", "could not check the restore point storage ({e})"),
             )
-            .fix("このボリュームに復元ポイントがあるなら、それらを削除すると縮められる量が増えることがあります"),
+            .fix(crate::lang::t(
+                "このボリュームに復元ポイントがあるなら、それらを削除すると縮められる量が増えることがあります",
+                "if this volume has restore points, deleting them may let it shrink further",
+            )),
         ),
     }
 }
@@ -236,20 +282,27 @@ pub fn checks(f: &Facts) -> Vec<Check> {
             Check::new(
                 "blocker_other",
                 Status::Warn,
-                "移動できないファイル",
-                "ページファイル・休止状態・復元ポイントのどれも見つかりませんでした。NTFS のメタデータ (MFT・$LogFile など) やそのほかの移動できないファイルが縮小を止めています",
+                crate::lang::t("移動できないファイル", "Immovable files"),
+                crate::lang::t(
+                    "ページファイル・休止状態・復元ポイントのどれも見つかりませんでした。NTFS のメタデータ (MFT・$LogFile など) やそのほかの移動できないファイルが縮小を止めています",
+                    "no pagefile, hibernation file or restore points were found; NTFS metadata (the MFT, $LogFile and so on) or other immovable files block the shrink",
+                ),
             )
-            .fix(
+            .fix(crate::lang::t(
                 "どのファイルが残っているかは特定できません。要求サイズを上げて試してください (オフラインでのさらなる縮小は今後対応予定です)",
-            ),
+                "which files remain cannot be told; try a larger size (shrinking further offline is planned)",
+            )),
         );
     }
     // the future stage-B "オフラインなら Y まで" line: only the note for now
     v.push(Check::new(
         "shrink_offline",
         Status::Warn,
-        "オフラインでの縮小",
-        "移動できないファイルの先まで縮めるには NTFS を直接操作するオフライン処理が要ります。今後対応予定です (issue #13 後半)",
+        crate::lang::t("オフラインでの縮小", "Offline shrink"),
+        crate::lang::t(
+            "移動できないファイルの先まで縮めるには NTFS を直接操作するオフライン処理が要ります。今後対応予定です (issue #13 後半)",
+            "shrinking past immovable files needs offline processing that works on the NTFS directly; planned (second half of issue #13)",
+        ),
     ));
     v
 }

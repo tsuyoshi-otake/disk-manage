@@ -1,5 +1,5 @@
 // App shell: title bar, left nav, guide panel, hash router, run-event reducer.
-import { S } from './strings.js';
+import { S, T, EN } from './strings.js';
 import { icon, iconHtml, logo } from './icons.js';
 import { h, chip, btn, callout, segmentsOf } from './components.js';
 import * as guide from './guide.js';
@@ -10,6 +10,10 @@ import { allocScreen, stepLabel } from './alloc.js';
 import { createScreen, deleteScreen, formatScreen, resizeScreen, copyScreen, convertScreen, wipeScreen, recoverScreen } from './ops.js';
 import { mediaScreen } from './media.js';
 import { DISKS as _mockDisks, frozenEvents, frozenDone, setJournal, setPreos } from './mock.js';
+
+// index.html's splash is static Japanese, and the CSP (default-src 'self') rules out
+// an inline script there, so it is swapped here, once the modules are loaded.
+if (EN) { const sp = document.querySelector('.boot-splash'); if (sp) sp.textContent = 'Starting disk-manage…'; }
 
 const state = {
   info: null,
@@ -219,7 +223,7 @@ function beginRun(kind, cmd) {
   state.run = {
     kind, cmd, plan: null, parts: [], vss: null,
     overall: { done: 0, total: 0 }, rate: 0, start: Date.now(),
-    stepText: '起動しています…', done: null, error: null, exit: null, stderr: null, cancelled: false,
+    stepText: T('起動しています…', 'Starting…'), done: null, error: null, exit: null, stderr: null, cancelled: false,
   };
 }
 
@@ -245,7 +249,7 @@ function handleRunEvent(ev) {
   switch (ev.event) {
     case 'plan':
       r.plan = ev;
-      r.stepText = '計画を確認しています';
+      r.stepText = T('計画を確認しています', 'Checking the plan');
       if (ev.steps) {
         // allocate / alloc-resume plan: one row per composite step
         const dnum = ev.disk ?? state.journal?.disk;
@@ -280,7 +284,7 @@ function handleRunEvent(ev) {
       break;
     case 'vss':
       r.vss = ev;
-      r.stepText = `VSS スナップショットを作成中 (ボリューム ${ev.volumes}、ライター ${ev.writers})`;
+      r.stepText = T(`VSS スナップショットを作成中 (ボリューム ${ev.volumes}、ライター ${ev.writers})`, `Creating the VSS snapshot (${ev.volumes} volumes, ${ev.writers} writers)`);
       break;
     case 'step': {
       if (ev.total == null) {
@@ -295,7 +299,7 @@ function handleRunEvent(ev) {
       const dnum = r.plan?.disk ?? state.journal?.disk;
       const dd = state.disks?.find((x) => x.number === dnum);
       const s = (r.plan?.steps ?? []).find((x) => x.n === ev.n);
-      r.stepText = ev.name ? ev.name : s ? `${ev.n}/${ev.of}: ${stepLabel(s, dd)}` : `ステップ ${ev.n}/${ev.of}`;
+      r.stepText = ev.name ? ev.name : s ? `${ev.n}/${ev.of}: ${stepLabel(s, dd)}` : T(`ステップ ${ev.n}/${ev.of}`, `Step ${ev.n}/${ev.of}`);
       break;
     }
     case 'candidates':
@@ -303,7 +307,7 @@ function handleRunEvent(ev) {
         state.recover.candidates = ev.candidates ?? [];
         state.recover.scanned = true;
       }
-      r.stepText = '候補を一覧しました';
+      r.stepText = T('候補を一覧しました', 'Candidates listed');
       break;
     case 'warning':
       r.stepText = ev.message ?? r.stepText;
@@ -316,7 +320,7 @@ function handleRunEvent(ev) {
       break;
     case 'queued':
       r.queued = ev;
-      r.stepText = '起動時実行を予約しました';
+      r.stepText = T('起動時実行を予約しました', 'Boot-time run scheduled');
       break;
     case 'progress':
       if (r.kind === 'alloc' || (ev.step != null && r.parts.some((p) => p.step))) {
@@ -325,14 +329,14 @@ function handleRunEvent(ev) {
         r.overall.done = ev.overall_done ?? r.overall.done;
         r.overall.total = ev.overall_total ?? r.overall.total;
         r.rate = ev.rate ?? r.rate;
-        r.stepText = `${pt?.label ?? `#${ev.step}`} — データをコピーしています`;
+        r.stepText = `${pt?.label ?? `#${ev.step}`} — ${T('データをコピーしています', 'copying data')}`;
       } else if (r.kind === 'clone') {
         const pt = r.parts.find((p) => p.index === ev.partition);
         if (pt) { pt.done = ev.done; pt.state = 'active'; }
         r.overall.done = ev.overall_done ?? r.overall.done;
         r.overall.total = ev.overall_total ?? r.overall.total;
         r.rate = ev.rate ?? r.rate;
-        r.stepText = `パーティション #${ev.partition} をコピーしています`;
+        r.stepText = T(`パーティション #${ev.partition} をコピーしています`, `Copying partition #${ev.partition}`);
       } else {
         const pt = r.parts[0];
         if (pt) { pt.done = ev.done; pt.total = ev.total ?? pt.total; pt.state = 'active'; }
@@ -341,8 +345,8 @@ function handleRunEvent(ev) {
         r.rate = ev.rate ?? r.rate;
         // wipe/verify/scan/format/write share the progress event via `phase`
         r.stepText = ev.phase && ev.phase !== 'copy'
-          ? { wipe: S.run.phaseWipe, verify: S.run.phaseVerify, scan: S.run.phaseScan, format: S.run.phaseFormat, write: '書き込んでいます' }[ev.phase] ?? '処理しています'
-          : 'データをコピーしています';
+          ? { wipe: S.run.phaseWipe, verify: S.run.phaseVerify, scan: S.run.phaseScan, format: S.run.phaseFormat, write: T('書き込んでいます', 'Writing') }[ev.phase] ?? T('処理しています', 'Processing')
+          : T('データをコピーしています', 'Copying data');
       }
       break;
     case 'partition_done': {
@@ -356,7 +360,7 @@ function handleRunEvent(ev) {
         r.overall.done = r.overall.total;
         for (const pt of r.parts) { pt.done = pt.total; pt.state = 'done'; }
       }
-      r.stepText = '完了しています';
+      r.stepText = T('完了しています', 'Finishing');
       break;
     case 'error':
       r.error = ev.message ?? 'unknown error';
@@ -388,13 +392,13 @@ function rerenderIfRun() {
 // ---------- shell ----------
 
 const NAV = [
-  { key: 'home', route: 'home', ic: 'disks', label: () => S.nav.home, g: 'ディスクとパーティションの一覧を表示します。' },
-  { key: 'clone', route: 'clone/source', ic: 'migrate', label: () => S.nav.clone, g: 'システムディスクを別のディスクへ丸ごと複製します (OS の SSD 移行)。' },
-  { key: 'move', route: 'move/disk', ic: 'move', label: () => S.nav.move, g: 'パーティションを同じディスク上の別の位置へずらします (例: C: を広げるため回復を後ろへ)。' },
-  { key: 'alloc', route: 'alloc/target', ic: 'resize', label: () => S.nav.alloc, g: '後ろのパーティションから空きを移して C: などを大きくします (空き領域の割り当て)。' },
-  { key: 'media', route: 'media/dest', ic: 'boot', label: () => S.nav.media, g: 'partmove / ssdclone が使える起動用 WinPE メディアを作ります (Windows が起動しないときの rescue 環境)。' },
-  { key: 'resume', route: 'resume', ic: 'resume', label: () => S.nav.resume, g: '途中で止まった移動を続けます。ジャーナルがあるときだけバッジが付きます。', badge: () => (state.journal?.exists ? 1 : 0) },
-  { key: 'logs', route: 'logs', ic: 'logs', label: () => S.nav.logs, g: '実行ログのフォルダを開きます。' },
+  { key: 'home', route: 'home', ic: 'disks', label: () => S.nav.home, g: T('ディスクとパーティションの一覧を表示します。', 'Shows the disks and their partitions.') },
+  { key: 'clone', route: 'clone/source', ic: 'migrate', label: () => S.nav.clone, g: T('システムディスクを別のディスクへ丸ごと複製します (OS の SSD 移行)。', 'Clones the whole system disk to another disk (migrating the OS to an SSD).') },
+  { key: 'move', route: 'move/disk', ic: 'move', label: () => S.nav.move, g: T('パーティションを同じディスク上の別の位置へずらします (例: C: を広げるため回復を後ろへ)。', 'Shifts a partition to another position on the same disk (e.g. recovery toward the end to extend C:).') },
+  { key: 'alloc', route: 'alloc/target', ic: 'resize', label: () => S.nav.alloc, g: T('後ろのパーティションから空きを移して C: などを大きくします (空き領域の割り当て)。', 'Grows C: or another partition with space from a partition after it (free space allocation).') },
+  { key: 'media', route: 'media/dest', ic: 'boot', label: () => S.nav.media, g: T('partmove / ssdclone が使える起動用 WinPE メディアを作ります (Windows が起動しないときの rescue 環境)。', 'Creates bootable WinPE media with partmove / ssdclone (a rescue environment for when Windows does not start).') },
+  { key: 'resume', route: 'resume', ic: 'resume', label: () => S.nav.resume, g: T('途中で止まった移動を続けます。ジャーナルがあるときだけバッジが付きます。', 'Continues a move that stopped halfway. A badge appears only when a journal exists.'), badge: () => (state.journal?.exists ? 1 : 0) },
+  { key: 'logs', route: 'logs', ic: 'logs', label: () => S.nav.logs, g: T('実行ログのフォルダを開きます。', 'Opens the run log folder.') },
 ];
 const PLANNED = [
   [17, 'merge'],
@@ -413,9 +417,9 @@ function buildShell() {
       chip(S.app.admin, 'admin'),
       isMock ? chip('MOCK', 'mock') : null),
     h('div', { class: 'tb-r' },
-      btn('', { ic: 'refresh', kind: 'icon', title: '最新の状態に更新', onclick: () => refresh() }),
-      btn('', { ic: 'moon', kind: 'icon', title: 'テーマ切り替え', onclick: toggleTheme, id: 'btn-theme' }),
-      btn('', { ic: 'guide', kind: 'icon', title: 'ガイドパネルの表示/非表示', id: 'btn-guide', onclick: () => guide.setCollapsed(!guide.isCollapsed()) })));
+      btn('', { ic: 'refresh', kind: 'icon', title: T('最新の状態に更新', 'Refresh'), onclick: () => refresh() }),
+      btn('', { ic: 'moon', kind: 'icon', title: T('テーマ切り替え', 'Toggle theme'), onclick: toggleTheme, id: 'btn-theme' }),
+      btn('', { ic: 'guide', kind: 'icon', title: T('ガイドパネルの表示/非表示', 'Show/hide the guide panel'), id: 'btn-guide', onclick: () => guide.setCollapsed(!guide.isCollapsed()) })));
 
   const nav = h('nav', { id: 'nav' },
     h('div', { class: 'nav-group' },
@@ -431,17 +435,17 @@ function buildShell() {
     h('div', { class: 'nav-group dim' },
       PLANNED.map(([num, ic]) => h('button', {
         class: 'ni planned',
-        onmouseenter: () => guide.show(guide.section(S.planned[num], `GitHub issue #${num} として計画されています。まだ使えません。`, 'info')),
+        onmouseenter: () => guide.show(guide.section(S.planned[num], T(`GitHub issue #${num} として計画されています。まだ使えません。`, `Planned as GitHub issue #${num}. Not available yet.`), 'info')),
         onmouseleave: () => guide.show(),
-        onclick: () => guide.stick(guide.section(S.planned[num], `GitHub issue #${num} として計画されています。まだ使えません。`, 'info')),
+        onclick: () => guide.stick(guide.section(S.planned[num], T(`GitHub issue #${num} として計画されています。まだ使えません。`, `Planned as GitHub issue #${num}. Not available yet.`), 'info')),
       }, icon(ic, 15), h('span', { class: 'ni-t' }, S.planned[num])))));
 
   const guideEl = h('aside', { id: 'guide' },
     h('div', { class: 'g-head' },
       icon('guide', 15), h('span', {}, S.common.guide),
-      btn('', { ic: 'chevR', kind: 'icon sm', title: 'ガイドをたたむ', onclick: () => guide.setCollapsed(true) })),
+      btn('', { ic: 'chevR', kind: 'icon sm', title: T('ガイドをたたむ', 'Collapse the guide'), onclick: () => guide.setCollapsed(true) })),
     h('div', { class: 'g-body', id: 'g-body' }),
-    h('button', { class: 'g-open', title: 'ガイドを開く', onclick: () => guide.setCollapsed(false) }, icon('guide', 16)));
+    h('button', { class: 'g-open', title: T('ガイドを開く', 'Open the guide'), onclick: () => guide.setCollapsed(false) }, icon('guide', 16)));
 
   const main = h('main', { id: 'main' }, h('div', { id: 'screen' }));
   app.append(titlebar, h('div', { id: 'body' }, nav, main, guideEl));
@@ -469,7 +473,7 @@ async function applyMockMods(mods, path) {
     setJournal({ version: 1, exists: true, disk: 3, part_id: 'D11A0000-0002-4000-8000-0000000000BB', phase: 'copy', done: 40000000000, length: 107374182400, from: 105906176, to: 358615252992 });
     try { state.journal = await invoke('journal_status'); } catch { state.journal = null; }
   }
-  if (mods.has('loadfail')) state.disksError = 'mock: 強制的な読み込み失敗';
+  if (mods.has('loadfail')) state.disksError = T('mock: 強制的な読み込み失敗', 'mock: forced load failure');
   if (mods.has('pffail')) window.__MOCK_PFFAIL__ = true;
   if (mods.has('blockers')) window.__MOCK_BLOCKERS__ = true;
   if (mods.has('sel')) state.sel = { disk: 3, part: 2 };

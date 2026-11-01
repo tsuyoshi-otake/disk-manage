@@ -32,6 +32,7 @@ const RUN: u64 = 4 * MIB;
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    partmove::lang::init(win::ui_language());
     let args = confirm::init(args).unwrap_or_else(|e| {
         eprintln!("error: {e}");
         exit(2)

@@ -1,5 +1,5 @@
 // Clone / move wizards, the shared run screen and the done screen.
-import { S } from './strings.js';
+import { S, T } from './strings.js';
 import { icon, iconHtml } from './icons.js';
 import { fmtBytes, fmtMiB, fmtRate, fmtDuration, eta, pct } from './fmt.js';
 import * as guide from './guide.js';
@@ -73,11 +73,11 @@ export function cloneScreen(ctx) {
 
 function srcGuide(ctx) {
   guide.stick(
-    guide.section('OS の移行とは', 'システムディスクの内容を、別のディスクへ丸ごと複製します。新しい SSD へ移すときに使います。', 'migrate') +
-    guide.section('このステップで', guide.list([
-      '移行元は読み取り専用で開きます。内容は変わりません。',
-      '起動中の Windows があるディスクが最初から選ばれています。',
-      '選べないディスクには、理由がカードに書かれています。',
+    guide.section(T('OS の移行とは', 'About OS migration'), T('システムディスクの内容を、別のディスクへ丸ごと複製します。新しい SSD へ移すときに使います。', 'Duplicates the whole system disk onto another disk. Use it when moving to a new SSD.'), 'migrate') +
+    guide.section(T('このステップで', 'In this step'), guide.list([
+      T('移行元は読み取り専用で開きます。内容は変わりません。', 'The source is opened read-only. Its contents do not change.'),
+      T('起動中の Windows があるディスクが最初から選ばれています。', 'The disk with the running Windows is selected from the start.'),
+      T('選べないディスクには、理由がカードに書かれています。', 'Disks that cannot be chosen show the reason on their card.'),
     ]), 'check')
   );
 }
@@ -100,19 +100,19 @@ function cloneSource(ctx, st) {
     foot: wizNav(ctx, {
       next: () => ctx.go('clone/target'),
       nextDisabled: st.source == null || !disk(ctx, st.source)?.source_ok,
-      nextTitle: st.source == null ? '移行元を選んでください' : '',
+      nextTitle: st.source == null ? T('移行元を選んでください', 'Choose a source') : '',
     }),
   });
 }
 
 function cloneTarget(ctx, st) {
   guide.stick(
-    guide.section('移行先の条件', guide.list([
-      'パーティション構成が空のディスクだけ選べます。',
-      '中身はすべて消えます。必要なデータは先に退避してください。',
-      '元と同じセクタサイズのディスクが必要です。',
+    guide.section(T('移行先の条件', 'Target requirements'), guide.list([
+      T('パーティション構成が空のディスクだけ選べます。', 'Only disks with an empty partition table can be chosen.'),
+      T('中身はすべて消えます。必要なデータは先に退避してください。', 'Everything on it will be erased. Back up any data you need first.'),
+      T('元と同じセクタサイズのディスクが必要です。', 'The disk must have the same sector size as the source.'),
     ]), 'info') +
-    guide.warn('USB メモリ・データの入ったディスクは選べません。空にするには diskpart の clean を使います。')
+    guide.warn(T('USB メモリ・データの入ったディスクは選べません。空にするには diskpart の clean を使います。', 'USB flash drives and disks that contain data cannot be chosen. To empty a disk, use the clean command in diskpart.'))
   );
   const disks = ctx.state.disks ?? [];
   const cards = disks.map((d) =>
@@ -121,7 +121,7 @@ function cloneTarget(ctx, st) {
       disabled: !d.target_ok,
       reason: !d.target_ok ? d.target_error : null,
       onclick: () => { st.target = d.number; ctx.rerender(); },
-      extra: (d.partitions ?? []).length ? diskBar(d, {}) : h('div', { class: 'dc-empty' }, '空のディスク — 全容量が使えます'),
+      extra: (d.partitions ?? []).length ? diskBar(d, {}) : h('div', { class: 'dc-empty' }, T('空のディスク — 全容量が使えます', 'Empty disk — the full capacity is available')),
     }));
   return wizFrame(ctx, CLONE_STEPS, 1, {
     title: S.clone.dstTitle, why: S.clone.dstWhy,
@@ -132,7 +132,7 @@ function cloneTarget(ctx, st) {
       back: () => ctx.go('clone/source'),
       next: () => ctx.go('clone/options'),
       nextDisabled: st.target == null || !disk(ctx, st.target)?.target_ok,
-      nextTitle: '移行先を選んでください',
+      nextTitle: T('移行先を選んでください', 'Choose a target'),
     }),
   });
 }
@@ -143,7 +143,7 @@ function cloneOptions(ctx, st) {
   const hasBl = src?.partitions.some((p) => p.bitlocker);
   const bigger = dst && src && dst.size > src.size;
   guide.stick(
-    guide.section('オプションについて', 'どれも実行中のコマンドライン・フラグに対応します。迷ったら既定のまま (おすすめの表示があるものだけオン) で大丈夫です。', 'info')
+    guide.section(T('オプションについて', 'About the options'), T('どれも実行中のコマンドライン・フラグに対応します。迷ったら既定のまま (おすすめの表示があるものだけオン) で大丈夫です。', 'Each option maps to a flag of the command line that runs. If unsure, keep the defaults (only the recommended ones on).'), 'info')
   );
   const content = h('div', {},
     hasBl ? callout('warn', 'lock', S.clone.blWarnTitle, S.clone.blWarnBody) : null,
@@ -203,12 +203,12 @@ function clonePlan(ctx, st) {
   const src = disk(ctx, st.source);
   const dst = disk(ctx, st.target);
   guide.stick(
-    guide.section('計画の見方', guide.list([
-      '上の図が移行元、下が移行後の移行先です。',
-      '番号リストが実行する処理の順番です。',
-      '「実行する」を押すと、最後にもう一度だけ確認があります。',
+    guide.section(T('計画の見方', 'Reading the plan'), guide.list([
+      T('上の図が移行元、下が移行後の移行先です。', 'The top bar is the source; the bottom one is the target after migration.'),
+      T('番号リストが実行する処理の順番です。', 'The numbered list is the order in which the steps run.'),
+      T('「実行する」を押すと、最後にもう一度だけ確認があります。', 'When you press "Run", you are asked to confirm one last time.'),
     ]), 'info') +
-    guide.note('計画は実際にコマンドを試行 (dry run) して作ったものです。まだ何も書き込んでいません。')
+    guide.note(T('計画は実際にコマンドを試行 (dry run) して作ったものです。まだ何も書き込んでいません。', 'The plan comes from an actual dry run of the command. Nothing has been written yet.'))
   );
   const body = h('div', { class: 'plan' }, h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.common.loading));
 
@@ -221,26 +221,26 @@ function clonePlan(ctx, st) {
     const before = pseudoDisk(src, src.usable_start, src.usable_end, srcParts);
     const after = pseudoDisk(dst, dst.usable_start, dst.usable_end, dstParts);
     const items = [];
-    items.push(`ディスク ${plan.target.number} (${plan.target.model}) のパーティション構成をすべて消去します。`);
+    items.push(T(`ディスク ${plan.target.number} (${plan.target.model}) のパーティション構成をすべて消去します。`, `Erases the entire partition table of Disk ${plan.target.number} (${plan.target.model}).`));
     for (const p of plan.partitions) {
       const orig = srcParts.find((q) => q.number === p.index);
       const name = orig?.volume?.letters?.[0] || orig?.volume?.label || `#${p.index} ${p.type_name}`;
-      const how = p.method_kind === 'raw' ? '内容をそのままコピー'
-        : p.method_kind === 'vss_decrypted' ? 'スナップショット経由・BitLocker を復号して使用中の領域のみコピー'
-        : 'スナップショット経由で使用中の領域のみコピー';
-      items.push(`#${p.index} ${name} (${fmtBytes(p.length)}) を ${how}します` +
-        (p.moved ? ` — ${S.clone.movedNote ? '末尾へずらして配置します' : ''}` : '') +
-        (p.left_out?.length ? ` (${p.left_out.join(', ')} は除く)` : ''));
+      const how = p.method_kind === 'raw' ? T('内容をそのままコピー', 'copy the contents as is')
+        : p.method_kind === 'vss_decrypted' ? T('スナップショット経由・BitLocker を復号して使用中の領域のみコピー', 'copy only the used area through a snapshot, decrypting BitLocker')
+        : T('スナップショット経由で使用中の領域のみコピー', 'copy only the used area through a snapshot');
+      items.push(T(`#${p.index} ${name} (${fmtBytes(p.length)}) を ${how}します`, `#${p.index} ${name} (${fmtBytes(p.length)}): ${how}`) +
+        (p.moved ? ` — ${S.clone.movedNote ? T('末尾へずらして配置します', 'shifted toward the end') : ''}` : '') +
+        (p.left_out?.length ? T(` (${p.left_out.join(', ')} は除く)`, ` (excluding ${p.left_out.join(', ')})`) : ''));
     }
-    if (plan.verify !== false) items.push('書き込んだ内容をすべて読み戻して照合します。');
-    items.push('パーティション構成 (GPT) を移行先に書き込みます。');
-    if (plan.unallocated_after > 0 && plan.grow_c) items.push(`増えた ${fmtBytes(plan.unallocated_after)} は C: の直後に空きます。`);
-    else if (plan.unallocated_after > 0) items.push(`末尾に ${fmtBytes(plan.unallocated_after)} が未割り当てとして残ります。`);
+    if (plan.verify !== false) items.push(T('書き込んだ内容をすべて読み戻して照合します。', 'Reads back and verifies everything written.'));
+    items.push(T('パーティション構成 (GPT) を移行先に書き込みます。', 'Writes the partition table (GPT) to the target.'));
+    if (plan.unallocated_after > 0 && plan.grow_c) items.push(T(`増えた ${fmtBytes(plan.unallocated_after)} は C: の直後に空きます。`, `The extra ${fmtBytes(plan.unallocated_after)} is left free right after C:.`));
+    else if (plan.unallocated_after > 0) items.push(T(`末尾に ${fmtBytes(plan.unallocated_after)} が未割り当てとして残ります。`, `${fmtBytes(plan.unallocated_after)} is left unallocated at the end.`));
 
     const list = h('ol', { class: 'plan-list' }, items.map((t) => h('li', {}, t)));
     const facts = h('div', { class: 'plan-facts' },
       callout('safe', 'shield', S.clone.srcSafe),
-      plan.decrypt ? callout('warn', 'lock', '移行先は暗号化なしの状態になります。起動後に BitLocker を掛け直してください。') : null);
+      plan.decrypt ? callout('warn', 'lock', T('移行先は暗号化なしの状態になります。起動後に BitLocker を掛け直してください。', 'The target will not be encrypted. Turn BitLocker back on after booting from it.')) : null);
     const el = h('div', {},
       h('div', { class: 'plan-lbl' }, `${S.clone.planSrc} — ${S.common.diskN(src.number)}`),
       diskBar(before, {}),
@@ -248,13 +248,13 @@ function clonePlan(ctx, st) {
       h('div', { class: 'plan-lbl' }, `${S.clone.planDst} — ${S.common.diskN(dst.number)}`),
       diskBar(after, {}),
       h('div', { class: 'plan-cols' },
-        h('div', {}, h('h3', { class: 'plan-h' }, '実行されること'), list),
+        h('div', {}, h('h3', { class: 'plan-h' }, T('実行されること', 'What will happen')), list),
         h('div', {}, facts)));
     body.replaceChildren(el);
     foot.append(...wizNav(ctx, {
       back: () => ctx.go('clone/options'),
       next: () => askConfirm(ctx, dst, S.confirm.cloneWarn, () => startCloneRun(ctx, st)),
-      nextLabel: '確認へ進む',
+      nextLabel: T('確認へ進む', 'Continue to confirm'),
     }));
   };
 
@@ -267,7 +267,7 @@ function clonePlan(ctx, st) {
         st.planErr = String(e);
         body.replaceChildren(
           callout('danger', 'error', S.errors.loadFailed, st.planErr),
-          btn('オプションに戻る', { ic: 'arrowL', onclick: () => ctx.go('clone/options'), cls: 'mt' }));
+          btn(T('オプションに戻る', 'Back to options'), { ic: 'arrowL', onclick: () => ctx.go('clone/options'), cls: 'mt' }));
       });
   }
   return wizFrame(ctx, CLONE_STEPS, 3, {
@@ -327,19 +327,19 @@ export function moveScreen(ctx) {
 
 function moveDisk(ctx, st) {
   guide.stick(
-    guide.section('パーティションの移動とは', 'パーティションをデータごと同じディスク上の別の位置へずらします。C: を広げたいのに直後に回復パーティションがあって Windows 標準では拡張できない、という場面で使います。', 'move') +
-    guide.section('このステップで', guide.list([
-      'GPT 形式のディスクが対象です。',
-      '起動中の Windows があるディスクでも、Windows が手放せるパーティション (回復・データ) は動かせます。',
-      'C: は「再起動して実行」(起動時実行) で動かせます。EFI・MSR は動かせません。',
+    guide.section(T('パーティションの移動とは', 'About moving partitions'), T('パーティションをデータごと同じディスク上の別の位置へずらします。C: を広げたいのに直後に回復パーティションがあって Windows 標準では拡張できない、という場面で使います。', 'Shifts a partition, data and all, to another position on the same disk. Use it when you want to extend C: but a recovery partition right after it keeps Windows from extending it.'), 'move') +
+    guide.section(T('このステップで', 'In this step'), guide.list([
+      T('GPT 形式のディスクが対象です。', 'GPT disks are supported.'),
+      T('起動中の Windows があるディスクでも、Windows が手放せるパーティション (回復・データ) は動かせます。', 'Even on the disk with the running Windows, partitions Windows can release (recovery, data) can be moved.'),
+      T('C: は「再起動して実行」(起動時実行) で動かせます。EFI・MSR は動かせません。', 'C: can be moved with "Restart and run" (boot-time run). EFI and MSR partitions cannot be moved.'),
     ]), 'check')
   );
   const disks = ctx.state.disks ?? [];
   const cards = disks.map((d) => {
     const usable = d.style === 'gpt' && (d.partitions ?? []).some((p) => moveSelectable(d, p)) && !d.error;
     const reason = d.error ? d.error
-      : d.style !== 'gpt' ? `${d.style.toUpperCase()} ディスクには対応していません (ベーシック GPT のみ)`
-      : '移動できるパーティションがありません';
+      : d.style !== 'gpt' ? T(`${d.style.toUpperCase()} ディスクには対応していません (ベーシック GPT のみ)`, `${d.style.toUpperCase()} disks are not supported (basic GPT only)`)
+      : T('移動できるパーティションがありません', 'No movable partitions');
     return radioDiskCard(d, {
       checked: st.disk === d.number,
       disabled: !usable, reason: usable ? null : reason,
@@ -352,7 +352,7 @@ function moveDisk(ctx, st) {
     content: h('div', { class: 'dcard-list' }, cards),
     foot: wizNav(ctx, {
       next: () => ctx.go('move/part'),
-      nextDisabled: st.disk == null, nextTitle: 'ディスクを選んでください',
+      nextDisabled: st.disk == null, nextTitle: T('ディスクを選んでください', 'Choose a disk'),
     }),
   });
 }
@@ -361,10 +361,10 @@ function movePart(ctx, st) {
   const d = disk(ctx, st.disk);
   if (!d) return moveDisk(ctx, st);
   guide.stick(
-    guide.section('どれを動かせるか', guide.list([
-      'ボリュームがあるパーティション (データ・回復など) を動かせます。',
-      '移動中は Windows から見えなくなります (専用タイプに変わるため)。',
-      'C: など Windows が使っているボリュームは「再起動して実行」で動かせます。EFI・MSR は動かせません。',
+    guide.section(T('どれを動かせるか', 'What can be moved'), guide.list([
+      T('ボリュームがあるパーティション (データ・回復など) を動かせます。', 'Partitions with a volume (data, recovery and so on) can be moved.'),
+      T('移動中は Windows から見えなくなります (専用タイプに変わるため)。', 'While moving, the partition is hidden from Windows (its type changes to a dedicated one).'),
+      T('C: など Windows が使っているボリュームは「再起動して実行」で動かせます。EFI・MSR は動かせません。', 'Volumes Windows is using, such as C:, can be moved with "Restart and run". EFI and MSR partitions cannot be moved.'),
     ]), 'info')
   );
   const why = { sysvol: S.move.sysvol, novol: S.move.noVolume, moving: S.move.moving, kind: S.move.noKind };
@@ -388,12 +388,12 @@ function movePart(ctx, st) {
   return wizFrame(ctx, MOVE_STEPS, 1, {
     title: S.move.partTitle, why: S.move.partWhy,
     content: h('div', {},
-      h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, `ディスク ${d.number} — ${d.model}`), bar),
+      h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, T(`ディスク ${d.number} — ${d.model}`, `Disk ${d.number} — ${d.model}`)), bar),
       tbl),
     foot: wizNav(ctx, {
       back: () => ctx.go('move/disk'),
       next: () => ctx.go('move/position'),
-      nextDisabled: st.part == null, nextTitle: 'パーティションを選んでください',
+      nextDisabled: st.part == null, nextTitle: T('パーティションを選んでください', 'Choose a partition'),
     }),
   });
 }
@@ -445,8 +445,8 @@ function movePosition(ctx, st) {
     num.value = st.to / MiB; slider.value = st.to;
     const diff = st.to - p.start;
     sum.innerHTML = diff === 0
-      ? `<b>${fmtMiB(st.to)}</b> から開始 — 現在と同じ位置です`
-      : `<b>${fmtMiB(st.to)}</b> から開始 — ${diff > 0 ? '右へ' : '左へ'} <b>${fmtMiB(Math.abs(diff))}</b> 移動します`;
+      ? T(`<b>${fmtMiB(st.to)}</b> から開始 — 現在と同じ位置です`, `Starts at <b>${fmtMiB(st.to)}</b> — same as the current position`)
+      : T(`<b>${fmtMiB(st.to)}</b> から開始 — ${diff > 0 ? '右へ' : '左へ'} <b>${fmtMiB(Math.abs(diff))}</b> 移動します`, `Starts at <b>${fmtMiB(st.to)}</b> — moves ${diff > 0 ? 'right' : 'left'} by <b>${fmtMiB(Math.abs(diff))}</b>`);
     const after = { ...d, partitions: d.partitions.map((q) => q.number === p.number ? { ...q, start: st.to, moved: true } : q) };
     preview.replaceChildren(diskBar(after, {}));
     nextBtn.disabled = diff === 0;
@@ -455,14 +455,14 @@ function movePosition(ctx, st) {
   num.addEventListener('change', () => { st.to = clampValid(Number(num.value) * MiB); st.plan = null; st.preos = false; refresh(); });
   const nextBtn = btn(S.common.next, { kind: 'primary', ic: 'arrowR', onclick: () => ctx.go('move/plan') });
   guide.stick(
-    guide.section('移動先の決め方', guide.list([
-      '他のパーティションと重ならない範囲にだけ置けます (緑の許容範囲)。',
-      '位置は 1 MiB 単位にそろえます。',
-      'C: を広げるには、直後のパーティションを空きの後ろへずらします。',
+    guide.section(T('移動先の決め方', 'Choosing the new position'), guide.list([
+      T('他のパーティションと重ならない範囲にだけ置けます (緑の許容範囲)。', 'It can only go where it does not overlap other partitions (the green allowed range).'),
+      T('位置は 1 MiB 単位にそろえます。', 'Positions are aligned to 1 MiB.'),
+      T('C: を広げるには、直後のパーティションを空きの後ろへずらします。', 'To extend C:, shift the partition right after it past the free space.'),
     ]), 'info')
   );
   const el = h('div', {},
-    h('div', { class: 'pos-now' }, `#${p.number} ${p.volume?.letters?.[0] ?? p.type_name} はいま ${fmtMiB(p.start)} から ${fmtMiB(p.length)}`),
+    h('div', { class: 'pos-now' }, T(`#${p.number} ${p.volume?.letters?.[0] ?? p.type_name} はいま ${fmtMiB(p.start)} から ${fmtMiB(p.length)}`, `#${p.number} ${p.volume?.letters?.[0] ?? p.type_name} now starts at ${fmtMiB(p.start)}, ${fmtMiB(p.length)} long`)),
     h('div', { class: 'pos-row' },
       h('span', { class: 'pos-lab' }, S.move.posHint),
       num,
@@ -470,10 +470,10 @@ function movePosition(ctx, st) {
     slider,
     h('div', { class: 'pos-ranges' }, iv.map((i) => h('span', { class: 'pos-range' },
       i.end - i.start === p.length && i.start === p.start
-        ? `現在の位置 (${fmtMiB(p.start)})`
-        : `${fmtMiB(i.start)} – ${fmtMiB(i.end - p.length)} に置けます`))),
+        ? T(`現在の位置 (${fmtMiB(p.start)})`, `Current position (${fmtMiB(p.start)})`)
+        : T(`${fmtMiB(i.start)} – ${fmtMiB(i.end - p.length)} に置けます`, `Can start at ${fmtMiB(i.start)} – ${fmtMiB(i.end - p.length)}`)))),
     sum,
-    h('div', { class: 'plan-lbl' }, 'このようになります'),
+    h('div', { class: 'plan-lbl' }, T('このようになります', 'It will look like this')),
     preview);
   refresh();
   return wizFrame(ctx, MOVE_STEPS, 2, {
@@ -488,7 +488,7 @@ function movePlan(ctx, st) {
   const p = d?.partitions.find((x) => x.number === st.part);
   if (!d || !p || st.to == null) return moveDisk(ctx, st);
   guide.stick(
-    guide.section('計画の見方', '上が現在の配置、下が移動後です。移動はデータをコピーしながら行い、途中で止まっても再開できます。', 'info') +
+    guide.section(T('計画の見方', 'Reading the plan'), T('上が現在の配置、下が移動後です。移動はデータをコピーしながら行い、途中で止まっても再開できます。', 'The top is the current layout, the bottom is after the move. The move copies the data as it goes and can be resumed if it stops partway.'), 'info') +
     guide.note(S.move.planSafe1)
   );
   const before = pseudoDisk(d, d.usable_start, d.usable_end, d.partitions);
@@ -496,20 +496,20 @@ function movePlan(ctx, st) {
     d.partitions.map((q) => q.number === p.number ? { ...q, start: st.to, moved: true } : q));
   const diff = st.to - p.start;
   const items = [
-    `パーティション #${p.number} (${p.volume?.letters?.[0] ?? p.type_name}, ${fmtBytes(p.length)}) のタイプを「移動中」に変えます。`,
-    `データを ${diff > 0 ? '右' : '左'} へ ${fmtMiB(Math.abs(diff))} 分、チャンク単位でコピーします (1 チャンクごとにジャーナルへ記録)。`,
-    'パーティションの開始位置とタイプを一度に元へ戻します。',
+    T(`パーティション #${p.number} (${p.volume?.letters?.[0] ?? p.type_name}, ${fmtBytes(p.length)}) のタイプを「移動中」に変えます。`, `Changes the type of partition #${p.number} (${p.volume?.letters?.[0] ?? p.type_name}, ${fmtBytes(p.length)}) to "moving".`),
+    T(`データを ${diff > 0 ? '右' : '左'} へ ${fmtMiB(Math.abs(diff))} 分、チャンク単位でコピーします (1 チャンクごとにジャーナルへ記録)。`, `Copies the data ${fmtMiB(Math.abs(diff))} to the ${diff > 0 ? 'right' : 'left'} in chunks (each chunk is recorded in the journal).`),
+    T('パーティションの開始位置とタイプを一度に元へ戻します。', 'Updates the partition start and restores its type in a single write.'),
   ];
   const itemsPreos = [S.preos.planItem1, S.preos.planItem2, S.preos.planItem3, S.preos.planItem4,
     ...(movable(d, p) === 'sysvol' ? [S.preos.planItemSys] : [])];
   const content = h('div', {},
-    h('div', { class: 'plan-lbl' }, `変更前 — ${S.common.diskN(d.number)}`),
+    h('div', { class: 'plan-lbl' }, T(`変更前 — ${S.common.diskN(d.number)}`, `Before — ${S.common.diskN(d.number)}`)),
     diskBar(before, {}),
     h('div', { class: 'plan-arrow' }, icon('arrowR', 16, 'rot')),
-    h('div', { class: 'plan-lbl' }, `変更後 — ${S.common.diskN(d.number)}`),
+    h('div', { class: 'plan-lbl' }, T(`変更後 — ${S.common.diskN(d.number)}`, `After — ${S.common.diskN(d.number)}`)),
     diskBar(after, {}),
     h('div', { class: 'plan-cols' },
-      h('div', {}, h('h3', { class: 'plan-h' }, '実行されること'), h('ol', { class: 'plan-list' }, (st.preos ? itemsPreos : items).map((t) => h('li', {}, t)))),
+      h('div', {}, h('h3', { class: 'plan-h' }, T('実行されること', 'What will happen')), h('ol', { class: 'plan-list' }, (st.preos ? itemsPreos : items).map((t) => h('li', {}, t)))),
       st.preos
         ? h('div', {}, callout('warn', 'boot', S.preos.planWhy), callout('safe', 'shield', S.move.planSafe2))
         : h('div', {}, callout('safe', 'shield', S.move.planSafe1), callout('safe', 'shield', S.move.planSafe2))),
@@ -543,7 +543,7 @@ function movePlan(ctx, st) {
               kind: 'primary', ic: 'boot', test: 'preos-offer',
               onclick: () => { st.preos = true; st.planErr = null; st.planOk = false; ctx.rerender(); },
             }))) : null,
-        btn('移動先に戻る', { ic: 'arrowL', onclick: () => ctx.go('move/position'), cls: 'mt' })),
+        btn(T('移動先に戻る', 'Back to position'), { ic: 'arrowL', onclick: () => ctx.go('move/position'), cls: 'mt' })),
     });
   }
   return wizFrame(ctx, MOVE_STEPS, 3, {
@@ -553,8 +553,8 @@ function movePlan(ctx, st) {
     foot: wizNav(ctx, {
       back: () => ctx.go('move/position'),
       next: () => askConfirm(ctx, d, st.preos ? S.preos.confirmWarn : S.confirm.moveWarn, startRun),
-      nextLabel: '確認へ進む',
-      nextDisabled: !st.planOk, nextTitle: '計画を検証しています…',
+      nextLabel: T('確認へ進む', 'Continue to confirm'),
+      nextDisabled: !st.planOk, nextTitle: T('計画を検証しています…', 'Checking the plan…'),
     }),
   });
 }
@@ -577,10 +577,10 @@ function moveQueued(ctx, st) {
   const run = ctx.state.run;
   const q = run?.queue, queued = run?.queued;
   guide.stick(
-    guide.section('あとで再起動するときは', guide.list([
-      '予約は消えません — いつ再起動しても実行されます。',
-      'やめたくなったらホームのバナーから「予約を取り消す」を選べます。',
-      '次の起動後、実行結果もホームのバナーに出ます。',
+    guide.section(T('あとで再起動するときは', 'If you restart later'), guide.list([
+      T('予約は消えません — いつ再起動しても実行されます。', 'The reservation stays — it runs whenever you restart.'),
+      T('やめたくなったらホームのバナーから「予約を取り消す」を選べます。', 'To call it off, choose "Cancel reservation" in the banner on the home screen.'),
+      T('次の起動後、実行結果もホームのバナーに出ます。', 'After the next boot, the result also shows in the home banner.'),
     ]), 'info')
   );
   const steps = q?.steps_total ?? q?.steps?.length ?? 0;
@@ -588,8 +588,8 @@ function moveQueued(ctx, st) {
     title: S.preos.queuedTitle, why: S.preos.queuedWhy,
     content: h('div', { 'data-test': 'move-queued' },
       callout('ok', 'check', S.preos.queuedTitle, S.preos.queueSteps(steps)),
-      queued ? callout('info', 'boot', 'キューの置き場所', S.preos.queueWritten(
-        `${queued.site ?? ''}${queued.site_disk != null ? ` (ディスク ${queued.site_disk} #${queued.site_partition})` : ''}`,
+      queued ? callout('info', 'boot', T('キューの置き場所', 'Queue location'), S.preos.queueWritten(
+        `${queued.site ?? ''}${queued.site_disk != null ? T(` (ディスク ${queued.site_disk} #${queued.site_partition})`, ` (Disk ${queued.site_disk} #${queued.site_partition})`) : ''}`,
         queued.wim ?? '')) : null,
       h('div', { class: 'done-btns' },
         btn(S.preos.rebootNow, { kind: 'danger', ic: 'power', test: 'queued-reboot', onclick: () => askReboot(ctx) }),
@@ -617,9 +617,9 @@ export function runScreen(ctx, st) {
   const isClone = run.kind === 'clone';
   const { runTitle, why: runWhy, powerBody, cancelBody } = runText(ctx, run.kind);
   guide.stick(
-    guide.section('実行中の状態', guide.list([
+    guide.section(T('実行中の状態', 'While it runs'), guide.list([
       powerBody,
-      '進捗は CLI が出すイベントをそのまま表示しています。',
+      T('進捗は CLI が出すイベントをそのまま表示しています。', 'Progress shows the events the CLI emits, as they arrive.'),
     ]), 'info') +
     guide.warn(cancelBody)
   );
@@ -628,16 +628,16 @@ export function runScreen(ctx, st) {
       h('div', { class: 'rp-t' },
         h('span', { class: 'rp-name' }, pt.label),
         h('span', { class: 'rp-st', html:
-          pt.state === 'done' ? `${iconHtml('check', 13)} ${pt.step ? '完了' : pt.verified === false ? '' : '照合済み'}` : pt.state === 'active' ? (pt.step && !pt.total ? '実行中' : `${Math.round(pct(pt.done, pt.total))}%`) : '待機中' })),
+          pt.state === 'done' ? `${iconHtml('check', 13)} ${pt.step ? T('完了', 'Done') : pt.verified === false ? '' : T('照合済み', 'Verified')}` : pt.state === 'active' ? (pt.step && !pt.total ? T('実行中', 'Running') : `${Math.round(pct(pt.done, pt.total))}%`) : T('待機中', 'Waiting') })),
       h('div', { class: 'meter tall' }, h('div', { class: 'meter-f', style: `width:${pt.step && !pt.total ? (pt.state === 'done' ? 100 : pt.state === 'active' ? 50 : 0) : pct(pt.done, pt.total)}%` })),
       pt.total ? h('div', { class: 'rp-by' }, `${fmtBytes(pt.done)} / ${fmtBytes(pt.total)}`) : null)));
 
   const failed = run.error || (run.exit != null && run.exit !== 0 && !run.cancelled);
   return wizFrame(ctx, kindSteps, runStepIdx(run.kind), {
-    title: failed ? S.run.failedTitle : run.cancelled ? S.run.cancelled : run.done ? '仕上げをしています' : runTitle,
+    title: failed ? S.run.failedTitle : run.cancelled ? S.run.cancelled : run.done ? T('仕上げをしています', 'Finishing up') : runTitle,
     why: failed || run.cancelled ? '' : runWhy,
     content: h('div', { class: 'run' },
-      failed ? callout('danger', 'error', S.run.failedTitle, run.error ?? `終了コード ${run.exit}${run.stderr ? ` — ${run.stderr}` : ''}`) : null,
+      failed ? callout('danger', 'error', S.run.failedTitle, run.error ?? T(`終了コード ${run.exit}${run.stderr ? ` — ${run.stderr}` : ''}`, `Exit code ${run.exit}${run.stderr ? ` — ${run.stderr}` : ''}`)) : null,
       run.cancelled ? callout('warn', 'warn', S.run.cancelled, cancelBody) : null,
       h('div', { class: 'run-ov' },
         h('div', { class: 'ro-top' },
@@ -647,14 +647,14 @@ export function runScreen(ctx, st) {
         h('div', { class: 'ro-stats' },
           stat(S.run.elapsed, fmtDuration((Date.now() - run.start) / 1000)),
           stat(S.run.speed, fmtRate(run.rate)),
-          stat(S.run.remain, run.done ? 'まもなく' : eta(run.rate, run.overall.total - run.overall.done) ?? '—'),
+          stat(S.run.remain, run.done ? T('まもなく', 'Almost done') : eta(run.rate, run.overall.total - run.overall.done) ?? '—'),
           stat('', run.cmd ?? '')),
         h('div', { class: 'ro-step', 'data-test': 'run-now' }, icon('info', 14), h('span', {}, `${S.run.stepNow}: ${run.stepText}`))),
-      h('h3', { class: 'run-h' }, run.kind === 'alloc' ? 'ステップごと' : S.run.perPart),
+      h('h3', { class: 'run-h' }, run.kind === 'alloc' ? T('ステップごと', 'By step') : S.run.perPart),
       rows,
       callout('info', 'power', S.clone.powerTitle, powerBody)),
     foot: failed || run.cancelled
-      ? [btn('計画へ戻る', { ic: 'arrowL', onclick: () => ctx.go(run.kind === 'resume' ? 'resume' : run.kind === 'recover' ? 'recover/pick' : `${run.kind}/plan`) }), btn('ディスク一覧へ', { kind: 'primary', onclick: () => ctx.go('home') })]
+      ? [btn(T('計画へ戻る', 'Back to plan'), { ic: 'arrowL', onclick: () => ctx.go(run.kind === 'resume' ? 'resume' : run.kind === 'recover' ? 'recover/pick' : `${run.kind}/plan`) }), btn(T('ディスク一覧へ', 'To disk list'), { kind: 'primary', onclick: () => ctx.go('home') })]
       : [h('span', { class: 'run-note' }, cancelBody),
          btn(S.run.cancelRun, { kind: 'danger-ghost', ic: 'cancel', test: 'run-cancel', onclick: () => { ctx.cancelRun(); } })],
   });
@@ -669,7 +669,7 @@ export function doneScreen(ctx, st) {
   const done = run?.done ?? (isMock ? ctx.mockDone?.() : null);
   const isClone = (run?.kind ?? 'clone') === 'clone';
   guide.stick(
-    guide.section('完了', 'すべての処理が終わりました。下のチェックリストに沿って進めてください。', 'check')
+    guide.section(T('完了', 'Done'), T('すべての処理が終わりました。下のチェックリストに沿って進めてください。', 'Everything is finished. Follow the checklist below.'), 'check')
   );
   const isAlloc = run?.kind === 'alloc';
   const op = S.op?.[run?.kind];
@@ -697,7 +697,7 @@ export function doneScreen(ctx, st) {
     why: doneWhy,
     content: h('div', { 'data-test': 'run-done' },
       callout('ok', 'check', isResume ? S.resume.doneTitle : doneTitle,
-        done?.seconds ? `所要時間: ${fmtDuration(done.seconds)}` : null),
+        done?.seconds ? T(`所要時間: ${fmtDuration(done.seconds)}`, `Time taken: ${fmtDuration(done.seconds)}`) : null),
       h('h3', { class: 'run-h' }, S.clone.nextTitle),
       h('ol', { class: 'next-list' },
         items.map((t) => h('li', {}, t)),
@@ -711,8 +711,8 @@ export function doneScreen(ctx, st) {
           btn(S.common.copy, { ic: 'copy', kind: 'ghost sm', onclick: (e) => copyBtn(e.currentTarget, S.clone.extendCmd) }))) : null,
         movedNote ? h('li', { class: 'li-note' }, S.clone.movedNote) : null),
       h('div', { class: 'done-btns' },
-        btn('ディスク一覧へ戻る', { kind: 'primary', onclick: () => ctx.refresh().then(() => ctx.go('home')) }),
-        btn('ログを開く', { ic: 'folder', onclick: () => invoke('open_logs') }))),
+        btn(T('ディスク一覧へ戻る', 'Back to disk list'), { kind: 'primary', onclick: () => ctx.refresh().then(() => ctx.go('home')) }),
+        btn(T('ログを開く', 'Open logs'), { ic: 'folder', onclick: () => invoke('open_logs') }))),
     foot: null,
   });
 }

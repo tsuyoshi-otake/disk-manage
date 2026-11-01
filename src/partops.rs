@@ -246,21 +246,21 @@ pub fn create_plan(
     plan.length = length;
     if size == 0 {
         checks.push(
-            Check::new("size", Status::Fail, "サイズ", "size is 0")
-                .fix("サイズは 1 MiB 以上で指定してください"),
+            Check::new("size", Status::Fail, crate::lang::t("サイズ", "Size"), "size is 0")
+                .fix(crate::lang::t("サイズは 1 MiB 以上で指定してください", "give a size of 1 MiB or more")),
         );
     } else if length != size {
         checks.push(Check::new(
             "size",
             Status::Warn,
-            "サイズ",
+            crate::lang::t("サイズ", "Size"),
             format!(
                 "{size} bytes is not a whole MiB; rounded up to {}",
                 mib(length)
             ),
         ));
     } else {
-        checks.push(Check::new("size", Status::Ok, "サイズ", mib(length)));
+        checks.push(Check::new("size", Status::Ok, crate::lang::t("サイズ", "Size"), mib(length)));
     }
 
     // filesystem / letter / label against the chosen type
@@ -270,10 +270,10 @@ pub fn create_plan(
                 Check::new(
                     "type",
                     Status::Fail,
-                    "種類とファイルシステム",
+                    crate::lang::t("種類とファイルシステム", "Type and filesystem"),
                     "an MSR partition cannot hold a filesystem",
                 )
-                .fix("--type msr では --fs none にしてください"),
+                .fix(crate::lang::t("--type msr では --fs none にしてください", "use --fs none with --type msr")),
             );
         }
         if letter != Letter::Auto {
@@ -281,10 +281,10 @@ pub fn create_plan(
                 Check::new(
                     "letter",
                     Status::Fail,
-                    "ドライブ文字",
+                    crate::lang::t("ドライブ文字", "Drive letter"),
                     "an MSR partition has no volume and takes no letter",
                 )
-                .fix("--type msr では --letter / --no-letter は付けられません"),
+                .fix(crate::lang::t("--type msr では --letter / --no-letter は付けられません", "--letter / --no-letter cannot be used with --type msr")),
             );
         }
     }
@@ -293,10 +293,10 @@ pub fn create_plan(
             Check::new(
                 "label",
                 Status::Fail,
-                "ラベル",
+                crate::lang::t("ラベル", "Label"),
                 "--label needs a filesystem",
             )
-            .fix("--fs も指定してください"),
+            .fix(crate::lang::t("--fs も指定してください", "give --fs as well")),
         );
     }
     let warn_fs = match (ptype, fs) {
@@ -308,7 +308,7 @@ pub fn create_plan(
         checks.push(Check::new(
             "type",
             Status::Warn,
-            "種類とファイルシステム",
+            crate::lang::t("種類とファイルシステム", "Type and filesystem"),
             w,
         ));
     }
@@ -323,7 +323,7 @@ pub fn create_plan(
         checks.push(Check::new(
             "slot",
             Status::Fail,
-            "GPT スロット",
+            crate::lang::t("GPT スロット", "GPT slot"),
             format!("all {MAX_SLOTS} partition entries are in use"),
         ));
     }
@@ -347,7 +347,7 @@ pub fn place(l: &Layout, length: u64, offset: Option<u64>, checks: &mut Vec<Chec
             checks.push(Check::new(
                 "fit",
                 Status::Fail,
-                "位置",
+                crate::lang::t("位置", "Position"),
                 format!("--offset {o} is not a whole number of MiB"),
             ));
             None
@@ -357,7 +357,7 @@ pub fn place(l: &Layout, length: u64, offset: Option<u64>, checks: &mut Vec<Chec
                 checks.push(Check::new(
                     "fit",
                     Status::Fail,
-                    "位置",
+                    crate::lang::t("位置", "Position"),
                     "--offset + size overflows",
                 ));
                 None
@@ -366,7 +366,7 @@ pub fn place(l: &Layout, length: u64, offset: Option<u64>, checks: &mut Vec<Chec
                 checks.push(Check::new(
                     "fit",
                     Status::Fail,
-                    "位置",
+                    crate::lang::t("位置", "Position"),
                     format!(
                         "{o}..{e} is outside the usable area {}..{}",
                         l.usable_start, l.usable_end
@@ -378,7 +378,7 @@ pub fn place(l: &Layout, length: u64, offset: Option<u64>, checks: &mut Vec<Chec
                 checks.push(Check::new(
                     "fit",
                     Status::Fail,
-                    "位置",
+                    crate::lang::t("位置", "Position"),
                     format!("{o}..{e} overlaps a partition"),
                 ));
                 None
@@ -391,7 +391,7 @@ pub fn place(l: &Layout, length: u64, offset: Option<u64>, checks: &mut Vec<Chec
                 checks.push(Check::new(
                     "fit",
                     Status::Fail,
-                    "位置",
+                    crate::lang::t("位置", "Position"),
                     format!("no free extent of {} fits", mib(length)),
                 ));
                 None
@@ -402,7 +402,7 @@ pub fn place(l: &Layout, length: u64, offset: Option<u64>, checks: &mut Vec<Chec
         checks.push(Check::new(
             "fit",
             Status::Ok,
-            "位置",
+            crate::lang::t("位置", "Position"),
             format!(
                 "at {o} ({})",
                 if offset.is_some() {
@@ -460,9 +460,9 @@ pub struct PartStatus {
 /// format) a partition with no volume stay Fail — they are never written, flag or not.
 pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec<Check> {
     let act = match op {
-        Op::Delete => "削除",
-        Op::Format => "フォーマット",
-        Op::Wipe => "消去",
+        Op::Delete => crate::lang::t("削除", "delete"),
+        Op::Format => crate::lang::t("フォーマット", "format"),
+        Op::Wipe => crate::lang::t("消去", "wipe"),
     };
     let mut v = Vec::new();
     let flag = |id: &'static str, name: &str, detail: String| -> Check {
@@ -471,11 +471,12 @@ pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec
                 id,
                 Status::Warn,
                 name,
-                format!("{detail} --force-system で強制します"),
+                crate::tr!("{detail} --force-system で強制します", "{detail}; forced by --force-system"),
             )
         } else {
-            Check::new(id, Status::Fail, name, detail).fix(format!(
-                "本当に{act}するなら --force-system を付けてください"
+            Check::new(id, Status::Fail, name, detail).fix(crate::tr!(
+                "本当に{act}するなら --force-system を付けてください",
+                "to {act} it anyway, add --force-system"
             ))
         }
     };
@@ -484,37 +485,60 @@ pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec
         v.push(Check::new(
             "windows",
             Status::Fail,
-            "実行中の Windows",
-            format!("実行中の Windows 自身のパーティションのため、{act}できません"),
+            crate::lang::t("実行中の Windows", "Running Windows"),
+            crate::tr!(
+                "実行中の Windows 自身のパーティションのため、{act}できません",
+                "this is the running Windows' own partition, so it cannot {act} it"
+            ),
         ));
     }
     if st.system_esp {
         v.push(Check::new(
             "boot_esp",
             Status::Fail,
-            "EFI システムパーティション",
-            format!("この Windows の起動に使っている ESP のため、{act}できません"),
+            crate::lang::t("EFI システムパーティション", "EFI system partition"),
+            crate::tr!(
+                "この Windows の起動に使っている ESP のため、{act}できません",
+                "this is the ESP the running Windows booted from, so it cannot {act} it"
+            ),
         ));
     }
     match *ptype {
         t if t == guid::MOVING => v.push(
-            Check::new("moving", Status::Fail, "移動中のパーティション", format!("partmove の移動が中断したままのパーティションのため、{act}できません"))
-                .fix("partmove resume --apply で移動を終わらせてください"),
+            Check::new(
+                "moving",
+                Status::Fail,
+                crate::lang::t("移動中のパーティション", "Partition mid-move"),
+                crate::tr!(
+                    "partmove の移動が中断したままのパーティションのため、{act}できません",
+                    "a partmove move of this partition was interrupted, so it cannot {act} it"
+                ),
+            )
+            .fix(crate::lang::t("partmove resume --apply で移動を終わらせてください", "finish the move with partmove resume --apply")),
         ),
         t if t == guid::EFI && !st.system_esp => v.push(flag(
             "esp",
-            "EFI システムパーティション",
-            format!("EFI システムパーティションを{act}します。別の Windows やマルチブート環境の起動に使われていることがあります"),
+            crate::lang::t("EFI システムパーティション", "EFI system partition"),
+            crate::tr!(
+                "EFI システムパーティションを{act}します。別の Windows やマルチブート環境の起動に使われていることがあります",
+                "this will {act} an EFI system partition; another Windows or a multi-boot setup may boot from it"
+            ),
         )),
         t if t == guid::MSR => v.push(flag(
             "msr",
             "MSR",
-            format!("Microsoft 予約パーティションを{act}します。Windows が使う予約領域です"),
+            crate::tr!(
+                "Microsoft 予約パーティションを{act}します。Windows が使う予約領域です",
+                "this will {act} the Microsoft reserved partition, space Windows keeps for its own use"
+            ),
         )),
         t if t == guid::RECOVERY => v.push(flag(
             "recovery",
-            "回復パーティション",
-            format!("回復パーティションを{act}します。WinRE や OEM の回復環境が残っていることがあります"),
+            crate::lang::t("回復パーティション", "Recovery partition"),
+            crate::tr!(
+                "回復パーティションを{act}します。WinRE や OEM の回復環境が残っていることがあります",
+                "this will {act} a recovery partition; it may still hold WinRE or an OEM recovery environment"
+            ),
         )),
         _ => {}
     }
@@ -522,19 +546,23 @@ pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec
         v.push(flag(
             "bitlocker",
             "BitLocker",
-            format!("BitLocker で暗号化されたパーティションを{act}します"),
+            crate::tr!("BitLocker で暗号化されたパーティションを{act}します", "this will {act} a BitLocker-encrypted partition"),
         ));
     }
     match st.pagefile {
         Pf::Configured => v.push(flag(
             "pagefile",
-            "ページファイル",
-            "このボリュームに pagefile.sys が設定されています (再起動後に使われます)".into(),
+            crate::lang::t("ページファイル", "Pagefile"),
+            crate::lang::t(
+                "このボリュームに pagefile.sys が設定されています (再起動後に使われます)",
+                "a pagefile.sys is configured on this volume (used after a restart)",
+            )
+            .into(),
         )),
         Pf::Active => v.push(flag(
             "pagefile",
-            "ページファイル",
-            "このボリュームで pagefile.sys が使われています".into(),
+            crate::lang::t("ページファイル", "Pagefile"),
+            crate::lang::t("このボリュームで pagefile.sys が使われています", "a pagefile.sys is in use on this volume").into(),
         )),
         Pf::None => {}
     }
@@ -542,14 +570,17 @@ pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec
         (Op::Format, false) => v.push(Check::new(
             "volume",
             Status::Fail,
-            "ボリューム",
-            format!("パーティションにボリュームが見つかりません。{act}するボリュームがありません"),
+            crate::lang::t("ボリューム", "Volume"),
+            crate::tr!(
+                "パーティションにボリュームが見つかりません。{act}するボリュームがありません",
+                "no volume found on the partition; there is no volume to {act}"
+            ),
         )),
         (Op::Delete | Op::Wipe, true) => v.push(Check::new(
             "volume",
             Status::Ok,
-            "ボリューム",
-            "マウント中のボリュームをロックして dismount します",
+            crate::lang::t("ボリューム", "Volume"),
+            crate::lang::t("マウント中のボリュームをロックして dismount します", "locks and dismounts the mounted volume"),
         )),
         _ => {}
     }

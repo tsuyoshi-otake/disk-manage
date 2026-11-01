@@ -20,7 +20,9 @@ mod win;
 use partmove::alloc::{self, AllocJournal, AllocStore};
 use partmove::clone::{self, Extent, NtfsGeom};
 use partmove::engine::{self, Dev, Journal, JournalStore};
+use partmove::lang::t as tl;
 use partmove::support::{self, PartType, Style};
+use partmove::tr;
 use partmove::{attr, bitlocker, blockers, confirm, convert, copy, guid, json, media, pagefile, partops, preos, recover, resize, runlog, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
@@ -87,6 +89,7 @@ struct Opts {
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    partmove::lang::init(win::ui_language());
     let args = confirm::init(args).unwrap_or_else(|e| {
         eprintln!("error: {e}");
         exit(2)
@@ -319,8 +322,9 @@ fn system_room(configured: &[String], after: &[String], off: &[String], system: 
 }
 
 fn room_short(system: &str, need: u64, free: u64) -> String {
-    format!(
+    tr!(
         "{system} の空きが足りません (新しいページファイルに約 {} と余裕 {} が要りますが、空きは {} です)",
+        "not enough free space on {system} (the new pagefile needs about {} plus {} of headroom, but only {} is free)",
         gib(need),
         gib(pagefile::ROOM_MARGIN),
         gib(free)
@@ -820,13 +824,16 @@ fn cmd_move(args: &[String]) -> Result<(), String> {
             return Err(bitlocker::move_refusal(&name));
         }
         // a settled volume only: mid-conversion BitLocker keeps rewriting it
-        let dev = dev.ok_or(format!("{name}: BitLocker の状態を確認できませんでした (ボリュームがありません)"))?;
+        let dev = dev.ok_or(tr!("{name}: BitLocker の状態を確認できませんでした (ボリュームがありません)", "{name}: cannot check the BitLocker state (no volume)"))?;
         bitlocker::check_stable(&name, &win::bde_state(&dev)?)?;
         // the running Windows' own volume must unlock at the next boot without a prompt
         if win::system_partition() == Some((disk, p.start)) && win::bde_protected(&dev)? == Some(true) {
             return Err(bitlocker::protection_refusal(&name));
         }
-        json::info(&format!("{name} は BitLocker で暗号化されています: 起動時実行で、暗号化したまま丸ごと移動します"));
+        json::info(&tr!(
+            "{name} は BitLocker で暗号化されています: 起動時実行で、暗号化したまま丸ごと移動します",
+            "{name} is encrypted with BitLocker: the boot-time run (PreOS) moves it whole, still encrypted"
+        ));
     }
     let new_start = match (kv.iter().find(|(k, _)| k == "--to"), kv.iter().find(|(k, _)| k == "--by")) {
         (Some((_, v)), None) => parse_size(v).filter(|v| *v >= 0).ok_or("bad --to")? as u64,
@@ -911,7 +918,10 @@ fn cmd_allocate(args: &[String]) -> Result<(), String> {
     if let Some(e) = winre_err {
         p.checks.push(
             alloc::Check::new("winre", alloc::Status::Fail, "WinRE", e)
-                .fix("reagentc が使えないため、移動する回復パーティションが実行中の WinRE か判定できません"),
+                .fix(tl(
+                    "reagentc が使えないため、移動する回復パーティションが実行中の WinRE か判定できません",
+                    "reagentc is not available, so it cannot tell whether the moving recovery partition holds the running WinRE",
+                )),
         );
     }
     if p.steps.iter().any(|s| matches!(s, alloc::Step::WinreDisable { .. })) {
@@ -966,7 +976,10 @@ fn winre_for(disk: u32, l: &engine::Layout, donor: u32, target: u32, size: u64) 
             Ok(loc) => (loc.filter(|(wd, _)| *wd == disk).map(|(_, pn)| pn), None),
             Err(e) => (
                 None,
-                Some(format!("Windows 回復環境 (WinRE) の状態を取得できませんでした ({e})。システム ディスクの回復パーティションは、状態が分からないまま動かせません")),
+                Some(tr!(
+                    "Windows 回復環境 (WinRE) の状態を取得できませんでした ({e})。システム ディスクの回復パーティションは、状態が分からないまま動かせません",
+                    "cannot read the Windows Recovery Environment (WinRE) state ({e}); a recovery partition on the system disk cannot move while its state is unknown"
+                )),
             ),
         },
         // another Windows' recovery partition is plain data as far as reagentc is concerned
@@ -991,26 +1004,27 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
     let shrink_amt = p.size.saturating_sub(p.free);
     // donor must shrink and target must extend: both need a mounted NTFS volume
     let fs_list = if shrink_amt > 0 {
-        vec![(p.donor, "donor_fs", "縮小側"), (p.target, "target_fs", "拡張側")]
+        vec![(p.donor, "donor_fs", tl("縮小側", "shrink side")), (p.target, "target_fs", tl("拡張側", "extend side"))]
     } else {
-        vec![(p.target, "target_fs", "拡張側")]
+        vec![(p.target, "target_fs", tl("拡張側", "extend side"))]
     };
     for (num, id, name) in fs_list {
         let f = fs(num);
         if f.as_deref() == Some("NTFS") {
-            p.checks.push(Check::new(id, Status::Ok, format!("{name}のファイルシステム"), format!("#{num}: NTFS")));
+            p.checks.push(Check::new(id, Status::Ok, tr!("{name}のファイルシステム", "File system of the {name}"), format!("#{num}: NTFS")));
         } else {
             p.checks.push(
                 Check::new(
                     id,
                     Status::Fail,
-                    format!("{name}のファイルシステム"),
-                    format!(
+                    tr!("{name}のファイルシステム", "File system of the {name}"),
+                    tr!(
                         "#{num} は {} です。Windows が縮小・拡張できるのは NTFS ボリュームだけです",
-                        f.as_deref().unwrap_or("マウントされていないボリューム")
+                        "#{num} is {}; Windows can shrink and extend NTFS volumes only",
+                        f.as_deref().unwrap_or(tl("マウントされていないボリューム", "an unmounted volume"))
                     ),
                 )
-                .fix("NTFS ボリュームを持つパーティションを指定してください"),
+                .fix(tl("NTFS ボリュームを持つパーティションを指定してください", "choose a partition that holds an NTFS volume")),
             );
         }
     }
@@ -1030,7 +1044,10 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
         let moved = p.moves.contains(&num);
         match encrypted(num) {
             Ok(false) => {}
-            Err(e) => bde_fail.push(format!("#{num}: 先頭セクタを読めず BitLocker の有無を確認できませんでした ({e})")),
+            Err(e) => bde_fail.push(tr!(
+                "#{num}: 先頭セクタを読めず BitLocker の有無を確認できませんでした ({e})",
+                "#{num}: cannot read the first sector to check for BitLocker ({e})"
+            )),
             Ok(true) => {
                 let r = if moved {
                     let name = vol(num).and_then(|v| win::volume_letters(&v.dev).into_iter().next());
@@ -1038,8 +1055,8 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 } else {
                     match vol(num).map(bde_query) {
                         Some((name, Ok(s))) => bitlocker::check_resizable(&name, &s),
-                        Some((_, Err(e))) => Err(format!("BitLocker の状態を確認できませんでした ({e})")),
-                        None => Err("BitLocker のボリュームがロックされているか、マウントされていません".into()),
+                        Some((_, Err(e))) => Err(tr!("BitLocker の状態を確認できませんでした ({e})", "cannot check the BitLocker state ({e})")),
+                        None => Err(tl("BitLocker のボリュームがロックされているか、マウントされていません", "the BitLocker volume is locked or not mounted").into()),
                     }
                 };
                 match r {
@@ -1058,7 +1075,11 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
             "bitlocker",
             Status::Ok,
             "BitLocker",
-            format!("{} は暗号化したまま縮小・拡張します (Windows が行います)", bde_ok.join(", ")),
+            tr!(
+                "{} は暗号化したまま縮小・拡張します (Windows が行います)",
+                "{} stay encrypted while Windows shrinks or extends them",
+                bde_ok.join(", ")
+            ),
         ));
     }
 
@@ -1071,16 +1092,23 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
         .map(|n| format!("#{n}"))
         .collect();
     if sys_hit.is_empty() {
-        p.checks.push(Check::new("system", Status::Ok, "実行中の Windows", "not moved"));
+        p.checks.push(Check::new("system", Status::Ok, tl("実行中の Windows", "Running Windows"), "not moved"));
     } else {
         p.checks.push(
             Check::new(
                 "system",
                 Status::Fail,
-                "実行中の Windows",
-                format!("{} は起動中の Windows 自身のパーティションのため、動かせません", sys_hit.join(", ")),
+                tl("実行中の Windows", "Running Windows"),
+                tr!(
+                    "{} は起動中の Windows 自身のパーティションのため、動かせません",
+                    "{} is the running Windows' own partition and cannot move",
+                    sys_hit.join(", ")
+                ),
             )
-            .fix("Windows が使用中のため、起動中は動かせません。起動時実行 (#14) で対応予定"),
+            .fix(tl(
+                "Windows が使用中のため、起動中は動かせません。allocate は起動時実行 (PreOS) に対応していません",
+                "Windows is using it, so it cannot move while Windows runs; allocate has no boot-time run (PreOS)",
+            )),
         );
     }
 
@@ -1102,32 +1130,40 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
     match win::pagefile_state() {
         Ok((active, configured)) => match pagefile::classify(&active, &configured, &letters_only) {
             pagefile::State::Clear => {
-                p.checks.push(Check::new("pagefile", Status::Ok, "ページファイル", "not on moved volumes"))
+                p.checks.push(Check::new("pagefile", Status::Ok, tl("ページファイル", "Pagefile"), "not on moved volumes"))
             }
             pagefile::State::Configured(ls) => {
                 let c = Check::new(
                     "pagefile",
                     Status::Fail,
-                    "ページファイル",
-                    format!(
+                    tl("ページファイル", "Pagefile"),
+                    tr!(
                         "{} に Windows のページファイル (pagefile.sys) が設定されています。使用中のページファイルはボリュームをロックできないため、このパーティションは動かせません",
+                        "{} has a Windows pagefile (pagefile.sys) configured; a volume with a pagefile in use cannot be locked, so this partition cannot move",
                         label(&ls)
                     ),
                 );
                 let after = pagefile::without(&configured, &ls, &sysdrive);
-                let fix = format!(
+                let fix = tr!(
                     "ページファイルを {sysdrive} へ移して Windows を再起動してください (GUI では下のボタン、コマンドでは partmove pagefile --off {} --apply)",
+                    "move the pagefile to {sysdrive} and restart Windows (the button below in the GUI, or partmove pagefile --off {} --apply on the command line)",
                     ls.join(" --off ")
                 );
                 // the button only where the move fits; an unreadable size is left to
                 // `partmove pagefile --apply`, which fails closed on it
                 p.checks.push(match system_room(&configured, &after, &ls, &sysdrive) {
-                    Ok((need, free)) if !pagefile::room_ok(need, free) => c.fix(format!(
+                    Ok((need, free)) if !pagefile::room_ok(need, free) => c.fix(tr!(
                         "{}。{sysdrive} の空きを増やしてから、ページファイルを移して Windows を再起動してください",
+                        "{}; free up space on {sysdrive}, then move the pagefile and restart Windows",
                         room_short(&sysdrive, need, free)
                     )),
                     Ok((need, free)) if need > 0 => c
-                        .fix(format!("{fix}。{sysdrive} の空き {} のうち約 {} を使います", gib(free), gib(need)))
+                        .fix(tr!(
+                            "{fix}。{sysdrive} の空き {} のうち約 {} を使います",
+                            "{fix} ({sysdrive} has {} free; this uses about {})",
+                            gib(free),
+                            gib(need)
+                        ))
                         .action(alloc::Action::PagefileOff(ls)),
                     _ => c.fix(fix).action(alloc::Action::PagefileOff(ls)),
                 });
@@ -1136,21 +1172,25 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 Check::new(
                     "pagefile",
                     Status::Fail,
-                    "ページファイル",
-                    format!(
+                    tl("ページファイル", "Pagefile"),
+                    tr!(
                         "{} から外す設定は済んでいますが、再起動するまでは使用中のままです",
+                        "the pagefile is already removed from {} in the settings, but stays in use until Windows restarts",
                         label(&ls)
                     ),
                 )
-                .fix("Windows を再起動してから、もう一度チェックしてください")
+                .fix(tl("Windows を再起動してから、もう一度チェックしてください", "restart Windows, then check again"))
                 .action(alloc::Action::Reboot),
             ),
         },
         Err(e) => p.checks.push(Check::new(
             "pagefile",
             Status::Warn,
-            "ページファイル",
-            format!("ページファイルの設定を読めませんでした ({e})。移動時にボリュームをロックできず失敗することがあります"),
+            tl("ページファイル", "Pagefile"),
+            tr!(
+                "ページファイルの設定を読めませんでした ({e})。移動時にボリュームをロックできず失敗することがあります",
+                "cannot read the pagefile settings ({e}); the move may fail when it cannot lock the volume"
+            ),
         )),
     }
     for (n, letter) in &moved_letters {
@@ -1162,7 +1202,10 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 "pagefile_sys",
                 Status::Warn,
                 "pagefile.sys",
-                format!("{letter}\\pagefile.sys がありますが、ページファイルとしては設定されていません (古い残りです。ボリュームといっしょに移動します)"),
+                tr!(
+                    "{letter}\\pagefile.sys がありますが、ページファイルとしては設定されていません (古い残りです。ボリュームといっしょに移動します)",
+                    "{letter}\\pagefile.sys exists but is not configured as a pagefile (a leftover; it moves with the volume)"
+                ),
             ));
         }
         match win::hibernation_active(letter) {
@@ -1172,24 +1215,36 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                     Check::new(
                         "hibernation",
                         Status::Fail,
-                        "休止状態",
-                        format!("{letter}\\hiberfil.sys に休止状態のイメージがあります。このボリュームの別の Windows が休止中で、動かすと再開時に壊れます"),
+                        tl("休止状態", "Hibernation"),
+                        tr!(
+                            "{letter}\\hiberfil.sys に休止状態のイメージがあります。このボリュームの別の Windows が休止中で、動かすと再開時に壊れます",
+                            "{letter}\\hiberfil.sys holds a hibernation image: another Windows on this volume is hibernated, and moving it would corrupt that Windows when it resumes"
+                        ),
                     )
-                    .fix("その Windows を起動して完全にシャットダウンするか、休止状態を無効にしてください"),
+                    .fix(tl(
+                        "その Windows を起動して完全にシャットダウンするか、休止状態を無効にしてください",
+                        "start that Windows and shut it down fully, or turn hibernation off",
+                    )),
                 );
             }
             Ok(Some(false)) => p.checks.push(Check::new(
                 "hibernation",
                 Status::Warn,
-                "休止状態",
-                format!("{letter}\\hiberfil.sys がありますが、休止中のイメージではありません (ボリュームといっしょに移動します)"),
+                tl("休止状態", "Hibernation"),
+                tr!(
+                    "{letter}\\hiberfil.sys がありますが、休止中のイメージではありません (ボリュームといっしょに移動します)",
+                    "{letter}\\hiberfil.sys exists but holds no hibernation image (it moves with the volume)"
+                ),
             )),
             Ok(None) => {}
             Err(e) => p.checks.push(Check::new(
                 "hibernation",
                 Status::Fail,
-                "休止状態",
-                format!("{letter}\\hiberfil.sys を読めません ({e})。別の Windows が休止中かどうか判定できません"),
+                tl("休止状態", "Hibernation"),
+                tr!(
+                    "{letter}\\hiberfil.sys を読めません ({e})。別の Windows が休止中かどうか判定できません",
+                    "cannot read {letter}\\hiberfil.sys ({e}); cannot tell whether another Windows is hibernated"
+                ),
             )),
         }
         if win::root_file_exists(letter, "swapfile.sys") {
@@ -1197,7 +1252,10 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 "swapfile",
                 Status::Warn,
                 "swapfile.sys",
-                format!("{letter}\\swapfile.sys があります (その Windows の起動中だけ使われます)"),
+                tr!(
+                    "{letter}\\swapfile.sys があります (その Windows の起動中だけ使われます)",
+                    "{letter}\\swapfile.sys exists (used only while that Windows runs)"
+                ),
             ));
         }
     }
@@ -1214,7 +1272,7 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 p.checks.push(Check::new(
                     "shrink",
                     Status::Ok,
-                    "縮小可能な量",
+                    tl("縮小可能な量", "Shrinkable space"),
                     format!("{} available, {} requested", mib(room), mib(shrink_amt)),
                 ));
             } else {
@@ -1225,16 +1283,18 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                     Check::new(
                         "shrink",
                         Status::Fail,
-                        "縮小可能な量",
-                        format!(
+                        tl("縮小可能な量", "Shrinkable space"),
+                        tr!(
                             "#{} をオンラインで縮められるのは {} までです (空きを引いてなお {} 必要)。ボリュームの後ろのほうに移動できないファイルがあるためです",
+                            "#{} can shrink online by at most {} ({} is still needed after the free space); files near the end of the volume cannot be moved",
                             p.donor,
                             gib(room),
                             gib(shrink_amt)
                         ),
                     )
-                    .fix(format!(
+                    .fix(tr!(
                         "サイズを {} 以下にしてください。{}",
+                        "use a size of {} or less. {}",
                         gib(room + p.free),
                         blockers::REMEDY_HINT
                     )),
@@ -1250,8 +1310,8 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 p.checks.push(Check::new(
                     "shrink",
                     Status::Fail,
-                    "縮小可能な量",
-                    format!("#{} を縮められる量を Windows から取得できませんでした ({e})", p.donor),
+                    tl("縮小可能な量", "Shrinkable space"),
+                    tr!("#{} を縮められる量を Windows から取得できませんでした ({e})", "cannot get from Windows how far #{} can shrink ({e})", p.donor),
                 ));
             }
             (p.free > 0).then_some(p.free)
@@ -1590,7 +1650,11 @@ fn cmd_pagefile(args: &[String]) -> Result<(), String> {
         (n, Some(f))
     };
     if let Some(f) = free.filter(|f| apply && !pagefile::room_ok(need, *f)) {
-        return Err(format!("{}。{system} の空きを増やしてからやり直してください (設定は変えていません)", room_short(&system, need, f)));
+        return Err(tr!(
+            "{}。{system} の空きを増やしてからやり直してください (設定は変えていません)",
+            "{}; free up space on {system} and try again (no setting was changed)",
+            room_short(&system, need, f)
+        ));
     }
     let applied = if apply {
         let line = format!("PagingFiles: [{}] -> [{}]", configured.join("; "), after.join("; "));
@@ -2421,8 +2485,8 @@ fn part_status(
         None if win::system_disk().ok() == Some(d.number) => extra.push(Check::new(
             "windows",
             Status::Fail,
-            "実行中の Windows",
-            "実行中の Windows 自身のパーティションを特定できませんでした",
+            tl("実行中の Windows", "Running Windows"),
+            tl("実行中の Windows 自身のパーティションを特定できませんでした", "cannot identify the running Windows' own partition"),
         )),
         None => {}
     }
@@ -2434,8 +2498,8 @@ fn part_status(
         Err(e) => extra.push(Check::new(
             "flags",
             Status::Fail,
-            "パーティションの属性",
-            format!("Get-Partition で属性を取得できませんでした ({e})"),
+            tl("パーティションの属性", "Partition attributes"),
+            tr!("Get-Partition で属性を取得できませんでした ({e})", "cannot read the attributes with Get-Partition ({e})"),
         )),
     }
     let vol = win::find_volume(vols, d.number, p.start);
@@ -2448,7 +2512,10 @@ fn part_status(
             "bitlocker",
             Status::Fail,
             "BitLocker",
-            format!("先頭セクタを読めず BitLocker の有無を確認できませんでした ({e})"),
+            tr!(
+                "先頭セクタを読めず BitLocker の有無を確認できませんでした ({e})",
+                "cannot read the first sector to check for BitLocker ({e})"
+            ),
         )),
     }
     if let Some(v) = vol {
@@ -2470,8 +2537,8 @@ fn part_status(
                 Err(e) => extra.push(Check::new(
                     "pagefile",
                     Status::Warn,
-                    "ページファイル",
-                    format!("ページファイルの設定を読めませんでした ({e})"),
+                    tl("ページファイル", "Pagefile"),
+                    tr!("ページファイルの設定を読めませんでした ({e})", "cannot read the pagefile settings ({e})"),
                 )),
             }
         }
@@ -2575,21 +2642,21 @@ fn convert_host_checks(d: &Disk, plan: &mut convert::Plan) -> Result<(), String>
             Ok((true, _)) => plan.checks.push(Check::new(
                 "esp",
                 Status::Fail,
-                "使用中の ESP",
+                tl("使用中の ESP", "ESP in use"),
                 format!("partition #{} is the ESP this Windows booted from", p.number),
             )),
             Ok((_, true)) => plan.checks.push(Check::new(
                 "windows",
                 Status::Fail,
-                "実行中の Windows",
+                tl("実行中の Windows", "Running Windows"),
                 format!("partition #{} holds the running Windows", p.number),
             )),
             Ok(_) => {}
             Err(e) => plan.checks.push(Check::new(
                 "flags",
                 Status::Fail,
-                "パーティションの属性",
-                format!("Get-Partition で属性を取得できませんでした ({e})"),
+                tl("パーティションの属性", "Partition attributes"),
+                tr!("Get-Partition で属性を取得できませんでした ({e})", "cannot read the attributes with Get-Partition ({e})"),
             )),
         }
     }
@@ -2609,8 +2676,9 @@ fn convert_host_checks(d: &Disk, plan: &mut convert::Plan) -> Result<(), String>
             "bitlocker",
             Status::Warn,
             "BitLocker",
-            format!(
+            tr!(
                 "{} は BitLocker ボリュームです。内容はバイト単位でそのまま変換されますが、ボリューム ID が変わるためドライブ文字が変わることがあります",
+                "BitLocker volumes {}: the contents convert byte for byte, but the volume IDs change, so drive letters may change",
                 locked.join(", ")
             ),
         ));
@@ -2631,9 +2699,10 @@ fn convert_host_checks(d: &Disk, plan: &mut convert::Plan) -> Result<(), String>
             pagefile::State::Configured(ls) | pagefile::State::RebootPending(ls) => plan.checks.push(Check::new(
                 "pagefile",
                 Status::Fail,
-                "ページファイル",
-                format!(
+                tl("ページファイル", "Pagefile"),
+                tr!(
                     "{} にページファイルが設定されています。使用中のページファイルを持つボリュームがあるディスクは変換できません",
+                    "{} has a pagefile configured; a disk with a volume whose pagefile is in use cannot be converted",
                     ls.join(", ")
                 ),
             )),
@@ -2641,8 +2710,8 @@ fn convert_host_checks(d: &Disk, plan: &mut convert::Plan) -> Result<(), String>
         Err(e) => plan.checks.push(Check::new(
             "pagefile",
             Status::Warn,
-            "ページファイル",
-            format!("ページファイルの設定を読めませんでした ({e})"),
+            tl("ページファイル", "Pagefile"),
+            tr!("ページファイルの設定を読めませんでした ({e})", "cannot read the pagefile settings ({e})"),
         )),
     }
     Ok(())
@@ -3693,8 +3762,8 @@ fn cmd_wipe(args: &[String]) -> Result<(), String> {
                 checks.push(alloc::Check::new(
                     "pagefile",
                     alloc::Status::Warn,
-                    "ページファイル",
-                    format!("ページファイルの設定を読めませんでした ({e})"),
+                    tl("ページファイル", "Pagefile"),
+                    tr!("ページファイルの設定を読めませんでした ({e})", "cannot read the pagefile settings ({e})"),
                 ));
             }
             if unreadable > 0 {
@@ -3702,7 +3771,10 @@ fn cmd_wipe(args: &[String]) -> Result<(), String> {
                     "bitlocker",
                     alloc::Status::Warn,
                     "BitLocker",
-                    format!("{unreadable} 個のパーティションの先頭セクタを読めず BitLocker の有無を確認できませんでした"),
+                    tr!(
+                        "{unreadable} 個のパーティションの先頭セクタを読めず BitLocker の有無を確認できませんでした",
+                        "cannot read the first sector of {unreadable} partition(s) to check for BitLocker"
+                    ),
                 ));
             }
             (None, 0, d.size)

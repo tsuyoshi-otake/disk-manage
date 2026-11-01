@@ -79,34 +79,39 @@ pub fn disk_checks(system: bool, mounted: usize, pagefiles: &[String], bitlocked
         v.push(Check::new(
             "windows",
             Status::Fail,
-            "実行中の Windows",
-            "実行中の Windows があるディスクは、どのフラグを付けても消去できません",
+            crate::lang::t("実行中の Windows", "Running Windows"),
+            crate::lang::t("実行中の Windows があるディスクは、どのフラグを付けても消去できません", "the disk of the running Windows cannot be wiped, whatever the flags"),
         ));
     }
     if mounted > 0 {
         v.push(Check::new(
             "volume",
             Status::Ok,
-            "ボリューム",
-            format!("{mounted} 個のマウント中ボリュームをロックして dismount します"),
+            crate::lang::t("ボリューム", "Volumes"),
+            crate::tr!("{mounted} 個のマウント中ボリュームをロックして dismount します", "locks and dismounts {mounted} mounted volume(s)"),
         ));
     }
     let flag = |id: &'static str, name: &str, detail: String| {
         if force {
-            Check::new(id, Status::Warn, name, format!("{detail} --force-system で強制します"))
+            Check::new(id, Status::Warn, name, crate::tr!("{detail} --force-system で強制します", "{detail}; forced by --force-system"))
         } else {
-            Check::new(id, Status::Fail, name, detail).fix("本当に消去するなら --force-system を付けてください")
+            Check::new(id, Status::Fail, name, detail)
+                .fix(crate::lang::t("本当に消去するなら --force-system を付けてください", "to wipe it anyway, add --force-system"))
         }
     };
     if !pagefiles.is_empty() {
         v.push(flag(
             "pagefile",
-            "ページファイル",
-            format!("{} にページファイルがあります (使用中のものはボリュームをロックできません)", pagefiles.join(", ")),
+            crate::lang::t("ページファイル", "Pagefile"),
+            crate::tr!(
+                "{} にページファイルがあります (使用中のものはボリュームをロックできません)",
+                "{} hold(s) a pagefile (a volume with a pagefile in use cannot be locked)",
+                pagefiles.join(", ")
+            ),
         ));
     }
     if bitlocked > 0 {
-        v.push(flag("bitlocker", "BitLocker", format!("{bitlocked} 個の BitLocker パーティションを消去します")));
+        v.push(flag("bitlocker", "BitLocker", crate::tr!("{bitlocked} 個の BitLocker パーティションを消去します", "wipes {bitlocked} BitLocker partition(s)")));
     }
     v
 }

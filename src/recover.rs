@@ -559,7 +559,7 @@ pub fn restore_checks(l: &Layout, ss: u64, c: &Candidate) -> Vec<Check> {
             v.push(Check::new(
                 "fit",
                 Status::Fail,
-                "位置",
+                crate::lang::t("位置", "Position"),
                 format!("candidate {}..{} is not {ss}-byte aligned", c.start, end),
             ));
         }
@@ -567,7 +567,7 @@ pub fn restore_checks(l: &Layout, ss: u64, c: &Candidate) -> Vec<Check> {
             v.push(Check::new(
                 "fit",
                 Status::Fail,
-                "位置",
+                crate::lang::t("位置", "Position"),
                 format!("candidate {}..{} is outside the usable area {}..{}", c.start, end, l.usable_start, l.usable_end),
             ));
         }
@@ -576,20 +576,20 @@ pub fn restore_checks(l: &Layout, ss: u64, c: &Candidate) -> Vec<Check> {
                 v.push(Check::new(
                     "overlap",
                     Status::Fail,
-                    "重なり",
+                    crate::lang::t("重なり", "Overlap"),
                     format!("overlaps partition #{} ({}..{})", q.number, q.start, q.start + q.length),
                 ));
             }
         }
         None => {
-            v.push(Check::new("fit", Status::Fail, "位置", "candidate start + length overflows"));
+            v.push(Check::new("fit", Status::Fail, crate::lang::t("位置", "Position"), "candidate start + length overflows"));
         }
     }
     if partops::first_free_slot(&l.parts).is_none() {
         v.push(Check::new(
             "slot",
             Status::Fail,
-            "GPT スロット",
+            crate::lang::t("GPT スロット", "GPT slot"),
             format!("all {} partition entries are in use", partops::MAX_SLOTS),
         ));
     }

@@ -3,6 +3,8 @@
 // 2 TB empty NVMe target, a USB stick (has partitions), a 512 GB SATA SSD
 // (non-empty), and an MBR disk. Runs simulate progress in time-lapse.
 
+import { T } from './strings.js';
+
 const MiB = 1 << 20, GiB = 1 << 30;
 
 export const DISKS = {
@@ -21,7 +23,7 @@ export const DISKS = {
         { number: 2, kind: 'msr', type_guid: 'E3C9E316-0B5C-4DB8-817D-F92DF00215AE', type_name: 'MSR', name: '', id: 'B3A5E001-1002-4002-8002-000000000002', start: 105906176, length: 16777216, attrs: '0x0000000000000000', bitlocker: false, volume: null },
         { number: 3, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'B3A5E001-1003-4003-8003-000000000003', start: 122683392, length: 499000000000, attrs: '0x0000000000000000', bitlocker: true, volume: { path: '\\\\?\\Volume{c}\\', letters: ['C:'], label: 'Windows', fs: 'NTFS', capacity: 498999300000, free: 402000000000 } },
         { number: 4, kind: 'recovery', type_guid: 'DE94BBA4-06D1-4D40-A16A-BFD50179D6AC', type_name: 'Windows RE', name: '', id: 'B3A5E001-1004-4004-8004-000000000004', start: 499122683392, length: 817889280, attrs: '0x8000000000000001', bitlocker: false, volume: { path: '\\\\?\\Volume{re}\\', letters: [], label: '', fs: 'NTFS', capacity: 817884160, free: 300000000 } },
-        { number: 5, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'B3A5E001-1005-4005-8005-000000000005', start: 499940572672, length: 500264296960, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{d}\\', letters: ['D:'], label: 'データ', fs: 'NTFS', capacity: 500264296960, free: 300000000000 } },
+        { number: 5, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'B3A5E001-1005-4005-8005-000000000005', start: 499940572672, length: 500264296960, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{d}\\', letters: ['D:'], label: T('データ', 'Data'), fs: 'NTFS', capacity: 500264296960, free: 300000000000 } },
       ],
       error: null,
     },
@@ -43,7 +45,7 @@ export const DISKS = {
       target_ok: false, target_error: 'disk 2 is not empty: it has a partition table (use diskpart clean)',
       usable_start: 1048576, usable_end: 62109237248,
       partitions: [
-        { number: 1, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'C7E20000-0001-4000-8000-0000000000AA', start: 1048576, length: 40000000000, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{e}\\', letters: ['E:'], label: 'USBメモリ', fs: 'exFAT', capacity: 39999995904, free: 30000000000 } },
+        { number: 1, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'C7E20000-0001-4000-8000-0000000000AA', start: 1048576, length: 40000000000, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{e}\\', letters: ['E:'], label: T('USBメモリ', 'USB Drive'), fs: 'exFAT', capacity: 39999995904, free: 30000000000 } },
         { number: 2, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'C7E20000-0002-4000-8000-0000000000AB', start: 40000000000, length: 22108131328, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{h}\\', letters: ['H:'], label: 'RESCUE', fs: 'FAT32', capacity: 22108131328, free: 15000000000 } },
       ],
       error: null,
@@ -57,7 +59,7 @@ export const DISKS = {
       usable_start: 1048576, usable_end: 500107845632,
       partitions: [
         { number: 1, kind: 'efi', type_guid: 'C12A7328-F81F-11D2-BA4B-00A0C93EC93B', type_name: 'EFI', name: 'EFI system partition', id: 'D11A0000-0001-4000-8000-0000000000BB', start: 1048576, length: 104857600, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{e1}\\', letters: [], label: '', fs: 'FAT32', capacity: 104853504, free: 90000000 } },
-        { number: 2, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'D11A0000-0002-4000-8000-0000000000BB', start: 105906176, length: 107374182400, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{f}\\', letters: ['F:'], label: 'バックアップ', fs: 'NTFS', capacity: 107374182400, free: 60000000000 } },
+        { number: 2, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'D11A0000-0002-4000-8000-0000000000BB', start: 105906176, length: 107374182400, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{f}\\', letters: ['F:'], label: T('バックアップ', 'Backup'), fs: 'NTFS', capacity: 107374182400, free: 60000000000 } },
         { number: 3, kind: 'recovery', type_guid: 'DE94BBA4-06D1-4D40-A16A-BFD50179D6AC', type_name: 'Windows RE', name: '', id: 'D11A0000-0003-4000-8000-0000000000BB', start: 107480088576, length: 817889280, attrs: '0x8000000000000001', bitlocker: false, volume: { path: '\\\\?\\Volume{re2}\\', letters: [], label: '', fs: 'NTFS', capacity: 817884160, free: 300000000 } },
       ],
       error: null,
@@ -70,7 +72,7 @@ export const DISKS = {
       target_ok: false, target_error: 'disk 4 is an MBR disk (clean it with diskpart first)',
       usable_start: 1048576, usable_end: 250059333632,
       partitions: [
-        { number: 1, kind: 'basic', type_guid: null, type_name: 'NTFS', name: '', id: null, start: 1048576, length: 128849018880, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{mbr1}\\', letters: ['G:'], label: '古いデータ', fs: 'NTFS', capacity: 128849018880, free: 40000000000 } },
+        { number: 1, kind: 'basic', type_guid: null, type_name: 'NTFS', name: '', id: null, start: 1048576, length: 128849018880, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{mbr1}\\', letters: ['G:'], label: T('古いデータ', 'Old Data'), fs: 'NTFS', capacity: 128849018880, free: 40000000000 } },
         { number: 2, kind: 'basic', type_guid: null, type_name: 'FAT32', name: '', id: null, start: 128849960960, length: 32170225664, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{mbr2}\\', letters: [], label: '', fs: 'FAT32', capacity: 32170225664, free: 1000000000 } },
       ],
       error: null,
@@ -209,16 +211,16 @@ function allocPlan({ disk: dnum, from, to, size }) {
   const over = need > room || demoBlockers;
   const locked = moved.filter((p) => p.bitlocker).map((p) => `#${p.number}`);
   const checks = [
-    { id: 'size', status: 'ok', name: 'サイズ', detail: `${fmtMiBLocal(size)}`, fix: '' },
-    { id: 'parts', status: 'ok', name: 'パーティション', detail: `#${to} <- #${from}`, fix: '' },
-    { id: 'movable', status: 'ok', name: '移動するパーティション', detail: moved.length ? moved.map((p) => `#${p.number}`).join(', ') : 'nothing moves', fix: '' },
+    { id: 'size', status: 'ok', name: T('サイズ', 'Size'), detail: `${fmtMiBLocal(size)}`, fix: '' },
+    { id: 'parts', status: 'ok', name: T('パーティション', 'Partition'), detail: `#${to} <- #${from}`, fix: '' },
+    { id: 'movable', status: 'ok', name: T('移動するパーティション', 'Partitions to move'), detail: moved.length ? moved.map((p) => `#${p.number}`).join(', ') : 'nothing moves', fix: '' },
     ...(need > 0 || demoBlockers
-      ? [{ id: 'shrink', status: over ? 'fail' : 'ok', name: '縮小可能量', detail: over ? `${fmtMiBLocal(Math.max(need, room + GiB))} は最大 ${fmtMiBLocal(room)} を超えています` : `${fmtMiBLocal(room)} available, ${fmtMiBLocal(need)} requested`, fix: over ? `サイズを ${fmtMiBLocal(room + free)} 以下にしてください。${REMEDY_HINT}` : '' }]
+      ? [{ id: 'shrink', status: over ? 'fail' : 'ok', name: T('縮小可能量', 'Shrinkable amount'), detail: over ? T(`${fmtMiBLocal(Math.max(need, room + GiB))} は最大 ${fmtMiBLocal(room)} を超えています`, `${fmtMiBLocal(Math.max(need, room + GiB))} exceeds the maximum of ${fmtMiBLocal(room)}`) : `${fmtMiBLocal(room)} available, ${fmtMiBLocal(need)} requested`, fix: over ? T(`サイズを ${fmtMiBLocal(room + free)} 以下にしてください。${REMEDY_HINT}`, `Make the size ${fmtMiBLocal(room + free)} or less. ${REMEDY_HINT}`) : '' }]
       : []),
-    { id: 'bitlocker', status: locked.length ? 'fail' : 'ok', name: 'BitLocker', detail: locked.length ? `${locked.join(', ')}: ${locked[0]} は BitLocker で暗号化されているため移動できません (Windows の BitLocker ドライバが、暗号化ボリュームの領域への直接の書き込みを止めます)` : 'not present on moved partitions', fix: locked.length ? '移動するボリュームの BitLocker を解除してください (manage-bde -off)' : '' },
-    { id: 'system', status: 'ok', name: '実行中の Windows', detail: 'not moved', fix: '' },
+    { id: 'bitlocker', status: locked.length ? 'fail' : 'ok', name: 'BitLocker', detail: locked.length ? T(`${locked.join(', ')}: ${locked[0]} は BitLocker で暗号化されているため移動できません (Windows の BitLocker ドライバが、暗号化ボリュームの領域への直接の書き込みを止めます)`, `${locked.join(', ')}: ${locked[0]} is encrypted with BitLocker and cannot be moved (the Windows BitLocker driver blocks direct writes to an encrypted volume's area)`) : 'not present on moved partitions', fix: locked.length ? T('移動するボリュームの BitLocker を解除してください (manage-bde -off)', 'Turn off BitLocker on the volumes to move (manage-bde -off)') : '' },
+    { id: 'system', status: 'ok', name: T('実行中の Windows', 'Running Windows'), detail: 'not moved', fix: '' },
     pagefileCheck(d, moved.find((p) => (p.volume?.letters ?? []).length > 0)),
-    { id: 'winre', status: 'ok', name: 'WinRE', detail: winre ? `#${winre.number} — 実行中は一時的に無効化します` : 'not on moved partitions', fix: '' },
+    { id: 'winre', status: 'ok', name: 'WinRE', detail: winre ? T(`#${winre.number} — 実行中は一時的に無効化します`, `#${winre.number} — disabled temporarily during the run`) : 'not on moved partitions', fix: '' },
   ];
   // the CLI appends the blocker diagnosis right after the failed shrink check
   if (over) {
@@ -244,22 +246,22 @@ let pfState = null;
 function pagefileState() { return pfState ?? (window.__MOCK_PFFAIL__ ? 'configured' : 'clear'); }
 function pagefileCheck(d, mp) {
   // no volume moves → the pagefile cannot block anything (mirrors the CLI)
-  if (!mp) return { id: 'pagefile', status: 'ok', name: 'ページファイル', detail: 'not on moved volumes', fix: '', action: null };
+  if (!mp) return { id: 'pagefile', status: 'ok', name: T('ページファイル', 'Pagefile'), detail: 'not on moved volumes', fix: '', action: null };
   const l = mp.volume?.letters?.[0] ?? 'D:';
   const where = `#${mp.number} (${l})`;
   switch (pagefileState()) {
     case 'configured':
-      return { id: 'pagefile', status: 'fail', name: 'ページファイル', detail: `${where} に Windows のページファイル (pagefile.sys) が設定されています。使用中のページファイルはボリュームをロックできないため、このパーティションは動かせません`, fix: `ページファイルを C: へ移して Windows を再起動してください (GUI では下のボタン、コマンドでは partmove pagefile --off ${l} --apply)`, action: { kind: 'pagefile_off', letters: [l] } };
+      return { id: 'pagefile', status: 'fail', name: T('ページファイル', 'Pagefile'), detail: T(`${where} に Windows のページファイル (pagefile.sys) が設定されています。使用中のページファイルはボリュームをロックできないため、このパーティションは動かせません`, `A Windows pagefile (pagefile.sys) is configured on ${where}. A pagefile in use keeps the volume from being locked, so this partition cannot be moved`), fix: T(`ページファイルを C: へ移して Windows を再起動してください (GUI では下のボタン、コマンドでは partmove pagefile --off ${l} --apply)`, `Move the pagefile to C: and restart Windows (in the GUI the button below, on the command line partmove pagefile --off ${l} --apply)`), action: { kind: 'pagefile_off', letters: [l] } };
     case 'pending':
-      return { id: 'pagefile', status: 'fail', name: 'ページファイル', detail: `${where} から外す設定は済んでいますが、再起動するまでは使用中のままです`, fix: 'Windows を再起動してから、もう一度チェックしてください', action: { kind: 'reboot' } };
+      return { id: 'pagefile', status: 'fail', name: T('ページファイル', 'Pagefile'), detail: T(`${where} から外す設定は済んでいますが、再起動するまでは使用中のままです`, `The pagefile has been removed from ${where} in the settings, but it stays in use until a restart`), fix: T('Windows を再起動してから、もう一度チェックしてください', 'Restart Windows, then check again'), action: { kind: 'reboot' } };
     default:
-      return { id: 'pagefile', status: 'ok', name: 'ページファイル', detail: 'not on moved volumes', fix: '', action: null };
+      return { id: 'pagefile', status: 'ok', name: T('ページファイル', 'Pagefile'), detail: 'not on moved volumes', fix: '', action: null };
   }
 }
 function fmtMiBLocal(b) { return `${Math.round(b / MiB)} MiB`; }
 
 // the fix text the CLI puts on the failed shrink check, shared by allocate/resize
-const REMEDY_HINT = '下の一覧の移動できないものを取り除くと、縮められる量が増えることがあります (取り除いたらもう一度チェックします)';
+const REMEDY_HINT = T('下の一覧の移動できないものを取り除くと、縮められる量が増えることがあります (取り除いたらもう一度チェックします)', 'Removing the unmovable items listed below may increase how much can be shrunk (check again after removing them)');
 
 // The online-shrink blocker diagnosis the CLI appends to a failed shrink check
 // (issue #13 stage A). `#alloc/...:blockers` pretends the donor's volume hosts
@@ -280,30 +282,30 @@ function blockerChecks(dnr) {
   const rows = [];
   const pf = pagefileState();
   if (pf === 'configured')
-    rows.push({ id: 'blocker_pagefile', status: 'fail', name: 'ページファイル',
-      detail: `${l} にページファイル (次の起動からここに作られます)。開かれているページファイルは移動できず、縮小を止めています`,
-      fix: `ページファイルを C: へ移して Windows を再起動してください (GUI では下のボタン、コマンドでは partmove pagefile --off ${l} --apply)`,
+    rows.push({ id: 'blocker_pagefile', status: 'fail', name: T('ページファイル', 'Pagefile'),
+      detail: T(`${l} にページファイル (次の起動からここに作られます)。開かれているページファイルは移動できず、縮小を止めています`, `Pagefile on ${l} (created here from the next boot). An open pagefile cannot be moved and is blocking the shrink`),
+      fix: T(`ページファイルを C: へ移して Windows を再起動してください (GUI では下のボタン、コマンドでは partmove pagefile --off ${l} --apply)`, `Move the pagefile to C: and restart Windows (in the GUI the button below, on the command line partmove pagefile --off ${l} --apply)`),
       action: { kind: 'pagefile_off', letters: [l] } });
   else if (pf === 'pending')
-    rows.push({ id: 'blocker_pagefile', status: 'fail', name: 'ページファイル',
-      detail: `${l} に使用中のページファイルがあります。設定からは外れていますが再起動するまでは残り、移動できないファイルとして縮小を止めています`,
-      fix: 'Windows を再起動してから、もう一度チェックしてください', action: { kind: 'reboot' } });
+    rows.push({ id: 'blocker_pagefile', status: 'fail', name: T('ページファイル', 'Pagefile'),
+      detail: T(`${l} に使用中のページファイルがあります。設定からは外れていますが再起動するまでは残り、移動できないファイルとして縮小を止めています`, `${l} has a pagefile in use. It is no longer configured but stays until a restart, blocking the shrink as an unmovable file`),
+      fix: T('Windows を再起動してから、もう一度チェックしてください', 'Restart Windows, then check again'), action: { kind: 'reboot' } });
   if (b.hiberfil)
-    rows.push({ id: 'blocker_hibernation', status: 'fail', name: '休止状態ファイル',
-      detail: `${l}\\hiberfil.sys (8.00 GiB) は実行中の Windows の休止状態用ファイルで、縮小を止めています`,
-      fix: '休止状態を無効にして hiberfil.sys を削除してください (高速スタートアップも無効になります。GUI では下のボタン、コマンドでは partmove hibernate --off --apply)',
+    rows.push({ id: 'blocker_hibernation', status: 'fail', name: T('休止状態ファイル', 'Hibernation file'),
+      detail: T(`${l}\\hiberfil.sys (8.00 GiB) は実行中の Windows の休止状態用ファイルで、縮小を止めています`, `${l}\\hiberfil.sys (8.00 GiB) is the running Windows' hibernation file and is blocking the shrink`),
+      fix: T('休止状態を無効にして hiberfil.sys を削除してください (高速スタートアップも無効になります。GUI では下のボタン、コマンドでは partmove hibernate --off --apply)', 'Turn off hibernation to delete hiberfil.sys (this also turns off Fast Startup; in the GUI the button below, on the command line partmove hibernate --off --apply)'),
       action: { kind: 'hibernate_off' } });
   if (b.shadows)
-    rows.push({ id: 'blocker_shadow', status: 'fail', name: '復元ポイント (シャドウ コピー)',
-      detail: 'このボリュームにシステムの復元ポイントの記憶域があります (3 個、使用中 5.00 GiB / 上限 16.00 GiB)。記憶域のファイルは移動できません',
-      fix: `このボリュームの復元ポイントをすべて削除してください — 削除した復元ポイントは元に戻せません (GUI では下のボタン、コマンドでは partmove shadows --delete ${l} --apply)`,
+    rows.push({ id: 'blocker_shadow', status: 'fail', name: T('復元ポイント (シャドウ コピー)', 'Restore points (shadow copies)'),
+      detail: T('このボリュームにシステムの復元ポイントの記憶域があります (3 個、使用中 5.00 GiB / 上限 16.00 GiB)。記憶域のファイルは移動できません', 'This volume holds the storage for system restore points (3, 5.00 GiB used / 16.00 GiB max). The storage files cannot be moved'),
+      fix: T(`このボリュームの復元ポイントをすべて削除してください — 削除した復元ポイントは元に戻せません (GUI では下のボタン、コマンドでは partmove shadows --delete ${l} --apply)`, `Delete all restore points on this volume — deleted restore points cannot be brought back (in the GUI the button below, on the command line partmove shadows --delete ${l} --apply)`),
       action: { kind: 'shadows_delete', volume: vol } });
   if (!rows.length)
-    rows.push({ id: 'blocker_other', status: 'warn', name: '移動できないファイル',
-      detail: 'ページファイル・休止状態・復元ポイントのどれも見つかりませんでした。NTFS のメタデータ (MFT・$LogFile など) やそのほかの移動できないファイルが縮小を止めています',
-      fix: 'どのファイルが残っているかは特定できません。要求サイズを上げて試してください (オフラインでのさらなる縮小は今後対応予定です)' });
-  rows.push({ id: 'shrink_offline', status: 'warn', name: 'オフラインでの縮小',
-    detail: '移動できないファイルの先まで縮めるには NTFS を直接操作するオフライン処理が要ります。今後対応予定です (issue #13 後半)', fix: '' });
+    rows.push({ id: 'blocker_other', status: 'warn', name: T('移動できないファイル', 'Unmovable files'),
+      detail: T('ページファイル・休止状態・復元ポイントのどれも見つかりませんでした。NTFS のメタデータ (MFT・$LogFile など) やそのほかの移動できないファイルが縮小を止めています', 'No pagefile, hibernation file or restore points were found. NTFS metadata (the MFT, $LogFile and so on) or other unmovable files are blocking the shrink'),
+      fix: T('どのファイルが残っているかは特定できません。要求サイズを上げて試してください (オフラインでのさらなる縮小は今後対応予定です)', 'Which files remain cannot be determined. Try a larger requested size (shrinking further offline is planned)') });
+  rows.push({ id: 'shrink_offline', status: 'warn', name: T('オフラインでの縮小', 'Offline shrink'),
+    detail: T('移動できないファイルの先まで縮めるには NTFS を直接操作するオフライン処理が要ります。今後対応予定です (issue #13 後半)', 'Shrinking past unmovable files needs offline processing that works on NTFS directly. Planned (second half of issue #13)'), fix: '' });
   return rows;
 }
 
@@ -333,7 +335,7 @@ function movePlan({ disk: dnum, partition, to, allowSystem, preos }) {
   if (!p) return err(`partition ${partition} not found`);
   if (d.system && !allowSystem) return err(`disk ${dnum} holds the running Windows; refusing without --allow-system-disk`);
   if (d.system && (p.volume?.letters ?? []).includes('C:') && !preos) return err(`cannot lock or dismount volume C:\\ (it holds the running Windows)`);
-  if (p.bitlocker && !preos) return err(`#${p.number} は BitLocker で暗号化されているため、Windows の実行中は移動できません。パーティションの移動を起動時実行で行えば (--preos、GUI では「再起動して実行」)、暗号化したまま移動できます`);
+  if (p.bitlocker && !preos) return err(T(`#${p.number} は BitLocker で暗号化されているため、Windows の実行中は移動できません。パーティションの移動を起動時実行で行えば (--preos、GUI では「再起動して実行」)、暗号化したまま移動できます`, `#${p.number} is encrypted with BitLocker and cannot be moved while Windows is running. As a boot-time run (--preos; in the GUI "Restart and run") the partition can be moved while it stays encrypted`));
   const distance = Math.abs(to - p.start);
   return P({
     event: 'plan', disk: dnum, partition, part_id: p.id, type_name: p.kind,
@@ -419,15 +421,15 @@ function protectChecks(d, p, op) {
   const winPart = (sys?.partitions ?? []).find((q) => q.volume?.letters?.includes('C:'));
   const checks = [];
   if (d.system && winPart && p.number === winPart.number) {
-    checks.push(chk('windows', 'fail', 'Windows', '実行中の Windows があるパーティションは操作できません'));
+    checks.push(chk('windows', 'fail', 'Windows', T('実行中の Windows があるパーティションは操作できません', 'The partition of the running Windows cannot be changed')));
   }
-  if (p.kind === 'moving') checks.push(chk('moving', 'fail', '移動の中断', 'partmove の移動が途中で止まっています。先に再開してください'));
-  if (p.kind === 'efi') checks.push(chk('esp', 'warn', 'EFI システム', 'ESP です。削除・消去すると起動できなくなる恐れがあります'));
-  if (p.kind === 'msr') checks.push(chk('msr', 'fail', 'MSR', 'Microsoft 予約パーティションは操作できません'));
-  if (p.kind === 'recovery') checks.push(chk('recovery', 'warn', '回復パーティション', 'Windows 回復環境が入っています'));
-  if (p.bitlocker) checks.push(chk('bitlocker', 'warn', 'BitLocker', '暗号化されたボリュームです'));
-  if (p.volume) checks.push(chk('volume', 'ok', 'ボリューム', 'マウント中のボリュームをロックして dismount します'));
-  else if (op === 'format') checks.push(chk('volume', 'fail', 'ボリューム', 'フォーマットできるボリュームがありません'));
+  if (p.kind === 'moving') checks.push(chk('moving', 'fail', T('移動の中断', 'Interrupted move'), T('partmove の移動が途中で止まっています。先に再開してください', 'A partmove move stopped halfway. Resume it first')));
+  if (p.kind === 'efi') checks.push(chk('esp', 'warn', T('EFI システム', 'EFI system'), T('ESP です。削除・消去すると起動できなくなる恐れがあります', 'This is the ESP. Deleting or wiping it may leave the PC unable to boot')));
+  if (p.kind === 'msr') checks.push(chk('msr', 'fail', 'MSR', T('Microsoft 予約パーティションは操作できません', 'The Microsoft reserved partition cannot be changed')));
+  if (p.kind === 'recovery') checks.push(chk('recovery', 'warn', T('回復パーティション', 'Recovery partition'), T('Windows 回復環境が入っています', 'Holds the Windows recovery environment')));
+  if (p.bitlocker) checks.push(chk('bitlocker', 'warn', 'BitLocker', T('暗号化されたボリュームです', 'Encrypted volume')));
+  if (p.volume) checks.push(chk('volume', 'ok', T('ボリューム', 'Volume'), T('マウント中のボリュームをロックして dismount します', 'The mounted volume is locked and dismounted')));
+  else if (op === 'format') checks.push(chk('volume', 'fail', T('ボリューム', 'Volume'), T('フォーマットできるボリュームがありません', 'No volume to format')));
   return checks;
 }
 
@@ -435,11 +437,11 @@ function createPlanMock({ disk: dn, opts = {}, allowSystem }) {
   const d = disk(dn);
   if (!d) return err(`disk ${dn} not found`);
   const size = Math.ceil((opts.size ?? 0) / MiB) * MiB;
-  const checks = [chk('size', size > 0 ? 'ok' : 'fail', 'サイズ', `${(size / MiB).toFixed(1)} MiB`, size > 0 ? '' : '--size を指定してください')];
+  const checks = [chk('size', size > 0 ? 'ok' : 'fail', T('サイズ', 'Size'), `${(size / MiB).toFixed(1)} MiB`, size > 0 ? '' : T('--size を指定してください', 'Specify --size'))];
   const fit = firstFit(d, size);
-  checks.push(chk('fit', fit ? 'ok' : 'fail', '空き領域', fit ? `先頭 ${(fit.length / MiB).toFixed(0)} MiB の空き領域に収まります` : 'このサイズが入る空き領域がありません'));
-  checks.push(chk('slot', 'ok', 'スロット', 'GPT エントリに空きがあります'));
-  if (opts.fs === 'ntfs' && opts.type === 'esp') checks.push(chk('type', 'warn', '種類とファイルシステム', 'ESP は通常 FAT32 です'));
+  checks.push(chk('fit', fit ? 'ok' : 'fail', T('空き領域', 'Free space'), fit ? T(`先頭 ${(fit.length / MiB).toFixed(0)} MiB の空き領域に収まります`, `Fits in the first free extent (${(fit.length / MiB).toFixed(0)} MiB)`) : T('このサイズが入る空き領域がありません', 'No free space large enough for this size')));
+  checks.push(chk('slot', 'ok', T('スロット', 'Slot'), T('GPT エントリに空きがあります', 'A GPT entry is free')));
+  if (opts.fs === 'ntfs' && opts.type === 'esp') checks.push(chk('type', 'warn', T('種類とファイルシステム', 'Type and file system'), T('ESP は通常 FAT32 です', 'An ESP is normally FAT32')));
   return P({
     event: 'plan', op: 'create', disk: dn, partition: (d.partitions ?? []).length + 1, kind: 'basic',
     type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: opts.type ?? 'data',
@@ -485,19 +487,19 @@ function resizePlanMock({ disk: dn, partition, size, allowSystem }) {
   const newLen = Math.ceil(size / MiB) * MiB;
   const direction = newLen < p.length ? 'shrink' : newLen > p.length ? 'extend' : null;
   const checks = [
-    chk('size', newLen === p.length ? 'fail' : 'ok', 'サイズ', `${(newLen / MiB).toFixed(1)} MiB`, newLen === p.length ? 'すでにそのサイズです' : ''),
-    chk('part', p.kind === 'basic' || p.kind === 'recovery' ? 'ok' : 'fail', 'パーティション', p.type_name),
-    chk('fs', p.volume?.fs === 'NTFS' ? 'ok' : 'fail', 'ファイルシステム', p.volume?.fs ?? 'なし', p.volume?.fs === 'NTFS' ? '' : 'NTFS のみ対応しています'),
+    chk('size', newLen === p.length ? 'fail' : 'ok', T('サイズ', 'Size'), `${(newLen / MiB).toFixed(1)} MiB`, newLen === p.length ? T('すでにそのサイズです', 'Already that size') : ''),
+    chk('part', p.kind === 'basic' || p.kind === 'recovery' ? 'ok' : 'fail', T('パーティション', 'Partition'), p.type_name),
+    chk('fs', p.volume?.fs === 'NTFS' ? 'ok' : 'fail', T('ファイルシステム', 'File system'), p.volume?.fs ?? T('なし', 'none'), p.volume?.fs === 'NTFS' ? '' : T('NTFS のみ対応しています', 'Only NTFS is supported')),
   ];
   if (direction === 'shrink') {
-    checks.push(chk('shrink', newLen >= minLen ? 'ok' : 'fail', '縮小可能範囲', `最小 ${(minLen / MiB).toFixed(0)} MiB`));
+    checks.push(chk('shrink', newLen >= minLen ? 'ok' : 'fail', T('縮小可能範囲', 'Shrinkable range'), T(`最小 ${(minLen / MiB).toFixed(0)} MiB`, `Minimum ${(minLen / MiB).toFixed(0)} MiB`)));
     if (window.__MOCK_BLOCKERS__) {
-      checks.push(chk('blocker_hibernation', 'fail', '休止ファイル', 'hiberfil.sys が縮小範囲をふさいでいます', '休止状態を無効にする', { kind: 'hibernate_off' }));
-      checks.push(chk('blocker_shadow', 'fail', 'シャドウコピー', '復元ポイントが縮小範囲をふさいでいます', 'シャドウコピーを削除する', { kind: 'shadows_delete', volume: p.volume?.path ?? 'D:' }));
+      checks.push(chk('blocker_hibernation', 'fail', T('休止ファイル', 'Hibernation file'), T('hiberfil.sys が縮小範囲をふさいでいます', 'hiberfil.sys is blocking the shrink range'), T('休止状態を無効にする', 'Turn off hibernation'), { kind: 'hibernate_off' }));
+      checks.push(chk('blocker_shadow', 'fail', T('シャドウコピー', 'Shadow copies'), T('復元ポイントが縮小範囲をふさいでいます', 'Restore points are blocking the shrink range'), T('シャドウコピーを削除する', 'Delete shadow copies'), { kind: 'shadows_delete', volume: p.volume?.path ?? 'D:' }));
     }
   }
-  if (direction === 'extend') checks.push(chk('room', 'ok', '空き領域', `直後に ${(Math.max(0, freeAfter) / MiB).toFixed(0)} MiB の空き`));
-  if (p.bitlocker) checks.push(chk('bitlocker', 'warn', 'BitLocker', '暗号化されたボリュームです'));
+  if (direction === 'extend') checks.push(chk('room', 'ok', T('空き領域', 'Free space'), T(`直後に ${(Math.max(0, freeAfter) / MiB).toFixed(0)} MiB の空き`, `${(Math.max(0, freeAfter) / MiB).toFixed(0)} MiB free right after it`)));
+  if (p.bitlocker) checks.push(chk('bitlocker', 'warn', 'BitLocker', T('暗号化されたボリュームです', 'Encrypted volume')));
   return P({
     event: 'plan', op: 'resize', disk: dn, partition, part_id: p.id, kind: p.kind, type_name: p.type_name,
     start: p.start, length: p.length, direction, new_length: newLen,
@@ -512,9 +514,9 @@ function copyPlanMock({ srcDisk, partition, dstDisk, opts = {}, allowSystem }) {
   const len = Math.ceil((opts.size ?? p.length) / MiB) * MiB;
   const fit = firstFit(t, len);
   const checks = [
-    chk('source', 'ok', 'コピー元', `${p.type_name} ${(p.length / GiB).toFixed(1)} GiB`),
-    chk('fit', fit ? 'ok' : 'fail', 'コピー先の空き', fit ? `先頭 ${(fit.length / MiB).toFixed(0)} MiB の空き領域` : '収まる空き領域がありません'),
-    chk('slot', 'ok', 'スロット', 'GPT エントリに空きがあります'),
+    chk('source', 'ok', T('コピー元', 'Source'), `${p.type_name} ${(p.length / GiB).toFixed(1)} GiB`),
+    chk('fit', fit ? 'ok' : 'fail', T('コピー先の空き', 'Free space on the target'), fit ? T(`先頭 ${(fit.length / MiB).toFixed(0)} MiB の空き領域`, `First free extent (${(fit.length / MiB).toFixed(0)} MiB)`) : T('収まる空き領域がありません', 'No free space large enough')),
+    chk('slot', 'ok', T('スロット', 'Slot'), T('GPT エントリに空きがあります', 'A GPT entry is free')),
   ];
   return P({
     event: 'plan', op: 'copy', src_disk: srcDisk, src_partition: partition, src_part_id: p.id,
@@ -535,8 +537,8 @@ function convertPlanMock({ disk: dn, to }) {
   if (!d) return err(`disk ${dn} not found`);
   if (d.system) return err(`disk ${dn} holds the running Windows: it cannot be converted`);
   const from = d.style;
-  const checks = [chk('style', from === 'mbr' || from === 'gpt' ? 'ok' : 'fail', 'パーティション形式', from)];
-  if (from === to) checks.push(chk('already', 'warn', '変換不要', `すでに ${to.toUpperCase()} です`));
+  const checks = [chk('style', from === 'mbr' || from === 'gpt' ? 'ok' : 'fail', T('パーティション形式', 'Partition style'), from)];
+  if (from === to) checks.push(chk('already', 'warn', T('変換不要', 'No conversion needed'), T(`すでに ${to.toUpperCase()} です`, `Already ${to.toUpperCase()}`)));
   const parts = (d.partitions ?? []).map((p, i) => ({
     number: p.number, start: p.start, length: p.length,
     mbr_type: to === 'mbr' ? 7 : (p.kind === 'basic' ? 7 : 0), kind: p.kind,
@@ -556,8 +558,8 @@ function wipePlanMock({ disk: dn, partition, opts = {}, allowSystem }) {
   const p = partition != null ? findPart(dn, partition) : null;
   if (partition != null && !p) return err(`partition ${partition} not found on disk ${dn}`);
   const checks = p ? protectChecks(d, p, 'wipe') : [
-    chk('windows', d.system ? 'fail' : 'ok', 'Windows', d.system ? '実行中の Windows があるディスクは消去できません' : 'システムディスクではありません'),
-    chk('volume', 'ok', 'ボリューム', 'マウント中のボリュームをロックして dismount します'),
+    chk('windows', d.system ? 'fail' : 'ok', 'Windows', d.system ? T('実行中の Windows があるディスクは消去できません', 'The disk of the running Windows cannot be wiped') : T('システムディスクではありません', 'Not the system disk')),
+    chk('volume', 'ok', T('ボリューム', 'Volume'), T('マウント中のボリュームをロックして dismount します', 'The mounted volume is locked and dismounted')),
   ];
   return P({
     event: 'plan', op: 'wipe', disk: dn,
@@ -583,9 +585,9 @@ function recoverPlanMock({ disk: dn, deep, pick }) {
     partition: (d.partitions ?? []).length + 1, kind: 'basic',
     part_id: 'E5F60000-0000-4000-8000-0000000000C3',
     checks: [
-      chk('fit', 'ok', '範囲', '使用可能領域の内側でセクタ整列しています'),
-      chk('overlap', 'ok', '重なり', '既存パーティションと重なりません'),
-      chk('slot', 'ok', 'スロット', 'GPT エントリに空きがあります'),
+      chk('fit', 'ok', T('範囲', 'Range'), T('使用可能領域の内側でセクタ整列しています', 'Inside the usable area and sector aligned')),
+      chk('overlap', 'ok', T('重なり', 'Overlap'), T('既存パーティションと重なりません', 'Does not overlap existing partitions')),
+      chk('slot', 'ok', T('スロット', 'Slot'), T('GPT エントリに空きがあります', 'A GPT entry is free')),
     ],
     apply: false, target: tgt(d),
   });

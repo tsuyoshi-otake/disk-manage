@@ -2,7 +2,7 @@
 // (#11 create/delete/format, #12 resize, #15 properties, #16 convert,
 // #17 copy, #18 wipe/recover). All share the plan -> checks -> typed confirm
 // -> run -> done pattern of wizards.js; the CLI's checks stay authoritative.
-import { S } from './strings.js';
+import { S, T } from './strings.js';
 import { icon, iconHtml } from './icons.js';
 import { fmtBytes, fmtMiB, pct } from './fmt.js';
 import * as guide from './guide.js';
@@ -47,11 +47,11 @@ export function freeLetters(state) {
 function opPlan(ctx, kind, { title, stepIdx, summary, cmd, args, runCmd, runArgs, runDesc, disk, strongConfirm, back }) {
   const st = ctx.state[kind];
   guide.stick(
-    guide.section('計画の確認', 'ここまではまだ何も書き込んでいません。下の内容は実行するコマンドの「試し実行」の結果です。', 'info') +
-    guide.section('チェックの見方', guide.list([
-      '緑は問題なし、黄は注意、赤は実行できない理由です。',
-      '赤い項目にボタンがあれば、そこから直してもう一度確認できます。',
-      '「確認へ進む」の後、確認の入力をしてから実行されます。',
+    guide.section(T('計画の確認', 'Review the plan'), T('ここまではまだ何も書き込んでいません。下の内容は実行するコマンドの「試し実行」の結果です。', 'Nothing has been written yet. What follows is the result of a dry run of the command that will run.'), 'info') +
+    guide.section(T('チェックの見方', 'Reading the checks'), guide.list([
+      T('緑は問題なし、黄は注意、赤は実行できない理由です。', 'Green means OK, yellow is a caution, red is a reason it cannot run.'),
+      T('赤い項目にボタンがあれば、そこから直してもう一度確認できます。', 'If a red item has a button, you can fix it there and check again.'),
+      T('「確認へ進む」の後、確認の入力をしてから実行されます。', 'After "Continue to confirm", it runs once you type the confirmation.'),
     ]), 'shield'));
   const body = h('div', {}, h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.common.loading));
   const foot = h('div', { class: 'wiz-foot' });
@@ -74,18 +74,18 @@ function opPlan(ctx, kind, { title, stepIdx, summary, cmd, args, runCmd, runArgs
     const ok = !plan.blocked && !checks.some((c) => c.status === 'fail');
     body.replaceChildren(
       summary(plan),
-      checks.length ? h('div', { class: 'plan-lbl' }, '実行前のチェック') : null,
+      checks.length ? h('div', { class: 'plan-lbl' }, T('実行前のチェック', 'Pre-run checks')) : null,
       checks.length ? h('div', { class: 'ck-list' }, checkRows(ctx, checks, recheck)) : null,
       checks.length
         ? (ok ? callout('safe', 'shield', S.alloc.chkOkAll)
               : callout('danger', 'error', S.alloc.blockedTitle, S.alloc.blockedBody))
         : null);
     foot.replaceChildren(...wizNav(ctx, {
-      back, nextLabel: '確認へ進む',
+      back, nextLabel: T('確認へ進む', 'Continue to confirm'),
       next: () => (strongConfirm
         ? confirmDiskDialog({ disk, onOk: startRun })
         : askConfirm(ctx, disk, S.op[kind].confirm, startRun)),
-      nextDisabled: !ok, nextTitle: ok ? '' : '赤い項目を直してから進んでください',
+      nextDisabled: !ok, nextTitle: ok ? '' : T('赤い項目を直してから進んでください', 'Fix the red items before continuing'),
     }));
   };
   const curGen = (st._gen = (st._gen ?? 0) + 1);
@@ -102,7 +102,7 @@ function opPlan(ctx, kind, { title, stepIdx, summary, cmd, args, runCmd, runArgs
 function partLine(d, p, extra = '') {
   const v = p.volume ?? {};
   return h('div', { class: 'disk-mini' },
-    h('div', { class: 'dm-h' }, `ディスク ${d.number} — ${d.model}`),
+    h('div', { class: 'dm-h' }, T(`ディスク ${d.number} — ${d.model}`, `Disk ${d.number} — ${d.model}`)),
     diskBar(d, { selected: p.number }),
     h('div', { class: 'pos-now' },
       `#${p.number} ${v.letters?.[0] ?? p.type_name} (${fmtBytes(p.length)}${v.fs ? ` · ${v.fs}` : ''}${v.label ? ` · ${v.label}` : ''})${extra}`));
@@ -124,8 +124,8 @@ function createOptions(ctx, st) {
   if (!d || !st.seg) return h('span');
   const o = S.op.create;
   guide.stick(
-    guide.section('パーティションの作成', '空き領域に新しいパーティションを作ります。種類・ファイルシステム・ドライブ文字は CLI のチェックが最終判断します。', 'plus') +
-    guide.note('「自動」のドライブ文字は Windows が割り当てます。MSR にはファイルシステムとドライブ文字を付けられません。')
+    guide.section(T('パーティションの作成', 'Create a partition'), T('空き領域に新しいパーティションを作ります。種類・ファイルシステム・ドライブ文字は CLI のチェックが最終判断します。', 'Creates a new partition in free space. The CLI checks have the final say on the type, file system and drive letter.'), 'plus') +
+    guide.note(T('「自動」のドライブ文字は Windows が割り当てます。MSR にはファイルシステムとドライブ文字を付けられません。', 'With "Automatic", Windows assigns the drive letter. An MSR partition cannot have a file system or a drive letter.'))
   );
   const free = freeLetters(ctx.state);
   const sizeNum = h('input', { class: 'pos-input', type: 'number', min: 1, max: Math.floor(st.seg.length / MiB), step: 1, value: Math.floor((st.size ?? st.seg.length) / MiB), 'data-test': 'create-size' });
@@ -161,7 +161,7 @@ function createOptions(ctx, st) {
   return wizFrame(ctx, o.steps, 0, {
     title: o.title, why: o.why,
     content: h('div', {},
-      h('div', { class: 'pos-now' }, `ディスク ${d.number} (${d.model}) の空き領域 ${fmtBytes(st.seg.length)} (${fmtMiB(st.seg.start)} から)`),
+      h('div', { class: 'pos-now' }, T(`ディスク ${d.number} (${d.model}) の空き領域 ${fmtBytes(st.seg.length)} (${fmtMiB(st.seg.start)} から)`, `${fmtBytes(st.seg.length)} of free space on Disk ${d.number} (${d.model}), starting at ${fmtMiB(st.seg.start)}`)),
       h('div', { class: 'pos-row' }, h('span', { class: 'pos-lab' }, o.sizeHint), sizeNum, h('span', { class: 'pos-unit' }, 'MiB')),
       slider,
       h('div', { class: 'plan-lbl' }, o.type),
@@ -173,7 +173,7 @@ function createOptions(ctx, st) {
     foot: wizNav(ctx, {
       back: () => ctx.go('home'),
       next: () => ctx.go('create/plan'),
-      nextDisabled: !(st.size >= MiB), nextTitle: 'サイズを決めてください',
+      nextDisabled: !(st.size >= MiB), nextTitle: T('サイズを決めてください', 'Choose a size'),
     }),
   });
 }
@@ -183,9 +183,9 @@ function createPlan(ctx, st) {
   if (!d || !st.seg) return createOptions(ctx, st);
   const o = S.op.create;
   guide.stick(
-    guide.section('計画の見方', guide.list([
-      '新しい一意 GUID のパーティションを書き込み、フォーマットしてドライブ文字を割り当てます。',
-      '「実行する」を押すと、書き込み先の確認があります。',
+    guide.section(T('計画の見方', 'Reading the plan'), guide.list([
+      T('新しい一意 GUID のパーティションを書き込み、フォーマットしてドライブ文字を割り当てます。', 'Writes a partition with a new unique GUID, formats it and assigns a drive letter.'),
+      T('「実行する」を押すと、書き込み先の確認があります。', 'When you press "Run", you are asked to confirm the target.'),
     ]), 'info')
   );
   const opts = () => ({
@@ -202,14 +202,14 @@ function createPlan(ctx, st) {
       const after = pseudoDisk(d, d.usable_start, d.usable_end,
         [...(d.partitions ?? []), { number: plan.partition ?? 0, kind: st.ptype === 'data' ? 'basic' : st.ptype, start: plan.start ?? st.seg.start, length: plan.length ?? st.size, type_name: plan.type_name, moved: false }]);
       const items = [
-        `#${plan.partition ?? '?'} (${plan.type_name ?? st.ptype}) を ${fmtMiB(plan.start ?? st.seg.start)} に ${fmtBytes(plan.length ?? st.size)} で作成します。`,
-        st.fs !== 'none' ? `${st.fs.toUpperCase()} でフォーマットします${st.label ? ` (ラベル: ${st.label})` : ''}。` : 'フォーマットはしません。',
-        plan.letter && plan.letter !== 'none' ? `ドライブ文字: ${plan.letter}` : 'ドライブ文字は割り当てません。',
+        T(`#${plan.partition ?? '?'} (${plan.type_name ?? st.ptype}) を ${fmtMiB(plan.start ?? st.seg.start)} に ${fmtBytes(plan.length ?? st.size)} で作成します。`, `Creates #${plan.partition ?? '?'} (${plan.type_name ?? st.ptype}) at ${fmtMiB(plan.start ?? st.seg.start)} with a size of ${fmtBytes(plan.length ?? st.size)}.`),
+        st.fs !== 'none' ? T(`${st.fs.toUpperCase()} でフォーマットします${st.label ? ` (ラベル: ${st.label})` : ''}。`, `Formats it as ${st.fs.toUpperCase()}${st.label ? ` (label: ${st.label})` : ''}.`) : T('フォーマットはしません。', 'Does not format it.'),
+        plan.letter && plan.letter !== 'none' ? T(`ドライブ文字: ${plan.letter}`, `Drive letter: ${plan.letter}`) : T('ドライブ文字は割り当てません。', 'Does not assign a drive letter.'),
       ];
       return h('div', {},
-        h('div', { class: 'plan-lbl' }, `変更前 — ${S.common.diskN(d.number)}`), diskBar(before, {}),
+        h('div', { class: 'plan-lbl' }, T(`変更前 — ${S.common.diskN(d.number)}`, `Before — ${S.common.diskN(d.number)}`)), diskBar(before, {}),
         h('div', { class: 'plan-arrow' }, icon('arrowR', 16, 'rot')),
-        h('div', { class: 'plan-lbl' }, '変更後'), diskBar(after, {}),
+        h('div', { class: 'plan-lbl' }, T('変更後', 'After')), diskBar(after, {}),
         h('ol', { class: 'plan-list' }, items.map((t) => h('li', {}, t))));
     },
     cmd: 'plan_create', args: () => ({ disk: st.disk, opts: opts(), allowSystem: allowSystem(d) }),
@@ -230,15 +230,15 @@ export function deleteScreen(ctx) {
   if (!d || !p) return h('span');
   const o = S.op.delete;
   guide.stick(
-    guide.section('削除するとどうなるか', '構成情報から消えるだけで、データ本体は残ります。間違えたときは「削除パーティションの復元」で戻せることがあります。', 'info') +
-    guide.warn('削除したあとは、その領域は新しいパーティションや拡張に使えます。')
+    guide.section(T('削除するとどうなるか', 'What deleting does'), T('構成情報から消えるだけで、データ本体は残ります。間違えたときは「削除パーティションの復元」で戻せることがあります。', 'Only the partition table entry is removed; the data itself stays. If it was a mistake, "Recover deleted partitions" may bring it back.'), 'info') +
+    guide.warn(T('削除したあとは、その領域は新しいパーティションや拡張に使えます。', 'After deleting, the space can be used for a new partition or to extend another one.'))
   );
   return opPlan(ctx, 'delete', {
     title: o.planTitle, stepIdx: 0, disk: d,
     back: () => ctx.go('home'),
     summary: (plan) => h('div', {},
       partLine(d, p),
-      callout('warn', 'warn', `#${p.number} ${p.volume?.letters?.[0] ?? ''} を削除します`, 'パーティションとそのファイルシステムの登録が消え、領域は未割り当てになります。')),
+      callout('warn', 'warn', T(`#${p.number} ${p.volume?.letters?.[0] ?? ''} を削除します`, `#${p.number} ${p.volume?.letters?.[0] ?? ''} will be deleted`), T('パーティションとそのファイルシステムの登録が消え、領域は未割り当てになります。', 'The partition and its file system are removed from the table, and the space becomes unallocated.'))),
     cmd: 'plan_delete', args: () => ({ disk: st.disk, partition: st.partition, allowSystem: allowSystem(d) }),
     runCmd: 'run_delete', runArgs: () => ({ disk: st.disk, partition: st.partition, allowSystem: allowSystem(d) }),
     runDesc: () => `partmove delete ${st.disk} ${st.partition}`,
@@ -260,8 +260,8 @@ function formatOptions(ctx, st) {
   if (!d || !p) return h('span');
   const o = S.op.format;
   guide.stick(
-    guide.section('フォーマットとは', 'ファイルシステムを新しく書き込みます。クイックは管理領域だけ、完全フォーマットは全セクタを走査します。', 'info') +
-    guide.warn('今あるファイルは新しいファイルシステムからは見えなくなります。')
+    guide.section(T('フォーマットとは', 'About formatting'), T('ファイルシステムを新しく書き込みます。クイックは管理領域だけ、完全フォーマットは全セクタを走査します。', 'Writes a new file system. A quick format writes only the metadata; a full format scans every sector.'), 'info') +
+    guide.warn(T('今あるファイルは新しいファイルシステムからは見えなくなります。', 'Existing files will no longer be visible in the new file system.'))
   );
   if (st.fs == null) st.fs = (p.volume?.fs ?? 'NTFS').toLowerCase();
   const fsSel = h('select', { class: 'pos-input', 'data-test': 'format-fs' },
@@ -296,9 +296,9 @@ function formatPlan(ctx, st) {
     summary: (plan) => h('div', {},
       partLine(d, p),
       h('ol', { class: 'plan-list' }, [
-        `#${p.number} を ${opts().fs.toUpperCase()} でフォーマットします${opts().full ? ' (完全) ' : ' (クイック) '}。`,
-        opts().label ? `ラベル: ${opts().label}` : null,
-        '今あるファイルは見えなくなります。',
+        T(`#${p.number} を ${opts().fs.toUpperCase()} でフォーマットします${opts().full ? ' (完全) ' : ' (クイック) '}。`, `Formats #${p.number} as ${opts().fs.toUpperCase()}${opts().full ? ' (full)' : ' (quick)'}.`),
+        opts().label ? T(`ラベル: ${opts().label}`, `Label: ${opts().label}`) : null,
+        T('今あるファイルは見えなくなります。', 'Existing files will no longer be visible.'),
       ].filter(Boolean).map((t) => h('li', {}, t)))),
     cmd: 'plan_format', args: () => ({ disk: st.disk, partition: st.partition, opts: opts(), allowSystem: allowSystem(d) }),
     runCmd: 'run_format', runArgs: () => ({ disk: st.disk, partition: st.partition, opts: opts(), allowSystem: allowSystem(d) }),
@@ -324,12 +324,12 @@ function resizeSize(ctx, st) {
   if (!d || !p) return h('span');
   const o = S.op.resize;
   guide.stick(
-    guide.section('縮小・拡張の範囲', guide.list([
-      '「最小」はファイルが置かれている末尾まで (これより小さくはできません)。',
-      '「最大」は直後の空き領域の末尾までです。',
-      'NTFS のボリュームだけが対象です。',
+    guide.section(T('縮小・拡張の範囲', 'Shrink and extend limits'), guide.list([
+      T('「最小」はファイルが置かれている末尾まで (これより小さくはできません)。', '"Min" ends where the last file sits (it cannot get any smaller).'),
+      T('「最大」は直後の空き領域の末尾までです。', '"Max" reaches the end of the free space right after it.'),
+      T('NTFS のボリュームだけが対象です。', 'Only NTFS volumes are supported.'),
     ]), 'info') +
-    guide.note('直後に空きがない場合は、「パーティションを移動」で空きを作ってから拡張してください。')
+    guide.note(T('直後に空きがない場合は、「パーティションを移動」で空きを作ってから拡張してください。', 'If there is no free space right after it, make some with "Move partition" first, then extend.'))
   );
   const num = h('input', { class: 'pos-input', type: 'number', step: 1, 'data-test': 'resize-num' });
   const slider = h('input', { class: 'pos-slider', type: 'range', step: MiB, 'data-test': 'resize-slider' });
@@ -354,14 +354,14 @@ function resizeSize(ctx, st) {
     num.value = Math.round(st.size / MiB); slider.value = st.size;
     const diff = st.size - p.length;
     sum.innerHTML = diff === 0
-      ? `<b>${fmtBytes(st.size)}</b> — 現在と同じサイズです`
-      : `<b>${fmtBytes(st.size)}</b> — ${diff > 0 ? `${fmtBytes(diff)} 拡張します` : `${fmtBytes(-diff)} 縮小します`}`;
+      ? T(`<b>${fmtBytes(st.size)}</b> — 現在と同じサイズです`, `<b>${fmtBytes(st.size)}</b> — same as the current size`)
+      : `<b>${fmtBytes(st.size)}</b> — ${diff > 0 ? T(`${fmtBytes(diff)} 拡張します`, `extends by ${fmtBytes(diff)}`) : T(`${fmtBytes(-diff)} 縮小します`, `shrinks by ${fmtBytes(-diff)}`)}`;
     rangeLine.replaceChildren(
       h('span', { class: 'pos-range' }, `${o.sizeMin}: ${fmtBytes(min)}`),
       h('span', { class: 'pos-range' }, `${o.sizeMax}: ${fmtBytes(max)}`),
       max <= p.length ? h('span', { class: 'pos-range', style: 'color:var(--warn);background:var(--warn-soft)' }, o.noExtend) : null);
     nextBtn.disabled = diff === 0;
-    nextBtn.title = nextBtn.disabled ? '現在と違うサイズを選んでください' : '';
+    nextBtn.title = nextBtn.disabled ? T('現在と違うサイズを選んでください', 'Choose a size different from the current one') : '';
   };
   num.addEventListener('change', () => { st.size = Math.round(Number(num.value) * MiB); st.plan = null; paint(); });
   slider.addEventListener('input', () => { st.size = Number(slider.value); st.plan = null; paint(); });
@@ -404,12 +404,12 @@ function resizePlan(ctx, st) {
   if (!d || !p || st.size == null) return resizeSize(ctx, st);
   const o = S.op.resize;
   guide.stick(
-    guide.section('計画の見方', guide.list([
-      '縮小はファイルシステムとパーティションをいっしょに小さくします。',
-      '休止ファイルや復元ポイントが邪魔をするときは、対処ボタンが出ます。',
+    guide.section(T('計画の見方', 'Reading the plan'), guide.list([
+      T('縮小はファイルシステムとパーティションをいっしょに小さくします。', 'Shrinking makes the file system and the partition smaller together.'),
+      T('休止ファイルや復元ポイントが邪魔をするときは、対処ボタンが出ます。', 'If the hibernation file or restore points are in the way, a button to deal with them appears.'),
     ]), 'info')
   );
-  const dir = st.size < p.length ? '縮小' : '拡張';
+  const dir = st.size < p.length ? T('縮小', 'Shrinks') : T('拡張', 'Extends');
   return opPlan(ctx, 'resize', {
     title: o.planTitle, stepIdx: 1, disk: d,
     back: () => ctx.go('resize/size'),
@@ -418,12 +418,12 @@ function resizePlan(ctx, st) {
       const after = pseudoDisk(d, d.usable_start, d.usable_end,
         (d.partitions ?? []).map((q) => q.number === p.number ? { ...q, length: plan.new_length ?? st.size, moved: true } : q));
       return h('div', {},
-        h('div', { class: 'plan-lbl' }, `変更前 — ${S.common.diskN(d.number)}`), diskBar(before, {}),
+        h('div', { class: 'plan-lbl' }, T(`変更前 — ${S.common.diskN(d.number)}`, `Before — ${S.common.diskN(d.number)}`)), diskBar(before, {}),
         h('div', { class: 'plan-arrow' }, icon('arrowR', 16, 'rot')),
-        h('div', { class: 'plan-lbl' }, '変更後'), diskBar(after, {}),
+        h('div', { class: 'plan-lbl' }, T('変更後', 'After')), diskBar(after, {}),
         h('ol', { class: 'plan-list' }, [
-          h('li', {}, `#${p.number} ${p.volume?.letters?.[0] ?? ''} を ${fmtBytes(p.length)} から ${fmtBytes(plan.new_length ?? st.size)} へ${dir}します。`),
-          plan.free_after ? h('li', {}, `直後の空き: ${fmtBytes(plan.free_after)}`) : null,
+          h('li', {}, T(`#${p.number} ${p.volume?.letters?.[0] ?? ''} を ${fmtBytes(p.length)} から ${fmtBytes(plan.new_length ?? st.size)} へ${dir}します。`, `${dir} #${p.number} ${p.volume?.letters?.[0] ?? ''} from ${fmtBytes(p.length)} to ${fmtBytes(plan.new_length ?? st.size)}.`)),
+          plan.free_after ? h('li', {}, T(`直後の空き: ${fmtBytes(plan.free_after)}`, `Free space right after it: ${fmtBytes(plan.free_after)}`)) : null,
         ]));
     },
     cmd: 'plan_resize', args: () => ({ disk: st.disk, partition: st.partition, size: st.size, allowSystem: allowSystem(d) }),
@@ -466,11 +466,11 @@ function copyTarget(ctx, st) {
   if (!d || !p) return h('span');
   const o = S.op.copy;
   guide.stick(
-    guide.section('パーティションのコピー', '中身ごと別のディスクの空き領域へ複製します。新しい GUID の別パーティションになるので、ブート項目はそのままです。', 'copy') +
-    guide.section('コピー先の条件', guide.list([
-      '空き領域がコピー元のサイズ以上ある GPT ディスク。',
-      'コピー元と同じセクターサイズ。',
-      'コピー先の空き領域だけを使い、既存の内容は触りません。',
+    guide.section(T('パーティションのコピー', 'Copy a partition'), T('中身ごと別のディスクの空き領域へ複製します。新しい GUID の別パーティションになるので、ブート項目はそのままです。', 'Duplicates the partition with its contents into free space on another disk. The copy is a separate partition with a new GUID, so boot entries are unaffected.'), 'copy') +
+    guide.section(T('コピー先の条件', 'Destination requirements'), guide.list([
+      T('空き領域がコピー元のサイズ以上ある GPT ディスク。', 'A GPT disk with at least as much free space as the source size.'),
+      T('コピー元と同じセクターサイズ。', 'The same sector size as the source.'),
+      T('コピー先の空き領域だけを使い、既存の内容は触りません。', 'Only free space on the destination is used; existing content is left alone.'),
     ]), 'check')
   );
   st.srcLen = p.length;
@@ -483,12 +483,12 @@ function copyTarget(ctx, st) {
   return wizFrame(ctx, o.steps, 0, {
     title: o.dstTitle, why: o.dstWhy,
     content: h('div', {},
-      partLine(d, p, ' — コピー元'),
+      partLine(d, p, T(' — コピー元', ' — source')),
       h('div', { class: 'dcard-list' }, cards)),
     foot: wizNav(ctx, {
       back: () => ctx.go('home'),
       next: () => ctx.go('copy/options'),
-      nextDisabled: st.dst == null, nextTitle: 'コピー先を選んでください',
+      nextDisabled: st.dst == null, nextTitle: T('コピー先を選んでください', 'Choose a destination'),
     }),
   });
 }
@@ -499,7 +499,7 @@ function copyOptions(ctx, st) {
   const dst = disk(ctx, st.dst);
   if (!d || !p || !dst) return copyTarget(ctx, st);
   const o = S.op.copy;
-  guide.stick(guide.section('オプションについて', 'VSS スナップショット経由なら開いているファイルも整合してコピーされます。通常は既定のままで大丈夫です。', 'info'));
+  guide.stick(guide.section(T('オプションについて', 'About the options'), T('VSS スナップショット経由なら開いているファイルも整合してコピーされます。通常は既定のままで大丈夫です。', 'Through a VSS snapshot, open files are copied consistently too. The defaults are usually fine.'), 'info'));
   const maxFree = Math.max(0, ...freeExtents(dst).map((e) => e.length));
   const ntfs = p.volume?.fs === 'NTFS';
   const free = freeLetters(ctx.state);
@@ -526,7 +526,7 @@ function copyOptions(ctx, st) {
     title: o.optTitle, why: o.optWhy,
     content: h('div', {},
       h('div', { class: 'tgl-list' },
-        toggleCard({ title: o.sizeGrow, desc: `最大 ${fmtBytes(maxFree)} まで (コピー先の空き)`, checked: !!st.grow, flag: 'grow', onchange: (v) => { st.grow = v; if (!v) st.size = null; ctx.rerender(); } }),
+        toggleCard({ title: o.sizeGrow, desc: T(`最大 ${fmtBytes(maxFree)} まで (コピー先の空き)`, `Up to ${fmtBytes(maxFree)} (free space on the destination)`), checked: !!st.grow, flag: 'grow', onchange: (v) => { st.grow = v; if (!v) st.size = null; ctx.rerender(); } }),
         ntfs ? toggleCard({ title: o.noVss, desc: o.noVssDesc, badge: S.badge.notRecommended, badgeCls: 'warn', checked: !!st.noVss, flag: 'no-vss', onchange: (v) => { st.noVss = v; ctx.rerender(); } }) : null,
         toggleCard({ title: o.noVerify, desc: o.noVerifyDesc, badge: S.badge.notRecommended, badgeCls: 'warn', checked: !!st.noVerify, flag: 'no-verify', onchange: (v) => { st.noVerify = v; ctx.rerender(); } }),
         toggleCard({ title: o.strictWriters, desc: o.strictWritersDesc, checked: !!st.strictWriters, flag: 'strict-writers', onchange: (v) => { st.strictWriters = v; ctx.rerender(); } })),
@@ -558,13 +558,13 @@ function copyPlan(ctx, st) {
       const after = pseudoDisk(dst, dst.usable_start, dst.usable_end,
         [...(dst.partitions ?? []), { number: plan.partition ?? 0, kind: 'basic', start: plan.start ?? 0, length: plan.length ?? st.srcLen, type_name: p.type_name }]);
       const items = [
-        `#${st.partition} ${p.volume?.letters?.[0] ?? ''} (${fmtBytes(st.srcLen)}) をディスク ${dst.number} の空き領域へコピーします。`,
-        plan.method_kind === 'raw' ? '内容をそのままコピーします。' : 'スナップショット経由で使用中の領域をコピーします。',
-        plan.verify === false ? '読み戻し照合は省略します。' : 'コピー後に読み戻して照合します。',
-        plan.letter && plan.letter !== 'none' ? `ドライブ文字: ${plan.letter}` : 'ドライブ文字は付きません。',
+        T(`#${st.partition} ${p.volume?.letters?.[0] ?? ''} (${fmtBytes(st.srcLen)}) をディスク ${dst.number} の空き領域へコピーします。`, `Copies #${st.partition} ${p.volume?.letters?.[0] ?? ''} (${fmtBytes(st.srcLen)}) into free space on Disk ${dst.number}.`),
+        plan.method_kind === 'raw' ? T('内容をそのままコピーします。', 'Copies the contents as is.') : T('スナップショット経由で使用中の領域をコピーします。', 'Copies the used area through a snapshot.'),
+        plan.verify === false ? T('読み戻し照合は省略します。', 'Skips the read-back verification.') : T('コピー後に読み戻して照合します。', 'Reads back and verifies after copying.'),
+        plan.letter && plan.letter !== 'none' ? T(`ドライブ文字: ${plan.letter}`, `Drive letter: ${plan.letter}`) : T('ドライブ文字は付きません。', 'No drive letter is assigned.'),
       ].filter(Boolean);
       return h('div', {},
-        h('div', { class: 'plan-lbl' }, `コピー先 — ${S.common.diskN(dst.number)}`), diskBar(after, {}),
+        h('div', { class: 'plan-lbl' }, T(`コピー先 — ${S.common.diskN(dst.number)}`, `Destination — ${S.common.diskN(dst.number)}`)), diskBar(after, {}),
         h('ol', { class: 'plan-list' }, items.map((t) => h('li', {}, t))));
     },
     cmd: 'plan_copy', args: () => ({ srcDisk: st.disk, partition: st.partition, dstDisk: st.dst, opts: opts(), allowSystem: allowSystem(dst) }),
@@ -586,12 +586,12 @@ export function convertScreen(ctx) {
   const to = d.style === 'gpt' ? 'mbr' : 'gpt';
   st.to = to;
   guide.stick(
-    guide.section(to === 'gpt' ? 'MBR → GPT 変換' : 'GPT → MBR 変換', guide.list([
+    guide.section(to === 'gpt' ? T('MBR → GPT 変換', 'Convert MBR → GPT') : T('GPT → MBR 変換', 'Convert GPT → MBR'), guide.list([
       to === 'gpt'
-        ? 'MBR ディスク (論理ドライブを含む) を、中身を消さずに GPT に変えます。'
-        : 'GPT ディスクを、中身を消さずに MBR に変えます。4 つを超えるパーティションは論理ドライブとして書き戻されます。',
-      '書き込みは構成情報だけで、順番はクラッシュしても読める形です。',
-      '起動用のディスクは対象外です (データディスクのみ)。',
+        ? T('MBR ディスク (論理ドライブを含む) を、中身を消さずに GPT に変えます。', 'Converts an MBR disk (including logical drives) to GPT without erasing its contents.')
+        : T('GPT ディスクを、中身を消さずに MBR に変えます。4 つを超えるパーティションは論理ドライブとして書き戻されます。', 'Converts a GPT disk to MBR without erasing its contents. Partitions beyond the fourth are written back as logical drives.'),
+      T('書き込みは構成情報だけで、順番はクラッシュしても読める形です。', 'Only the partition table is written, in an order that stays readable even after a crash.'),
+      T('起動用のディスクは対象外です (データディスクのみ)。', 'Boot disks are not supported (data disks only).'),
     ]), 'info')
   );
   const title = to === 'gpt' ? o.titleG : o.titleM;
@@ -601,7 +601,7 @@ export function convertScreen(ctx) {
     summary: (plan) => {
       if (plan.already) return callout('warn', 'warn', o.already);
       // mbr_type is the MBR side, kind/type_guid the GPT side (docs/json-protocol.md, convert)
-      const mbrSide = (mp) => `MBR 0x${(mp.mbr_type ?? 0).toString(16).padStart(2, '0').toUpperCase()}${mp.logical ? ' (論理)' : ''}${mp.boot ? ' (ブート)' : ''}`;
+      const mbrSide = (mp) => `MBR 0x${(mp.mbr_type ?? 0).toString(16).padStart(2, '0').toUpperCase()}${mp.logical ? T(' (論理)', ' (logical)') : ''}${mp.boot ? T(' (ブート)', ' (boot)') : ''}`;
       const gptSide = (mp) => S.kind[mp.kind] ?? mp.kind ?? '';
       const toGpt = to === 'gpt';
       const rows = (plan.parts ?? []).map((mp) => h('tr', {},
@@ -610,10 +610,10 @@ export function convertScreen(ctx) {
         h('td', {}, '→'),
         h('td', {}, toGpt ? gptSide(mp) : mbrSide(mp))));
       return h('div', {},
-        h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, `ディスク ${d.number} — ${d.model}`), diskBar(d, {})),
-        rows.length ? h('table', { class: 'ptable' }, h('thead', {}, h('tr', {}, h('th', {}, '#'), h('th', {}, 'いま'), h('th', {}, ''), h('th', {}, '変換後'))), h('tbody', {}, rows)) : null,
+        h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, T(`ディスク ${d.number} — ${d.model}`, `Disk ${d.number} — ${d.model}`)), diskBar(d, {})),
+        rows.length ? h('table', { class: 'ptable' }, h('thead', {}, h('tr', {}, h('th', {}, '#'), h('th', {}, T('いま', 'Now')), h('th', {}, ''), h('th', {}, T('変換後', 'After')))), h('tbody', {}, rows)) : null,
         h('ol', { class: 'plan-list' }, [
-          h('li', {}, `ディスク ${d.number} のパーティション形式を ${to.toUpperCase()} に変換します (全 ${plan.parts?.length ?? (d.partitions ?? []).length} パーティション、データはそのまま)。`),
+          h('li', {}, T(`ディスク ${d.number} のパーティション形式を ${to.toUpperCase()} に変換します (全 ${plan.parts?.length ?? (d.partitions ?? []).length} パーティション、データはそのまま)。`, `Converts the partition style of Disk ${d.number} to ${to.toUpperCase()} (all ${plan.parts?.length ?? (d.partitions ?? []).length} partitions, data unchanged).`)),
         ]));
     },
     cmd: 'plan_convert', args: () => ({ disk: st.disk, to }),
@@ -639,15 +639,15 @@ function wipeOptions(ctx, st) {
   if (!d || (st.partition != null && !p)) return h('span');
   const o = S.op.wipe;
   guide.stick(
-    guide.section('消去とは', '対象の全バイトを 0 で上書きします。専用の復旧ツールでも元に戻せません。', 'wipe') +
-    guide.warn('対象をよく確認してください。システムディスク全体は選べません。')
+    guide.section(T('消去とは', 'About wiping'), T('対象の全バイトを 0 で上書きします。専用の復旧ツールでも元に戻せません。', 'Overwrites every byte of the target with zeros. Not even dedicated recovery tools can bring it back.'), 'wipe') +
+    guide.warn(T('対象をよく確認してください。システムディスク全体は選べません。', 'Check the target carefully. The whole system disk cannot be selected.'))
   );
   return wizFrame(ctx, o.steps, 0, {
     title: o.title, why: o.why,
     content: h('div', {},
       st.partition == null
-        ? h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, `ディスク ${d.number} — ${d.model}`), diskBar(d, {}),
-            callout('danger', 'warn', `ディスク ${d.number} 全体`, 'パーティション構成を含め、全バイトを 0 で上書きします。'))
+        ? h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, T(`ディスク ${d.number} — ${d.model}`, `Disk ${d.number} — ${d.model}`)), diskBar(d, {}),
+            callout('danger', 'warn', T(`ディスク ${d.number} 全体`, `Entire Disk ${d.number}`), T('パーティション構成を含め、全バイトを 0 で上書きします。', 'Overwrites every byte with zeros, including the partition table.')))
         : partLine(d, p),
       h('div', { class: 'tgl-list' },
         toggleCard({ title: o.verify, desc: o.verifyDesc, badge: S.badge.recommended, badgeCls: 'rec', checked: st.verify !== false, flag: 'verify', onchange: (v) => { st.verify = v; st.plan = null; } }),
@@ -671,11 +671,11 @@ function wipePlan(ctx, st) {
     back: () => ctx.go('wipe/options'),
     summary: (plan) => h('div', {},
       whole
-        ? h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, `ディスク ${d.number} — ${d.model}`), diskBar(d, {}))
+        ? h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, T(`ディスク ${d.number} — ${d.model}`, `Disk ${d.number} — ${d.model}`)), diskBar(d, {}))
         : partLine(d, p),
       callout('danger', 'warn',
-        whole ? `ディスク ${d.number} 全体 (${fmtBytes(plan.length ?? d.size)}) を消去します` : `#${st.partition} (${fmtBytes(plan.length ?? p.length)}) を消去します`,
-        `${opts().verify ? '消去後に読み戻して検査します。' : ''}${opts().trim ? ' SSD に TRIM を送ります。' : ''}この操作は取り消せません。`)),
+        whole ? T(`ディスク ${d.number} 全体 (${fmtBytes(plan.length ?? d.size)}) を消去します`, `Wipes the entire Disk ${d.number} (${fmtBytes(plan.length ?? d.size)})`) : T(`#${st.partition} (${fmtBytes(plan.length ?? p.length)}) を消去します`, `Wipes #${st.partition} (${fmtBytes(plan.length ?? p.length)})`),
+        T(`${opts().verify ? '消去後に読み戻して検査します。' : ''}${opts().trim ? ' SSD に TRIM を送ります。' : ''}この操作は取り消せません。`, `${opts().verify ? 'Reads back and verifies after wiping. ' : ''}${opts().trim ? 'Sends TRIM to the SSD. ' : ''}This cannot be undone.`))),
     cmd: 'plan_wipe', args: () => ({ disk: st.disk, partition: st.partition, opts: opts(), allowSystem: allowSystem(d) }),
     runCmd: 'run_wipe', runArgs: () => ({ disk: st.disk, partition: st.partition, opts: opts(), allowSystem: allowSystem(d) }),
     runDesc: () => `partmove wipe ${st.disk}${st.partition != null ? ' ' + st.partition : ''}`,
@@ -700,8 +700,8 @@ function recoverScan(ctx, st) {
   const run = ctx.state.run;
   const scanning = run?.kind === 'recscan' && run.exit == null && !run.error;
   guide.stick(
-    guide.section('削除パーティションの復元', '未割り当て領域だけを調べ、削除したパーティションの痕跡 (NTFS のブートセクタやバックアップ) を探します。中身のパーティションは読みません。', 'info') +
-    guide.note('書き込みは選んだ候補を復元するときだけです。スキャン自体は読み取りだけです。')
+    guide.section(T('削除パーティションの復元', 'Recover deleted partitions'), T('未割り当て領域だけを調べ、削除したパーティションの痕跡 (NTFS のブートセクタやバックアップ) を探します。中身のパーティションは読みません。', 'Scans only unallocated space for traces of deleted partitions (NTFS boot sectors and their backups). Existing partitions are not read.'), 'info') +
+    guide.note(T('書き込みは選んだ候補を復元するときだけです。スキャン自体は読み取りだけです。', 'Something is written only when you recover the candidate you picked. The scan itself only reads.'))
   );
   const start = () => {
     ctx.state.recover.candidates = null;
@@ -726,10 +726,10 @@ function recoverScan(ctx, st) {
   return wizFrame(ctx, o.steps, 0, {
     title: o.title, why: o.scanWhy,
     content: h('div', {},
-      h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, `ディスク ${d.number} — ${d.model}`), diskBar(d, {})),
+      h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, T(`ディスク ${d.number} — ${d.model}`, `Disk ${d.number} — ${d.model}`)), diskBar(d, {})),
       st.candidates?.length === 0 || st.scanned
         ? callout('warn', 'warn', o.none, o.noneWhy)
-        : callout('info', 'info', 'スキャンは読み取りだけで、何も書き込みません。'),
+        : callout('info', 'info', T('スキャンは読み取りだけで、何も書き込みません。', 'The scan only reads; it writes nothing.')),
       h('div', { class: 'tgl-list' },
         toggleCard({ title: o.deep, desc: o.deepDesc, checked: !!st.deep, flag: 'deep', onchange: (v) => { st.deep = v; } }))),
     foot: wizNav(ctx, {
@@ -746,10 +746,10 @@ function recoverPick(ctx, st) {
   const cands = st.candidates ?? [];
   if (!cands.length) return recoverScan(ctx, st);
   guide.stick(
-    guide.section('候補の見方', guide.list([
-      '信頼度「高」はブートセクタとバックアップの両方が一致したものです。',
-      '復元は新しい GUID のパーティションとして書き戻されます (元の GUID ではありません)。',
-      '候補が重なるときは 1 つだけ選べます。',
+    guide.section(T('候補の見方', 'Reading the candidates'), guide.list([
+      T('信頼度「高」はブートセクタとバックアップの両方が一致したものです。', 'Confidence "high" means both the boot sector and its backup matched.'),
+      T('復元は新しい GUID のパーティションとして書き戻されます (元の GUID ではありません)。', 'A recovered partition is written back with a new GUID (not the original one).'),
+      T('候補が重なるときは 1 つだけ選べます。', 'When candidates overlap, only one of them can be picked.'),
     ]), 'check')
   );
   const cards = cands.map((c) => {
@@ -782,16 +782,16 @@ function recoverPick(ctx, st) {
     if (!plan) {
       foot.replaceChildren(...wizNav(ctx, {
         back: () => ctx.go('recover/scan'),
-        nextLabel: o.restoreBtn, nextDisabled: true, nextTitle: '候補を選んでください',
+        nextLabel: o.restoreBtn, nextDisabled: true, nextTitle: T('候補を選んでください', 'Choose a candidate'),
       }));
       return;
     }
     const checks = plan.checks ?? [];
     const ok = !plan.blocked && !checks.some((c) => c.status === 'fail');
     planBox.replaceChildren(
-      checks.length ? h('div', { class: 'plan-lbl' }, '実行前のチェック') : null,
+      checks.length ? h('div', { class: 'plan-lbl' }, T('実行前のチェック', 'Pre-run checks')) : null,
       checks.length ? h('div', { class: 'ck-list' }, checkRows(ctx, checks, () => { st.plan = null; ctx.rerender(); })) : null,
-      ok ? callout('safe', 'shield', `候補 #${st.pick} (${picked?.fs ?? ''} ${fmtBytes(picked?.length)}) を復元します`) : null);
+      ok ? callout('safe', 'shield', T(`候補 #${st.pick} (${picked?.fs ?? ''} ${fmtBytes(picked?.length)}) を復元します`, `Recovers candidate #${st.pick} (${picked?.fs ?? ''} ${fmtBytes(picked?.length)})`)) : null);
     foot.replaceChildren(...wizNav(ctx, {
       back: () => ctx.go('recover/scan'),
       nextLabel: o.restoreBtn,
@@ -801,7 +801,7 @@ function recoverPick(ctx, st) {
         invoke('run_recover', { disk: st.disk, deep: !!st.deep, pick: st.pick, allowSystem: allowSystem(d) })
           .catch((e) => ctx.runError(String(e)));
       }),
-      nextDisabled: !ok, nextTitle: ok ? '' : '赤い項目を直してから進んでください',
+      nextDisabled: !ok, nextTitle: ok ? '' : T('赤い項目を直してから進んでください', 'Fix the red items before continuing'),
     }));
   };
   if (st.pick != null && !st.plan && !st.planErr) {
@@ -854,8 +854,8 @@ export function propsDialog(ctx, d, p) {
   const buildOps = () => {
     ops.length = 0;
     if (edit.letter === 'set') ops.push({ label: o.opLetter, arg: { op: 'letter', set: edit.letterVal + ':' }, desc: `→ ${edit.letterVal}:` });
-    else if (edit.letter === 'remove') ops.push({ label: o.opLetter, arg: { op: 'letter', set: null }, desc: '→ なし' });
-    if (edit.label === 'set') ops.push({ label: o.opLabel, arg: { op: 'label', label: edit.labelVal }, desc: edit.labelVal ? `→ ${edit.labelVal}` : '→ (消去)' });
+    else if (edit.letter === 'remove') ops.push({ label: o.opLetter, arg: { op: 'letter', set: null }, desc: T('→ なし', '→ none') });
+    if (edit.label === 'set') ops.push({ label: o.opLabel, arg: { op: 'label', label: edit.labelVal }, desc: edit.labelVal ? `→ ${edit.labelVal}` : T('→ (消去)', '→ (clear)') });
     if (edit.ty !== 'keep') ops.push({ label: o.opType, arg: { op: 'set_type', ty: edit.ty }, desc: `→ ${edit.ty}` });
     const a = edit.attrs, cur = { hidden: attrBit(0x4000000000000000n), readOnly: attrBit(0x1000000000000000n), noAutomount: attrBit(0x8000000000000000n) };
     const chg = {};
@@ -930,7 +930,7 @@ export function propsDialog(ctx, d, p) {
           const fail = checks.find((c) => c.status === 'fail');
           if (plan.changed === false) {
             row.className = 'ck warn';
-            row.querySelector('.ck-d').textContent = '変化はありません';
+            row.querySelector('.ck-d').textContent = T('変化はありません', 'No change');
             op.skip = true;
           } else if (fail) {
             row.className = 'ck fail';
@@ -981,7 +981,7 @@ export function propsDialog(ctx, d, p) {
           await invoke('run_prop', { disk: d.number, partition: p.number, op: runnable[i].arg, allowSystem: allowSystem(d) });
           rows[i].className = 'ck ok';
           rows[i].querySelector('.ic')?.replaceWith(icon('check', 16));
-          rows[i].querySelector('.ck-d').textContent = '適用しました';
+          rows[i].querySelector('.ck-d').textContent = T('適用しました', 'Applied');
         } catch (e) {
           rows[i].className = 'ck fail';
           rows[i].querySelector('.ic')?.replaceWith(icon('error', 16));

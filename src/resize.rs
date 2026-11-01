@@ -111,20 +111,20 @@ pub fn plan(l: &Layout, num: u32, new_len: u64) -> Plan {
 
     if new_len == 0 || !new_len.is_multiple_of(ALIGN) {
         checks.push(
-            Check::new("size", Status::Fail, "サイズ", format!("{new_len} bytes is not a whole number of MiB"))
-                .fix("サイズは 1 MiB の倍数で指定してください"),
+            Check::new("size", Status::Fail, crate::lang::t("サイズ", "Size"), format!("{new_len} bytes is not a whole number of MiB"))
+                .fix(crate::lang::t("サイズは 1 MiB の倍数で指定してください", "give a size that is a multiple of 1 MiB")),
         );
     } else if p.dir.is_none() && part.is_some() {
         checks.push(
-            Check::new("size", Status::Fail, "サイズ", "the partition is already that size")
-                .fix("別のサイズを指定してください"),
+            Check::new("size", Status::Fail, crate::lang::t("サイズ", "Size"), "the partition is already that size")
+                .fix(crate::lang::t("別のサイズを指定してください", "give a different size")),
         );
     } else {
-        checks.push(Check::new("size", Status::Ok, "サイズ", mib(new_len)));
+        checks.push(Check::new("size", Status::Ok, crate::lang::t("サイズ", "Size"), mib(new_len)));
     }
 
     let Some(part) = part else {
-        checks.push(Check::new("part", Status::Fail, "パーティション", "partition not found"));
+        checks.push(Check::new("part", Status::Fail, crate::lang::t("パーティション", "Partition"), "partition not found"));
         p.checks = checks;
         return p;
     };
@@ -133,20 +133,20 @@ pub fn plan(l: &Layout, num: u32, new_len: u64) -> Plan {
             Check::new(
                 "part",
                 Status::Fail,
-                "パーティション",
+                crate::lang::t("パーティション", "Partition"),
                 "partition is marked MOVING: an earlier move is unfinished",
             )
-            .fix("partmove resume --apply で移動を終わらせてください"),
+            .fix(crate::lang::t("partmove resume --apply で移動を終わらせてください", "finish the move with partmove resume --apply")),
         );
     } else if part.ptype != guid::BASIC_DATA && part.ptype != guid::RECOVERY {
         checks.push(Check::new(
             "part",
             Status::Fail,
-            "パーティション",
+            crate::lang::t("パーティション", "Partition"),
             format!("the partition (type {}) cannot hold an NTFS volume that Windows resizes", part.ptype.type_name()),
         ));
     } else {
-        checks.push(Check::new("part", Status::Ok, "パーティション", format!("#{num} ({})", part.ptype.type_name())));
+        checks.push(Check::new("part", Status::Ok, crate::lang::t("パーティション", "Partition"), format!("#{num} ({})", part.ptype.type_name())));
     }
 
     // the extend ceiling, for the limits line and the JSON plan whatever the direction
@@ -158,7 +158,7 @@ pub fn plan(l: &Layout, num: u32, new_len: u64) -> Plan {
             checks.push(Check::new(
                 "room",
                 Status::Ok,
-                "拡張先の空き",
+                crate::lang::t("拡張先の空き", "Room to extend"),
                 format!("{} free directly after the partition", mib(free)),
             ));
         } else {
@@ -176,12 +176,18 @@ pub fn plan(l: &Layout, num: u32, new_len: u64) -> Plan {
             };
             let fix = match next {
                 // allocate slides the partitions between target and donor right
-                Some(_) => "partmove allocate で後ろのパーティションから容量を移せます",
+                Some(_) => crate::lang::t(
+                    "partmove allocate で後ろのパーティションから容量を移せます",
+                    "partmove allocate can move space over from a partition after it",
+                ),
                 // nothing after at all: only a slide of this partition itself
                 // can bring the free space behind it
-                None => "前のほうに空きがあるなら partmove move でこのパーティションをずらしてから拡張してください",
+                None => crate::lang::t(
+                    "前のほうに空きがあるなら partmove move でこのパーティションをずらしてから拡張してください",
+                    "if there is free space before it, slide this partition with partmove move, then extend it",
+                ),
             };
-            checks.push(Check::new("room", Status::Fail, "拡張先の空き", detail).fix(fix));
+            checks.push(Check::new("room", Status::Fail, crate::lang::t("拡張先の空き", "Room to extend"), detail).fix(fix));
         }
     }
 
@@ -232,19 +238,20 @@ pub struct Host {
 pub fn host_checks(p: &Plan, h: &Host, force: bool) -> Vec<Check> {
     let mut v = Vec::new();
     match h.fs.as_deref() {
-        Some("NTFS") => v.push(Check::new("fs", Status::Ok, "ファイルシステム", format!("#{}: NTFS", p.num))),
+        Some("NTFS") => v.push(Check::new("fs", Status::Ok, crate::lang::t("ファイルシステム", "Filesystem"), format!("#{}: NTFS", p.num))),
         f => v.push(
             Check::new(
                 "fs",
                 Status::Fail,
-                "ファイルシステム",
-                format!(
+                crate::lang::t("ファイルシステム", "Filesystem"),
+                crate::tr!(
                     "#{} は {} です。Windows が縮小・拡張できるのは NTFS ボリュームだけです",
+                    "#{} is {}; Windows can shrink and extend only NTFS volumes",
                     p.num,
-                    f.unwrap_or("マウントされていないボリューム")
+                    f.unwrap_or(crate::lang::t("マウントされていないボリューム", "a volume that is not mounted"))
                 ),
             )
-            .fix("NTFS ボリュームを持つパーティションを指定してください"),
+            .fix(crate::lang::t("NTFS ボリュームを持つパーティションを指定してください", "give a partition that holds an NTFS volume")),
         ),
     }
     match &h.bitlocker {
@@ -253,17 +260,21 @@ pub fn host_checks(p: &Plan, h: &Host, force: bool) -> Vec<Check> {
             // Windows resizes an unlocked BitLocker volume in place, encrypted as it is
             let r = match &h.bde {
                 Some((vol, Ok(s))) => bitlocker::check_resizable(vol, s),
-                Some((_, Err(e))) => Err(format!("BitLocker の状態を確認できませんでした ({e})")),
-                None => Err("BitLocker の状態を確認できませんでした (ボリュームがありません)".into()),
+                Some((_, Err(e))) => Err(crate::tr!("BitLocker の状態を確認できませんでした ({e})", "could not check the BitLocker state ({e})")),
+                None => Err(crate::lang::t(
+                    "BitLocker の状態を確認できませんでした (ボリュームがありません)",
+                    "could not check the BitLocker state (there is no volume)",
+                )
+                .into()),
             };
             match r {
                 Ok(()) => v.push(Check::new(
                     "bitlocker",
                     Status::Ok,
                     "BitLocker",
-                    "ロック解除済み。暗号化したまま縮小・拡張します",
+                    crate::lang::t("ロック解除済み。暗号化したまま縮小・拡張します", "unlocked; shrunk or extended while still encrypted"),
                 )),
-                Err(m) if force => v.push(Check::new("bitlocker", Status::Warn, "BitLocker", format!("{m} (--force-system で続行)"))),
+                Err(m) if force => v.push(Check::new("bitlocker", Status::Warn, "BitLocker", crate::tr!("{m} (--force-system で続行)", "{m} (continuing because of --force-system)"))),
                 Err(m) => v.push(Check::new("bitlocker", Status::Fail, "BitLocker", m)),
             }
         }
@@ -271,7 +282,10 @@ pub fn host_checks(p: &Plan, h: &Host, force: bool) -> Vec<Check> {
             "bitlocker",
             Status::Fail,
             "BitLocker",
-            format!("先頭セクタを読めず BitLocker の有無を確認できませんでした ({e})"),
+            crate::tr!(
+                "先頭セクタを読めず BitLocker の有無を確認できませんでした ({e})",
+                "could not read the first sector, so whether it uses BitLocker is unknown ({e})"
+            ),
         )),
     }
     match p.dir {
@@ -280,7 +294,7 @@ pub fn host_checks(p: &Plan, h: &Host, force: bool) -> Vec<Check> {
                 Some(Ok((min, _))) if p.new_len >= *min => v.push(Check::new(
                     "shrink",
                     Status::Ok,
-                    "縮小可能な量",
+                    crate::lang::t("縮小可能な量", "Shrinkable space"),
                     format!("{} available, {} requested", mib(p.old_len - *min), mib(p.old_len - p.new_len)),
                 )),
                 Some(Ok((min, _))) => {
@@ -288,16 +302,18 @@ pub fn host_checks(p: &Plan, h: &Host, force: bool) -> Vec<Check> {
                         Check::new(
                             "shrink",
                             Status::Fail,
-                            "縮小可能な量",
-                            format!(
+                            crate::lang::t("縮小可能な量", "Shrinkable space"),
+                            crate::tr!(
                                 "#{} をオンラインで縮められるのは {} までです (要求 {})。ボリュームの後ろのほうに移動できないファイルがあるためです",
+                                "#{} can shrink online only down to {} ({} requested); files near the end of the volume cannot be moved",
                                 p.num,
                                 gib(*min),
                                 gib(p.new_len)
                             ),
                         )
-                        .fix(format!(
+                        .fix(crate::tr!(
                             "サイズを {} 以上にしてください。{}",
+                            "use a size of {} or more. {}",
                             gib(min.div_ceil(ALIGN) * ALIGN),
                             blockers::REMEDY_HINT
                         )),
@@ -311,8 +327,12 @@ pub fn host_checks(p: &Plan, h: &Host, force: bool) -> Vec<Check> {
                 Some(Err(e)) => v.push(Check::new(
                     "shrink",
                     Status::Fail,
-                    "縮小可能な量",
-                    format!("#{} を縮められる量を Windows から取得できませんでした ({e})", p.num),
+                    crate::lang::t("縮小可能な量", "Shrinkable space"),
+                    crate::tr!(
+                        "#{} を縮められる量を Windows から取得できませんでした ({e})",
+                        "could not get from Windows how far #{} can shrink ({e})",
+                        p.num
+                    ),
                 )),
                 // never asked: the fs check already failed
                 None => {}
@@ -324,16 +344,25 @@ pub fn host_checks(p: &Plan, h: &Host, force: bool) -> Vec<Check> {
                     Check::new(
                         "hibernation",
                         Status::Fail,
-                        "休止状態",
-                        format!("{letter}\\hiberfil.sys に休止状態のイメージがあります。このボリュームの別の Windows が休止中で、縮小すると再開時に壊れます"),
+                        crate::lang::t("休止状態", "Hibernation"),
+                        crate::tr!(
+                            "{letter}\\hiberfil.sys に休止状態のイメージがあります。このボリュームの別の Windows が休止中で、縮小すると再開時に壊れます",
+                            "{letter}\\hiberfil.sys holds a hibernation image; another Windows on this volume is hibernated, and a shrink would corrupt it on resume"
+                        ),
                     )
-                    .fix("その Windows を起動して完全にシャットダウンするか、休止状態を無効にしてください"),
+                    .fix(crate::lang::t(
+                        "その Windows を起動して完全にシャットダウンするか、休止状態を無効にしてください",
+                        "boot that Windows and shut it down fully, or turn its hibernation off",
+                    )),
                 ),
                 Hibernation::Unreadable(letter) => v.push(Check::new(
                     "hibernation",
                     Status::Fail,
-                    "休止状態",
-                    format!("{letter}\\hiberfil.sys を読めません。別の Windows が休止中かどうか判定できません"),
+                    crate::lang::t("休止状態", "Hibernation"),
+                    crate::tr!(
+                        "{letter}\\hiberfil.sys を読めません。別の Windows が休止中かどうか判定できません",
+                        "{letter}\\hiberfil.sys cannot be read, so whether another Windows is hibernated is unknown"
+                    ),
                 )),
                 Hibernation::Clear => {}
             }
@@ -343,22 +372,29 @@ pub fn host_checks(p: &Plan, h: &Host, force: bool) -> Vec<Check> {
             Some(Ok((_, max))) if p.new_len > *max => v.push(Check::new(
                 "extend",
                 Status::Fail,
-                "拡張可能な量",
-                format!("#{} を Windows が広げられるのは {} までです (要求 {})", p.num, gib(*max), gib(p.new_len)),
+                crate::lang::t("拡張可能な量", "Extendable space"),
+                crate::tr!(
+                    "#{} を Windows が広げられるのは {} までです (要求 {})",
+                    "Windows can extend #{} only up to {} ({} requested)",
+                    p.num,
+                    gib(*max),
+                    gib(p.new_len)
+                ),
             )),
             Some(Ok((_, max))) => v.push(Check::new(
                 "extend",
                 Status::Ok,
-                "拡張可能な量",
+                crate::lang::t("拡張可能な量", "Extendable space"),
                 format!("Windows reports max {}", gib(*max)),
             )),
             // the geometric bound still stands; the op itself enforces the rest
             Some(Err(e)) => v.push(Check::new(
                 "extend",
                 Status::Warn,
-                "拡張可能な量",
-                format!(
+                crate::lang::t("拡張可能な量", "Extendable space"),
+                crate::tr!(
                     "拡張できる上限を Windows から取得できませんでした ({e})。配置から計算した上限 {} を使います",
+                    "could not get the extend limit from Windows ({e}); using the limit computed from the layout, {}",
                     gib(p.max_len())
                 ),
             )),

@@ -2,12 +2,20 @@
 
 mod backend;
 mod cli;
+mod lang;
 
 use backend::AppState;
 use tauri::{Emitter, Manager, WindowEvent};
 
 fn main() {
+    let lang = lang::init();
     tauri::Builder::default()
+        // strings.js picks its table from this before any module runs (#64)
+        .plugin(
+            tauri::plugin::Builder::<tauri::Wry>::new("lang")
+                .js_init_script(format!("window.__DM_LANG = {lang:?};"))
+                .build(),
+        )
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             backend::app_info,

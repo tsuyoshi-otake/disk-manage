@@ -1,6 +1,6 @@
 // 「C: を広げる」wizard: pick a target, a donor after it, a size, review the
 // CLI's pre-checks and composite plan, then run partmove allocate.
-import { S } from './strings.js';
+import { S, T } from './strings.js';
 import { icon } from './icons.js';
 import { fmtBytes, fmtMiB } from './fmt.js';
 import * as guide from './guide.js';
@@ -37,8 +37,8 @@ function donorable(p) {
 }
 function donorWhy(p) {
   if (p.kind === 'moving') return S.alloc.dnrMoving;
-  if (p.kind !== 'basic') return 'データ パーティションだけが対象です (回復・システム領域は自動でずらします)';
-  return 'NTFS ではないかボリュームがありません';
+  if (p.kind !== 'basic') return T('データ パーティションだけが対象です (回復・システム領域は自動でずらします)', 'Only data partitions can be chosen (recovery and system areas are shifted automatically)');
+  return T('NTFS ではないかボリュームがありません', 'Not NTFS, or no volume');
 }
 function growable(d, p) {
   return donorable(p) && after(d, p).some(donorable);
@@ -51,11 +51,11 @@ function allowSystem(d) {
 
 function allocTarget(ctx, st) {
   guide.stick(
-    guide.section('「C: を広げる」とは', '後ろにあるパーティションを縮めて、選んだ領域をその分だけ大きくします。C: がいっぱいで D: に余裕があるときのための機能です。', 'resize') +
-    guide.section('このステップで', guide.list([
-      '広げたいパーティションを選びます (通常は C:)。',
-      'NTFS のボリュームだけ選べます。後ろに縮小できる領域が必要です。',
-      '起動中の Windows の C: でも、後ろをずらせる間は広げられます。',
+    guide.section(T('「C: を広げる」とは', 'What "Extend C:" does'), T('後ろにあるパーティションを縮めて、選んだ領域をその分だけ大きくします。C: がいっぱいで D: に余裕があるときのための機能です。', 'Shrinks a partition after the chosen one and grows the chosen one by the same amount. Meant for when C: is full and D: has room to spare.'), 'resize') +
+    guide.section(T('このステップで', 'In this step'), guide.list([
+      T('広げたいパーティションを選びます (通常は C:)。', 'Choose the partition to extend (usually C:).'),
+      T('NTFS のボリュームだけ選べます。後ろに縮小できる領域が必要です。', 'Only NTFS volumes can be chosen. A shrinkable partition after it is needed.'),
+      T('起動中の Windows の C: でも、後ろをずらせる間は広げられます。', 'Even the running Windows\' C: can be extended, as long as what follows it can be shifted.'),
     ]), 'check')
   );
   const disks = (ctx.state.disks ?? []).filter((d) => d.style === 'gpt' && !d.error);
@@ -67,7 +67,7 @@ function allocTarget(ctx, st) {
   const blocks = disks.map((d) => {
     const usable = (d.partitions ?? []).some((p) => growable(d, p));
     return h('div', { class: 'dcard-home' },
-      h('div', { class: 'dm-h' }, `ディスク ${d.number} — ${d.model}`),
+      h('div', { class: 'dm-h' }, T(`ディスク ${d.number} — ${d.model}`, `Disk ${d.number} — ${d.model}`)),
       diskBar(d, { selected: st.disk === d.number ? st.target : null }),
       partTable(d, {
         selected: st.disk === d.number ? st.target : null,
@@ -85,7 +85,7 @@ function allocTarget(ctx, st) {
     content: h('div', { class: 'dcard-list' }, blocks),
     foot: wizNav(ctx, {
       next: () => ctx.go('alloc/donor'),
-      nextDisabled: st.target == null, nextTitle: '広げるパーティションを選んでください',
+      nextDisabled: st.target == null, nextTitle: T('広げるパーティションを選んでください', 'Choose the partition to extend'),
       nextTest: 'alloc-next',
     }),
   });
@@ -98,11 +98,11 @@ function allocDonor(ctx, st) {
   const tgt = part(d, st.target);
   if (!d || !tgt) return allocTarget(ctx, st);
   guide.stick(
-    guide.section('空きの出どころ', guide.list([
-      '対象より後ろにある NTFS ボリュームだけ選べます。',
-      '間に未割り当ての空きがあれば先に使い、足りない分だけ選んだパーティションを縮めます。',
-      '間にあるパーティション (回復など) も必要な分だけずれます。',
-      '別の Windows が入っていても GUID が変わらないのでブートは維持されます。',
+    guide.section(T('空きの出どころ', 'Where the space comes from'), guide.list([
+      T('対象より後ろにある NTFS ボリュームだけ選べます。', 'Only NTFS volumes after the target can be chosen.'),
+      T('間に未割り当ての空きがあれば先に使い、足りない分だけ選んだパーティションを縮めます。', 'Unallocated space in between is used first; the chosen partition is shrunk only by the rest.'),
+      T('間にあるパーティション (回復など) も必要な分だけずれます。', 'Partitions in between (such as recovery) are shifted as far as needed.'),
+      T('別の Windows が入っていても GUID が変わらないのでブートは維持されます。', 'Even if it holds another Windows, its GUID does not change, so it still boots.'),
     ]), 'info')
   );
   const cands = after(d, tgt);
@@ -124,12 +124,12 @@ function allocDonor(ctx, st) {
       h('span', { class: 'dc-i' },
         h('span', { class: 'dc-t' },
           h('b', {}, `#${p.number} ${v.letters?.[0] ?? p.type_name}`),
-          h('span', { class: 'dc-model' }, `${fmtBytes(p.length)} · 空き ${v.capacity ? fmtBytes(v.free) : '—'}`),
+          h('span', { class: 'dc-model' }, T(`${fmtBytes(p.length)} · 空き ${v.capacity ? fmtBytes(v.free) : '—'}`, `${fmtBytes(p.length)} · ${v.capacity ? fmtBytes(v.free) : '—'} free`)),
           p.bitlocker ? icon('lock', 14, 'bl') : null),
         ok ? null : h('span', { class: 'dc-why' }, icon('warn', 13), donorWhy(p))));
   });
   const el = h('div', {},
-    h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, `ディスク ${d.number} — ${d.model}`), diskBar(d, { selected: st.donor ?? st.target })),
+    h('div', { class: 'disk-mini' }, h('div', { class: 'dm-h' }, T(`ディスク ${d.number} — ${d.model}`, `Disk ${d.number} — ${d.model}`)), diskBar(d, { selected: st.donor ?? st.target })),
     rows.length ? h('div', { class: 'dcard-list' }, rows) : callout('warn', 'warn', S.alloc.noDonor));
   return wizFrame(ctx, ALLOC_STEPS, 1, {
     title: S.alloc.dnrTitle, why: S.alloc.dnrWhy,
@@ -137,7 +137,7 @@ function allocDonor(ctx, st) {
     foot: wizNav(ctx, {
       back: () => ctx.go('alloc/target'),
       next: () => ctx.go('alloc/size'),
-      nextDisabled: st.donor == null, nextTitle: '空きの出どころを選んでください',
+      nextDisabled: st.donor == null, nextTitle: T('空きの出どころを選んでください', 'Choose where the space comes from'),
       nextTest: 'alloc-next',
     }),
   });
@@ -163,10 +163,10 @@ function allocSize(ctx, st) {
   const dnr = part(d, st.donor);
   if (!d || !tgt || !dnr) return allocTarget(ctx, st);
   guide.stick(
-    guide.section('いくつ移せるか', guide.list([
-      `「最大」は #${dnr.number} がいま Windows に報告している縮小可能量と、間にある未割り当て領域の合計です。`,
-      'ページファイルなどが置かれていると最大は小さくなります。',
-      '移した容量は対象のパーティションへそのまま足されます。',
+    guide.section(T('いくつ移せるか', 'How much can be moved'), guide.list([
+      T(`「最大」は #${dnr.number} がいま Windows に報告している縮小可能量と、間にある未割り当て領域の合計です。`, `"Max" is the shrinkable amount Windows currently reports for #${dnr.number} plus the unallocated space in between.`),
+      T('ページファイルなどが置かれていると最大は小さくなります。', 'A pagefile or similar files on it make the maximum smaller.'),
+      T('移した容量は対象のパーティションへそのまま足されます。', 'The space moved is added to the target partition as is.'),
     ]), 'info')
   );
   const num = h('input', { class: 'pos-input', type: 'number', min: 1, step: 1, 'data-test': 'alloc-size-num' });
@@ -184,7 +184,7 @@ function allocSize(ctx, st) {
       num.disabled = slider.disabled = true;
       sum.innerHTML = '';
       probeLine.replaceChildren(h('span', { class: 'pos-range' },
-        st.probeErr ? `調べられませんでした: ${st.probeErr}`
+        st.probeErr ? T(`調べられませんでした: ${st.probeErr}`, `Could not check: ${st.probeErr}`)
           : st.probe?.blocked ? (max != null ? `${S.alloc.sizeMax}: ${fmtBytes(max)} — ${S.alloc.sizeWhyMax}` : '')
             : S.alloc.sizeProbe));
       return;
@@ -202,19 +202,19 @@ function allocSize(ctx, st) {
     num.value = Math.max(1, Math.round(st.size / GiB));
     slider.value = st.size;
     const gapUsed = Math.min(st.size, st.probe?.free ?? 0);
-    sum.innerHTML = `<b>${fmtBytes(st.size)}</b> を #${dnr.number} ${dnr.volume?.letters?.[0] ?? ''} から #${tgt.number} ${tgt.volume?.letters?.[0] ?? ''} へ移します` +
+    sum.innerHTML = T(`<b>${fmtBytes(st.size)}</b> を #${dnr.number} ${dnr.volume?.letters?.[0] ?? ''} から #${tgt.number} ${tgt.volume?.letters?.[0] ?? ''} へ移します`, `Moves <b>${fmtBytes(st.size)}</b> from #${dnr.number} ${dnr.volume?.letters?.[0] ?? ''} to #${tgt.number} ${tgt.volume?.letters?.[0] ?? ''}`) +
       (gapUsed > 0 ? ` (${S.alloc.planFree(fmtBytes(gapUsed))})` : '');
     probeLine.replaceChildren(h('span', { class: 'pos-range' }, `${S.alloc.sizeMax}: ${fmtBytes(max)} — ${S.alloc.sizeWhyMax}`));
     nextBtn.disabled = !(st.size >= MiB && st.size <= max && st.size % MiB === 0);
-    nextBtn.title = nextBtn.disabled ? '1 MiB 以上・最大以下にしてください' : '';
+    nextBtn.title = nextBtn.disabled ? T('1 MiB 以上・最大以下にしてください', 'Enter at least 1 MiB and no more than the maximum') : '';
   };
   num.addEventListener('change', () => { st.size = Math.round(Number(num.value) * GiB); st.plan = null; refresh(); });
   slider.addEventListener('input', () => { st.size = Number(slider.value); st.plan = null; refresh(); });
   probeAlloc(ctx, st, () => {});
   setTimeout(refresh, 0);
   const el = h('div', {},
-    h('div', { class: 'pos-now' }, `#${dnr.number} ${dnr.volume?.letters?.[0] ?? ''} は ${fmtBytes(dnr.length)} (空き ${fmtBytes(dnr.volume?.free)})` +
-      ` / #${tgt.number} ${tgt.volume?.letters?.[0] ?? ''} は ${fmtBytes(tgt.length)}`),
+    h('div', { class: 'pos-now' }, T(`#${dnr.number} ${dnr.volume?.letters?.[0] ?? ''} は ${fmtBytes(dnr.length)} (空き ${fmtBytes(dnr.volume?.free)})`, `#${dnr.number} ${dnr.volume?.letters?.[0] ?? ''} is ${fmtBytes(dnr.length)} (${fmtBytes(dnr.volume?.free)} free)`) +
+      T(` / #${tgt.number} ${tgt.volume?.letters?.[0] ?? ''} は ${fmtBytes(tgt.length)}`, ` / #${tgt.number} ${tgt.volume?.letters?.[0] ?? ''} is ${fmtBytes(tgt.length)}`)),
     h('div', { class: 'pos-row' },
       h('span', { class: 'pos-lab' }, S.alloc.sizeHint), num, h('span', { class: 'pos-unit' }, 'GiB')),
     slider, probeLine, sum, blocked);
@@ -345,11 +345,11 @@ function blockedPanel(ctx, plan, recheck) {
 
 export function allocChecks(ctx, st) {
   guide.stick(
-    guide.section('チェックの見方', guide.list([
-      '緑: 問題ありません。黄: 注意して進めます。赤: 直すまで進めません。',
-      '直したら「もう一度チェック」で再確認できます。',
+    guide.section(T('チェックの見方', 'Reading the checks'), guide.list([
+      T('緑: 問題ありません。黄: 注意して進めます。赤: 直すまで進めません。', 'Green: no problem. Yellow: you can continue with care. Red: fix it before you can continue.'),
+      T('直したら「もう一度チェック」で再確認できます。', 'Once fixed, click "Check again" to recheck.'),
     ]), 'check') +
-    guide.section('ページファイルとは', 'Windows がメモリの溢れ分を置く隠しファイル (pagefile.sys) です。開かれている間はボリュームをロックして外せないので、そのドライブは移動できません。「ページファイルを移す」で C: へ移し、再起動すれば解除されます。', 'info')
+    guide.section(T('ページファイルとは', 'What is the pagefile?'), T('Windows がメモリの溢れ分を置く隠しファイル (pagefile.sys) です。開かれている間はボリュームをロックして外せないので、そのドライブは移動できません。「ページファイルを移す」で C: へ移し、再起動すれば解除されます。', 'A hidden file (pagefile.sys) where Windows puts memory that does not fit in RAM. While it is open the volume cannot be locked and dismounted, so that drive cannot be moved. Move it to C: with "Move the pagefile" and restart to release it.'), 'info')
   );
   const body = h('div', {}, h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.alloc.chkProbing));
   const foot = h('div', { class: 'wiz-foot' });
@@ -371,7 +371,7 @@ export function allocChecks(ctx, st) {
     foot.replaceChildren(...wizNav(ctx, {
       back: () => ctx.go('alloc/size'),
       next: () => ctx.go('alloc/plan'),
-      nextDisabled: !allOk, nextTitle: '赤い項目を直してから進んでください',
+      nextDisabled: !allOk, nextTitle: T('赤い項目を直してから進んでください', 'Fix the red items before continuing'),
       nextTest: 'alloc-next',
     }));
   };
@@ -391,9 +391,9 @@ export function stepLabel(s, d) {
   switch (s.kind) {
     case 'winre_disable': return S.alloc.stWinreDisable;
     case 'winre_enable': return S.alloc.stWinreEnable;
-    case 'shrink': return `${name} ${S.alloc.stShrink} (${fmtBytes(s.from_length)} → ${fmtBytes(s.new_length)})`;
-    case 'move': return `${name} ${S.alloc.stMove} (${fmtMiB(s.from)} → ${fmtMiB(s.to)})`;
-    case 'extend': return `${name} ${S.alloc.stExtend} (${fmtBytes(s.from_length)} → ${fmtBytes(s.new_length)})`;
+    case 'shrink': return `${S.alloc.stShrink(name)} (${fmtBytes(s.from_length)} → ${fmtBytes(s.new_length)})`;
+    case 'move': return `${S.alloc.stMove(name)} (${fmtMiB(s.from)} → ${fmtMiB(s.to)})`;
+    case 'extend': return `${S.alloc.stExtend(name)} (${fmtBytes(s.from_length)} → ${fmtBytes(s.new_length)})`;
     default: return `${name} (${s.kind})`;
   }
 }
@@ -418,9 +418,9 @@ function allocPlan(ctx, st) {
   if (!d || st.target == null || st.donor == null || st.size == null) return allocTarget(ctx, st);
   if (st.plan?.blocked) return allocChecks(ctx, st); // never offer a plan the CLI refused
   guide.stick(
-    guide.section('計画の見方', guide.list([
-      '上が現在、下が実行後の配置です。黄色く示される領域が動きます。',
-      '番号リストが実際に実行するステップです。',
+    guide.section(T('計画の見方', 'Reading the plan'), guide.list([
+      T('上が現在、下が実行後の配置です。黄色く示される領域が動きます。', 'Top: the current layout; bottom: the layout after the run. Areas shown in yellow move.'),
+      T('番号リストが実際に実行するステップです。', 'The numbered list is the steps that will actually run.'),
       S.alloc.planBoot,
     ]), 'info') +
     guide.note(S.alloc.planSafe)
@@ -441,14 +441,14 @@ function allocPlan(ctx, st) {
       h('div', { class: 'plan-lbl' }, `${S.clone.after} — ${S.common.diskN(d.number)}`),
       diskBar(after, {}),
       h('div', { class: 'plan-cols' },
-        h('div', {}, h('h3', { class: 'plan-h' }, '実行されること'), freeNote, list),
+        h('div', {}, h('h3', { class: 'plan-h' }, T('実行されること', 'What will run')), freeNote, list),
         h('div', {},
           callout('safe', 'shield', S.alloc.planSafe),
           callout('info', 'info', S.alloc.planBoot))));
     foot.replaceChildren(...wizNav(ctx, {
       back: () => ctx.go('alloc/checks'),
       next: () => askConfirm(ctx, d, S.alloc.confirm, () => startAllocRun(ctx, st)),
-      nextLabel: '確認へ進む', nextTest: 'alloc-next',
+      nextLabel: T('確認へ進む', 'Continue to confirmation'), nextTest: 'alloc-next',
     }));
   };
   if (st.plan) renderPlan(st.plan);
@@ -460,7 +460,7 @@ function allocPlan(ctx, st) {
     else if (st.planErr) {
       clearInterval(iv);
       body.replaceChildren(callout('danger', 'error', S.errors.loadFailed, st.planErr),
-        btn('チェックへ戻る', { ic: 'arrowL', onclick: () => ctx.go('alloc/checks'), cls: 'mt' }));
+        btn(T('チェックへ戻る', 'Back to checks'), { ic: 'arrowL', onclick: () => ctx.go('alloc/checks'), cls: 'mt' }));
     }
   }, 150);
   return wizFrame(ctx, ALLOC_STEPS, 4, {
