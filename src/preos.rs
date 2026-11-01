@@ -230,7 +230,8 @@ impl Journal {
                 if it.next().is_some()
                     || chunk == 0
                     || cdone > j.copy_total()
-                    || chunk > to - from
+                    // abs_diff: for a left move (to < from) `to - from` wrapped past the check
+                    || chunk > to.abs_diff(from)
                     || (phase == engine::Phase::Hide && cdone > 0)
                 {
                     return Err("journal: bad inner".into());
@@ -829,6 +830,72 @@ mod tests {
     }
 
     #[test]
+    fn validate_done_pending_and_in_flight_steps() {
+        // C: [20,60) moves to 60; (done, start, type, in flight, accepted)
+        let (data, mov) = (guid::BASIC_DATA, guid::MOVING);
+        let cases = [
+            (0, 20, data, false, true),  // pending, at the source
+            (0, 20, mov, false, true),   // pending, its own interrupted MOVING state
+            (0, 60, data, false, true),  // pending but already there
+            (0, 60, mov, false, false),  // MOVING at the destination
+            (0, 30, data, false, false), // somewhere else
+            (1, 60, data, false, true),  // done and there
+            (1, 20, data, false, false), // recorded done, still at the source
+            (1, 60, mov, false, false),  // recorded done, still MOVING
+            (0, 30, mov, true, true),    // in flight: the engine checks it
+        ];
+        for (done, start, ty, flying, ok) in cases {
+            let t = queue().to_text().replace("done=0", &format!("done={done}"));
+            let t = if flying { format!("{t}inner=copy:8:0\n") } else { t };
+            let q = Journal::from_text(&t).unwrap();
+            let mut l = layout();
+            l.parts[2].start = start;
+            l.parts[2].ptype = ty;
+            assert_eq!(q.validate(&l).is_ok(), ok, "done={done} at {start} {ty} flying={flying}: {:?}", q.validate(&l));
+        }
+        let mut q = queue();
+        q.done = 2;
+        assert!(q.validate(&layout()).is_err(), "done past the steps");
+    }
+
+    #[test]
+    fn class_of_type_guid() {
+        assert_eq!(Class::of(&guid::EFI), Some(Class::Esp));
+        assert_eq!(Class::of(&guid::RECOVERY), Some(Class::Recovery));
+        assert_eq!(Class::of(&guid::BASIC_DATA), Some(Class::Data));
+        // never a queue site: MSR has no file system, a MOVING partition is mid-move
+        assert_eq!(Class::of(&guid::MSR), None);
+        assert_eq!(Class::of(&guid::MOVING), None);
+        assert_eq!([Class::Esp, Class::Recovery, Class::Data].map(|c| c.name()), ["esp", "recovery", "data"]);
+    }
+
+    #[test]
+    fn overlaps_is_exact_at_both_ends() {
+        let w = [(20u64, 80u64)]; // [20,100)
+        assert!(!overlaps(&w, 0, 20), "ends where the writes start");
+        assert!(overlaps(&w, 0, 21), "one byte into the start");
+        assert!(overlaps(&w, 99, 10), "one byte before the end");
+        assert!(!overlaps(&w, 100, 10), "starts where the writes end");
+        assert!(overlaps(&w, 30, 5), "inside");
+        assert!(overlaps(&w, 0, 200), "around");
+        assert!(!overlaps(&[], 0, 200), "no writes");
+        assert!(overlaps(&[(0, 1), (150, 10)], 155, 1), "any of several");
+    }
+
+    #[test]
+    fn written_ranges_are_the_pending_moves_spans() {
+        let mut q = queue(); // [20,60) -> 60
+        q.steps.push(Step::Move { num: 5, part: g(5), orig_type: guid::BASIC_DATA, from: 90, to: 85, length: 50 });
+        assert_eq!(q.written_ranges(), vec![(20, 80), (85, 55)]);
+        q.done = 1;
+        assert_eq!(q.written_ranges(), vec![(85, 55)], "a done step writes nothing more");
+        q.done = 2;
+        assert!(q.written_ranges().is_empty());
+        q.done = 3; // never sliced past the end
+        assert!(q.written_ranges().is_empty());
+    }
+
+    #[test]
     fn writes_hit_esp_and_msr() {
         let l = layout();
         // moving C: to the free gap at 60 does not touch ESP [1,2) or MSR [2,18)
@@ -887,6 +954,54 @@ mod tests {
         assert!(!back.ok);
         assert_eq!(back.message, "disk vanished mid-write");
         assert!(Outcome::from_text("kind=preos\nstatus=ok").is_err());
+        // the success side, whole record
+        let ok = Outcome { ok: true, steps_done: 2, message: String::new(), ..r.clone() };
+        assert_eq!(Outcome::from_text(&ok.to_text()), Ok(ok.clone()));
+        assert!(Outcome::from_text(&ok.to_text().replace("status=ok", "status=done")).is_err(), "unknown status");
+        assert!(Outcome::from_text(&ok.to_text().replace("steps_done=2", "steps_done=x")).is_err());
+    }
+
+    #[test]
+    fn iso8601_known_instants() {
+        for (secs, want) in [
+            (0, "1970-01-01T00:00:00Z"),
+            (951_782_400, "2000-02-29T00:00:00Z"), // a 400-year leap day
+            (951_868_800, "2000-03-01T00:00:00Z"),
+            (1_000_000_000, "2001-09-09T01:46:40Z"),
+            (1_709_251_199, "2024-02-29T23:59:59Z"),
+            (1_735_689_599, "2024-12-31T23:59:59Z"),
+            (4_102_444_800, "2100-01-01T00:00:00Z"),
+            (4_107_542_399, "2100-02-28T23:59:59Z"), // 2100 is not a leap year
+            (4_107_542_400, "2100-03-01T00:00:00Z"),
+        ] {
+            assert_eq!(iso8601(secs), want, "{secs}");
+        }
+    }
+
+    #[test]
+    fn host_state_roundtrip() {
+        // every field distinct, so a swapped or dropped key cannot round-trip
+        let h = HostState {
+            queue_part: g(1),
+            queue_disk_guid: g(2),
+            queue_start: 3,
+            queue_length: 4,
+            wim_disk_guid: g(5),
+            wim_part: g(6),
+            wim_start: 7,
+            wim_path: IMAGE_PATHS[1].into(),
+            bcd: "{8}".into(),
+        };
+        let t = h.to_text();
+        assert!(t.starts_with("kind=preos-host\n"));
+        let back = HostState::from_text(&t).unwrap();
+        assert_eq!(back.to_text(), t);
+        assert_eq!((back.queue_part, back.queue_disk_guid, back.wim_disk_guid, back.wim_part), (g(1), g(2), g(5), g(6)));
+        assert_eq!((back.queue_start, back.queue_length, back.wim_start), (3, 4, 7));
+        assert_eq!((back.wim_path.as_str(), back.bcd.as_str()), (IMAGE_PATHS[1], "{8}"));
+        assert!(HostState::from_text(&t.replace("kind=preos-host", "kind=preos")).is_err());
+        assert!(HostState::from_text(&t.replace("wim_start=7\n", "")).is_err());
+        assert!(HostState::from_text(&t.replace("queue_start=3", "queue_start=x")).is_err());
     }
 
     #[test]
@@ -942,6 +1057,50 @@ mod tests {
         assert!(rearm_plan(Some(&failed), Some(&between)).is_err());
         assert!(rearm_plan(Some(&failed), None).is_err());
         assert!(rearm_plan(Some(&ok), Some(&flying)).is_err());
+    }
+
+    #[test]
+    fn journal_step_count_checks() {
+        let t = queue().to_text(); // one step, done=0
+        let ok = |s: &str| Journal::from_text(s).is_ok();
+        assert!(ok(&t));
+        assert!(ok(&t.replace("done=0", "done=1")), "done == steps: finished");
+        assert!(!ok(&t.replace("done=0", "done=2")), "done past the steps");
+        assert!(!ok(&t.replace("steps=1", "steps=0")), "no steps");
+        assert!(!ok(&t.replace("steps=1", "steps=2")), "count disagrees with the s lines");
+        assert!(!ok(&t.replace("\ns0=", "\ns1=")), "non-sequential");
+        assert!(!ok(&t.replace("kind=preos", "kind=alloc")), "kind");
+        assert!(!ok(&t.replace("done=0\n", "")), "missing done");
+    }
+
+    #[test]
+    fn journal_inner_chunk_bound_both_directions() {
+        // the in-flight move's chunk must not exceed the move distance, left or right
+        for (from, to) in [(20u64, 60u64), (60, 20)] {
+            let mut j = queue();
+            j.steps = vec![Step::Move { num: 3, part: g(3), orig_type: guid::BASIC_DATA, from, to, length: 40 }];
+            let t = j.to_text();
+            let ok = |chunk: u64| Journal::from_text(&format!("{t}inner=copy:{chunk}:0\n")).is_ok();
+            assert!(ok(40), "{from}->{to}: chunk == distance");
+            assert!(!ok(41), "{from}->{to}: chunk past the distance");
+            assert!(!ok(0), "{from}->{to}: zero chunk");
+        }
+        let t = queue().to_text();
+        let ok = |inner: &str| Journal::from_text(&format!("{t}inner={inner}\n")).is_ok();
+        assert!(ok("copy:8:40"), "done == the whole partition");
+        assert!(!ok("copy:8:41"), "done past the copy total");
+        assert!(ok("hide:8:0"));
+        assert!(!ok("hide:8:1"), "a hide journal with progress");
+        assert!(ok("copy:8:0:0+8,16+8"), "with a copy list");
+        assert!(ok("copy:8:16:0+8,16+8"), "done == the list's total");
+        assert!(!ok("copy:8:17:0+8,16+8"), "done past the list's total");
+        assert!(!ok("copy:8:0:0+8:x"), "a trailing field");
+        assert!(!ok("move:8:0"), "unknown phase");
+        assert!(!ok("copy:x:0"), "bad chunk");
+        assert!(!ok("copy:8:x"), "bad done");
+        assert!(!ok("copy:8:0:0+80"), "copy list past the partition");
+        // only on the step about to run
+        assert!(Journal::from_text(&format!("{}inner=copy:8:0\n", t.replace("done=0", "done=1"))).is_err());
     }
 
     #[test]

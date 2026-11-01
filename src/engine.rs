@@ -720,6 +720,53 @@ mod tests {
         }
     }
 
+    /// A raw disk image for read_extents / mask_boot (no partition table).
+    struct Img(std::cell::RefCell<Vec<u8>>);
+    impl Dev for Img {
+        type Buf = Vec<u8>;
+        fn buffer(&self, len: usize) -> Vec<u8> {
+            vec![0; len]
+        }
+        fn sector_size(&self) -> u64 {
+            512
+        }
+        fn layout(&self) -> Result<Layout, String> {
+            Err("no layout".into())
+        }
+        fn set_part(&self, _: &Guid, _: u64, _: Guid) -> Result<(), String> {
+            Err("no layout".into())
+        }
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+            buf.copy_from_slice(&self.0.borrow()[off as usize..off as usize + buf.len()]);
+            Ok(())
+        }
+        fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String> {
+            self.0.borrow_mut()[off as usize..off as usize + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn lock_volume(&self, _: u64, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_extents_sees_through_a_masked_boot_sector() {
+        // a Hide re-run after a crash finds the boot sectors already masked: the copy
+        // list must come out the same, not silently fall back to a full copy
+        let (clusters, start) = (256u64, 4096u64);
+        let bm = bitmap_of(&(0..=16).chain([100, 255]).collect::<Vec<_>>(), clusters);
+        let img = crate::ntfs::test_image(512, 1, clusters, &bm, &[(255, 1)], false);
+        let length = img.len() as u64 + 512; // the backup boot sector's tail
+        let mut disk = vec![0u8; (start + length) as usize];
+        disk[start as usize..start as usize + img.len()].copy_from_slice(&img);
+        let d = Img(std::cell::RefCell::new(disk));
+        let plain = read_extents(&d, start, length).unwrap();
+        assert!(plain.is_some(), "the test image did not parse");
+        mask_boot(&d, start, length).unwrap();
+        assert_ne!(&d.0.borrow()[start as usize + 3..start as usize + 11], NTFS_OEM, "not masked");
+        assert_eq!(read_extents(&d, start, length).unwrap(), plain);
+    }
+
     #[test]
     fn ntfs_extents_too_fragmented_falls_back() {
         // > MAX_RUNS runs even after 64 MiB-gap merging: a used 1 MiB cluster every
