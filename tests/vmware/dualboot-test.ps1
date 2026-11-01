@@ -25,6 +25,9 @@
 #          CDP driver clicks through the wizard, screenshots each step, then verify+Win10
 #   pfgui: on the GUI copy (after allocgui): pagefile -> D:, the GUI must show the refusal
 #          with its remedy; cdp-pf.ps1 clicks 「ページファイルを移す」 and 「今すぐ再起動」 (issue #24)
+#   diaggui: on the GUI copy: cdp-diag.ps1 clicks 「診断ファイルを作る」 on the logs screen; the
+#          zip the GUI names must hold the listings + run log, nothing uncollected, and no
+#          serial / computer / user name (issue #62)
 #   winre: on the GUI copy: WinRE staged by reagentc itself (as on a Setup install), v0.3.2
 #          allocate 128M (D: shrinks on every run; Windows could release only ~0.14 GiB of it by now) must fail at /setreimage (the user's host), the current build resumes
 #          it (-OldPartmove: the v0.3.2 partmove.exe)
@@ -41,7 +44,7 @@ param(
     [int]$DiskGB = 110,
     [int]$ExpGB = 8,
     [int]$AllocGB = 30,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'oobe11', 'oobe10', 'bcdexp', 'bcdfin', 'alloccli', 'mkcopy', 'allocgui', 'pfgui', 'winre')] [string[]]$Stage = 'all',
+    [ValidateSet('all', 'build', 'provision', 'payload', 'oobe11', 'oobe10', 'bcdexp', 'bcdfin', 'alloccli', 'mkcopy', 'allocgui', 'pfgui', 'diaggui', 'winre')] [string[]]$Stage = 'all',
     [string]$OldPartmove = 'X:\rel032\partmove-0.3.2.exe',
     [int]$WinreMemMB = 3072,
     [int]$TimeoutMin = 150,
@@ -640,6 +643,35 @@ try {
             Get-ChildItem $shotsOut | Select-Object Name, Length | Format-Table -AutoSize
         } finally { Dismount-Vhd $gvhd }
         if (-not $done) { throw "the guest never reported PFGUI DONE" }
+    }
+    if (Has 'diaggui') {
+        $gvhd = Join-Path $GuiDir 'gui.vhd'
+        $gvmx = Join-Path $GuiDir 'gui.vmx'
+        if (-not (Test-Path $gvhd)) { throw "no GUI copy at $gvhd (run -Stage mkcopy,allocgui first)" }
+        if (Test-Running $gvmx) { throw "the GUI VM is running" }
+        Build-Guest
+        $n = Mount-Vhd $gvhd; try {
+            $ids = Ids
+            $w = Vol-Letter $n $ids.win11part $L.Win
+            Set-Content "${w}:\ssdtest\mode.txt" 'diaggui'
+            Remove-Item -ErrorAction SilentlyContinue "${w}:\ssdtest\step.txt", "${w}:\ssdtest\diag-gui.txt", "${w}:\ssdtest\cdp-diag.log"
+            Remove-Item -ErrorAction SilentlyContinue "${w}:\ssdtest\shots\vm-diag-*.png"
+            Copy-Item -Force $exe, "$PSScriptRoot\cdp-diag.ps1", "$PSScriptRoot\gui-launch.ps1", "$PSScriptRoot\guest11.ps1", $idsFile "${w}:\ssdtest\"
+            Copy-Item -Force "$repo\gui\target\debug\disk-manage-gui.exe" "${w}:\ssdtest\"
+            Set-BcdDefault 'win11'
+        } finally { Dismount-Vhd $gvhd }
+        Write-Vmx 'serial-diag.log' $gvmx 'gui.vmdk' 'dualboot-gui'
+        $done = $false
+        try { Start-Vm 'serial-diag.log' 'DIAGGUI DONE' 0 $gvmx $GuiDir; $done = $true }
+        catch { Write-Host "diag session ended without DIAGGUI DONE ($_)" }
+        $shotsOut = "$repo\..\reports\gui-shots\diag-vm"
+        $n = Mount-Vhd $gvhd; try {
+            $w = Vol-Letter $n $ids.win11part $L.Win
+            New-Item -ItemType Directory -Force $shotsOut | Out-Null
+            Copy-Item "${w}:\ssdtest\shots\vm-diag-*.png", "${w}:\ssdtest\cdp-diag.log", "${w}:\ssdtest\guest.log" $shotsOut -Force -ErrorAction SilentlyContinue
+            Get-ChildItem $shotsOut | Select-Object Name, Length | Format-Table -AutoSize
+        } finally { Dismount-Vhd $gvhd }
+        if (-not $done) { throw "the guest never reported DIAGGUI DONE" }
     }
     if (Has 'winre') {
         $gvhd = Join-Path $GuiDir 'gui.vhd'

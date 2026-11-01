@@ -13,6 +13,7 @@
 #           step 'after10': final Win11 boot: dump state, report BCDEXP DONE
 #   pfgui   (issue #24) pagefile -> D:, CLI refusal carries pagefile_off, then cdp-pf.ps1
 #           clicks the GUI remedy + restart; after it the check passes, PFGUI DONE
+#   diaggui (issue #62) cdp-diag.ps1 clicks the logs screen's make-diag button and checks the zip, DIAGGUI DONE
 param([string]$Event = 'startup')
 $ErrorActionPreference = 'Continue'
 $dir = 'C:\ssdtest'
@@ -373,6 +374,20 @@ if ($mode -eq 'pfgui') {
         exit
     }
     Say "unknown pfgui step '$step'"; Off
+}
+
+if ($mode -eq 'diaggui') {
+    # issue #62: the logs screen's make-diag button; cdp-diag.ps1 clicks it, checks the
+    # zip, reports DIAGGUI DONE and powers off
+    if (Test-Path "$dir\diag-gui.txt") { Fail "the diag driver already ended: $((Get-Content "$dir\diag-gui.txt" -Raw).Trim())" }
+    Say (schtasks.exe /create /tn dbt-gui /ru tester /rp 'dualboot-test' /rl highest /it /sc once /st 00:00 /sd 01/01/2030 `
+        /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\gui-launch.ps1" /f 2>&1 | Out-String)
+    Say (schtasks.exe /create /tn dbt-cdp /ru SYSTEM /rl highest /sc once /st 00:00 /sd 01/01/2030 `
+        /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\cdp-diag.ps1" /f 2>&1 | Out-String)
+    Say (schtasks.exe /run /tn dbt-gui 2>&1 | Out-String)
+    Say (schtasks.exe /run /tn dbt-cdp 2>&1 | Out-String)
+    Say 'GUI + cdp-diag launched; the driver reports over COM1'
+    exit
 }
 
 if ($mode -eq 'winre') {
