@@ -16,7 +16,11 @@
    entry {bootmgr}'s default before the step that moves C: (default.txt keeps
    the old one) and gives it back once that step is done or the run ends: a
    power loss while WinPE boots, or past the boot limit, then still comes
-   back to PreOS instead of to a Windows that cannot start.                  *)
+   back to PreOS instead of to a Windows that cannot start.
+
+   A run that ends ok deletes the staged image itself (#75: it may sit on the
+   user's data partition), only after the result and the unqueue: nothing can
+   boot it or re-arm it any more by then (ImageWhileNeeded).                 *)
 EXTENDS Naturals
 
 CONSTANTS N,           \* steps in the queue
@@ -30,7 +34,8 @@ CONSTANTS N,           \* steps in the queue
           MaxBoots,    \* preos::MAX_BOOTS
           CrashBeforeArm, \* TRUE: power can also fail while WinPE itself boots, before
                           \* preos-run re-arms (the one-shot is already consumed)
-          Fallback     \* TRUE: PreOS pins the boot default while C: moves (preos_pin)
+          Fallback,    \* TRUE: PreOS pins the boot default while C: moves (preos_pin)
+          UnstageEarly \* TRUE (bug): the image is deleted as soon as the steps are done
 
 Steps == 1..N
 
@@ -45,11 +50,12 @@ VARIABLES part,      \* step -> "src" | "moving" | "dst"           (disk)
           armed,     \* {bootmgr} bootsequence set
           fallback,  \* {bootmgr} default is the staged entry (default.txt saved)
           boot,      \* "windows" | "preos" | "media" | "off" | "stuck"
-          pc,        \* PreOS process: "idle" | "run" | "step" | "result" | "unqueue" | "end"
+          pc,        \* PreOS process: "idle" | "run" | "step" | "result" | "unqueue" | "unstage" | "end"
           cur,       \* the step the PreOS process is on
-          crashes
+          crashes,
+          image      \* the staged preos.wim present                 (WinRE / C: / data partition)
 
-vars == <<part, queue, jexists, jdone, jinner, result, boots, state, armed, fallback, boot, pc, cur, crashes>>
+vars == <<part, queue, jexists, jdone, jinner, result, boots, state, armed, fallback, boot, pc, cur, crashes, image>>
 
 \* Windows can come up unless the partition it lives on is half moved
 Bootable == SysStep = 0 \/ part[SysStep] # "moving"
@@ -57,7 +63,7 @@ Bootable == SysStep = 0 \/ part[SysStep] # "moving"
 Init == /\ part = [i \in Steps |-> "src"]
         /\ queue = FALSE /\ jexists = FALSE /\ jdone = 0 /\ jinner = FALSE
         /\ result = "none" /\ boots = 0 /\ state = FALSE /\ armed = FALSE /\ fallback = FALSE
-        /\ boot = "windows" /\ pc = "idle" /\ cur = 0 /\ crashes = 0
+        /\ boot = "windows" /\ pc = "idle" /\ cur = 0 /\ crashes = 0 /\ image = FALSE
 
 -----------------------------------------------------------------------------
 (* Host side, in the running Windows *)
@@ -65,15 +71,16 @@ Init == /\ part = [i \in Steps |-> "src"]
 \* move --preos --apply: queue, state file, staged image, armed (rolled back as a
 \* whole on failure, so modelled as one step); refused while any queue exists
 Reserve == /\ boot = "windows" /\ ~state /\ \A i \in Steps : part[i] = "src"
-           /\ queue' = TRUE /\ state' = TRUE /\ armed' = TRUE
+           /\ queue' = TRUE /\ state' = TRUE /\ armed' = TRUE /\ image' = TRUE
            /\ UNCHANGED <<part, jexists, jdone, jinner, result, boots, boot, pc, cur, crashes, fallback>>
 
 \* preos --cancel: preos_cleanup removes the whole queue directory (queue,
-\* journal, result, boots) and disarms
+\* journal, result, boots), deletes the staged image and disarms
 Cancel == /\ AllowCancel /\ boot = "windows" /\ state
           /\ CancelGuard => ~(jexists /\ jinner)
           /\ queue' = FALSE /\ jexists' = FALSE /\ jdone' = 0 /\ jinner' = FALSE
           /\ result' = "none" /\ boots' = 0 /\ state' = FALSE /\ armed' = FALSE /\ fallback' = FALSE
+          /\ image' = FALSE
           /\ UNCHANGED <<part, boot, pc, cur, crashes>>
 
 \* preos --rearm: only while no result exists (an interrupted run); with the
@@ -83,14 +90,14 @@ Rearm == /\ boot = "windows" /\ state /\ queue /\ ~armed
          /\ \/ result = "none"
             \/ CancelGuard /\ result = "failed" /\ jexists /\ jinner
          /\ armed' = TRUE /\ result' = "none" /\ boots' = 0
-         /\ UNCHANGED <<part, queue, jexists, jdone, jinner, state, boot, pc, cur, crashes, fallback>>
+         /\ UNCHANGED <<part, queue, jexists, jdone, jinner, state, boot, pc, cur, crashes, fallback, image>>
 
 \* a restart: the one-shot entry wins once, else the default (pinned, or Windows)
 Restart == /\ boot = "windows"
            /\ boot' = (IF armed \/ fallback THEN "preos" ELSE "windows")
            /\ pc' = (IF armed \/ fallback THEN "run" ELSE "idle")
            /\ armed' = FALSE
-           /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, cur, crashes, fallback>>
+           /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, cur, crashes, fallback, image>>
 
 \* power-on after a crash (or after PreOS's `wpeutil reboot`)
 PowerOn == /\ boot = "off"
@@ -99,12 +106,12 @@ PowerOn == /\ boot = "off"
                  ELSE /\ boot' = IF Bootable THEN "windows" ELSE "stuck"
                       /\ pc' = "idle"
            /\ armed' = FALSE
-           /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, cur, crashes, fallback>>
+           /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, cur, crashes, fallback, image>>
 
 \* Windows does not start: the user boots the WinPE media and runs preos-run
 MediaBoot == /\ boot = "stuck" /\ HasMedia
              /\ boot' = "media" /\ pc' = "run"
-             /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, cur, crashes, fallback>>
+             /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, cur, crashes, fallback, image>>
 
 -----------------------------------------------------------------------------
 (* PreOS side: preos_run_inner (the staged image, or the media by hand) *)
@@ -115,13 +122,13 @@ InPE == boot \in {"preos", "media"}
 \* arm the next restart back here; resume from journal.txt if there is one
 RunStart == /\ InPE /\ pc = "run"
             /\ IF ~queue
-                  THEN pc' = "end" /\ cur' = cur /\ fallback' = FALSE /\ UNCHANGED <<boots, armed>>
+                  THEN pc' = "end" /\ cur' = cur /\ fallback' = FALSE /\ UNCHANGED <<boots, armed, image>>
                   ELSE /\ cur' = IF jexists THEN jdone + 1 ELSE 1
                        /\ pc' = "step"
                        /\ boots' = boots + 1
                        /\ armed' = (armed \/ (SelfArm /\ boot = "preos" /\ boots + 1 < MaxBoots))
                        /\ fallback' = fallback
-            /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, state, boot, crashes>>
+            /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, state, boot, crashes, image>>
 
 \* one step of alloc::run: the durable journal exists before the first mutation;
 \* a step whose partition already sits at its goal is done "behind the journal's
@@ -134,48 +141,53 @@ Staged == SelfArm /\ boot = "preos"
 PinBoot == /\ Fallback /\ InPE /\ pc = "step" /\ cur = SysStep /\ cur <= N
            /\ part[cur] # "dst" /\ Staged /\ ~fallback
            /\ fallback' = TRUE
-           /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, boot, pc, cur, crashes>>
+           /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, boot, pc, cur, crashes, image>>
 
 StepBegin == /\ InPE /\ pc = "step" /\ cur <= N /\ part[cur] # "dst"
              /\ (Fallback /\ cur = SysStep /\ Staged) => fallback
              /\ jexists' = TRUE /\ jdone' = cur - 1 /\ jinner' = TRUE
              /\ part' = [part EXCEPT ![cur] = "moving"]
-             /\ UNCHANGED <<queue, result, boots, state, armed, boot, pc, cur, crashes, fallback>>
+             /\ UNCHANGED <<queue, result, boots, state, armed, boot, pc, cur, crashes, fallback, image>>
 
 \* ... and finishes it (Finish + journal save with done + 1, inner cleared)
 StepFinish == /\ InPE /\ pc = "step" /\ cur <= N /\ part[cur] = "moving" /\ jinner
               /\ part' = [part EXCEPT ![cur] = "dst"]
               /\ jdone' = cur /\ jinner' = FALSE /\ cur' = cur + 1
               /\ fallback' = (fallback /\ cur # SysStep)
-              /\ UNCHANGED <<queue, jexists, result, boots, state, armed, boot, pc, crashes>>
+              /\ UNCHANGED <<queue, jexists, result, boots, state, armed, boot, pc, crashes, image>>
 
 StepSkip == /\ InPE /\ pc = "step" /\ cur <= N /\ part[cur] = "dst"
             /\ jexists' = TRUE /\ jdone' = cur /\ jinner' = FALSE /\ cur' = cur + 1
             /\ fallback' = (fallback /\ cur # SysStep)
-            /\ UNCHANGED <<part, queue, result, boots, state, armed, boot, pc, crashes>>
+            /\ UNCHANGED <<part, queue, result, boots, state, armed, boot, pc, crashes, image>>
 
 \* all steps done: alloc::run removes the journal; the run's end disarms, unpins
 \* and drops boots.txt before the result is written
 StepsDone == /\ InPE /\ pc = "step" /\ cur > N
              /\ jexists' = FALSE /\ jdone' = 0 /\ jinner' = FALSE /\ pc' = "result"
              /\ armed' = FALSE /\ boots' = 0 /\ fallback' = FALSE
+             /\ image' = (image /\ ~UnstageEarly)
              /\ UNCHANGED <<part, queue, result, state, boot, cur, crashes>>
 
 WriteResult == /\ InPE /\ pc = "result" /\ result' = "ok" /\ pc' = "unqueue"
-               /\ UNCHANGED <<part, queue, jexists, jdone, jinner, boots, state, armed, boot, cur, crashes, fallback>>
+               /\ UNCHANGED <<part, queue, jexists, jdone, jinner, boots, state, armed, boot, cur, crashes, fallback, image>>
 
-Unqueue == /\ InPE /\ pc = "unqueue" /\ queue' = FALSE /\ pc' = "end"
-           /\ UNCHANGED <<part, jexists, jdone, jinner, result, boots, state, armed, boot, cur, crashes, fallback>>
+Unqueue == /\ InPE /\ pc = "unqueue" /\ queue' = FALSE /\ pc' = IF UnstageEarly THEN "end" ELSE "unstage"
+           /\ UNCHANGED <<part, jexists, jdone, jinner, result, boots, state, armed, boot, cur, crashes, fallback, image>>
+
+\* preos_unstage: the run is over and reported; the image (in RAM by now) goes
+Unstage == /\ InPE /\ pc = "unstage" /\ image' = FALSE /\ pc' = "end"
+           /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, boot, cur, crashes, fallback>>
 
 \* every exit path reboots back to Windows (wpeutil reboot)
 Reboot == /\ InPE /\ pc = "end" /\ boot' = "off" /\ pc' = "idle"
-          /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, cur, crashes, fallback>>
+          /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, cur, crashes, fallback, image>>
 
 \* power loss / reset anywhere (in Windows it changes nothing durable)
 Crash == /\ boot \in {"windows", "preos", "media"} /\ crashes < MaxCrashes
          /\ (InPE /\ pc = "run") => CrashBeforeArm
          /\ boot' = "off" /\ pc' = "idle" /\ crashes' = crashes + 1
-         /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, cur, fallback>>
+         /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, cur, fallback, image>>
 
 \* a step fails (validation refused, I/O error): disarm, then result.txt says
 \* failed, the journal stays as it is; counted against the crash budget so
@@ -183,9 +195,9 @@ Crash == /\ boot \in {"windows", "preos", "media"} /\ crashes < MaxCrashes
 StepFail == /\ Failures /\ InPE /\ pc = "step" /\ crashes < MaxCrashes
             /\ result' = "failed" /\ pc' = "end" /\ crashes' = crashes + 1
             /\ armed' = FALSE /\ boots' = 0 /\ fallback' = FALSE
-            /\ UNCHANGED <<part, queue, jexists, jdone, jinner, state, boot, cur>>
+            /\ UNCHANGED <<part, queue, jexists, jdone, jinner, state, boot, cur, image>>
 
-PEStep == RunStart \/ PinBoot \/ StepBegin \/ StepFinish \/ StepSkip \/ StepsDone \/ WriteResult \/ Unqueue \/ Reboot
+PEStep == RunStart \/ PinBoot \/ StepBegin \/ StepFinish \/ StepSkip \/ StepsDone \/ WriteResult \/ Unqueue \/ Unstage \/ Reboot
 
 \* (stuck without media: nothing more happens)
 Next == Reserve \/ Cancel \/ Rearm \/ Restart \/ PowerOn \/ MediaBoot \/ PEStep \/ StepFail \/ Crash
@@ -223,6 +235,14 @@ NoLoop == (InPE /\ pc \notin {"idle", "run"} /\ boots >= MaxBoots) => ~armed
 \* outlasts its run into Windows
 PinScoped == /\ fallback => (Fallback /\ queue /\ SysStep # 0 /\ part[SysStep] # "dst")
              /\ boot = "windows" => ~fallback
+
+\* the image is there whenever something could boot it: the one-shot, the pin, or a
+\* --rearm of a queue that has no ok result yet
+ImageWhileNeeded == /\ (armed \/ fallback) => image
+                    /\ (state /\ queue /\ result # "ok") => image
+
+\* ... and a run that ends ok takes it away (#75)
+ImageGoneAfterOk == (InPE /\ pc = "end" /\ result = "ok") => ~image
 
 (* Liveness: once queued, the moves finish and Windows runs again *)
 Completes == (queue /\ state) ~> (\A i \in Steps : part[i] = "dst") /\ boot = "windows"

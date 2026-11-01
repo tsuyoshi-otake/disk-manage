@@ -110,6 +110,13 @@ function CheckMoved([int64]$offset, [int64]$by, [string]$why) {
     Say "$why : Data at $($dp.Part.Offset) (+$by), $($now.Count) files intact"
 }
 function Status() { $o = & $pm preos --status 2>&1; Say ($o | Out-String -Width 160); return ($o | Out-String) }
+# a run that ended ok deleted its staged image (#75): none on any volume, and run.log says so
+function CheckUnstaged([string]$st) {
+    $left = @(Get-Volume | Where-Object DriveLetter | ForEach-Object { "$($_.DriveLetter):\disk-manage\preos.wim" } | Where-Object { Test-Path $_ })
+    if ($left) { Fail "the PreOS image outlived the ok run: $($left -join ', ')" }
+    if ($st -notmatch 'image \S*preos\.wim deleted') { Fail 'run.log does not show the image deleted' }
+    Say 'PreOS image deleted by the ok run'
+}
 # {bootmgr}'s default as a raw {guid}
 function BootDefault {
     $l = & bcdedit.exe /enum '{bootmgr}' /v | Where-Object { $_ -match '^default\s' }
@@ -170,6 +177,7 @@ switch ($mode) {
         CheckMoved $off 536870912 'after PreOS'
         $st = Status
         if ($st -notmatch 'finished') { Fail "status not done: $st" }
+        CheckUnstaged $st
         Set-Content -Encoding ascii "$dir\mode" 'crash-1'
         Say 'PHASE queue-run OK'
         Off
@@ -228,6 +236,7 @@ switch ($mode) {
     'fix-2' {
         $st = Status
         if ($st -notmatch 'finished') { Fail "not finished after --rearm: $st" }
+        CheckUnstaged $st
         Say 'PHASE fix OK'
         Off
     }
@@ -237,6 +246,7 @@ switch ($mode) {
         $st = Status
         CheckMoved $off 268435456 'after resume'
         if ($st -notmatch 'finished') { Fail "status not done after resume: $st" }
+        CheckUnstaged $st
         Set-Content -Encoding ascii "$dir\mode" 'bootlimit-1'
         Say 'PHASE crash-resume OK'
         Off
@@ -277,6 +287,7 @@ switch ($mode) {
         $st = Status
         CheckMoved $off 268435456 'after the boot limit + rearm'
         if ($st -notmatch 'finished') { Fail "status not done after rearm: $st" }
+        CheckUnstaged $st
         # run.log keeps appending: the boot after --rearm counts from 1 again
         if ($st -notmatch '(?s)boot 3/3: not re-arming.*boot 1/3: armed') { Fail '--rearm did not restart the boot count' }
         Set-Content -Encoding ascii "$dir\mode" 'cancel-1'
@@ -333,6 +344,7 @@ switch ($mode) {
         # this boot itself is the main check: Windows came up from the moved C:
         $st = Status
         if ($st -notmatch 'finished') { Fail "status not done after the C: move: $st" }
+        CheckUnstaged $st
         if ($mode -eq 'cfall-2') {
             # the host cut 3 PreOS boots off mid-copy: the third did not re-arm (limit),
             # and only the pinned boot default brought the 4th back into PreOS
@@ -487,6 +499,7 @@ switch ($mode) {
     'bdemove-2' {
         $st = Status
         if ($st -notmatch 'finished') { Fail "status not done after the encrypted move: $st" }
+        CheckUnstaged $st
         $dp = DataPart
         $q = "$($dp.Part.DriveLetter):"
         $v = Get-BitLockerVolume -MountPoint $q
@@ -545,6 +558,7 @@ switch ($mode) {
         # this boot is the main check: Windows came up from the moved, encrypted C:
         $st = Status
         if ($st -notmatch 'finished') { Fail "status not done after the C: move: $st" }
+        CheckUnstaged $st
         $off = [int64](Get-Content "$dir\c-offset.txt")
         $c = Get-Partition -DriveLetter C
         if ($c.Offset -ne $off + 268435456) { Fail "C: is at $($c.Offset), expected $($off + 268435456)" }

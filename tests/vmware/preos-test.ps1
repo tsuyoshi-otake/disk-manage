@@ -52,10 +52,13 @@ param(
     # seconds to wait after the guest's restart-for-PreOS line before the hard
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
     [int]$KillAfterSec = 45,
-    # bootlimit: power off once the VM process has written this much since the
-    # restart for PreOS / since power-on: PreOS is then copying (the copy writes
-    # ~1.6 GB; booting WinPE writes next to nothing)
-    [int]$KillWriteMB = 200,
+    # bootlimit/cfall: a PreOS boot first reads its whole image (~800 MB) into a ramdisk;
+    # once the VM process has read -KillReadGateMB since the restart for PreOS / since
+    # power-on, power off as soon as it has written -KillWriteMB more: PreOS is copying.
+    # VMware's write counter trails the guest 2-3x (200 MB counted = ~600 MB copied), and
+    # the whole copy is only ~1.6 GB, so three boots must each be cut early
+    [int]$KillReadGateMB = 500,
+    [int]$KillWriteMB = 80,
 
     # guest RAM; the VMware process takes well over this on the host, and the
     # PreOS boot also holds the whole staged image in a ramdisk
@@ -369,21 +372,22 @@ Add-Type -Namespace PreosTest -Name Io -MemberDefinition @'
 [DllImport("kernel32.dll", SetLastError = true)]
 public static extern bool GetProcessIoCounters(IntPtr h, out IO_COUNTERS c);
 '@
-$script:vmProc = $null
-function Vm-Written {
+$script:vmProc = $null; $script:vmGone = 0
+# (bytes read, bytes written) of the vmx process, or $null while there is none
+function Vm-Io {
     if (-not $script:vmProc -or $script:vmProc.HasExited) {
         $p = Get-CimInstance Win32_Process -Filter "Name='vmware-vmx.exe'" |
-            Where-Object { $_.CommandLine -like "*$vmx*" } | Select-Object -First 1
+            Where-Object { $_.CommandLine -like "*$vmx*" -and $_.ProcessId -ne $script:vmGone } | Select-Object -First 1
         $script:vmProc = if ($p) { Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue } else { $null }
         if (-not $script:vmProc) { return $null }
     }
     $c = New-Object PreosTest.Io+IO_COUNTERS
     if (-not [PreosTest.Io]::GetProcessIoCounters($script:vmProc.Handle, [ref]$c)) { return $null }
-    [int64]$c.WriteBytes
+    , @([int64]$c.ReadBytes, [int64]$c.WriteBytes)
 }
 
-# $copyKills: instead, after $killAfterLine power off as soon as the VM has written
-# -KillWriteMB (PreOS is copying), on that many PreOS boots in a row
+# $copyKills: instead, after $killAfterLine power off once PreOS has loaded its image
+# (-KillReadGateMB read) and then written -KillWriteMB, on that many PreOS boots in a row
 function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int]$copyKills = 0) {
     $log = Join-Path $Dir $serial
     Remove-Item -ErrorAction SilentlyContinue $log
@@ -407,9 +411,9 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
             $new | ForEach-Object { Write-Host "  guest | $_" }
             $seen = $lines.Count
             if ($copyKills -and -not $armed -and ($lines | Select-String -Quiet -SimpleMatch $killAfterLine)) {
-                $armed = $true
-                $base = Vm-Written
-                Write-Host "  host  | marker seen; powering off once PreOS has written $KillWriteMB MB"
+                $armed = $true; $gated = $false
+                $rbase = (Vm-Io)[0]
+                Write-Host "  host  | marker seen; waiting for PreOS to read its image ($KillReadGateMB MB), then $KillWriteMB MB of writes"
             } elseif ($killAfterLine -and -not $armed -and ($lines | Select-String -Quiet -SimpleMatch $killAfterLine)) {
                 $armed = $true
                 Write-Host "  host  | marker seen; hard power-off in $KillAfterSec s (the power-loss test)"
@@ -421,14 +425,19 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
                     Exec $vmrun -T ws start $vmx nogui
                 }
             }
-            $w = Vm-Written
-            if ($armed -and $killed -lt $copyKills -and $null -ne $w -and $w - $base -gt $KillWriteMB * 1MB) {
+            $io = if ($copyKills -and $armed -and $killed -lt $copyKills) { Vm-Io } else { $null }
+            if ($io -and -not $gated -and $io[0] - $rbase -gt $KillReadGateMB * 1MB) {
+                $gated = $true; $wbase = $io[1]
+                Write-Host ("  host  | {0:N0} MB read: the image is loading; counting writes" -f (($io[0] - $rbase) / 1MB))
+            } elseif ($io -and $gated -and $io[1] - $wbase -gt $KillWriteMB * 1MB) {
                 $killed++
+                $script:vmGone = $script:vmProc.Id; $script:vmProc = $null
                 & $vmrun -T ws stop $vmx hard | Out-Null
-                Write-Host ("  host  | {0:N0} MB written: vmrun stop hard ({1}/{2}); powering on again" -f (($w - $base) / 1MB), $killed, $copyKills)
+                Write-Host ("  host  | {0:N0} MB written: vmrun stop hard ({1}/{2}); powering on again" -f (($io[1] - $wbase) / 1MB), $killed, $copyKills)
                 Start-Sleep 5
                 Exec $vmrun -T ws start $vmx nogui
-                $base = 0
+                # a new vmx process: its counters start at 0
+                $gated = $false; $rbase = 0
             }
         }
         if ((Get-Date) - $t0 -gt [timespan]::FromMinutes($TimeoutMin)) {
