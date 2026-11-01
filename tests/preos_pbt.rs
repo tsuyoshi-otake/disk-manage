@@ -652,7 +652,8 @@ proptest! {
         q.done = q.steps.len() * done_frac / 100;
         if inner && done_frac < 100
             && let Some(Step::Move { part, orig_type, from, to, length, .. }) = q.steps.get(q.done).cloned() {
-                let chunk = (to - from).min(MIB);
+                // the queues here move left: `to - from` wrapped to a chunk past the distance
+                let chunk = to.abs_diff(from).min(MIB);
                 q.inner = Some(engine::Journal {
                     disk: DISK,
                     disk_guid: id(0),

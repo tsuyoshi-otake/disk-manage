@@ -467,7 +467,8 @@ impl AllocJournal {
                 if it.next().is_some()
                     || chunk == 0
                     || cdone > j.copy_total()
-                    || chunk > to - from
+                    // abs_diff, as in preos: a left move must not wrap past the check
+                    || chunk > to.abs_diff(from)
                     || (phase == engine::Phase::Hide && cdone > 0)
                 {
                     return Err("journal: bad inner".into());
@@ -925,6 +926,27 @@ mod tests {
         j2.done = 2; // step 2 is the donor move
         let t2 = j2.to_text() + "inner=copy:0:0\n";
         assert!(AllocJournal::from_text(&t2).is_err());
+        // the inner chunk is bounded by the move distance in either direction
+        // (PreOS runs left moves through this format too)
+        for (from, to) in [(20 * MIB, 40 * MIB), (40 * MIB, 20 * MIB)] {
+            let j = AllocJournal {
+                disk: 7,
+                disk_guid: g(0),
+                size: 0,
+                target: g(3),
+                donor: g(3),
+                steps: vec![Step::Move { num: 3, part: g(3), orig_type: guid::BASIC_DATA, from, to, length: 10 * MIB }],
+                done: 0,
+                inner: None,
+            };
+            let with = |chunk: u64| AllocJournal::from_text(&format!("{}inner=copy:{chunk}:0\n", j.to_text()));
+            assert!(with(20 * MIB).is_ok(), "{from}->{to}: chunk == distance");
+            assert!(with(20 * MIB + 512).is_err(), "{from}->{to}: chunk past the distance");
+            // a hide journal is written before any copy: no progress allowed
+            let hide = |cdone: u64| AllocJournal::from_text(&format!("{}inner=hide:{MIB}:{cdone}\n", j.to_text()));
+            assert!(hide(0).is_ok(), "{from}->{to}: hide");
+            assert!(hide(512).is_err(), "{from}->{to}: hide with progress");
+        }
     }
 
     // ---- state machine on an in-memory disk ----
@@ -977,6 +999,75 @@ mod tests {
             self.text = None;
             Ok(())
         }
+    }
+
+    #[test]
+    fn plan_kind_check_names_the_right_partition_and_plans_nothing() {
+        for (num, ty, who) in [(2usize, guid::MSR, "the target"), (4, guid::EFI, "the donor")] {
+            let mut l = layout();
+            l.parts[num - 1].ptype = ty;
+            let p = plan(&l, 4, 2, 20 * MIB, None);
+            let c = p.checks.iter().find(|c| c.id == "kinds").expect("kinds check");
+            assert_eq!(c.status, Status::Fail);
+            assert!(c.detail.starts_with(who), "{who}: {}", c.detail);
+            // a failed plan carries no steps at all
+            assert!(!p.ok() && p.steps.is_empty(), "{who}: {:?}", p.steps);
+        }
+    }
+
+    #[test]
+    fn plan_lists_every_unmovable_partition_once() {
+        // ESP and MSR between target and donor both have to slide: both named, comma separated
+        let mut l = layout();
+        l.parts[2] = part(3, 40 * MIB, 5 * MIB, guid::EFI);
+        l.parts.push(part(5, 45 * MIB, 5 * MIB, guid::MSR));
+        l.parts.sort_by_key(|p| p.start);
+        let p = plan(&l, 4, 2, 20 * MIB, None);
+        let c = p.checks.iter().find(|c| c.id == "movable").expect("movable check");
+        assert_eq!(c.status, Status::Fail);
+        assert!(!c.detail.starts_with(", "), "{}", c.detail);
+        assert_eq!(c.detail.matches(", #").count(), 1, "{}", c.detail);
+        assert!(c.detail.contains("#3 (") && c.detail.contains("#5 ("), "{}", c.detail);
+    }
+
+    #[test]
+    fn journal_step_count_bounds() {
+        let good = plan(&layout(), 4, 2, 20 * MIB, None).journal(7).to_text(); // 4 steps
+        assert!(AllocJournal::from_text(&good.replacen("done=0", "done=4", 1)).is_ok(), "finished, not yet removed");
+        let empty = AllocJournal { steps: vec![], ..AllocJournal::from_text(&good).unwrap() };
+        assert!(AllocJournal::from_text(&empty.to_text()).is_err(), "no steps");
+    }
+
+    #[test]
+    fn run_refuses_a_partition_moved_behind_its_back() {
+        // the donor sits 5 MiB right of where the journal says: never move it from there
+        let (mem, plan) = world();
+        mem.l.borrow_mut().parts.iter_mut().find(|p| p.number == 4).unwrap().start = 55 * MIB;
+        let mut store = Store { text: None };
+        let mut ops = Fake { mem: &mem, calls: std::cell::RefCell::new(Vec::new()) };
+        let r = run(&mem, &mut store, &mut ops, plan.journal(7), Crash::default(), &mut |_, _, _| {}, &mut |_, _, _| {});
+        assert!(r.as_ref().is_err_and(|e| e.contains("the journal expects")), "{r:?}");
+        assert_eq!(mem.l.borrow().parts.iter().find(|p| p.number == 4).unwrap().start, 55 * MIB);
+    }
+
+    #[test]
+    fn shim_remove_clears_the_inner_move_durably() {
+        // the engine's remove ends a move step: the composite record must drop the
+        // inner journal right then, not only at the composite's next save
+        let p = plan(&layout(), 4, 2, 20 * MIB, Some(3));
+        let mut j = p.journal(7);
+        j.done = 2; // the donor move
+        let t = format!("{}inner=copy:{MIB}:0\n", j.to_text());
+        let mut j = AllocJournal::from_text(&t).unwrap();
+        let inner = j.inner.clone().unwrap();
+        let mut store = Store { text: None };
+        let mut shim = Shim { store: &mut store, j: &mut j };
+        shim.save(&inner).unwrap();
+        assert!(store.text.as_deref().unwrap().contains("inner="));
+        let mut shim = Shim { store: &mut store, j: &mut j };
+        shim.remove().unwrap();
+        assert!(!store.text.as_deref().unwrap().contains("inner="), "{:?}", store.text);
+        assert!(j.inner.is_none());
     }
 
     struct FakeOps;
@@ -1043,11 +1134,14 @@ mod tests {
         let (mem, plan) = world();
         let mut store = Store { text: None };
         let mut steps = Vec::new();
+        let mut progress_steps = std::collections::BTreeSet::new();
         {
             let mut ops = Fake { mem: &mem, calls: std::cell::RefCell::new(Vec::new()) };
             run(&mem, &mut store, &mut ops, plan.journal(7), Crash::default(), &mut |n, s, done| {
                 steps.push((n, s.kind().to_string(), done));
-            }, &mut |_, _, _| {})
+            }, &mut |n, _, _| {
+                progress_steps.insert(n);
+            })
             .unwrap();
             let calls = ops.calls.borrow().clone();
             assert_eq!(calls[0], "winre:false");
@@ -1066,6 +1160,14 @@ mod tests {
         drop(l);
         assert!(donor_moved(&mem));
         assert_eq!(steps.len(), 12); // start+done for each of 6 steps
+        // steps are numbered from 1 in order, each reported started then finished
+        let seq: Vec<(u32, bool)> = steps.iter().map(|(n, _, d)| (*n, *d)).collect();
+        let want: Vec<(u32, bool)> = (1..=6).flat_map(|n| [(n, false), (n, true)]).collect();
+        assert_eq!(seq, want);
+        // copy progress names the move steps by the same numbers
+        let moves: std::collections::BTreeSet<u64> =
+            plan.steps.iter().enumerate().filter(|(_, s)| matches!(s, Step::Move { .. })).map(|(i, _)| i as u64 + 1).collect();
+        assert_eq!(progress_steps, moves);
     }
 
     /// Crash before every step and once mid-move; the journal alone must always

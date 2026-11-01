@@ -676,13 +676,95 @@ mod tests {
         let g = geom(8, 1);
         let len = 17 * 512;
         assert_eq!(ntfs_extents(&g, &bitmap_of(&[0], 8), 0, len, 512), None, "zero clusters");
-        assert_eq!(ntfs_extents(&g, &bitmap_of(&[0], 8), 9, len, 512), None, "more clusters than the volume");
+        // a bitmap long enough for 9, so only the cluster-count check can refuse it
+        assert_eq!(ntfs_extents(&g, &bitmap_of(&[0], 16), 9, len, 512), None, "more clusters than the volume");
         assert_eq!(ntfs_extents(&g, &[], 8, len, 512), None, "short bitmap");
         assert_eq!(ntfs_extents(&g, &bitmap_of(&[0], 8), 8, 4 * 512, 512), None, "volume larger than partition");
         // all used clusters still copy through
         let all = ntfs_extents(&g, &bitmap_of(&(0..8).collect::<Vec<_>>(), 8), 8, len, 512).unwrap();
         let total: u64 = all.iter().map(|r| r.1).sum();
         assert!(total >= 8 * 512 + 512);
+    }
+
+    #[test]
+    fn ntfs_extents_tail_and_last_sector() {
+        // 1 MiB clusters, so merging (< 1 MiB gaps) cannot paper over a short tail run
+        let g = geom(16, 2048);
+        let mib = 1u64 << 20;
+        // a 3 MiB tail past the last cluster is copied whole
+        let e = ntfs_extents(&g, &bitmap_of(&[0], 16), 16, 19 * mib, 512).unwrap();
+        assert_eq!(e, vec![(0, mib), (16 * mib, 3 * mib)]);
+        // the volume fills the partition exactly: accepted, and the last sector (the
+        // backup boot sector) is copied although its cluster is free
+        let e = ntfs_extents(&g, &bitmap_of(&[0], 16), 16, 16 * mib, 512).unwrap();
+        assert_eq!(e, vec![(0, mib), (16 * mib - 512, 512)]);
+    }
+
+    #[test]
+    fn ntfs_extents_stops_at_the_first_gap_that_fits() {
+        // MAX_RUNS + 1 single used clusters whose free gaps are one cluster wider than
+        // the previous merge gap (so only gap `g` merges them), then one more used
+        // cluster past a gap wider than `g`: a correct escalation stops at `g` and keeps
+        // that last cluster a separate run; a larger gap would fold it in
+        let mib = 1u64 << 20;
+        for (prev, g) in [(1u64, 4u64), (4, 16), (16, 64)] {
+            let step = prev + 2; // used cluster + (prev + 1) free clusters
+            let mut used: Vec<u64> = (0..=MAX_RUNS as u64).map(|i| i * step).collect();
+            let last = used[used.len() - 1] + g + 2;
+            used.push(last);
+            let clusters = last + 1;
+            let e = ntfs_extents(&geom(clusters, 2048), &bitmap_of(&used, clusters), clusters, clusters * mib + 512, 512)
+                .unwrap_or_else(|| panic!("gap {g} MiB: refused"));
+            assert_eq!(e.len(), 2, "gap {g} MiB: {:?}", &e[..e.len().min(4)]);
+            assert_eq!(e[1], (last * mib, mib + 512), "gap {g} MiB");
+        }
+    }
+
+    /// A raw disk image for read_extents / mask_boot (no partition table).
+    struct Img(std::cell::RefCell<Vec<u8>>);
+    impl Dev for Img {
+        type Buf = Vec<u8>;
+        fn buffer(&self, len: usize) -> Vec<u8> {
+            vec![0; len]
+        }
+        fn sector_size(&self) -> u64 {
+            512
+        }
+        fn layout(&self) -> Result<Layout, String> {
+            Err("no layout".into())
+        }
+        fn set_part(&self, _: &Guid, _: u64, _: Guid) -> Result<(), String> {
+            Err("no layout".into())
+        }
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+            buf.copy_from_slice(&self.0.borrow()[off as usize..off as usize + buf.len()]);
+            Ok(())
+        }
+        fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String> {
+            self.0.borrow_mut()[off as usize..off as usize + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn lock_volume(&self, _: u64, _: u64) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn read_extents_sees_through_a_masked_boot_sector() {
+        // a Hide re-run after a crash finds the boot sectors already masked: the copy
+        // list must come out the same, not silently fall back to a full copy
+        let (clusters, start) = (256u64, 4096u64);
+        let bm = bitmap_of(&(0..=16).chain([100, 255]).collect::<Vec<_>>(), clusters);
+        let img = crate::ntfs::test_image(512, 1, clusters, &bm, &[(255, 1)], false);
+        let length = img.len() as u64 + 512; // the backup boot sector's tail
+        let mut disk = vec![0u8; (start + length) as usize];
+        disk[start as usize..start as usize + img.len()].copy_from_slice(&img);
+        let d = Img(std::cell::RefCell::new(disk));
+        let plain = read_extents(&d, start, length).unwrap();
+        assert!(plain.is_some(), "the test image did not parse");
+        mask_boot(&d, start, length).unwrap();
+        assert_ne!(&d.0.borrow()[start as usize + 3..start as usize + 11], NTFS_OEM, "not masked");
+        assert_eq!(read_extents(&d, start, length).unwrap(), plain);
     }
 
     #[test]
@@ -706,6 +788,10 @@ mod tests {
         assert_eq!(parse_extents("0+0", 4096), None, "zero length");
         assert_eq!(parse_extents("0+8192", 4096), None, "past the end");
         assert_eq!(parse_extents("4096+1", 4096), None, "past the end");
+        // a start past the end must be refused before `len - o` is computed
+        assert_eq!(parse_extents("8192+1", 4096), None, "start past the end");
+        assert_eq!(parse_extents("0+4096", 4096), Some(vec![(0, 4096)]), "exactly the whole range");
+        assert_eq!(parse_extents("0+512,3584+512", 4096), Some(vec![(0, 512), (3584, 512)]), "ends at len");
     }
 
     #[test]
