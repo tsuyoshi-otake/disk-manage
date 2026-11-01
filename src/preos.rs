@@ -52,6 +52,27 @@ pub const SYSTEM_FILE: &str = "system.txt";
 pub const PIN_FILE: &str = "default.txt";
 /// Name of the staged WIM on its partition (ramdisk path in the BCD entry).
 pub const WIM_NAME: &str = "preos.wim";
+/// Where the host staged the image: `<disk guid> <partition guid> <volume-relative path>`.
+/// A run that ends ok deletes that file (#75): it may sit on the user's data partition.
+pub const IMAGE_FILE: &str = "image.txt";
+/// The only volume-relative paths preos_stage_wim writes the image to — and so the only
+/// files an image.txt can make PreOS delete, whatever the file says.
+pub const IMAGE_PATHS: [&str; 2] = [r"\Recovery\disk-manage\preos.wim", r"\disk-manage\preos.wim"];
+
+/// image.txt for an image at `path` on partition `part` of disk `disk`.
+pub fn image_ref(disk: &Guid, part: &Guid, path: &str) -> String {
+    format!("{disk} {part} {path}\n")
+}
+
+/// Parse image.txt: None unless both GUIDs parse and the path is one of IMAGE_PATHS.
+pub fn parse_image_ref(text: &str) -> Option<(Guid, Guid, &'static str)> {
+    let mut it = text.trim().splitn(3, ' ');
+    let disk = Guid::parse(it.next()?)?;
+    let part = Guid::parse(it.next()?)?;
+    let path = it.next()?.trim();
+    let path = IMAGE_PATHS.iter().find(|p| p.eq_ignore_ascii_case(path))?;
+    Some((disk, part, path))
+}
 /// `bcdedit /copy /d` description of the one-shot boot entry.
 pub const BCD_DESC: &str = "disk-manage PreOS";
 /// What the staged image is injected with so its boot runs `partmove
@@ -928,5 +949,20 @@ mod tests {
         let mut j = queue();
         j.steps.push(Step::WinreEnable { num: 4, part: g(4) });
         assert!(Journal::from_text(&j.to_text()).is_err());
+    }
+
+    #[test]
+    fn image_ref_round_trip_and_only_known_paths() {
+        for p in IMAGE_PATHS {
+            assert_eq!(parse_image_ref(&image_ref(&g(0), &g(5), p)), Some((g(0), g(5), p)));
+        }
+        let t = image_ref(&g(0), &g(5), r"\DISK-MANAGE\PREOS.WIM");
+        assert_eq!(parse_image_ref(&t), Some((g(0), g(5), IMAGE_PATHS[1])));
+        // whatever else the file says, PreOS deletes nothing
+        for p in [r"\Windows\System32\config\SYSTEM", r"\disk-manage\..\Windows\x.wim", r"\disk-manage\preos.wim\..", "", r"\"] {
+            assert_eq!(parse_image_ref(&image_ref(&g(0), &g(5), p)), None, "{p:?}");
+        }
+        assert_eq!(parse_image_ref("not-a-guid {x} \\disk-manage\\preos.wim"), None);
+        assert_eq!(parse_image_ref(""), None);
     }
 }

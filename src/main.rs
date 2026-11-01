@@ -3857,18 +3857,22 @@ fn preos_reserve_inner(
     st.wim_path = wpath;
     save_state(&st)?;
     // a C: move gets the boot default pinned while it is in flight (#63) — only when
-    // the image is somewhere a half-moved C: does not take with it
-    if let Some(g) = system {
-        if resumable {
-            with_part_mounted(site.disk, site.number, "preos-qmount", |m| {
-                write_journal(&m.join(preos::DIR).join(preos::SYSTEM_FILE), &g.to_string())
-            })?;
-        } else {
-            json::warn(&format!(
-                "no room for the PreOS image outside {}: a power loss while it moves needs the WinPE media (`partmove media`) to finish",
-                win::system_drive()?
-            ));
+    // the image is somewhere a half-moved C: does not take with it. Either way PreOS
+    // learns where the image is, to delete it once the run is ok (#75)
+    let pin = system.filter(|_| resumable);
+    with_part_mounted(site.disk, site.number, "preos-qmount", |m| {
+        let dir = m.join(preos::DIR);
+        write_journal(&dir.join(preos::IMAGE_FILE), &preos::image_ref(&st.wim_disk_guid, &st.wim_part, &st.wim_path))?;
+        match pin {
+            Some(g) => write_journal(&dir.join(preos::SYSTEM_FILE), &g.to_string()),
+            None => Ok(()),
         }
+    })?;
+    if system.is_some() && !resumable {
+        json::warn(&format!(
+            "no room for the PreOS image outside {}: a power loss while it moves needs the WinPE media (`partmove media`) to finish",
+            win::system_drive()?
+        ));
     }
     let (wd, _pn, woff) = find_part(&st.wim_disk_guid, &st.wim_part)?.ok_or("the staged image's partition is gone")?;
     let loc = win::volume_device(wd, woff)?.ok_or("the staged image's volume has no device path")?;
@@ -4624,9 +4628,50 @@ fn preos_run_inner() -> Result<(), String> {
     write_journal(&result_at, &outcome.to_text())?;
     if ok {
         // the run is over: the queue must never replay on a stray later boot
-        let _ = std::fs::remove_file(dir.join(preos::QUEUE_FILE));
+        let unqueued = std::fs::remove_file(dir.join(preos::QUEUE_FILE)).is_ok();
+        if unqueued {
+            preos_unstage(&dir);
+        }
     }
     r
+}
+
+/// The run is ok and unqueued, so nothing can boot or re-arm the staged image any more:
+/// delete it (#75; it is in RAM by now, and may sit on the user's data partition).
+/// Only a path preos::IMAGE_PATHS allows, on the partition image.txt names
+/// (spec/PreOS.tla Unstage). A failure is logged, never the run's result. The volumes
+/// are enumerated afresh: the image may sit on a partition this run just moved.
+fn preos_unstage(dir: &Path) {
+    let Ok(t) = std::fs::read_to_string(dir.join(preos::IMAGE_FILE)) else { return };
+    let Some((disk_guid, part, path)) = preos::parse_image_ref(&t) else {
+        return preos_log(dir, &format!("image.txt not understood, image left in place: {}", t.trim()));
+    };
+    let root = find_part(&disk_guid, &part).ok().flatten().and_then(|(d, _, off)| {
+        let v = win::volumes().ok()?.into_iter().find(|v| v.extents.iter().any(|&(vd, vo, _)| vd == d && vo == off))?;
+        match win::volume_letters(&v.dev).first() {
+            Some(l) => Some(format!("{l}\\")),
+            None => {
+                let l = win::free_letters().pop()?;
+                win::assign_letter(&v.dev, l).ok()?;
+                Some(format!("{l}:\\"))
+            }
+        }
+    });
+    let Some(root) = root else {
+        return preos_log(dir, &format!("the image's partition has no volume here; {path} left in place"));
+    };
+    let f = PathBuf::from(&root).join(path.trim_start_matches('\\'));
+    match std::fs::remove_file(&f) {
+        Ok(()) => {
+            let _ = std::fs::remove_dir(f.parent().unwrap_or(&f));
+            let _ = std::fs::remove_file(dir.join(preos::IMAGE_FILE));
+            preos_log(dir, &format!("image {} deleted", f.display()));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = std::fs::remove_file(dir.join(preos::IMAGE_FILE));
+        }
+        Err(e) => preos_log(dir, &format!("could not delete the image {}: {e}", f.display())),
+    }
 }
 
 /// Count this PreOS boot in boots.txt (durably, before anything else) and, up to

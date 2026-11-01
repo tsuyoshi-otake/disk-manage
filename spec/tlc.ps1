@@ -32,6 +32,7 @@ $expect = [ordered]@{
     PreOSSafeFallback    = 'PreOS', $null               # the boot-default pin (#63) keeps every safety property
     SysMoveFallback      = 'PreOS', $null               # ... and closes the boot window: losses while WinPE boots resume
     SysMoveFallbackDeep  = 'PreOS', $null               # ... and the boot limit: more losses than MaxBoots still finish
+    BugUnstageEarly      = 'PreOS', 'ImageWhileNeeded'  # the image deleted before the ok result: a cut-off run re-arms onto nothing (#75)
     AllocSafe         = 'Alloc', $null
     AllocLive         = 'Alloc', $null
     AllocMoveFirst    = 'Alloc', $null

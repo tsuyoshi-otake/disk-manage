@@ -91,7 +91,10 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   needing the WinPE media; Pin (#63): while C: moves, the boot default is the staged entry (first
   in displayorder too), restored when the run ends (PinScoped; SysMoveFallback, SysMoveFallbackDeep).
   It only helps when the image is not on the C: being moved (`preos_stage_wim` places it elsewhere,
-  and skips the pin with a warning when it cannot).
+  and skips the pin with a warning when it cannot). Unstage (#75): `image.txt` records where the
+  image went; after an ok run removes the queue, PreOS deletes the image (`preos_unstage`).
+  ImageWhileNeeded: the image stays while a boot is armed/pinned or the queue is unfinished;
+  BugUnstageEarly (deleting it when the steps finish, before the result) violates it.
 - `spec/Alloc.tla` models the alloc::run composite: every step can be cut off after its work but
   before `done` is journaled, so each must accept its own result on redo (resize_step: new length;
   move_step: already at the goal; win::winre_set: the state `reagentc /info` already shows).
