@@ -793,6 +793,88 @@ pub fn sm_progress(step: u64, files: u64, files_total: u64, done: u64, total: u6
     o
 }
 
+/// One recluster step as JSON; `num` resolves the partition GUID to its number.
+pub fn rc_step_json(n: u64, s: &crate::recluster::Step, num: &dyn Fn(&Guid) -> Option<u32>) -> Val {
+    use crate::recluster::Step;
+    let mut o = Obj::new();
+    o.num("n", n);
+    let (part, kind) = match s {
+        Step::Stage { part } => (part, "stage"),
+        Step::Format { part, .. } => (part, "format"),
+        Step::Restore { part } => (part, "restore"),
+    };
+    o.str("kind", kind)
+        .set("partition", num(part).map(|v| Val::Num(v as u64)).unwrap_or(Val::Null))
+        .str("part_id", &part.to_string());
+    if let Step::Format { cluster, label, .. } = s {
+        o.num("cluster", *cluster).str("label", label);
+    }
+    Val::Obj(o.0)
+}
+
+/// The `plan` event of `partmove recluster`: the steps, checks, what the file
+/// moves carry, the files it would refuse (`problems`), the cluster sizes, the
+/// stage folder and the disk identity.
+#[allow(clippy::too_many_arguments)]
+pub fn rc_plan(
+    disk: u32,
+    pnum: u32,
+    p: &crate::recluster::Plan,
+    num: &dyn Fn(&Guid) -> Option<u32>,
+    stage: &str,
+    cluster_from: Option<u64>,
+    cluster_to: u64,
+    problems: &[(String, String)],
+    target: &DiskIdentity,
+    apply: bool,
+    resume: Option<usize>,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "recluster")
+        .num("disk", disk as u64)
+        .num("partition", pnum as u64)
+        .str("stage", stage)
+        .opt_num("cluster_from", cluster_from)
+        .num("cluster_to", cluster_to)
+        .arr("steps", p.steps.iter().enumerate().map(|(i, s)| rc_step_json(i as u64 + 1, s, num)).collect())
+        .arr("checks", p.checks.iter().map(check_json).collect())
+        .num("files", p.total.files)
+        .num("bytes", p.total.bytes)
+        .arr(
+            "problems",
+            problems
+                .iter()
+                .map(|(path, why)| {
+                    let mut e = Obj::new();
+                    e.str("path", path).str("why", why);
+                    Val::Obj(e.0)
+                })
+                .collect(),
+        )
+        .set("target", identity(target))
+        .bool("apply", apply);
+    if let Some(done) = resume {
+        o.bool("resume", true).num("done_steps", done as u64);
+    }
+    o
+}
+
+/// `{"event":"step","n":N,"of":M,"kind":"stage|format|restore","state":"start|done"}`.
+pub fn rc_step(n: u64, total: u64, s: &crate::recluster::Step, done: bool) -> Obj {
+    use crate::recluster::Step;
+    let mut o = event("step");
+    o.num("n", n).num("of", total).str(
+        "kind",
+        match s {
+            Step::Stage { .. } => "stage",
+            Step::Format { .. } => "format",
+            Step::Restore { .. } => "restore",
+        },
+    );
+    o.str("state", if done { "done" } else { "start" });
+    o
+}
+
 /// The `plan` event of `partmove create`: the GPT entry that will be written (`part_id`
 /// is minted when the plan is made, so a dry run shows the exact write), the filesystem
 /// and letter the volume gets, and the check list.
@@ -1342,6 +1424,22 @@ pub fn sm_journal_doc(j: &crate::splitmerge::SmJournal, num: &dyn Fn(&Guid) -> O
         .num("done_steps", j.done as u64)
         .num("total_steps", j.steps.len() as u64)
         .arr("steps", j.steps.iter().enumerate().map(|(i, s)| sm_step_json(i as u64 + 1, s, num)).collect());
+    o
+}
+
+/// `partmove journal --json` for a recluster journal.
+pub fn rc_journal_doc(j: &crate::recluster::Journal, num: &dyn Fn(&Guid) -> Option<u32>) -> Obj {
+    let mut o = doc();
+    o.bool("exists", true)
+        .str("kind", "recluster")
+        .num("disk", j.disk as u64)
+        .str("disk_guid", &j.disk_guid.to_string())
+        .str("stage", &j.stage)
+        .num("moved_files", j.moved.files)
+        .num("moved_bytes", j.moved.bytes)
+        .num("done_steps", j.done as u64)
+        .num("total_steps", j.steps.len() as u64)
+        .arr("steps", j.steps.iter().enumerate().map(|(i, s)| rc_step_json(i as u64 + 1, s, num)).collect());
     o
 }
 

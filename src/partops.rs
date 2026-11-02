@@ -426,6 +426,9 @@ pub enum Op {
     /// Windows' partition and its ESP stay Fail, the rest degrades under
     /// --force-system
     FsConvert,
+    /// recluster (issue #84): stages the files, then formats — so the
+    /// partition must have a volume, like Format
+    Recluster,
 }
 
 /// How an in-use pagefile on the partition's volume shows up.
@@ -469,6 +472,7 @@ pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec
         Op::Format => crate::lang::t("フォーマット", "format"),
         Op::Wipe => crate::lang::t("消去", "wipe"),
         Op::FsConvert => crate::lang::t("変換", "convert"),
+        Op::Recluster => crate::lang::t("クラスタサイズ変更", "recluster"),
     };
     let mut v = Vec::new();
     let flag = |id: &'static str, name: &str, detail: String| -> Check {
@@ -573,7 +577,7 @@ pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec
         Pf::None => {}
     }
     match (op, st.mounted) {
-        (Op::Format | Op::FsConvert, false) => v.push(Check::new(
+        (Op::Format | Op::FsConvert | Op::Recluster, false) => v.push(Check::new(
             "volume",
             Status::Fail,
             crate::lang::t("ボリューム", "Volume"),

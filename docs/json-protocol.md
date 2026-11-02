@@ -414,6 +414,50 @@ JSON Lines. A dry run:
   `{"exists":true,"kind":"split","disk":…,"disk_guid":…,"done_steps":…,"total_steps":…,"steps":[…]}`
   and `partmove resume` continues it (its plan event carries `"resume":true,"done_steps":N`).
 
+## `partmove recluster <disk#> <part#> --cluster <bytes> --stage <X:\dir> … --json`
+
+Changes an NTFS volume's cluster size without losing its files: `stage` moves
+the whole volume into the `--stage` folder on another NTFS volume (fmove rules:
+`.dm-partial` → SHA-256 → rename → delete), `format` reformats the volume at
+the new cluster size — same GPT entry, same label and drive letters — and
+`restore` moves everything back and removes the stage folder. The format step
+runs only after the stage folder re-verifies against the file/byte tally the
+journal recorded, so a crash leaves every file whole on at least one side.
+
+JSON Lines. A dry run:
+
+```json
+{"event":"plan","op":"recluster","disk":4,"partition":2,
+ "stage":"E:\\dm-stage","cluster_from":4096,"cluster_to":65536,
+ "steps":[
+   {"n":1,"kind":"stage","partition":2,"part_id":"…"},
+   {"n":2,"kind":"format","partition":2,"part_id":"…","cluster":65536,"label":"Data"},
+   {"n":3,"kind":"restore","partition":2,"part_id":"…"}],
+ "checks":[{"id":"fs","status":"ok","name":"ファイルシステム","detail":"#2: NTFS","fix":"","action":null},…],
+ "files":131,"bytes":52428800,
+ "problems":[{"path":"\\\\?\\Volume{…}\\a.dat","why":"in use"}],
+ "target":{"number":4,"…":"…"},"apply":false}
+{"event":"dry_run"}
+```
+
+- `steps[].kind`: `stage` | `format` | `restore` (only `format` carries
+  `cluster`/`label`). `cluster_from` is the boot sector's current bytes/cluster,
+  null when unreadable (the `cluster` check then fails).
+- `checks[]`: the `delete`/`format` protection matrix (`windows`, `boot_esp`,
+  `moving`, `esp`, `msr`, `recovery`, `bitlocker`, `pagefile`, `volume`) plus
+  recluster-specific ids: `fs` (NTFS only), `cluster` (fail for a non
+  power-of-two outside 512 B–64 KiB, the same size as now, or an unreadable
+  boot sector), `stage`/`stage_fs` (the folder must live on a different NTFS
+  volume), `space` (its free space vs the move set's estimate), `files` (any
+  `problems` entry fails it).
+- With `--apply` (needs `--yes`): per step
+  `{"event":"step","n":N,"of":M,"kind":…,"state":"start"}`, during the file
+  moves `{"event":"progress","step":N,"files":…,"files_total":…,"done":…,"total":…,"rate":…}`,
+  then `{"event":"done","seconds":…}`.
+- The journal is `kind=recluster`; `partmove journal --json` adds `stage`,
+  `moved_files`/`moved_bytes` (the tally the format step re-verifies), and
+  `partmove resume` continues it (plan carries `"resume":true,"done_steps":N`).
+
 ## `partmove delete <disk#> <part#> --json`
 
 Removes the GPT entry (a mounted volume is locked + dismounted first). JSON Lines:

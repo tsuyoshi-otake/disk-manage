@@ -24,7 +24,7 @@ use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::lang::t as tl;
 use partmove::support::{self, PartType, Style};
 use partmove::tr;
-use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, json, media, pagefile, partops, preos, recover, resize, runlog, splitmerge, wipe};
+use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, json, media, pagefile, partops, preos, recluster, recover, resize, runlog, splitmerge, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -121,6 +121,7 @@ fn main() {
         Some("resize") => cmd_resize(&args[1..]),
         Some("check") => cmd_check(&args[1..]),
         Some("fsconvert") => cmd_fsconvert(&args[1..]),
+        Some("recluster") => cmd_recluster(&args[1..]),
         Some("resume") => cmd_resume(&args[1..]),
         Some("preos") => cmd_preos(&args[1..]),
         Some("preos-run") => cmd_preos_run(),
@@ -170,6 +171,8 @@ fn main() {
                  partmove split <disk#> <part#> --dir <folder> [--dir <folder>]... [--label <L>] [--letter <X> | --no-letter] \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove merge <disk#> <into part#> <merged part#> \
+                 [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove recluster <disk#> <part#> --cluster <bytes> --stage <X:\\dir> [--force-system] \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove letter <disk#> <partition#> (--set <X> | --remove) \
@@ -311,7 +314,7 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             }
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
             | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount" | "--pick"
-            | "--dir" | "--iso" | "--out") =>
+            | "--dir" | "--iso" | "--out" | "--cluster" | "--stage") =>
             {
                 let v = args.get(i + 1).ok_or(format!("{k} needs a value"))?.clone();
                 match k {
@@ -679,6 +682,26 @@ fn cmd_journal(args: &[String]) -> Result<(), String> {
                     json::emit(&json::sm_journal_doc(&j, &num));
                 } else {
                     println!("journal {}: {} disk {}, step {}/{} done", o.journal.display(), j.kind.name(), j.disk, j.done, j.steps.len());
+                }
+            }
+            Err(e) => {
+                if json::enabled() {
+                    let mut o = json::doc();
+                    o.bool("exists", true).str("error", &e);
+                    json::emit(&o);
+                } else {
+                    println!("journal {} does not parse: {e}", o.journal.display());
+                }
+            }
+        },
+        Some(t) if t.starts_with("kind=recluster") => match recluster::Journal::from_text(t) {
+            Ok(j) => {
+                let l = Disk::open(j.disk, false).and_then(|d| d.layout()).ok();
+                let num = |g: &guid::Guid| l.as_ref().and_then(|l| l.find_id(g)).map(|p| p.number);
+                if json::enabled() {
+                    json::emit(&json::rc_journal_doc(&j, &num));
+                } else {
+                    println!("journal {}: recluster disk {}, step {}/{} done", o.journal.display(), j.disk, j.done, j.steps.len());
                 }
             }
             Err(e) => {
@@ -1938,6 +1961,9 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
     if text.starts_with("kind=split") || text.starts_with("kind=merge") {
         return resume_sm(splitmerge::SmJournal::from_text(&text)?, &o);
     }
+    if text.starts_with("kind=recluster") {
+        return resume_rc(recluster::Journal::from_text(&text)?, &o);
+    }
     if text.starts_with("kind=alloc") {
         return resume_alloc(AllocJournal::from_text(&text)?, &o);
     }
@@ -2026,7 +2052,7 @@ impl splitmerge::Ops for SmHostOps {
         // a crash between the entry and the format leaves a RAW volume: format it now.
         // Nothing has moved yet at this point (moves start only after this step is done).
         if win::volume_info(&dev).map(|(_, fs)| fs) != Some("NTFS".to_string()) {
-            fmt::format(&fmt_root(&dev), "NTFS", (!label.is_empty()).then_some(label), true, false, fmt_progress())?;
+            fmt::format(&fmt_root(&dev), "NTFS", (!label.is_empty()).then_some(label), true, false, 0, fmt_progress())?;
             if !json::enabled() {
                 eprintln!();
             }
@@ -2362,6 +2388,322 @@ fn resume_sm(j: splitmerge::SmJournal, o: &Opts) -> Result<(), String> {
     confirm::gate("partmove", &[("target", &id)], &[line])?;
     drop(d);
     run_sm(j, o)
+}
+
+// ---- recluster (#84) ----
+// The pure plan, the journal and the step runner are src/recluster.rs. What is
+// here: argument parsing, the host facts (NTFS boot-sector cluster size,
+// volumes, free space, the file scan), the plan output, the gate, and the
+// Windows side of each step (FormatEx at the new cluster size).
+
+struct FileRcJournal<'a>(&'a Path);
+
+impl recluster::Store for FileRcJournal<'_> {
+    fn save(&mut self, j: &recluster::Journal) -> Result<(), String> {
+        write_journal(self.0, &j.to_text())
+    }
+    fn remove(&mut self) -> Result<(), String> {
+        std::fs::remove_file(self.0).map_err(|e| format!("remove journal: {e}"))
+    }
+}
+
+struct RcHostOps {
+    disk: u32,
+    fs: winfs::WinFs,
+    removable: bool,
+}
+
+impl recluster::Ops for RcHostOps {
+    fn layout(&self) -> Result<engine::Layout, String> {
+        Disk::open(self.disk, false)?.layout()
+    }
+    fn root(&self, part: &guid::Guid) -> Result<String, String> {
+        let l = self.layout()?;
+        let p = l.find_id(part).ok_or("partition gone")?;
+        let vols = win::volumes()?;
+        let v = win::find_volume(&vols, self.disk, p.start).ok_or(format!("partition #{} has no volume", p.number))?;
+        Ok(v.dev.trim_end_matches('\\').to_string())
+    }
+    fn fs(&mut self) -> &mut dyn fmove::Fs {
+        &mut self.fs
+    }
+    fn cluster_of(&self, part: &guid::Guid) -> Result<u64, String> {
+        let l = self.layout()?;
+        let p = l.find_id(part).ok_or("partition gone")?;
+        let d = Disk::open(self.disk, false)?;
+        let mut b = [0u8; 512];
+        Dev::read_at(&d, p.start, &mut b)?;
+        NtfsGeom::parse(&b).map(|g| g.cluster_size).ok_or_else(|| "not an NTFS boot sector".into())
+    }
+    fn format(&mut self, part: &guid::Guid, cluster: u64, label: &str) -> Result<(), String> {
+        let root = self.root(part)?;
+        fmt::format(&fmt_root(&root), "NTFS", (!label.is_empty()).then_some(label), true, self.removable, cluster as u32, fmt_progress())?;
+        if !json::enabled() {
+            eprintln!();
+        }
+        runlog::note(&[format!("formatted NTFS at {cluster} bytes/cluster")]);
+        Ok(())
+    }
+}
+
+fn rc_desc(s: &recluster::Step, l: &engine::Layout) -> String {
+    use recluster::Step;
+    let n = |g: &guid::Guid| l.find_id(g).map(|p| format!("#{}", p.number)).unwrap_or_else(|| "(gone)".into());
+    match s {
+        Step::Stage { part } => tr!("{} の全ファイルを退避フォルダへ移す", "move every file on {} to the stage folder", n(part)),
+        Step::Format { part, cluster, label } => tr!(
+            "{} を NTFS {} バイト/クラスタで再フォーマットする (ラベル {})",
+            "reformat {} as NTFS at {} bytes/cluster (label {})",
+            n(part),
+            cluster,
+            if label.is_empty() { "-".to_string() } else { label.clone() }
+        ),
+        Step::Restore { part } => tr!("退避フォルダの中身を {} へ戻す", "move the stage folder's contents back to {}", n(part)),
+    }
+}
+
+/// `partmove recluster <disk#> <part#> --cluster <bytes> --stage <X:\dir>`:
+/// change an NTFS volume's cluster size by staging its files on another
+/// volume, reformatting, and moving them back.
+fn cmd_recluster(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    if pos.len() != 2 {
+        return Err("need <disk#> <part#> --cluster <bytes> --stage <X:\\dir>".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    let new_cluster: u64 = match get("--cluster") {
+        Some(v) => v.parse().map_err(|_| "bad --cluster (bytes, e.g. 4096 or 65536)")?,
+        None => return Err("need --cluster <bytes>".into()),
+    };
+    let stage = match get("--stage") {
+        Some(v) => v.trim_end_matches('\\').to_string(),
+        None => return Err("need --stage <X:\\dir>".into()),
+    };
+    // --stage names a folder on a different volume: a drive-letter path or a
+    // \\?\Volume{guid}\ path, never a volume root (it is removed when done)
+    let stage_root = stage_volume_root(&stage).ok_or("bad --stage: give an absolute path like X:\\dir")?;
+    if stage_root == stage {
+        return Err("bad --stage: name a folder, not the volume root".into());
+    }
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    if o.journal.exists() {
+        return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+    }
+    check_system_disk(disk, &o)?;
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?.clone();
+    let vols = win::volumes()?;
+    let mut checks = Vec::new();
+    let (st, extra) = part_status(&d, &p, &vols);
+    checks.extend(extra);
+    checks.extend(partops::protect_checks(partops::Op::Recluster, &p.ptype, &st, o.force_system));
+    // the fs check itself is the plan's (it carries the "fsconvert first"
+    // remedy); here we only need the volume's root for paths
+    let root = win::find_volume(&vols, disk, p.start).map(|v| v.dev.trim_end_matches('\\').to_string());
+    let p_letters: Vec<String> = root.as_deref().map(win::volume_letters).unwrap_or_default();
+    // the journal must survive the format: refuse it on the partition's own
+    // letters or inside the stage folder
+    let jpath = o.journal.to_string_lossy().to_ascii_lowercase();
+    if p_letters.iter().any(|l| jpath.starts_with(&l.to_ascii_lowercase())) || jpath.starts_with(&stage.to_ascii_lowercase()) {
+        return Err("the journal file must not be on the partition or inside --stage".into());
+    }
+    // current cluster size from the NTFS boot sector (None: unreadable/RAW)
+    let cur_cluster = root.as_ref().and_then(|_| {
+        let mut b = [0u8; 512];
+        Dev::read_at(&d, p.start, &mut b).ok().and_then(|_| NtfsGeom::parse(&b)).map(|g| g.cluster_size)
+    });
+    // which volume holds --stage: its own drive letter, a \\?\Volume{guid}
+    // root, or P itself (when P holds the letter the stage path names)
+    let stage_same: Option<bool> = if stage_root.starts_with("\\\\?\\") {
+        root.as_deref().map(|r| stage_root.trim_end_matches('\\').eq_ignore_ascii_case(r))
+    } else {
+        Some(p_letters.iter().any(|l| l.eq_ignore_ascii_case(stage_root.trim_end_matches('\\'))))
+    };
+    // the stage volume's fs and free space, through the volume the root names
+    let stage_dev = stage_dev(&vols, &stage_root, disk);
+    let stage_fs = stage_dev.as_deref().and_then(|dev| win::volume_info(dev).map(|(_, fs)| fs));
+    let (stage_free, stage_cluster) = match stage_dev.as_deref().and_then(win::volume_space) {
+        Some((_, free)) => (Some(free), winfs::space(&stage_root).map(|(_, c)| c).unwrap_or(4096)),
+        None => (None, 4096),
+    };
+    let fs = root.as_deref().and_then(|r| win::volume_info(r).map(|(_, f)| f));
+    let (mut used, mut problems) = (fmove::Tally::default(), Vec::new());
+    if let Some(r) = &root
+        && fs.as_deref() == Some("NTFS")
+    {
+        let (entries, probs) = winfs::scan(r, splitmerge::ROOT_SKIP)?;
+        used = fmove::tally(&entries);
+        problems = probs;
+    }
+    let plist: Vec<(String, String)> = problems.iter().map(|p| (p.path.clone(), p.why.clone())).collect();
+    let label = root.as_deref().and_then(win::volume_info).map(|(lab, _)| lab).unwrap_or_default();
+    let host = recluster::Host { fs,
+        cur_cluster,
+        stage_same,
+        stage_fs,
+        stage_free,
+        stage_cluster,
+        used,
+        problems: problems.len(),
+    };
+    let mut plan = recluster::plan(&l, pnum, &host, new_cluster, &stage, &label);
+    plan.checks.splice(0..0, checks);
+    rc_finish(disk, &d, &l, plan, pnum, new_cluster, cur_cluster, &stage, &plist, &o)
+}
+
+/// The volume root a `--stage` path lives on: `X:\` for a letter path, the
+/// `\\?\Volume{guid}` prefix for a device path. None when it is not absolute.
+fn stage_volume_root(stage: &str) -> Option<String> {
+    let s = stage.trim_end_matches('\\');
+    if s.len() >= 3 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' && s.as_bytes()[2] == b'\\' {
+        return Some(format!("{}:\\", s[..1].to_ascii_uppercase()));
+    }
+    if s.len() > 12 && s[..12].eq_ignore_ascii_case("\\\\?\\Volume{") {
+        return s.find('\\').map(|i| s[..i].to_string());
+    }
+    None
+}
+
+/// The volume device the stage root names: by letter for `X:\`, by device path
+/// for `\\?\Volume{...}` — never a volume on `disk` other than the target's
+/// (stage_same already separates them; a letter on another disk is fine).
+fn stage_dev(vols: &[win::Volume], stage_root: &str, _disk: u32) -> Option<String> {
+    if stage_root.starts_with("\\\\?\\") {
+        return vols.iter().map(|v| v.dev.trim_end_matches('\\').to_string()).find(|d| d.eq_ignore_ascii_case(stage_root.trim_end_matches('\\')));
+    }
+    let letter = stage_root.trim_end_matches('\\').to_ascii_uppercase();
+    vols.iter().find(|v| win::volume_letters(&v.dev).iter().any(|l| l.eq_ignore_ascii_case(&letter))).map(|v| v.dev.trim_end_matches('\\').to_string())
+}
+
+/// Plan output, the dry-run stop, the gate, then the run.
+#[allow(clippy::too_many_arguments)]
+fn rc_finish(
+    disk: u32,
+    d: &Disk,
+    l: &engine::Layout,
+    plan: recluster::Plan,
+    pnum: u32,
+    new_cluster: u64,
+    cur_cluster: Option<u64>,
+    stage: &str,
+    problems: &[(String, String)],
+    o: &Opts,
+) -> Result<(), String> {
+    let id = d.identity();
+    let num = |g: &guid::Guid| l.find_id(g).map(|p| p.number);
+    let line = format!("recluster disk {disk}: partition #{pnum} to {new_cluster} bytes/cluster via {stage}");
+    if json::enabled() {
+        json::emit(&json::rc_plan(disk, pnum, &plan, &num, stage, cur_cluster, new_cluster, problems, &id, o.apply, None));
+    } else {
+        println!("{line}");
+        for (i, s) in plan.steps.iter().enumerate() {
+            println!("  {}. {}", i + 1, rc_desc(s, l));
+        }
+        println!("  {} files, {}", plan.total.files, mib(plan.total.bytes));
+        print_checks(&plan.checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate(
+        "partmove",
+        &[("target", &id)],
+        std::slice::from_ref(&format!("{line} — reformats #{pnum}; the files live in {stage} until they are moved back")),
+    )?;
+    let j = recluster::Journal {
+        disk,
+        disk_guid: plan.disk_guid,
+        stage: stage.to_string(),
+        moved: fmove::Tally::default(),
+        steps: plan.steps,
+        done: 0,
+    };
+    write_journal(&o.journal, &j.to_text())?;
+    run_rc(j, o)
+}
+
+fn run_rc(j: recluster::Journal, o: &Opts) -> Result<(), String> {
+    let total = j.steps.len() as u64;
+    let removable = Disk::open(j.disk, false).map(|d| d.identity().removable).unwrap_or(false);
+    let mut ops = RcHostOps { disk: j.disk, fs: winfs::WinFs::new()?, removable };
+    let t0 = std::time::Instant::now();
+    let cur = std::cell::Cell::new(0u64);
+    let last = std::cell::Cell::new(std::time::Instant::now());
+    let mut on_step = |n: u32, s: &recluster::Step| {
+        cur.set(n as u64);
+        if json::enabled() {
+            json::emit(&json::rc_step(n as u64, total, s, false));
+        } else {
+            eprintln!("step {n}/{total}: {:?}", s);
+        }
+        runlog::note(&[format!("step {n}/{total}: {s:?}")]);
+    };
+    let mut on_progress = |done: fmove::Tally, all: fmove::Tally| {
+        if done != all && last.get().elapsed().as_millis() < 250 {
+            return;
+        }
+        last.set(std::time::Instant::now());
+        let rate = (done.bytes as f64 / t0.elapsed().as_secs_f64().max(0.001)) as u64;
+        if json::enabled() {
+            json::emit(&json::sm_progress(cur.get(), done.files, all.files, done.bytes, all.bytes, rate));
+        } else {
+            eprint!("\r{}/{} files  {} / {}   ", done.files, all.files, mib(done.bytes), mib(all.bytes));
+        }
+    };
+    let r = recluster::run(&mut FileRcJournal(&o.journal), &mut ops, j, recluster::Crash { step: o.crash_after }, &mut on_step, &mut on_progress);
+    if !json::enabled() {
+        eprintln!();
+    }
+    r?;
+    if json::enabled() {
+        json::emit(&json::alloc_done(t0.elapsed().as_secs()));
+    } else {
+        println!("done in {}s", t0.elapsed().as_secs());
+    }
+    Ok(())
+}
+
+/// `resume` on a recluster journal: show what is left, gate, run.
+fn resume_rc(j: recluster::Journal, o: &Opts) -> Result<(), String> {
+    check_system_disk(j.disk, o)?;
+    let d = Disk::open(j.disk, false)?;
+    let l = d.layout()?;
+    recluster::validate(&j, &l)?;
+    let id = d.identity();
+    let num = |g: &guid::Guid| l.find_id(g).map(|p| p.number);
+    let line = format!("resume recluster on disk {}: step {}/{}", j.disk, j.done + 1, j.steps.len());
+    if json::enabled() {
+        let pnum = j.steps.first().map(|s| match s {
+            recluster::Step::Stage { part } | recluster::Step::Format { part, .. } | recluster::Step::Restore { part } => num(part).unwrap_or(0),
+        });
+        let cluster = j.steps.iter().find_map(|s| if let recluster::Step::Format { cluster, .. } = s { Some(*cluster) } else { None }).unwrap_or(0);
+        let plan = recluster::Plan { disk_guid: j.disk_guid, steps: j.steps.clone(), checks: Vec::new(), total: j.moved };
+        json::emit(&json::rc_plan(j.disk, pnum.unwrap_or(0), &plan, &num, &j.stage, None, cluster, &[], &id, o.apply, Some(j.done)));
+    } else {
+        println!("{line}");
+        for (i, s) in j.steps.iter().enumerate() {
+            println!("  {}. {}{}", i + 1, rc_desc(s, &l), if i < j.done { " (done)" } else { "" });
+        }
+        print!("{}", id.render("target"));
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], &[line])?;
+    drop(d);
+    run_rc(j, o)
 }
 
 fn check_system_disk(disk: u32, o: &Opts) -> Result<(), String> {
@@ -3361,6 +3703,7 @@ fn run_create(
             plan.label.as_deref(),
             true,
             removable,
+            0,
             fmt_progress(),
         )?;
         if !json::enabled() {
@@ -3559,6 +3902,7 @@ fn cmd_format(args: &[String]) -> Result<(), String> {
         label.as_deref(),
         quick,
         id.removable,
+        0,
         fmt_progress(),
     )?;
     if !json::enabled() {

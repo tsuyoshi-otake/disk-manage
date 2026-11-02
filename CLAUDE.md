@@ -72,6 +72,11 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     tail, move each folder; merge: move B's root into `A:\_merged_<label>`, delete B, extend A),
     the `kind=split|merge` journal and the step runner; every step accepts its own result on redo
     (create finishes a half-made Q; delete refuses while B holds anything but ROOT_SKIP).
+  - `recluster.rs`: `partmove recluster` (#84) — changes an NTFS volume's cluster size by
+    staging every file on another NTFS volume (fmove), reformatting at the new size (same
+    GPT entry, label, letters), and moving them back. The `kind=recluster` journal records
+    the stage tally; the format step re-verifies it and refuses a damaged stage, and each
+    step accepts its own result on redo (format is skipped once the cluster size took).
   - `guid.rs`: GUIDs, including the `MOVING` type GUID.
   - `gpt.rs`: parse and build GPT.
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
@@ -135,6 +140,12 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
 - `spec/Alloc.tla` models the alloc::run composite: every step can be cut off after its work but
   before `done` is journaled, so each must accept its own result on redo (resize_step: new length;
   move_step: already at the goal; win::winre_set: the state `reagentc /info` already shows).
+- `spec/Recluster.tla` models the recluster step order (per-file moves atomic per FileMove.tla):
+  format only after staging, restore only after the format, the stage kept until every file is
+  back, and the journal's `done` picking the phase a crash re-enters. NoLoss is the invariant.
+  ReclusterDefended keeps the pre-format re-tally while the journal is allowed to lie
+  (BugJournalEarly drops both and the format erases P-only files); BugWipeStage drops the
+  stage while a file exists only there.
 
 ## Invariants that must not regress
 
