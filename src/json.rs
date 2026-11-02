@@ -1182,6 +1182,74 @@ pub fn convert_progress(done: u64, total: u64) -> Obj {
     o
 }
 
+/// The `plan` event of `partmove check` (#83): the byte range a surface pass
+/// would cover, the volume chkdsk would run on (`volume`/`fs` are null without
+/// a volume), the mode flags and the refusal checklist.
+#[allow(clippy::too_many_arguments)]
+pub fn check_plan(
+    disk: u32,
+    p: &crate::engine::Part,
+    surface: bool,
+    repair: bool,
+    volume: Option<&str>,
+    fs: Option<&str>,
+    checks: &[alloc::Check],
+    apply: bool,
+    target: &DiskIdentity,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "check")
+        .num("disk", disk as u64)
+        .num("partition", p.number as u64)
+        .str("part_id", &p.id.to_string())
+        .str("kind", kind(&p.ptype))
+        .str("type_name", p.ptype.type_name())
+        .num("start", p.start)
+        .num("length", p.length)
+        .opt_str("volume", volume)
+        .opt_str("fs", fs)
+        .bool("surface", surface)
+        .bool("repair", repair)
+        .arr("checks", checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("target", identity(target));
+    o
+}
+
+/// `{"event":"check","repair":…,"target":…,"code":…,"verdict":…,"summary":[…]}` —
+/// the chkdsk run's end: its exit code (`code`), the verdict it maps to
+/// ("clean" | "repaired" | "cleanup" | "errors"), and the tail of its output.
+/// partmove itself exits with `code`.
+pub fn check_result(repair: bool, target: &str, v: crate::check::Verdict, summary: &[String]) -> Obj {
+    let mut o = event("check");
+    o.bool("repair", repair)
+        .str("target", target)
+        .num("code", v.code())
+        .str("verdict", v.name())
+        .arr("summary", summary.iter().map(|s| Val::Str(s.clone())).collect());
+    o
+}
+
+/// `{"event":"surface","scanned":…,"bad_count":…,"bad":[{offset,length}]} — the
+/// read-only scan of the partition's byte range; `bad` lists each unreadable
+/// range at disk offsets (contiguous bad 1 MiB blocks merged).
+pub fn surface_result(scanned: u64, bad: &[crate::check::Bad]) -> Obj {
+    let mut o = event("surface");
+    o.num("scanned", scanned)
+        .num("bad_count", bad.len() as u64)
+        .arr(
+            "bad",
+            bad.iter()
+                .map(|b| {
+                    let mut e = Obj::new();
+                    e.num("offset", b.offset).num("length", b.length);
+                    Val::Obj(e.0)
+                })
+                .collect(),
+        );
+    o
+}
+
 /// The `journal` document when the file holds an interrupted `allocate`.
 pub fn alloc_journal_doc(j: &AllocJournal) -> Obj {
     let mut o = doc();

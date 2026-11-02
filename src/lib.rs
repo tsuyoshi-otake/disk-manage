@@ -45,6 +45,9 @@ pub mod wipe;
 /// `recover`: deleted-partition candidates in unallocated space — boot-sector
 /// detection, BPB/MFT validation, and the restore-time checks
 pub mod recover;
+/// `check` (#83): chkdsk's refusal rules and exit-code meaning, and the
+/// read-only surface scan over a partition's byte range
+pub mod check;
 /// the online-shrink blocker diagnosis (issue #13 stage A): which immovable
 /// things — pagefile, hiberfil, shadow storage — hold the Windows shrink floor
 pub mod blockers;

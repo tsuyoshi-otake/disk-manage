@@ -46,6 +46,15 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     validation, confidence and labels, and the restore checks (inside the usable
     area, sector aligned, no overlap, free slot). The restore itself is a plain
     `create_partition` (basic data, fresh GUID) in main.rs.
+  - `check.rs`: `partmove check` (issue #83) — the Win32-free rules around
+    chkdsk: the refusal checks (no covering volume / non-NTFS / NTFS with no
+    drive letter / BitLocker locked or mid-conversion / the running Windows'
+    partition — repair Fails, a read-only look only Warns; every unknown fails
+    closed), the `Verdict` exit-code mapping (0 clean / 1 repaired / 2 cleanup /
+    3 errors), the chkdsk-output summary, and the `--surface` read pass over a
+    `ReadAt` (1 MiB blocks, contiguous unreadable blocks merged into
+    offset/length ranges, throttled progress, never writes). main.rs runs
+    chkdsk itself, or `/f /x` under `--repair --apply --yes`.
   - `fmove.rs`: the cross-volume file move behind split/merge (#17) over an `Fs` trait: each
     file is copied to `<name>.dm-partial`, SHA-256 compared, renamed, and only then is the source
     deleted, so a crash leaves every file whole on at least one side; on a rerun a name present on
