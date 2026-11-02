@@ -422,6 +422,10 @@ pub enum Op {
     Delete,
     Format,
     Wipe,
+    /// fsconvert FAT/FAT32 -> NTFS (issue #82): same protections — the running
+    /// Windows' partition and its ESP stay Fail, the rest degrades under
+    /// --force-system
+    FsConvert,
 }
 
 /// How an in-use pagefile on the partition's volume shows up.
@@ -457,12 +461,14 @@ pub struct PartStatus {
 /// The checks `delete`/`format` run on the partition. `force` = --force-system was given:
 /// ESP/MSR/recovery types, a pagefile and BitLocker then degrade from Fail to Warn. The
 /// running Windows' own partition, the ESP it booted from, a partition mid-move, and (for
-/// format) a partition with no volume stay Fail — they are never written, flag or not.
+/// format and fsconvert) a partition with no volume stay Fail — they are never written,
+/// flag or not.
 pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec<Check> {
     let act = match op {
         Op::Delete => crate::lang::t("削除", "delete"),
         Op::Format => crate::lang::t("フォーマット", "format"),
         Op::Wipe => crate::lang::t("消去", "wipe"),
+        Op::FsConvert => crate::lang::t("変換", "convert"),
     };
     let mut v = Vec::new();
     let flag = |id: &'static str, name: &str, detail: String| -> Check {
@@ -567,7 +573,7 @@ pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec
         Pf::None => {}
     }
     match (op, st.mounted) {
-        (Op::Format, false) => v.push(Check::new(
+        (Op::Format | Op::FsConvert, false) => v.push(Check::new(
             "volume",
             Status::Fail,
             crate::lang::t("ボリューム", "Volume"),

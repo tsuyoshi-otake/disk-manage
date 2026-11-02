@@ -1250,6 +1250,57 @@ pub fn surface_result(scanned: u64, bad: &[crate::check::Bad]) -> Obj {
     o
 }
 
+/// The `plan` event of `partmove fsconvert`: the partition and its volume, the
+/// filesystem it converts from (`fs`), `to` (always "ntfs" in v1), the
+/// free-space estimate convert needs (`used_bytes`/`free_bytes`/`need_bytes`,
+/// null when unmeasured), the checklist and the disk identity.
+#[allow(clippy::too_many_arguments)]
+pub fn fsconvert_plan(
+    disk: u32,
+    p: &crate::engine::Part,
+    volume: Option<&str>,
+    fs: Option<&str>,
+    used: Option<u64>,
+    free: Option<u64>,
+    need: Option<u64>,
+    checks: &[alloc::Check],
+    apply: bool,
+    target: &DiskIdentity,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "fsconvert")
+        .num("disk", disk as u64)
+        .num("partition", p.number as u64)
+        .str("part_id", &p.id.to_string())
+        .str("kind", kind(&p.ptype))
+        .str("type_name", p.ptype.type_name())
+        .num("start", p.start)
+        .num("length", p.length)
+        .opt_str("volume", volume)
+        .opt_str("fs", fs)
+        .str("to", "ntfs")
+        .opt_num("used_bytes", used)
+        .opt_num("free_bytes", free)
+        .opt_num("need_bytes", need)
+        .arr("checks", checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("target", identity(target));
+    o
+}
+
+/// `{"event":"fsconvert","target":…,"code":…,"fs":…,"seconds":…,"summary":[…]}` —
+/// the convert run's end: the child's exit code (0 = converted), the volume's
+/// filesystem read back afterwards, and the tail of its output.
+pub fn fsconvert_result(target: &str, code: Option<i32>, fs: Option<&str>, seconds: u64, summary: &[String]) -> Obj {
+    let mut o = event("fsconvert");
+    o.str("target", target)
+        .opt_num("code", code.map(|c| c as u32 as u64))
+        .opt_str("fs", fs)
+        .num("seconds", seconds)
+        .arr("summary", summary.iter().map(|s| Val::Str(s.clone())).collect());
+    o
+}
+
 /// The `journal` document when the file holds an interrupted `allocate`.
 pub fn alloc_journal_doc(j: &AllocJournal) -> Obj {
     let mut o = doc();

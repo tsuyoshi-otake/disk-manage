@@ -24,7 +24,7 @@ use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::lang::t as tl;
 use partmove::support::{self, PartType, Style};
 use partmove::tr;
-use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, guid, json, media, pagefile, partops, preos, recover, resize, runlog, splitmerge, wipe};
+use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, json, media, pagefile, partops, preos, recover, resize, runlog, splitmerge, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -120,6 +120,7 @@ fn main() {
         Some("recover") => cmd_recover(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("check") => cmd_check(&args[1..]),
+        Some("fsconvert") => cmd_fsconvert(&args[1..]),
         Some("resume") => cmd_resume(&args[1..]),
         Some("preos") => cmd_preos(&args[1..]),
         Some("preos-run") => cmd_preos_run(),
@@ -164,6 +165,8 @@ fn main() {
                  partmove convert <disk#> --to gpt|mbr [--apply] [--json] [--yes] [--log <file>]\n  \
                  partmove check <disk#> <part#> [--surface] [--repair] \
                  [--allow-system-disk] [--apply] [--json] [--yes] [--log <file>]\n  \
+                 partmove fsconvert <disk#> <part#> --to ntfs [--force-system] \
+                 [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove split <disk#> <part#> --dir <folder> [--dir <folder>]... [--label <L>] [--letter <X> | --no-letter] \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove merge <disk#> <into part#> <merged part#> \
@@ -218,6 +221,9 @@ fn main() {
                  instead reads the partition's whole range in 1 MiB blocks and lists the \
                  unreadable ranges, --repair runs chkdsk /f and needs --apply (never the \
                  running Windows' partition).\n\
+                 fsconvert converts a FAT/FAT32 partition's volume to NTFS in place via \
+                 Windows' own convert /fs:ntfs (needs a drive letter and free space for the \
+                 NTFS metadata). It is one-way — there is no in-place path back to FAT32.\n\
                  convert switches a data disk between MBR and GPT without touching partition data \
                  (every partition keeps its byte range); re-running it finishes a crashed \
                  conversion. The disk that runs Windows is refused, always.\n\
@@ -4899,6 +4905,130 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         println!("done in {}s", t0.elapsed().as_secs());
     }
     EXIT_CODE.store(v.code(), std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+// ---- fsconvert: FAT/FAT32 -> NTFS in place, via Windows' convert.exe ----
+
+/// `fsconvert <disk#> <part#> --to ntfs`: run `convert <X>: /fs:ntfs /x` on the
+/// partition's volume. The plan and refusal rules are src/fsconvert.rs on top
+/// of partops::protect_checks (Op::FsConvert); what is here: argument parsing,
+/// the host facts, the one-way confirmation (NTFS never converts back to
+/// FAT32), the child run, and the filesystem read-back.
+fn cmd_fsconvert(args: &[String]) -> Result<(), String> {
+    use std::process::Command;
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    if pos.len() != 2 {
+        return Err("need <disk#> <part#> --to ntfs".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    let to = get("--to").ok_or("need --to ntfs")?;
+    if to != "ntfs" {
+        return Err("--to must be ntfs: only FAT/FAT32 -> NTFS is supported (there is no in-place way back)".into());
+    }
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    if o.apply {
+        // an unfinished move / allocate owns the layout until it is resumed
+        if o.journal.exists() {
+            return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+        }
+        check_system_disk(disk, &o)?;
+    }
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?.clone();
+    let vols = win::volumes()?;
+    let mut plan = check::plan(&l, pnum);
+    let (st, extra) = part_status(&d, &p, &vols);
+    plan.checks.extend(extra);
+    plan.checks.extend(partops::protect_checks(partops::Op::FsConvert, &p.ptype, &st, o.force_system));
+    let vol = win::find_volume(&vols, disk, p.start);
+    let (label, fs) = vol.and_then(|v| win::volume_info(&v.dev)).map(|(a, b)| (Some(a), Some(b))).unwrap_or((None, None));
+    let letter = vol.and_then(|v| win::volume_letters(&v.dev).into_iter().next());
+    let space = vol.and_then(|v| win::volume_space(&v.dev));
+    let dirty = vol.and_then(|v| win::volume_dirty(&v.dev).ok());
+    let host = fsconvert::Host { fs: fs.clone(), letter: letter.clone(), space, dirty };
+    plan.checks.extend(fsconvert::host_checks(pnum, &host));
+    let used_free = space.map(|(total, free)| (total.saturating_sub(free), free));
+    let need = used_free.map(|(u, _)| fsconvert::need_bytes(u));
+    let id = d.identity();
+    let plan_line = format!(
+        "fsconvert disk {disk}: partition #{pnum} — {} -> NTFS, one-way (convert {} /fs:ntfs /x)",
+        fs.as_deref().unwrap_or("?"),
+        letter.as_deref().unwrap_or("?")
+    );
+    if json::enabled() {
+        json::emit(&json::fsconvert_plan(
+            disk,
+            &p,
+            letter.as_deref(),
+            fs.as_deref(),
+            used_free.map(|v| v.0),
+            used_free.map(|v| v.1),
+            need,
+            &plan.checks,
+            o.apply,
+            &id,
+        ));
+    } else {
+        println!("{plan_line}");
+        print_checks(&plan.checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    let target = letter.ok_or("fsconvert: the volume has no drive letter")?;
+    confirm::gate("partmove", &[("target", &id)], std::slice::from_ref(&plan_line))?;
+    let t0 = std::time::Instant::now();
+    if json::enabled() {
+        // convert prints no progress — an indeterminate progress event lets the
+        // GUI show the conversion is running
+        json::emit(&json::phased_progress("convert", 0, 0, 0));
+    }
+    // convert asks for the current volume label on stdin — answer it in the OEM
+    // codepage (a labelled volume with no answer fails the label check); /x
+    // answers the force-dismount question by doing it
+    let input = win::oem_bytes(&format!("{}\r\n", label.unwrap_or_default()));
+    let mut c = Command::new("convert");
+    c.arg(&target).arg("/fs:ntfs").arg("/x");
+    let out = partmove::deadline::output_in(&mut c, &input, None).map_err(|e| format!("convert {target}: {e}"))?;
+    let text = win::oem_text(&out.stdout) + &win::oem_text(&out.stderr);
+    let summary = check::summary(&text, 6);
+    let code = out.status.code();
+    // read the filesystem name back: a code-0 run must report NTFS now
+    let fs_after = vol.and_then(|v| win::volume_info(&v.dev)).map(|(_, f)| f);
+    if json::enabled() {
+        json::emit(&json::fsconvert_result(&target, code, fs_after.as_deref(), t0.elapsed().as_secs(), &summary));
+    } else {
+        for l in &summary {
+            println!("  {l}");
+        }
+    }
+    if code != Some(0) {
+        return Err(format!(
+            "convert {target} exited with code {}",
+            code.map(|c| c.to_string()).unwrap_or_else(|| "?".into())
+        ));
+    }
+    if fs_after.as_deref() != Some("NTFS") {
+        return Err(format!("convert {target} reported success but the volume reads back as {fs_after:?}"));
+    }
+    runlog::note(&[plan_line, format!("convert {target} /fs:ntfs /x -> 0")]);
+    if json::enabled() {
+        json::emit(&json::attr_done("fsconvert", t0.elapsed().as_secs()));
+    } else {
+        println!("done in {}s", t0.elapsed().as_secs());
+    }
     Ok(())
 }
 
