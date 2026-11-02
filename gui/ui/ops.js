@@ -44,7 +44,7 @@ export function freeLetters(state) {
 // One cached dry-run per key; render() paints the caller's summary plus the
 // CLI's check list (remedy buttons come from checkRows), and the foot advances
 // through the typed-confirmation gate into the run.
-function opPlan(ctx, kind, { title, stepIdx, summary, cmd, args, runCmd, runArgs, runDesc, disk, strongConfirm, back }) {
+export function opPlan(ctx, kind, { title, stepIdx, summary, cmd, args, runCmd, runArgs, runDesc, disk, strongConfirm, back }) {
   const st = ctx.state[kind];
   guide.stick(
     guide.section(T('計画の確認', 'Review the plan'), T('ここまではまだ何も書き込んでいません。下の内容は実行するコマンドの「試し実行」の結果です。', 'Nothing has been written yet. What follows is the result of a dry run of the command that will run.'), 'info') +
@@ -99,7 +99,7 @@ function opPlan(ctx, kind, { title, stepIdx, summary, cmd, args, runCmd, runArgs
 }
 
 // a small "this is the partition we touch" card used by the plan summaries
-function partLine(d, p, extra = '') {
+export function partLine(d, p, extra = '') {
   const v = p.volume ?? {};
   return h('div', { class: 'disk-mini' },
     h('div', { class: 'dm-h' }, T(`ディスク ${d.number} — ${d.model}`, `Disk ${d.number} — ${d.model}`)),

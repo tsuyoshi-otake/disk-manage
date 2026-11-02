@@ -51,6 +51,10 @@ pub mod blockers;
 /// destination identity + typed confirmation before `--apply` writes, and the run log
 pub mod confirm;
 pub mod runlog;
+/// cross-volume file moves (copy, verify, publish, delete) for split/merge (#17)
+pub mod fmove;
+/// `split` / `merge` (#17): plans, the journal and the step runner
+pub mod splitmerge;
 /// the message language, ja or en (#64)
 pub mod lang;
 /// the `--json` machine interface used by the GUI (docs/json-protocol.md)

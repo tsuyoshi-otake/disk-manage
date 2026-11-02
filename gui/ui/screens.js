@@ -9,6 +9,7 @@ import { askConfirm, movable, moveSelectable } from './wizards.js';
 import { stepLabel } from './alloc.js';
 import { propsDialog, copyTargets } from './ops.js';
 import { preosBanner } from './preos.js';
+import { smStepLabel, splitWhy, mergeWhyA, mergeNext } from './splitmerge.js';
 
 const MiB = 1 << 20;
 
@@ -222,6 +223,8 @@ function actionBar(ctx) {
   const delWhy = destructible(d, p);
   const copyWhy = copyable(ctx, d, p);
   const propsWhy = d.style !== 'gpt' ? S.home.noMbr : p.kind === 'moving' ? S.home.noMoving : null;
+  const splitNo = splitWhy(d, p);
+  const mergeNo = mergeWhyA(d, p);
   const label = `#${p.number} ${p.volume?.letters?.[0] ?? p.type_name} (${fmtBytes(p.length)})`;
   return h('div', { class: 'actbar' },
     h('div', { class: 'act-sel' }, T('選択中: ', 'Selected: '), h('b', {}, T(`ディスク ${d.number} ${label}`, `Disk ${d.number} ${label}`))),
@@ -240,6 +243,16 @@ function actionBar(ctx) {
         ic: 'move', test: 'act-move',
         disabled: !moveSelectable(d, p), title: moveReason ?? '',
         onclick: () => { ctx.state.move = { disk: d.number, part: p.number, to: null, opts: {}, plan: null }; ctx.go('move/position'); },
+      }),
+      btn(S.home.actSplit, {
+        ic: 'split', test: 'act-split',
+        disabled: !!splitNo, title: splitNo ?? '',
+        onclick: () => { ctx.state.split = { disk: d.number, partition: p.number, dirs: [], label: '', letter: 'auto', plan: null }; ctx.go('split/folders'); },
+      }),
+      btn(S.home.actMerge, {
+        ic: 'merge', test: 'act-merge',
+        disabled: !!mergeNo, title: mergeNo ?? '',
+        onclick: () => { ctx.state.merge = { disk: d.number, a: p.number, b: mergeNext(d, p)?.number ?? null, plan: null }; ctx.go('merge/b'); },
       }),
       btn(S.home.actCopyP, {
         ic: 'copy', test: 'act-copy',
@@ -300,7 +313,15 @@ export function resumeScreen(ctx) {
   }
   const d = st.disks?.find((x) => x.number === j.disk);
   const isAlloc = j.kind === 'alloc';
-  const grid = isAlloc
+  // split / merge: a step list like allocate, no inner copy journal
+  const isSm = j.kind === 'split' || j.kind === 'merge';
+  const stepped = isAlloc || isSm;
+  const grid = isSm
+    ? h('div', { class: 'j-grid' },
+        jrow(S.common.diskN(0).replace(' 0', ''), `${S.common.diskN(j.disk)}${d ? ` — ${d.model}` : ''}`),
+        jrow(S.resume.op, S.op[j.kind].name),
+        jrow(S.resume.stepsDone, `${j.done_steps} / ${j.total_steps}`))
+    : isAlloc
     ? h('div', { class: 'j-grid' },
         jrow(S.common.diskN(0).replace(' 0', ''), `${S.common.diskN(j.disk)}${d ? ` — ${d.model}` : ''}`),
         jrow(S.resume.size, fmtMiB(j.size)),
@@ -313,24 +334,26 @@ export function resumeScreen(ctx) {
         jrow(S.resume.progress, `${fmtMiB(j.done)} / ${fmtMiB(j.length)} (${Math.round(pct(j.done, j.length))}%)`),
         jrow(S.resume.from, fmtMiB(j.from)),
         jrow(S.resume.to, fmtMiB(j.to)));
-  const stepsList = isAlloc
-    ? h('ol', { class: 'plan-list j-steps' },
+  const stepsList = stepped
+    ? h('ol', { class: 'plan-list j-steps', 'data-test': 'resume-steps' },
         (j.steps ?? []).map((s) => h('li', { class: s.n <= (j.done_steps ?? 0) ? 'done' : '' },
-          `${s.n <= (j.done_steps ?? 0) ? '✓ ' : ''}${stepLabel(s, d)}`)))
+          `${s.n <= (j.done_steps ?? 0) ? '✓ ' : ''}${isSm ? smStepLabel(s, d) : stepLabel(s, d)}`)))
     : null;
-  const bar = isAlloc
+  const found = isSm ? (j.kind === 'split' ? S.resume.foundSplit : S.resume.foundMerge) : isAlloc ? S.resume.foundAlloc : S.resume.found;
+  const warnText = isSm ? S.op[j.kind].confirm : isAlloc ? S.alloc.confirm : S.confirm.moveWarn;
+  const bar = stepped
     ? h('div', { class: 'meter tall' }, h('div', { class: 'meter-f', style: `width:${pct(j.done_steps, j.total_steps)}%` }))
     : h('div', { class: 'meter tall' }, h('div', { class: 'meter-f', style: `width:${pct(j.done, j.length)}%` }));
   wrap.append(
     h('div', { class: 'dcard-home journal' },
-      j.error ? callout('danger', 'error', S.resume.broken, j.error) : callout('warn', 'warn', isAlloc ? S.resume.foundAlloc : S.resume.found),
+      j.error ? callout('danger', 'error', S.resume.broken, j.error) : callout('warn', 'warn', found),
       grid, stepsList, bar,
       h('div', { class: 'j-btns' },
         btn(S.resume.resumeBtn, {
           kind: 'primary', ic: 'resume', test: 'resume-run',
           onclick: () => {
             const target = d ?? { number: j.disk, model: '?', serial: '', size: 0, bus: '?' };
-            askConfirm(ctx, target, isAlloc ? S.alloc.confirm : S.confirm.moveWarn, () => {
+            askConfirm(ctx, target, warnText, () => {
               ctx.beginRun('resume', `partmove resume`);
               ctx.go('resume/run');
               invoke('resume_move', { allowSystem: d?.system === true }).catch((e) => ctx.runError(String(e)));

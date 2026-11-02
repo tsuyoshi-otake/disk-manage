@@ -1,0 +1,869 @@
+//! The Win32 side of `fmove::Fs`: cross-volume file moves for split/merge (#17).
+//!
+//! Every open uses backup semantics (SeBackup/SeRestore bypass the DACLs, as a
+//! backup tool must) and FILE_FLAG_OPEN_REPARSE_POINT, so a link is always the
+//! link itself and never what it points to. Files are copied with
+//! BackupRead/BackupWrite, which carries everything NTFS keeps for a file (data,
+//! alternate streams, EAs, security, reparse data, sparse layout) in one stream.
+//! The hash is over the logical data (holes of a sparse file count as zeros), so
+//! it does not depend on how either volume allocated the clusters.
+#![allow(dead_code)] // shared by both binaries; each uses a subset
+
+use partmove::fmove::{join, Entry, Fs, Hash, Kind};
+use partmove::preos::Sha256;
+use std::cell::RefCell;
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::ptr::{null, null_mut};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, GENERIC_READ,
+    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+};
+use windows_sys::Win32::Storage::FileSystem::{
+    BackupRead, BackupWrite, CreateDirectoryW, CreateFileW, FileBasicInfo, FileDispositionInfo, FileFullDirectoryInfo,
+    FileFullDirectoryRestartInfo, FlushFileBuffers, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetFileAttributesW,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileSizeEx, GetFullPathNameW, GetVolumePathNameW,
+    MoveFileExW, SetFileInformationByHandle, SetFileTime, BackupSeek, BACKUP_DATA, BACKUP_REPARSE_DATA, BACKUP_SPARSE_BLOCK,
+    BY_HANDLE_FILE_INFORMATION, COMPRESSION_FORMAT_DEFAULT, COMPRESSION_FORMAT_NONE, CREATE_NEW, DELETE,
+    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
+    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_OFFLINE,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY,
+    FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+    FILE_FLAG_SEQUENTIAL_SCAN, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES, MOVEFILE_WRITE_THROUGH,
+    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+};
+use windows_sys::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
+use windows_sys::Win32::System::IO::DeviceIoControl;
+
+// winnt.h; the windows-sys versions sit behind features this crate does not enable
+const ACCESS_SYSTEM_SECURITY: u32 = 0x0100_0000;
+const IO_REPARSE_TAG_MOUNT_POINT: u32 = 0xA000_0003;
+const IO_REPARSE_TAG_SYMLINK: u32 = 0xA000_000C;
+const ERROR_FILE_NOT_FOUND: u32 = 2;
+const ERROR_PATH_NOT_FOUND: u32 = 3;
+
+const BUF: usize = 4 << 20;
+/// What SetFileInformationByHandle(FileBasicInfo) can set. Reparse, sparse,
+/// compressed and encrypted come with the data (BackupWrite, FSCTLs), not from here.
+const SETTABLE: u32 = FILE_ATTRIBUTE_READONLY
+    | FILE_ATTRIBUTE_HIDDEN
+    | FILE_ATTRIBUTE_SYSTEM
+    | FILE_ATTRIBUTE_ARCHIVE
+    | FILE_ATTRIBUTE_TEMPORARY
+    | FILE_ATTRIBUTE_OFFLINE
+    | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
+
+fn wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(Some(0)).collect()
+}
+
+fn last_err(what: &str) -> String {
+    let e = unsafe { GetLastError() };
+    format!("{what} failed (Win32 error {e})")
+}
+
+/// `p` as a `\\?\` path, so long paths work and nothing is normalized behind our
+/// back. A bare volume or drive root gets its trailing backslash: without it,
+/// `\\?\Volume{..}` names the volume device rather than its root directory.
+fn long(p: &str) -> Result<String, String> {
+    let mut s = if p.starts_with(r"\\?\") || p.starts_with(r"\\.\") {
+        p.to_string()
+    } else {
+        let p = if p.len() == 2 && p.ends_with(':') { format!("{p}\\") } else { p.to_string() };
+        let w = wide(&p);
+        let n = unsafe { GetFullPathNameW(w.as_ptr(), 0, null_mut(), null_mut()) };
+        if n == 0 {
+            return Err(last_err(&format!("full path of {p}")));
+        }
+        let mut buf = vec![0u16; n as usize];
+        let m = unsafe { GetFullPathNameW(w.as_ptr(), n, buf.as_mut_ptr(), null_mut()) };
+        if m == 0 || m >= n {
+            return Err(last_err(&format!("full path of {p}")));
+        }
+        let full = String::from_utf16_lossy(&buf[..m as usize]);
+        match full.strip_prefix(r"\\") {
+            Some(unc) => format!(r"\\?\UNC\{unc}"),
+            None => format!(r"\\?\{full}"),
+        }
+    };
+    if !s[4..].contains('\\') {
+        s.push('\\');
+    }
+    Ok(s)
+}
+
+struct H(HANDLE);
+
+impl Drop for H {
+    fn drop(&mut self) {
+        unsafe { CloseHandle(self.0) };
+    }
+}
+
+fn open_raw(path: &str, access: u32, share: u32, disp: u32, flags: u32) -> Result<H, u32> {
+    let w = wide(&long(path).map_err(|_| ERROR_PATH_NOT_FOUND)?);
+    let h = unsafe { CreateFileW(w.as_ptr(), access, share, null(), disp, flags, null_mut()) };
+    if h == INVALID_HANDLE_VALUE { Err(unsafe { GetLastError() }) } else { Ok(H(h)) }
+}
+
+/// Always the object itself (never a link's target), past its DACL.
+fn open(path: &str, access: u32, share: u32) -> Result<H, String> {
+    open_raw(path, access, share, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .map_err(|e| format!("open {path} failed (Win32 error {e})"))
+}
+
+const SHARE_ALL: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
+
+/// `open` for reading that leaves the last-access time alone: a last-access of -1
+/// tells NTFS not to update it for this handle, so verifying a copy (or listing a
+/// directory) does not make it differ from its source. Best effort: on a volume
+/// where the attributes cannot be written it is a plain open.
+fn open_quiet(path: &str, access: u32, share: u32, extra: u32) -> Result<H, String> {
+    let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT | extra;
+    match open_raw(path, access | FILE_WRITE_ATTRIBUTES, share, OPEN_EXISTING, flags) {
+        Ok(h) => {
+            let keep = FILETIME { dwLowDateTime: u32::MAX, dwHighDateTime: u32::MAX };
+            unsafe { SetFileTime(h.0, null(), &keep, null()) };
+            Ok(h)
+        }
+        Err(_) => open_raw(path, access, share, OPEN_EXISTING, flags).map_err(|e| format!("open {path} failed (Win32 error {e})")),
+    }
+}
+
+fn basic(h: &H, path: &str) -> Result<FILE_BASIC_INFO, String> {
+    let mut b: FILE_BASIC_INFO = unsafe { std::mem::zeroed() };
+    let sz = size_of::<FILE_BASIC_INFO>() as u32;
+    if unsafe { GetFileInformationByHandleEx(h.0, FileBasicInfo, &mut b as *mut _ as *mut c_void, sz) } == 0 {
+        return Err(last_err(&format!("attributes of {path}")));
+    }
+    Ok(b)
+}
+
+/// Attributes and all three timestamps of `src` onto `h`. ChangeTime 0 leaves it to
+/// the file system; attributes 0 would mean "unchanged", so none-at-all is NORMAL.
+fn set_basic(h: &H, src: &FILE_BASIC_INFO, path: &str) -> Result<(), String> {
+    let mut b = *src;
+    b.ChangeTime = 0;
+    b.FileAttributes = match src.FileAttributes & SETTABLE {
+        0 => FILE_ATTRIBUTE_NORMAL,
+        a => a,
+    };
+    let sz = size_of::<FILE_BASIC_INFO>() as u32;
+    if unsafe { SetFileInformationByHandle(h.0, FileBasicInfo, &b as *const _ as *const c_void, sz) } == 0 {
+        return Err(last_err(&format!("set attributes and times of {path}")));
+    }
+    Ok(())
+}
+
+fn set_compression(h: &H, on: bool, path: &str) -> Result<(), String> {
+    let fmt: u16 = if on { COMPRESSION_FORMAT_DEFAULT } else { COMPRESSION_FORMAT_NONE };
+    let mut n = 0u32;
+    let ok = unsafe {
+        DeviceIoControl(h.0, FSCTL_SET_COMPRESSION, &fmt as *const u16 as *const c_void, 2, null_mut(), 0, &mut n, null_mut())
+    };
+    if ok == 0 {
+        return Err(last_err(&format!("set compression of {path}")));
+    }
+    Ok(())
+}
+
+fn flush(h: &H, path: &str) -> Result<(), String> {
+    if unsafe { FlushFileBuffers(h.0) } == 0 {
+        return Err(last_err(&format!("flush {path}")));
+    }
+    Ok(())
+}
+
+/// Best effort, and reports whether the privilege is now enabled.
+fn enable_privilege(name: &str) -> bool {
+    use windows_sys::Win32::Security::{
+        AdjustTokenPrivileges, LookupPrivilegeValueW, LUID_AND_ATTRIBUTES, SE_PRIVILEGE_ENABLED, TOKEN_ADJUST_PRIVILEGES,
+        TOKEN_PRIVILEGES,
+    };
+    use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+    const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
+    unsafe {
+        let mut tok = null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES, &mut tok) == 0 {
+            return false;
+        }
+        let tok = H(tok);
+        let mut tp = TOKEN_PRIVILEGES {
+            PrivilegeCount: 1,
+            Privileges: [LUID_AND_ATTRIBUTES { Luid: std::mem::zeroed(), Attributes: SE_PRIVILEGE_ENABLED }],
+        };
+        if LookupPrivilegeValueW(null(), wide(name).as_ptr(), &mut tp.Privileges[0].Luid) == 0 {
+            return false;
+        }
+        // reports success even when it assigned nothing; GetLastError tells
+        let ok = AdjustTokenPrivileges(tok.0, 0, &tp, 0, null_mut(), null_mut());
+        ok != 0 && GetLastError() != ERROR_NOT_ALL_ASSIGNED
+    }
+}
+
+fn backup_privileges() -> Result<(), String> {
+    for p in ["SeBackupPrivilege", "SeRestorePrivilege"] {
+        if !enable_privilege(p) {
+            return Err(format!("could not enable {p} (needs an elevated prompt)"));
+        }
+    }
+    // restoring a symlink's reparse data needs it; admins hold it
+    enable_privilege("SeCreateSymbolicLinkPrivilege");
+    Ok(())
+}
+
+/// Frees a BackupRead/BackupWrite context; dropped before the handle it uses.
+struct Ctx {
+    h: HANDLE,
+    ctx: *mut c_void,
+    write: bool,
+}
+
+impl Drop for Ctx {
+    fn drop(&mut self) {
+        if self.ctx.is_null() {
+            return;
+        }
+        let mut n = 0u32;
+        unsafe {
+            if self.write {
+                BackupWrite(self.h, null(), 0, &mut n, 1, 0, &mut self.ctx);
+            } else {
+                BackupRead(self.h, null_mut(), 0, &mut n, 1, 0, &mut self.ctx);
+            }
+        }
+    }
+}
+
+/// Follows the WIN32_STREAM_ID framing of a backup stream fed in arbitrary
+/// chunks and hashes the logical data and the reparse data.
+struct Streams {
+    hdr: [u8; 20],
+    have: usize,
+    name_left: u64,
+    body_left: u64,
+    id: u32,
+    /// a sparse block's body starts with its 8-byte offset
+    off: [u8; 8],
+    off_have: usize,
+    pos: u64,
+    data: Sha256,
+    reparse: Option<Sha256>,
+}
+
+static ZEROS: [u8; 65536] = [0; 65536];
+
+impl Streams {
+    fn new() -> Streams {
+        Streams {
+            hdr: [0; 20],
+            have: 0,
+            name_left: 0,
+            body_left: 0,
+            id: 0,
+            off: [0; 8],
+            off_have: 0,
+            pos: 0,
+            data: Sha256::default(),
+            reparse: None,
+        }
+    }
+
+    fn zeros_to(&mut self, to: u64) {
+        while self.pos < to {
+            let k = (to - self.pos).min(ZEROS.len() as u64) as usize;
+            self.data.update(&ZEROS[..k]);
+            self.pos += k as u64;
+        }
+    }
+
+    fn feed(&mut self, mut b: &[u8]) -> Result<(), String> {
+        while !b.is_empty() {
+            if self.have < 20 {
+                let k = (20 - self.have).min(b.len());
+                self.hdr[self.have..self.have + k].copy_from_slice(&b[..k]);
+                self.have += k;
+                b = &b[k..];
+                if self.have == 20 {
+                    let h = &self.hdr;
+                    self.id = u32::from_le_bytes([h[0], h[1], h[2], h[3]]);
+                    let size = i64::from_le_bytes(h[8..16].try_into().unwrap());
+                    let name = u32::from_le_bytes([h[16], h[17], h[18], h[19]]);
+                    if size < 0 || (self.id == BACKUP_SPARSE_BLOCK && size < 8) {
+                        return Err(format!("bad backup stream header (id {} size {size})", self.id));
+                    }
+                    self.body_left = size as u64;
+                    self.name_left = name as u64;
+                    self.off_have = 0;
+                    self.end_of_stream();
+                }
+                continue;
+            }
+            if self.name_left > 0 {
+                let k = self.name_left.min(b.len() as u64) as usize;
+                self.name_left -= k as u64;
+                b = &b[k..];
+                self.end_of_stream();
+                continue;
+            }
+            let k = self.body_left.min(b.len() as u64) as usize;
+            let (chunk, rest) = b.split_at(k);
+            self.body(chunk)?;
+            self.body_left -= k as u64;
+            b = rest;
+            self.end_of_stream();
+        }
+        Ok(())
+    }
+
+    /// The current stream's body was skipped with BackupSeek.
+    fn skip_body(&mut self) {
+        self.body_left = 0;
+        self.end_of_stream();
+    }
+
+    fn hashed(&self) -> bool {
+        matches!(self.id, BACKUP_DATA | BACKUP_SPARSE_BLOCK | BACKUP_REPARSE_DATA)
+    }
+
+    fn end_of_stream(&mut self) {
+        if self.have == 20 && self.name_left == 0 && self.body_left == 0 {
+            self.have = 0;
+        }
+    }
+
+    fn body(&mut self, mut c: &[u8]) -> Result<(), String> {
+        match self.id {
+            BACKUP_DATA => {
+                self.data.update(c);
+                self.pos += c.len() as u64;
+            }
+            BACKUP_SPARSE_BLOCK => {
+                if self.off_have < 8 {
+                    let k = (8 - self.off_have).min(c.len());
+                    self.off[self.off_have..self.off_have + k].copy_from_slice(&c[..k]);
+                    self.off_have += k;
+                    c = &c[k..];
+                    if self.off_have == 8 {
+                        let off = u64::from_le_bytes(self.off);
+                        if off < self.pos {
+                            return Err(format!("sparse blocks out of order ({off} < {})", self.pos));
+                        }
+                        self.zeros_to(off);
+                    }
+                }
+                self.data.update(c);
+                self.pos += c.len() as u64;
+            }
+            BACKUP_REPARSE_DATA => self.reparse.get_or_insert_with(Sha256::default).update(c),
+            _ => {}
+        }
+        Ok(())
+    }
+
+    /// `size`: the file's length, so trailing holes count too.
+    fn finish(mut self, size: u64) -> Result<Hash, String> {
+        if self.have != 0 {
+            return Err("backup stream ended inside a stream".into());
+        }
+        self.zeros_to(size);
+        let d = self.data.finish();
+        Ok(match self.reparse {
+            None => d,
+            Some(r) => {
+                let mut h = Sha256::default();
+                h.update(&d);
+                h.update(&r.finish());
+                h.finish()
+            }
+        })
+    }
+}
+
+fn size_of_handle(h: &H, attrs: u32, path: &str) -> Result<u64, String> {
+    if attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        return Ok(0);
+    }
+    let mut n = 0i64;
+    if unsafe { GetFileSizeEx(h.0, &mut n) } == 0 {
+        return Err(last_err(&format!("size of {path}")));
+    }
+    Ok(n as u64)
+}
+
+/// Copies all of `s` as a backup stream to `d`, following it to hash the data.
+fn stream(s: &H, d: &H, src: &str, dst: &str) -> Result<Streams, String> {
+    let mut buf = vec![0u8; BUF];
+    let mut st = Streams::new();
+    let mut rc = Ctx { h: s.0, ctx: null_mut(), write: false };
+    let mut wc = Ctx { h: d.0, ctx: null_mut(), write: true };
+    loop {
+        let mut n = 0u32;
+        if unsafe { BackupRead(s.0, buf.as_mut_ptr(), BUF as u32, &mut n, 0, 1, &mut rc.ctx) } == 0 {
+            return Err(last_err(&format!("read {src}")));
+        }
+        if n == 0 {
+            break;
+        }
+        let chunk = &buf[..n as usize];
+        st.feed(chunk)?;
+        let mut off = 0usize;
+        while off < chunk.len() {
+            let mut w = 0u32;
+            let rest = &chunk[off..];
+            if unsafe { BackupWrite(d.0, rest.as_ptr(), rest.len() as u32, &mut w, 0, 1, &mut wc.ctx) } == 0 {
+                return Err(last_err(&format!("write {dst}")));
+            }
+            if w == 0 {
+                return Err(format!("write {dst} made no progress"));
+            }
+            off += w as usize;
+        }
+    }
+    Ok(st)
+}
+
+/// Fills `buf` from the backup stream unless it ends first; the count read.
+fn read_full(h: &H, buf: &mut [u8], ctx: &mut Ctx, path: &str) -> Result<usize, String> {
+    let mut got = 0;
+    while got < buf.len() {
+        let mut n = 0u32;
+        let want = (buf.len() - got) as u32;
+        if unsafe { BackupRead(h.0, buf[got..].as_mut_ptr(), want, &mut n, 0, 0, &mut ctx.ctx) } == 0 {
+            return Err(last_err(&format!("read {path}")));
+        }
+        if n == 0 {
+            break;
+        }
+        got += n as usize;
+    }
+    Ok(got)
+}
+
+/// Hashes `s` like `stream` does, without reading what the hash does not cover:
+/// BackupRead reads alternate streams through handles of its own, and reading one
+/// would bump the file's last-access time past the one the copy was given.
+fn hash_stream(s: &H, path: &str) -> Result<Streams, String> {
+    let mut buf = vec![0u8; BUF];
+    let mut st = Streams::new();
+    let mut rc = Ctx { h: s.0, ctx: null_mut(), write: false };
+    loop {
+        match read_full(s, &mut buf[..20], &mut rc, path)? {
+            0 => break,
+            20 => st.feed(&buf[..20])?,
+            _ => return Err(format!("read {path}: short backup stream header")),
+        }
+        let name = st.name_left as usize;
+        if name > 0 {
+            if name > BUF || read_full(s, &mut buf[..name], &mut rc, path)? != name {
+                return Err(format!("read {path}: bad backup stream name"));
+            }
+            st.feed(&buf[..name])?;
+        }
+        if st.hashed() {
+            while st.body_left > 0 {
+                let k = st.body_left.min(BUF as u64) as usize;
+                if read_full(s, &mut buf[..k], &mut rc, path)? != k {
+                    return Err(format!("read {path}: backup stream ended early"));
+                }
+                st.feed(&buf[..k])?;
+            }
+        } else if st.body_left > 0 {
+            let want = st.body_left;
+            let (mut lo, mut hi) = (0u32, 0u32);
+            unsafe { BackupSeek(s.0, want as u32, (want >> 32) as u32, &mut lo, &mut hi, &mut rc.ctx) };
+            if (hi as u64) << 32 | lo as u64 != want {
+                return Err(last_err(&format!("skip a stream of {path}")));
+            }
+            st.skip_body();
+        }
+    }
+    Ok(st)
+}
+
+#[derive(Clone)]
+struct Item {
+    rel: String,
+    attrs: u32,
+    tag: u32,
+    size: u64,
+    /// creation, last access, last write
+    times: [i64; 3],
+}
+
+impl Item {
+    fn kind(&self) -> Kind {
+        if self.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            Kind::Link
+        } else if self.attrs & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            Kind::Dir
+        } else {
+            Kind::File
+        }
+    }
+    fn entry(&self) -> Entry {
+        let kind = self.kind();
+        Entry { rel: self.rel.clone(), kind, size: if kind == Kind::File { self.size } else { 0 } }
+    }
+}
+
+/// One directory's entries (no `.`/`..`), listed through a backup-semantics
+/// handle so a restrictive DACL does not hide anything, and the directory's own
+/// times (asked of it: the copies in its parent's index entry can be stale).
+fn list(path: &str) -> Result<([i64; 3], Vec<Item>), String> {
+    let h = open_quiet(path, FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | SYNCHRONIZE, SHARE_ALL, 0)?;
+    let b = basic(&h, path)?;
+    let times = [b.CreationTime, b.LastAccessTime, b.LastWriteTime];
+    let mut buf = vec![0u64; 8192];
+    let bytes = (buf.len() * 8) as u32;
+    let mut out = Vec::new();
+    let mut class = FileFullDirectoryRestartInfo;
+    loop {
+        if unsafe { GetFileInformationByHandleEx(h.0, class, buf.as_mut_ptr() as *mut c_void, bytes) } == 0 {
+            if unsafe { GetLastError() } == ERROR_NO_MORE_FILES {
+                break;
+            }
+            return Err(last_err(&format!("list {path}")));
+        }
+        class = FileFullDirectoryInfo;
+        let base = buf.as_ptr() as *const u8;
+        let mut at = 0usize;
+        loop {
+            // SAFETY: the file system packs 8-aligned FILE_FULL_DIR_INFO records into buf
+            let e = unsafe { &*(base.add(at) as *const FILE_FULL_DIR_INFO) };
+            let name = unsafe {
+                let p = base.add(at + std::mem::offset_of!(FILE_FULL_DIR_INFO, FileName)) as *const u16;
+                String::from_utf16_lossy(std::slice::from_raw_parts(p, e.FileNameLength as usize / 2))
+            };
+            if name != "." && name != ".." {
+                // for a reparse point, EaSize holds the reparse tag
+                let tag = if e.FileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 { e.EaSize } else { 0 };
+                out.push(Item {
+                    rel: name,
+                    attrs: e.FileAttributes,
+                    tag,
+                    size: e.EndOfFile as u64,
+                    times: [e.CreationTime, e.LastAccessTime, e.LastWriteTime],
+                });
+            }
+            if e.NextEntryOffset == 0 {
+                break;
+            }
+            at += e.NextEntryOffset as usize;
+        }
+    }
+    Ok((times, out))
+}
+
+fn attrs_of(path: &str) -> Result<Option<u32>, String> {
+    let a = unsafe { GetFileAttributesW(wide(&long(path)?).as_ptr()) };
+    if a == INVALID_FILE_ATTRIBUTES {
+        return match unsafe { GetLastError() } {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(None),
+            e => Err(format!("attributes of {path} failed (Win32 error {e})")),
+        };
+    }
+    Ok(Some(a))
+}
+
+/// Pre-order (a directory, then everything in it), never descending into a
+/// reparse point; also the root's own times.
+fn walk_items(root: &str, skip: &[&str]) -> Result<([i64; 3], Vec<Item>), String> {
+    match attrs_of(root)? {
+        None => return Err(format!("{root} not found")),
+        Some(a) if a & FILE_ATTRIBUTE_DIRECTORY == 0 => return Err(format!("{root} is not a directory")),
+        Some(a) if a & FILE_ATTRIBUTE_REPARSE_POINT != 0 => return Err(format!("{root} is a link, not a directory")),
+        Some(_) => {}
+    }
+    let skipped = |n: &str| skip.iter().any(|s| s.to_lowercase() == n.to_lowercase());
+    let mut stack: Vec<Item> = Vec::new();
+    let push = |stack: &mut Vec<Item>, prefix: &str, kids: Vec<Item>| {
+        for mut k in kids.into_iter().rev() {
+            if !prefix.is_empty() {
+                k.rel = format!("{prefix}\\{}", k.rel);
+            }
+            stack.push(k);
+        }
+    };
+    let (root_times, top) = list(root)?;
+    push(&mut stack, "", top.into_iter().filter(|k| !skipped(&k.rel)).collect());
+    let mut out = Vec::new();
+    while let Some(mut it) = stack.pop() {
+        if it.kind() == Kind::Dir {
+            let kids;
+            (it.times, kids) = list(&join(root, &it.rel))?;
+            push(&mut stack, &it.rel, kids);
+        }
+        out.push(it);
+    }
+    Ok((root_times, out))
+}
+
+/// A file the move must refuse, and why.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Problem {
+    /// the full path (root joined with the entry's rel)
+    pub path: String,
+    pub why: String,
+}
+
+/// `Fs::walk`, plus every entry the move cannot carry faithfully: EFS-encrypted
+/// files, hard-linked files (each name would become its own copy), reparse points
+/// other than symlinks and junctions (cloud placeholders, dedup, WOF: their data
+/// is not in the file), and anything open in another process (the copy would race
+/// its writer, the delete would fail).
+pub fn scan(root: &str, skip: &[&str]) -> Result<(Vec<Entry>, Vec<Problem>), String> {
+    backup_privileges()?;
+    let (_, items) = walk_items(root, skip)?;
+    let mut problems = Vec::new();
+    for it in &items {
+        let path = join(root, &it.rel);
+        let mut why = |w: String| problems.push(Problem { path: path.clone(), why: w });
+        if it.attrs & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+            why("efs-encrypted".into());
+            continue;
+        }
+        if it.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 && it.tag != IO_REPARSE_TAG_SYMLINK && it.tag != IO_REPARSE_TAG_MOUNT_POINT {
+            why(format!("reparse point with tag 0x{:08x} (not a symlink or junction)", it.tag));
+            continue;
+        }
+        if it.kind() == Kind::Dir {
+            // fails only when a handle without FILE_SHARE_DELETE is open, as a
+            // process's current directory is; change watchers share delete
+            match open_raw(&path, DELETE | FILE_READ_ATTRIBUTES, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) {
+                Ok(_) => {}
+                Err(ERROR_SHARING_VIOLATION) => why("folder is in use by another process".into()),
+                Err(e) => why(format!("cannot be opened (Win32 error {e})")),
+            }
+            continue;
+        }
+        match open_raw(&path, DELETE | GENERIC_READ, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) {
+            Ok(h) => {
+                let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+                if unsafe { GetFileInformationByHandle(h.0, &mut info) } == 0 {
+                    why(last_err("file information"));
+                } else if info.nNumberOfLinks > 1 {
+                    why(format!("has {} hard links", info.nNumberOfLinks));
+                }
+            }
+            Err(ERROR_SHARING_VIOLATION) => why("open in another process".into()),
+            Err(e) => why(format!("cannot be opened exclusively (Win32 error {e})")),
+        }
+    }
+    Ok((items.iter().map(Item::entry).collect(), problems))
+}
+
+/// Free bytes (for this caller, so quotas count) and the cluster size of the
+/// volume holding `root`.
+pub fn space(root: &str) -> Result<(u64, u64), String> {
+    let mut p = long(root)?;
+    if !p.ends_with('\\') {
+        p.push('\\');
+    }
+    let w = wide(&p);
+    let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+    if unsafe { GetDiskFreeSpaceExW(w.as_ptr(), &mut avail, &mut total, &mut free) } == 0 {
+        return Err(last_err(&format!("free space of {root}")));
+    }
+    let mut vol = vec![0u16; p.len() + 64];
+    if unsafe { GetVolumePathNameW(w.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) } == 0 {
+        return Err(last_err(&format!("volume of {root}")));
+    }
+    let (mut spc, mut bps, mut nf, mut nt) = (0u32, 0u32, 0u32, 0u32);
+    if unsafe { GetDiskFreeSpaceW(vol.as_ptr(), &mut spc, &mut bps, &mut nf, &mut nt) } == 0 {
+        return Err(last_err(&format!("cluster size of {root}")));
+    }
+    Ok((avail, spc as u64 * bps as u64))
+}
+
+/// `fmove::Fs` on real volumes. `new` enables the backup/restore privileges;
+/// the SACL travels too when SeSecurityPrivilege could be enabled.
+pub struct WinFs {
+    sacl: bool,
+    /// Directory timestamps as `walk` saw them (key: lowercased full path). By the
+    /// time `dir_meta` runs, deleting the moved children has bumped the source's
+    /// last-write time. A re-run after a crash only sees the bumped times.
+    dir_times: RefCell<HashMap<String, [i64; 3]>>,
+}
+
+impl WinFs {
+    pub fn new() -> Result<WinFs, String> {
+        backup_privileges()?;
+        Ok(WinFs { sacl: enable_privilege("SeSecurityPrivilege"), dir_times: RefCell::default() })
+    }
+
+    fn sec(&self) -> u32 {
+        if self.sacl { ACCESS_SYSTEM_SECURITY } else { 0 }
+    }
+
+    fn hash_of(&self, path: &str) -> Result<Hash, String> {
+        let h = open_quiet(path, GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_SEQUENTIAL_SCAN)?;
+        let attrs = basic(&h, path)?.FileAttributes;
+        let st = hash_stream(&h, path)?;
+        st.finish(size_of_handle(&h, attrs, path)?)
+    }
+
+    /// Everything after `d` exists: the streams, compression, then the
+    /// attributes and timestamps last (writing would bump them), flushed.
+    fn fill(&self, s: &H, d: &H, info: &FILE_BASIC_INFO, src: &str, dst: &str) -> Result<Hash, String> {
+        let a = info.FileAttributes;
+        let link = a & FILE_ATTRIBUTE_REPARSE_POINT != 0;
+        if !link {
+            // compress before the data goes in; undo a compressed parent's inheritance
+            let want = a & FILE_ATTRIBUTE_COMPRESSED != 0;
+            let has = basic(d, dst)?.FileAttributes & FILE_ATTRIBUTE_COMPRESSED != 0;
+            if want != has {
+                set_compression(d, want, dst)?;
+            }
+        }
+        let st = stream(s, d, src, dst)?;
+        let hash = st.finish(size_of_handle(s, a, src)?)?;
+        set_basic(d, info, dst)?;
+        flush(d, dst)?;
+        Ok(hash)
+    }
+}
+
+impl Fs for WinFs {
+    fn walk(&self, root: &str, skip: &[&str]) -> Result<Vec<Entry>, String> {
+        let (root_times, items) = walk_items(root, skip)?;
+        let mut t = self.dir_times.borrow_mut();
+        t.insert(root.to_lowercase(), root_times);
+        for it in items.iter().filter(|i| i.kind() == Kind::Dir) {
+            t.insert(join(root, &it.rel).to_lowercase(), it.times);
+        }
+        Ok(items.iter().map(Item::entry).collect())
+    }
+
+    fn exists(&self, path: &str) -> Result<bool, String> {
+        Ok(attrs_of(path)?.is_some())
+    }
+
+    fn mkdir(&mut self, path: &str) -> Result<(), String> {
+        match attrs_of(path)? {
+            Some(a) if a & FILE_ATTRIBUTE_REPARSE_POINT != 0 => Err(format!("{path} exists and is a link")),
+            Some(a) if a & FILE_ATTRIBUTE_DIRECTORY != 0 => Ok(()),
+            Some(_) => Err(format!("{path} exists and is not a directory")),
+            None => {
+                if unsafe { CreateDirectoryW(wide(&long(path)?).as_ptr(), null()) } == 0 {
+                    let e = unsafe { GetLastError() };
+                    // lost a race with ourselves only; re-check what is there
+                    if e == ERROR_ALREADY_EXISTS && attrs_of(path)?.is_some_and(|a| a & FILE_ATTRIBUTE_DIRECTORY != 0) {
+                        return Ok(());
+                    }
+                    return Err(format!("create directory {path} failed (Win32 error {e})"));
+                }
+                Ok(())
+            }
+        }
+    }
+
+    fn copy(&mut self, src: &str, dst: &str) -> Result<Hash, String> {
+        let sec = self.sec();
+        // share read only: no writer may change the data between the copy and the hash
+        let s = open_quiet(src, GENERIC_READ | READ_CONTROL | sec, FILE_SHARE_READ, FILE_FLAG_SEQUENTIAL_SCAN)?;
+        let info = basic(&s, src)?;
+        let a = info.FileAttributes;
+        if a & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+            return Err(format!("{src} is efs-encrypted; it is not copied"));
+        }
+        let access = GENERIC_WRITE | GENERIC_READ | WRITE_OWNER | WRITE_DAC | sec;
+        let flags = FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT;
+        // a directory link (junction, directory symlink) must be a directory before its reparse data goes on
+        let d = if a & FILE_ATTRIBUTE_DIRECTORY != 0 {
+            if unsafe { CreateDirectoryW(wide(&long(dst)?).as_ptr(), null()) } == 0 {
+                return Err(last_err(&format!("create {dst}")));
+            }
+            open_raw(dst, access, 0, OPEN_EXISTING, flags)
+        } else {
+            open_raw(dst, access, 0, CREATE_NEW, flags)
+        };
+        let d = match d {
+            Ok(d) => d,
+            Err(e) => {
+                if a & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                    let _ = self.remove(dst);
+                }
+                return Err(format!("create {dst} failed (Win32 error {e})"));
+            }
+        };
+        // from here dst is ours: any failure removes it
+        let r = self.fill(&s, &d, &info, src, dst);
+        if r.is_err() {
+            drop(d);
+            let _ = self.remove(dst);
+        }
+        r
+    }
+
+    fn hash(&self, path: &str) -> Result<Hash, String> {
+        self.hash_of(path)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
+        let (f, t) = (wide(&long(from)?), wide(&long(to)?));
+        if unsafe { MoveFileExW(f.as_ptr(), t.as_ptr(), MOVEFILE_WRITE_THROUGH) } == 0 {
+            return Err(last_err(&format!("rename {from} to {to}")));
+        }
+        // WRITE_THROUGH does not cover a same-volume rename: flush the directory
+        // that now holds the name, so it is on disk before the source is deleted
+        // on the other volume
+        let parent = to.rsplit_once('\\').map(|(p, _)| p).ok_or(format!("{to} has no parent"))?;
+        let h = open(parent, GENERIC_WRITE, SHARE_ALL)?;
+        flush(&h, parent)
+    }
+
+    fn remove(&mut self, path: &str) -> Result<(), String> {
+        let h = match open_raw(
+            path,
+            DELETE | FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES,
+            SHARE_ALL,
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT,
+        ) {
+            Ok(h) => h,
+            Err(ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND) => return Ok(()),
+            Err(e) => return Err(format!("open {path} for delete failed (Win32 error {e})")),
+        };
+        let info = basic(&h, path)?;
+        let ro = info.FileAttributes & FILE_ATTRIBUTE_READONLY != 0;
+        let keep_times = FILE_BASIC_INFO { FileAttributes: info.FileAttributes & !FILE_ATTRIBUTE_READONLY, ..info };
+        if ro {
+            set_basic(&h, &keep_times, path)?;
+        }
+        let d = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+        let sz = size_of::<FILE_DISPOSITION_INFO>() as u32;
+        if unsafe { SetFileInformationByHandle(h.0, FileDispositionInfo, &d as *const _ as *const c_void, sz) } == 0 {
+            // a non-empty directory ends up here; leave it as it was
+            let e = last_err(&format!("delete {path}"));
+            if ro {
+                let _ = set_basic(&h, &info, path);
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    fn dir_meta(&mut self, src: &str, dst: &str) -> Result<(), String> {
+        let sec = self.sec();
+        let s = open_quiet(src, GENERIC_READ | READ_CONTROL | sec, SHARE_ALL, 0)?;
+        let mut info = basic(&s, src)?;
+        if let Some([c, a, w]) = self.dir_times.borrow().get(&src.to_lowercase()) {
+            (info.CreationTime, info.LastAccessTime, info.LastWriteTime) = (*c, *a, *w);
+        }
+        let d = open(dst, GENERIC_WRITE | GENERIC_READ | WRITE_OWNER | WRITE_DAC | sec, SHARE_ALL)?;
+        if basic(&d, dst)?.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+            return Err(format!("{dst} is not a directory"));
+        }
+        // a directory's backup stream: security, EAs, alternate streams
+        stream(&s, &d, src, dst)?;
+        // only sets the default for files created later; the moved files kept their own
+        let want = info.FileAttributes & FILE_ATTRIBUTE_COMPRESSED != 0;
+        if want != (basic(&d, dst)?.FileAttributes & FILE_ATTRIBUTE_COMPRESSED != 0) {
+            set_compression(&d, want, dst)?;
+        }
+        set_basic(&d, &info, dst)?;
+        flush(&d, dst)
+    }
+}

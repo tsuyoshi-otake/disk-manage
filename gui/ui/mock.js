@@ -77,6 +77,20 @@ export const DISKS = {
       ],
       error: null,
     },
+    {
+      // two adjacent NTFS volumes: the split / merge (#17) previews
+      number: 5, model: 'WD Elements 25A3', serial: 'WX12A3456789', bus: 'USB',
+      size: 1000170586112, sector_size: 512, physical_sector_size: 4096,
+      style: 'gpt', system: false, virtual: false, removable: false,
+      source_ok: true, source_error: null,
+      target_ok: false, target_error: 'disk 5 is not empty: it has a partition table (use diskpart clean)',
+      usable_start: 1048576, usable_end: 1000170569728,
+      partitions: [
+        { number: 1, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'F1E20000-0001-4000-8000-0000000000CC', start: 1048576, length: 644245094400, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{i}\\', letters: ['I:'], label: T('アーカイブ', 'Archive'), fs: 'NTFS', capacity: 644245090304, free: 450971566080 } },
+        { number: 2, kind: 'basic', type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7', type_name: 'Basic', name: '', id: 'F1E20000-0002-4000-8000-0000000000CD', start: 644246142976, length: 322122547200, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{j}\\', letters: ['J:'], label: 'Media', fs: 'NTFS', capacity: 322122543104, free: 128849018880 } },
+      ],
+      error: null,
+    },
   ],
 };
 
@@ -647,6 +661,159 @@ function propPlanMock({ disk: dn, partition, op }) {
   return P({ ...base, old_attrs: p.attrs, attrs: { hidden: op.hidden, read_only: op.read_only, no_automount: op.no_automount } });
 }
 
+// ---------- split / merge (#17) ---------------------------------------------
+
+// The root folders every mock volume shows, with a share of the volume's used
+// space and a file count; Projects holds files the scan refuses.
+const ROOT_DIRS = [
+  { name: 'Documents', share: 0.05, files: 8412 },
+  { name: 'Music', share: 0.14, files: 5120 },
+  { name: 'Photos', share: 0.24, files: 23904 },
+  { name: 'Projects', share: 0.08, files: 61377 },
+  { name: 'Videos', share: 0.45, files: 312 },
+];
+const SM_NEW_ID = 'E5F60000-0000-4000-8000-0000000000C4';
+const usedOf = (p) => (p.volume ? p.volume.capacity - (p.volume.free ?? 0) : 0);
+const dirBytes = (p, r) => Math.round((usedOf(p) * r.share) / 4096) * 4096;
+const wrap = (x) => (typeof x === 'string' ? err(x) : P(x));
+
+function rootDirsMock({ letter }) {
+  const l = `${String(letter ?? '').replace(/[:\\]+$/, '').toUpperCase()}:`;
+  const found = DISKS.disks.some((d) => (d.partitions ?? []).some((p) => (p.volume?.letters ?? []).includes(l)));
+  if (!found) return err(`could not read ${l}\\: The system cannot find the path specified. (os error 3)`);
+  return P({ root: `${l}\\`, dirs: ROOT_DIRS.map((r) => ({ name: r.name })) });
+}
+
+// splitmerge::new_size: files at 4 KiB clusters + a 1 KiB MFT record each, 64 MiB
+// of metadata, then 10% (at least 1 GiB) headroom
+function smNewSize(files, bytes) {
+  const need = bytes + files * (4096 + 1024) + 64 * MiB;
+  return Math.ceil((need + Math.max(Math.floor(need / 10), GiB)) / MiB) * MiB;
+}
+function firstFreeLetter() {
+  const used = new Set(DISKS.disks.flatMap((d) => (d.partitions ?? []).flatMap((p) => p.volume?.letters ?? [])));
+  return 'DEFGHIJKLMNOPQRSTUVWXYZ'.split('').map((c) => `${c}:`).find((c) => !used.has(c)) ?? null;
+}
+function fsCheck(id, p) {
+  return p.volume?.fs === 'NTFS'
+    ? chk(id, 'ok', T('ファイルシステム', 'File system'), `#${p.number}: NTFS`)
+    : chk(id, 'fail', T('ファイルシステム', 'File system'), T(`#${p.number} は ${p.volume?.fs ?? 'RAW'} です`, `#${p.number} is ${p.volume?.fs ?? 'RAW'}`), T('NTFS のパーティションだけを分割・結合できます', 'only NTFS partitions can be split or merged'));
+}
+function kindCheck(id, p) {
+  return p.kind === 'basic'
+    ? chk(id, 'ok', T('種類', 'Kind'), `#${p.number}: basic data`)
+    : chk(id, 'fail', T('種類', 'Kind'), T(`#${p.number} はデータ パーティションではありません`, `#${p.number} is not a basic data partition`), T('NTFS のデータ パーティションを指定してください', 'pick an NTFS data partition'));
+}
+function filesCheck(problems) {
+  if (!problems.length) return chk('files', 'ok', T('移すファイル', 'Files to move'), T('すべて移せます', 'all can be moved'));
+  const head = problems.slice(0, 5).map((x) => `${x.path} (${x.why})`).join('; ');
+  return chk('files', 'fail', T('移すファイル', 'Files to move'), T(`移せないファイルが ${problems.length} 個あります: ${head}`, `${problems.length} files cannot be moved: ${head}`),
+    T('使用中のファイルは閉じてください。暗号化 (EFS)・ハードリンク・クラウドなどの特殊なファイルは、先に別の場所へ移してください', 'close files that are in use; move special files (EFS-encrypted, hard links, cloud placeholders) elsewhere first'));
+}
+function blockedBy(checks) {
+  const failed = checks.find((c) => c.status === 'fail');
+  return failed ? { blocked: `pre-check failed: ${failed.name} — ${failed.detail}` } : {};
+}
+
+function splitPlanSync({ disk: dn, partition, opts = {} }) {
+  const d = disk(dn), p = findPart(dn, partition);
+  if (!d || !p) return `partition ${partition} not found`;
+  const dirs = opts.dirs ?? [];
+  for (const x of dirs) if (!ROOT_DIRS.some((r) => r.name === x)) return `${x}: not a folder on partition #${partition}`;
+  const picked = ROOT_DIRS.filter((r) => dirs.includes(r.name));
+  const files = picked.reduce((a, r) => a + r.files, 0);
+  const bytes = picked.reduce((a, r) => a + dirBytes(p, r), 0);
+  const vol = p.volume?.path ?? '\\\\?\\Volume{?}\\';
+  const problems = dirs.includes('Projects') ? [
+    { path: `${vol}Projects\\build\\app.lock`, why: 'open in another process' },
+    { path: `${vol}Projects\\Shared\\Q3 report.xlsx`, why: 'reparse point with tag 0x9000601a (not a symlink or junction)' },
+  ] : [];
+  const checks = [fsCheck('fs', p), filesCheck(problems), kindCheck('kind', p)];
+  checks.push(picked.length
+    ? chk('folders', 'ok', T('フォルダ', 'Folders'), T(`${files} 個のファイル、${Math.ceil(bytes / MiB)} MiB`, `${files} files, ${Math.ceil(bytes / MiB)} MiB`))
+    : chk('folders', 'fail', T('フォルダ', 'Folders'), T('移すフォルダがありません', 'no folder to move')));
+  const steps = [];
+  const qNeed = Math.max(smNewSize(files, bytes), 64 * MiB);
+  if (qNeed >= p.length) {
+    checks.push(chk('size', 'fail', T('サイズ', 'Size'), T(`新しいパーティションに ${qNeed / MiB} MiB 必要ですが、#${partition} 全体が ${Math.floor(p.length / MiB)} MiB です`, `the new partition needs ${qNeed / MiB} MiB but all of #${partition} is ${Math.floor(p.length / MiB)} MiB`)));
+  } else {
+    const newLen = Math.floor((p.length - qNeed) / MiB) * MiB;
+    const qStart = p.start + newLen;
+    const minLen = Math.ceil(usedOf(p) / MiB) * MiB;
+    checks.push(newLen >= minLen
+      ? chk('shrink', 'ok', T('縮小できる量', 'Shrinkable space'), `#${partition}: ${Math.floor(p.length / MiB)} MiB -> ${newLen / MiB} MiB`)
+      : chk('shrink', 'fail', T('縮小できる量', 'Shrinkable space'), T(`#${partition} は ${minLen / MiB} MiB までしか縮小できませんが、${newLen / MiB} MiB まで縮める必要があります`, `#${partition} can only shrink to ${minLen / MiB} MiB, it would have to shrink to ${newLen / MiB} MiB`), T(`移すフォルダを減らすか、#${partition} の空きを増やしてください`, `pick fewer folders or free up space on #${partition}`)));
+    const letter = opts.noLetter ? null : opts.letter ? `${opts.letter.replace(/:$/, '').toUpperCase()}:` : firstFreeLetter();
+    steps.push({ n: 1, kind: 'resize', partition, part_id: p.id, new_length: newLen });
+    steps.push({ n: 2, kind: 'create', partition: null, part_id: SM_NEW_ID, start: qStart, length: p.start + p.length - qStart, label: opts.label || dirs[0] || '', letter });
+    for (const r of picked) steps.push({ n: steps.length + 1, kind: 'move', partition, part_id: p.id, src: r.name, to_partition: null, to_part_id: SM_NEW_ID, dst: r.name });
+  }
+  return { event: 'plan', op: 'split', disk: dn, steps, checks, files, bytes, problems, target: tgt(d), apply: false, ...blockedBy(checks) };
+}
+
+function mergePlanSync({ disk: dn, a, b }) {
+  const d = disk(dn), pa = findPart(dn, a), pb = findPart(dn, b);
+  if (!d || !pa || !pb) return `partition ${!pa ? a : b} not found`;
+  const checks = [...protectChecks(d, pb, 'delete'), fsCheck('fs_a', pa), fsCheck('fs_b', pb)];
+  const files = 48211, bytes = usedOf(pb);
+  checks.push(filesCheck([]));
+  const label = (pb.volume?.label ?? '').trim();
+  const folder = label ? `_merged_${label.replace(/[<>:"/\\|?*]/g, '_')}` : `_merged_${b}`;
+  checks.push(chk('folder', 'ok', T('移し先', 'Destination'), T(`#${a} の \\${folder}`, `\\${folder} on #${a}`)));
+  checks.push(kindCheck('kind_a', pa), kindCheck('kind_b', pb));
+  const between = (d.partitions ?? []).filter((q) => q.start >= pa.start + pa.length && q.start < pb.start);
+  if (pb.start < pa.start + pa.length) checks.push(chk('order', 'fail', T('並び', 'Order'), T(`#${b} は #${a} より前にあります`, `#${b} comes before #${a} on the disk`)));
+  else if (between.length) checks.push(chk('order', 'fail', T('並び', 'Order'), T(`#${a} と #${b} の間に ${between.map((q) => `#${q.number}`).join(', ')} があります`, `${between.map((q) => `#${q.number}`).join(', ')} lies between #${a} and #${b}`)));
+  else checks.push(chk('order', 'ok', T('並び', 'Order'), T(`#${b} は #${a} のすぐ後ろ`, `#${b} follows #${a}`)));
+  const need = bytes + files * (4096 + 1024), aFree = pa.volume?.free ?? 0;
+  checks.push(need > aFree
+    ? chk('space', 'fail', T('A の空き', 'Free space on A'), T(`#${b} のファイルに約 ${Math.ceil(need / MiB)} MiB 必要ですが、#${a} の空きは ${Math.floor(aFree / MiB)} MiB です`, `#${b}'s files need about ${Math.ceil(need / MiB)} MiB but #${a} has ${Math.floor(aFree / MiB)} MiB free`))
+    : chk('space', 'ok', T('A の空き', 'Free space on A'), T(`${Math.ceil(need / MiB)} MiB 必要 / 空き ${Math.floor(aFree / MiB)} MiB`, `${Math.ceil(need / MiB)} MiB needed / ${Math.floor(aFree / MiB)} MiB free`)));
+  const newLen = Math.floor((pb.start + pb.length - pa.start) / MiB) * MiB;
+  const steps = [
+    { n: 1, kind: 'move', partition: b, part_id: pb.id, src: '', to_partition: a, to_part_id: pa.id, dst: folder },
+    { n: 2, kind: 'delete', partition: b, part_id: pb.id },
+    { n: 3, kind: 'resize', partition: a, part_id: pa.id, new_length: newLen },
+  ];
+  return { event: 'plan', op: 'merge', disk: dn, steps, checks, files, bytes, problems: [], target: tgt(d), apply: false, ...blockedBy(checks) };
+}
+
+// the apply stream: a `step` start per step, file progress inside each move
+// (`resumeDone` steps are skipped, as `partmove resume` does)
+function smEvents(plan, resumeDone = 0, cut = null) {
+  const evs = [{ event: 'plan', ...plan, apply: true }];
+  const of = plan.steps.length;
+  const d = disk(plan.disk);
+  for (const s of plan.steps) {
+    if (s.n <= resumeDone) continue;
+    evs.push({ event: 'step', n: s.n, of, kind: s.kind, state: 'start' });
+    if (s.kind !== 'move') continue;
+    const r = ROOT_DIRS.find((x) => x.name === s.src);
+    const src = findPart(plan.disk, s.partition) ?? (d?.partitions ?? [])[0];
+    const total = r ? dirBytes(src, r) : plan.bytes || 180 * GiB;
+    const ft = r ? r.files : plan.files || 48211;
+    for (let i = 0; i <= 4; i++) {
+      evs.push({ event: 'progress', step: s.n, files: Math.round((ft * i) / 4), files_total: ft, done: Math.round((total * i) / 4), total, rate: 410 * MiB });
+      if (cut && cut.step === s.n && cut.i === i) return evs;
+    }
+  }
+  evs.push({ event: 'done', seconds: 734 });
+  return evs;
+}
+
+// what `partmove resume` reports for a split/merge journal: the steps, nothing measured
+function smResumePlan(j) {
+  return { event: 'plan', op: j.kind, disk: j.disk, steps: j.steps, checks: [], files: 0, bytes: 0, problems: [], target: tgt(disk(j.disk)), apply: true, resume: true, done_steps: j.done_steps };
+}
+
+function smRun(kind, plan) {
+  if (plan.blocked) return err(plan.blocked);
+  setJournal({ version: 1, exists: true, kind, disk: plan.disk, disk_guid: 'C0DE5A11-0005-4005-8005-000000000005', done_steps: 0, total_steps: plan.steps.length, steps: plan.steps });
+  simulate(kind, smEvents(plan), 12000);
+  at(12600, () => setJournal({ version: 1, exists: false }));
+  return P(null);
+}
+
 export function invoke(cmd, a = {}) {
   switch (cmd) {
     case 'app_info':
@@ -743,6 +910,11 @@ export function invoke(cmd, a = {}) {
         at(10600, () => setJournal({ version: 1, exists: false }));
         return P(null);
       }
+      if (j.kind === 'split' || j.kind === 'merge') {
+        simulate('resume', smEvents(smResumePlan(j), j.done_steps), 9000);
+        at(9600, () => setJournal({ version: 1, exists: false }));
+        return P(null);
+      }
       const plan = { event: 'plan', disk: j.disk, partition: 2, part_id: j.part_id, type_name: 'basic', length: j.length, from: j.from, to: j.to, direction: j.to > j.from ? 'right' : 'left', distance: Math.abs(j.to - j.from), chunk: 256 * MiB, aligned: true, target: disk(j.disk) };
       simulate('move', moveEvents(plan, true), 7000);
       at(7600, () => setJournal({ version: 1, exists: false }));
@@ -758,6 +930,17 @@ export function invoke(cmd, a = {}) {
     case 'plan_wipe': return wipePlanMock(a);
     case 'plan_recover': return recoverPlanMock(a);
     case 'plan_prop': return propPlanMock(a);
+    case 'list_root_dirs': return rootDirsMock(a);
+    case 'plan_split': return wrap(splitPlanSync(a));
+    case 'plan_merge': return wrap(mergePlanSync(a));
+    case 'run_split': {
+      const plan = splitPlanSync(a);
+      return typeof plan === 'string' ? err(plan) : smRun('split', plan);
+    }
+    case 'run_merge': {
+      const plan = mergePlanSync(a);
+      return typeof plan === 'string' ? err(plan) : smRun('merge', plan);
+    }
     case 'run_prop': {
       // one-shot apply: plan again then done
       return propPlanMock({ ...a, }).then((plan) => ({ ...plan, apply: true, done: true }));
@@ -933,6 +1116,13 @@ export function frozenEvents(kind) {
       { event: 'progress', phase: 'wipe', done: Math.round(total * 0.62), total, rate: 500 * MiB },
     ];
   }
+  if (kind === 'split') {
+    // Photos is on the new partition, Music half way
+    return smEvents(splitPlanSync({ disk: 5, partition: 1, opts: { dirs: ['Photos', 'Music'] } }), 0, { step: 4, i: 2 });
+  }
+  if (kind === 'merge') {
+    return smEvents(mergePlanSync({ disk: 5, a: 1, b: 2 }), 0, { step: 1, i: 3 });
+  }
   if (kind === 'recscan') {
     const total = 3 * GiB;
     return [{ event: 'progress', phase: 'scan', done: Math.round(total * 0.45), total, rate: 268435456 }];
@@ -964,6 +1154,7 @@ export function frozenDone(kind) {
     copy: { event: 'done', op: 'copy', seconds: 18.7 }, convert: { event: 'done', op: 'convert', seconds: 1.1 },
     wipe: { event: 'done', op: 'wipe', seconds: 22.4, verified: true, trim: null },
     recover: { event: 'done', op: 'recover', seconds: 0.8 },
+    split: { event: 'done', seconds: 734 }, merge: { event: 'done', seconds: 1260 },
   }[kind];
   if (short) return [short, { __exit: true, code: 0 }];
   if (kind === 'media') return [{ event: 'done', seconds: 96.3 }, { __exit: true, code: 0 }];

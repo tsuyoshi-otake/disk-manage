@@ -16,6 +16,7 @@
 mod fmt;
 mod vss;
 mod win;
+mod winfs;
 
 use partmove::alloc::{self, AllocJournal, AllocStore};
 use partmove::clone::{self, Extent, NtfsGeom};
@@ -23,7 +24,7 @@ use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::lang::t as tl;
 use partmove::support::{self, PartType, Style};
 use partmove::tr;
-use partmove::{attr, bitlocker, blockers, confirm, convert, copy, guid, json, media, pagefile, partops, preos, recover, resize, runlog, wipe};
+use partmove::{attr, bitlocker, blockers, confirm, convert, copy, fmove, guid, json, media, pagefile, partops, preos, recover, resize, runlog, splitmerge, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -105,6 +106,8 @@ fn main() {
         Some("journal") => cmd_journal(&args[1..]),
         Some("move") => cmd_move(&args[1..]),
         Some("allocate") => cmd_allocate(&args[1..]),
+        Some("split") => cmd_split(&args[1..]),
+        Some("merge") => cmd_merge(&args[1..]),
         Some("create") => cmd_create(&args[1..]),
         Some("copy") => cmd_copy(&args[1..]),
         Some("convert") => cmd_convert(&args[1..]),
@@ -155,6 +158,10 @@ fn main() {
                  partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) \
                  [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove convert <disk#> --to gpt|mbr [--apply] [--json] [--yes] [--log <file>]\n  \
+                 partmove split <disk#> <part#> --dir <folder> [--dir <folder>]... [--label <L>] [--letter <X> | --no-letter] \
+                 [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove merge <disk#> <into part#> <merged part#> \
+                 [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove letter <disk#> <partition#> (--set <X> | --remove) \
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
@@ -647,6 +654,26 @@ fn cmd_journal(args: &[String]) -> Result<(), String> {
         Err(e) => return Err(format!("{}: {e}", o.journal.display())),
     };
     match &text {
+        Some(t) if t.starts_with("kind=split") || t.starts_with("kind=merge") => match splitmerge::SmJournal::from_text(t) {
+            Ok(j) => {
+                let l = Disk::open(j.disk, false).and_then(|d| d.layout()).ok();
+                let num = |g: &guid::Guid| l.as_ref().and_then(|l| l.find_id(g)).map(|p| p.number);
+                if json::enabled() {
+                    json::emit(&json::sm_journal_doc(&j, &num));
+                } else {
+                    println!("journal {}: {} disk {}, step {}/{} done", o.journal.display(), j.kind.name(), j.disk, j.done, j.steps.len());
+                }
+            }
+            Err(e) => {
+                if json::enabled() {
+                    let mut o = json::doc();
+                    o.bool("exists", true).str("error", &e);
+                    json::emit(&o);
+                } else {
+                    println!("journal {} does not parse: {e}", o.journal.display());
+                }
+            }
+        },
         Some(t) if t.starts_with("kind=alloc") => match AllocJournal::from_text(t) {
             Ok(j) => {
                 if json::enabled() {
@@ -1891,6 +1918,9 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
         return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
     }
     let text = std::fs::read_to_string(&o.journal).map_err(|e| format!("{}: {e}", o.journal.display()))?;
+    if text.starts_with("kind=split") || text.starts_with("kind=merge") {
+        return resume_sm(splitmerge::SmJournal::from_text(&text)?, &o);
+    }
     if text.starts_with("kind=alloc") {
         return resume_alloc(AllocJournal::from_text(&text)?, &o);
     }
@@ -1930,6 +1960,391 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
     }
     confirm::gate("partmove", &[("target", &id)], &[plan])?;
     run(j, &o)
+}
+
+// ---- split / merge (#17) ----
+// The pure plans, the journal and the step runner are src/splitmerge.rs, the file
+// move is src/fmove.rs over winfs::WinFs. What is here: argument parsing, the
+// host facts (volumes, NTFS, protection status, folder scans, the shrink floor,
+// free space), the plan output, the gate, and the Windows side of each step.
+
+struct FileSmJournal<'a>(&'a Path);
+
+impl splitmerge::SmStore for FileSmJournal<'_> {
+    fn save(&mut self, j: &splitmerge::SmJournal) -> Result<(), String> {
+        write_journal(self.0, &j.to_text())
+    }
+    fn remove(&mut self) -> Result<(), String> {
+        std::fs::remove_file(self.0).map_err(|e| format!("remove journal: {e}"))
+    }
+}
+
+struct SmHostOps {
+    disk: u32,
+    fs: winfs::WinFs,
+}
+
+impl splitmerge::Ops for SmHostOps {
+    fn layout(&self) -> Result<engine::Layout, String> {
+        Disk::open(self.disk, false)?.layout()
+    }
+    fn resize(&mut self, part: &guid::Guid, new_len: u64) -> Result<(), String> {
+        let l = self.layout()?;
+        let p = l.find_id(part).ok_or("resize: partition gone")?;
+        win::resize_partition(self.disk, p.number, new_len)?;
+        runlog::note(&[format!("resized partition #{} to {new_len} bytes", p.number)]);
+        Ok(())
+    }
+    fn create(&mut self, part: &guid::Guid, start: u64, len: u64, label: &str, letter: Option<char>) -> Result<(), String> {
+        {
+            let d = Disk::open(self.disk, true)?;
+            let l = d.layout()?;
+            if l.find_id(part).is_none() {
+                let slot = partops::first_free_slot(&l.parts).ok_or("the GPT has no free entry")?;
+                d.create_partition(&win::NewPart { number: slot, start, length: len, ptype: guid::BASIC_DATA, id: *part, attrs: 0 })?;
+                runlog::note(&[format!("created partition #{slot}: {len} bytes at {start}")]);
+            }
+        }
+        let dev = win::wait_volume(self.disk, start)?.ok_or("partition created, but Windows never surfaced its volume")?;
+        // a crash between the entry and the format leaves a RAW volume: format it now.
+        // Nothing has moved yet at this point (moves start only after this step is done).
+        if win::volume_info(&dev).map(|(_, fs)| fs) != Some("NTFS".to_string()) {
+            fmt::format(&fmt_root(&dev), "NTFS", (!label.is_empty()).then_some(label), true, false, fmt_progress())?;
+            if !json::enabled() {
+                eprintln!();
+            }
+            runlog::note(&["formatted NTFS".to_string()]);
+        }
+        if let Some(c) = letter {
+            win::assign_letter(&dev, c)?;
+        }
+        Ok(())
+    }
+    fn delete(&mut self, part: &guid::Guid) -> Result<(), String> {
+        let d = Disk::open(self.disk, true)?;
+        let l = d.layout()?;
+        let p = l.find_id(part).ok_or("delete: partition gone")?.clone();
+        let vols = win::volumes()?;
+        if win::find_volume(&vols, self.disk, p.start).is_some() {
+            d.lock_volume(p.start, p.length)?;
+        }
+        d.delete_partition(&p.id)?;
+        runlog::note(&[format!("deleted partition #{}", p.number)]);
+        Ok(())
+    }
+    fn root(&self, part: &guid::Guid) -> Result<String, String> {
+        let l = self.layout()?;
+        let p = l.find_id(part).ok_or("partition gone")?;
+        let vols = win::volumes()?;
+        let v = win::find_volume(&vols, self.disk, p.start).ok_or(format!("partition #{} has no volume", p.number))?;
+        Ok(v.dev.trim_end_matches('\\').to_string())
+    }
+    fn fs(&mut self) -> &mut dyn fmove::Fs {
+        &mut self.fs
+    }
+}
+
+/// The mounted NTFS volume of `p`, as a `\\?\Volume{...}` root without the
+/// trailing backslash; a Fail check when there is none.
+fn ntfs_root(d: &Disk, p: &engine::Part, vols: &[win::Volume], id: &'static str, checks: &mut Vec<alloc::Check>) -> Option<String> {
+    use alloc::{Check, Status};
+    let Some(v) = win::find_volume(vols, d.number, p.start) else {
+        checks.push(Check::new(id, Status::Fail, tl("ファイルシステム", "File system"), tr!("#{} にボリュームがありません", "#{} has no volume", p.number)));
+        return None;
+    };
+    match win::volume_info(&v.dev) {
+        Some((_, fs)) if fs == "NTFS" => {
+            checks.push(Check::new(id, Status::Ok, tl("ファイルシステム", "File system"), format!("#{}: NTFS", p.number)));
+            Some(v.dev.trim_end_matches('\\').to_string())
+        }
+        other => {
+            checks.push(
+                Check::new(id, Status::Fail, tl("ファイルシステム", "File system"), tr!("#{} は {} です", "#{} is {}", p.number, other.map(|(_, f)| f).unwrap_or_else(|| "RAW".into())))
+                    .fix(tl("NTFS のパーティションだけを分割・結合できます", "only NTFS partitions can be split or merged")),
+            );
+            None
+        }
+    }
+}
+
+/// The scan's refusals as one Fail check (and the list for --json).
+fn problem_check(problems: &[winfs::Problem], checks: &mut Vec<alloc::Check>) -> Vec<(String, String)> {
+    use alloc::{Check, Status};
+    let list: Vec<(String, String)> = problems.iter().map(|p| (p.path.clone(), p.why.clone())).collect();
+    if problems.is_empty() {
+        checks.push(Check::new("files", Status::Ok, tl("移すファイル", "Files to move"), tl("すべて移せます", "all can be moved")));
+    } else {
+        let head: Vec<String> = problems.iter().take(5).map(|p| format!("{} ({})", p.path, p.why)).collect();
+        checks.push(
+            Check::new("files", Status::Fail, tl("移すファイル", "Files to move"), tr!("移せないファイルが {} 個あります: {}", "{} files cannot be moved: {}", problems.len(), head.join("; ")))
+                .fix(tl(
+                    "使用中のファイルは閉じてください。暗号化 (EFS)・ハードリンク・クラウドなどの特殊なファイルは、先に別の場所へ移してください",
+                    "close files that are in use; move special files (EFS-encrypted, hard links, cloud placeholders) elsewhere first",
+                )),
+        );
+    }
+    list
+}
+
+/// `partmove split <disk#> <part#> --dir <folder> [--dir …] [--label L] [--letter X | --no-letter]`.
+fn cmd_split(args: &[String]) -> Result<(), String> {
+    use alloc::{Check, Status};
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    if pos.len() != 2 {
+        return Err("need <disk#> <part#> --dir <folder> [--dir <folder>]…".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    let dirs: Vec<&str> = kv.iter().filter(|(k, _)| k == "--dir").map(|(_, v)| v.as_str()).collect();
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    if o.journal.exists() {
+        return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+    }
+    check_system_disk(disk, &o)?;
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?.clone();
+    let vols = win::volumes()?;
+    let mut checks = Vec::new();
+    let (st, extra) = part_status(&d, &p, &vols);
+    checks.extend(extra);
+    if st.running_windows {
+        checks.push(
+            Check::new("windows", Status::Fail, tl("実行中の Windows", "Running Windows"), tl("実行中の Windows のパーティションは分割できません", "the running Windows' partition cannot be split"))
+                .fix(tl("データ パーティションを指定してください", "pick a data partition")),
+        );
+    }
+    let root = ntfs_root(&d, &p, &vols, "fs", &mut checks);
+    let letters: Vec<String> = root.as_deref().map(win::volume_letters).unwrap_or_default();
+    // --dir takes "D:\Photos" (a letter of this partition) or "Photos" (from its root)
+    let mut folders = Vec::new();
+    let mut problems = Vec::new();
+    for raw in &dirs {
+        let rel = match raw.split_once(':') {
+            Some((drive, rest)) => {
+                if !letters.iter().any(|l| l.eq_ignore_ascii_case(&format!("{drive}:"))) {
+                    return Err(format!("{raw} is not on partition #{pnum}"));
+                }
+                rest.trim_matches('\\').to_string()
+            }
+            None => raw.trim_matches('\\').to_string(),
+        };
+        if let Some(r) = &root {
+            let full = fmove::join(r, &rel);
+            if rel.is_empty() || !std::fs::metadata(&full).map(|m| m.is_dir()).unwrap_or(false) {
+                return Err(format!("{raw}: not a folder on partition #{pnum}"));
+            }
+            let (entries, probs) = winfs::scan(&full, &[])?;
+            problems.extend(probs);
+            folders.push(splitmerge::Folder { rel, tally: fmove::tally(&entries) });
+        }
+    }
+    let list = problem_check(&problems, &mut checks);
+    let (min_len, cluster) = match &root {
+        Some(r) => (win::partition_supported_size(disk, pnum).map(|(min, _)| min).unwrap_or(p.length), winfs::space(r)?.1),
+        None => (p.length, 4096),
+    };
+    let letter = if kv.iter().any(|(k, _)| k == "--no-letter") {
+        None
+    } else if let Some(v) = get("--letter") {
+        let c = v.trim_end_matches(':').chars().next().filter(|c| c.is_ascii_alphabetic() && v.trim_end_matches(':').len() == 1).ok_or("bad --letter")?.to_ascii_uppercase();
+        if !win::free_letters().contains(&c) {
+            return Err(format!("drive letter {c}: is in use"));
+        }
+        Some(c)
+    } else {
+        win::free_letters().into_iter().find(|&c| c >= 'D')
+    };
+    let label = get("--label").map(str::to_string).unwrap_or_else(|| {
+        folders.first().map(|f| f.rel.rsplit('\\').next().unwrap_or("").chars().take(32).collect()).unwrap_or_default()
+    });
+    let new_id = win::new_guid()?;
+    let mut plan = splitmerge::plan_split(&l, pnum, &folders, min_len, cluster, new_id, &label, letter);
+    plan.checks.splice(0..0, checks);
+    sm_finish(disk, &d, &l, plan, &list, &o, &format!("split disk {disk}: folders of #{pnum} to a new partition"))
+}
+
+/// `partmove merge <disk#> <A#> <B#>`: B's files into `A:\_merged_<label>`, B deleted, A extended.
+fn cmd_merge(args: &[String]) -> Result<(), String> {
+    use alloc::{Check, Status};
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    if pos.len() != 3 {
+        return Err("need <disk#> <into part#> <merged part#>".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let a: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    let b: u32 = pos[2].parse().map_err(|_| "bad partition number")?;
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    if o.journal.exists() {
+        return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+    }
+    check_system_disk(disk, &o)?;
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let pa = l.find_num(a).ok_or(format!("partition {a} not found"))?.clone();
+    let pb = l.find_num(b).ok_or(format!("partition {b} not found"))?.clone();
+    let vols = win::volumes()?;
+    let mut checks = Vec::new();
+    // B is deleted: delete's whole protection matrix applies (running Windows, the boot
+    // ESP, pagefile, BitLocker, …). A only grows and receives files.
+    let (st_b, extra) = part_status(&d, &pb, &vols);
+    checks.extend(extra);
+    checks.extend(partops::protect_checks(partops::Op::Delete, &pb.ptype, &st_b, false));
+    let ra = ntfs_root(&d, &pa, &vols, "fs_a", &mut checks);
+    let rb = ntfs_root(&d, &pb, &vols, "fs_b", &mut checks);
+    let (mut used, mut problems) = (fmove::Tally::default(), Vec::new());
+    if let Some(r) = &rb {
+        let (entries, probs) = winfs::scan(r, splitmerge::ROOT_SKIP)?;
+        used = fmove::tally(&entries);
+        problems = probs;
+    }
+    let list = problem_check(&problems, &mut checks);
+    let (a_free, cluster) = match &ra {
+        Some(r) => winfs::space(r)?,
+        None => (0, 4096),
+    };
+    // `_merged_<B's label>`, numbered on when A already has one
+    let label = rb.as_deref().and_then(win::volume_info).map(|(lab, _)| lab).unwrap_or_default();
+    let base = splitmerge::merged_name(&label, b);
+    let folder = match &ra {
+        Some(r) => (1..)
+            .map(|i| if i == 1 { base.clone() } else { format!("{base}_{i}") })
+            .find(|n| !Path::new(&fmove::join(r, n)).exists())
+            .unwrap_or(base),
+        None => base,
+    };
+    if ra.is_some() {
+        checks.push(Check::new("folder", Status::Ok, tl("移し先", "Destination"), tr!("#{a} の \\{folder}", "\\{folder} on #{a}")));
+    }
+    let mut plan = splitmerge::plan_merge(&l, a, b, &folder, a_free, used, cluster);
+    plan.checks.splice(0..0, checks);
+    sm_finish(disk, &d, &l, plan, &list, &o, &format!("merge disk {disk}: #{b} into #{a} (\\{folder})"))
+}
+
+fn sm_num(l: &engine::Layout) -> impl Fn(&guid::Guid) -> Option<u32> + '_ {
+    move |g| l.find_id(g).map(|p| p.number)
+}
+
+fn sm_desc(s: &splitmerge::Step, l: &engine::Layout) -> String {
+    use splitmerge::Step;
+    let n = |g: &guid::Guid| l.find_id(g).map(|p| format!("#{}", p.number)).unwrap_or_else(|| "(new)".into());
+    match s {
+        Step::Resize { part, new_len } => tr!("{} を {} にする", "resize {} to {}", n(part), mib(*new_len)),
+        Step::Create { start, len, label, letter, .. } => tr!(
+            "新しい NTFS パーティション {} ({} 位置 {}) を作り、{} にする",
+            "create a new NTFS partition {} ({} at {}), {}",
+            if label.is_empty() { "-".to_string() } else { label.clone() },
+            mib(*len),
+            mib(*start),
+            letter.map(|c| format!("{c}:")).unwrap_or_else(|| tl("ドライブ文字なし", "no drive letter").into())
+        ),
+        Step::Move { from, src, to, dst } => {
+            tr!("{}:\\{} のファイルを {}:\\{} へ移す", "move the files of {}:\\{} to {}:\\{}", n(from), src, n(to), dst)
+        }
+        Step::Delete { part } => tr!("{} を削除する", "delete {}", n(part)),
+    }
+}
+
+/// Plan output, the dry-run stop, the gate, then the run.
+fn sm_finish(disk: u32, d: &Disk, l: &engine::Layout, plan: splitmerge::Plan, problems: &[(String, String)], o: &Opts, plan_line: &str) -> Result<(), String> {
+    let id = d.identity();
+    if json::enabled() {
+        json::emit(&json::sm_plan(disk, &plan, &sm_num(l), problems, &id, o.apply, None));
+    } else {
+        println!("{plan_line}");
+        for (i, s) in plan.steps.iter().enumerate() {
+            println!("  {}. {}", i + 1, sm_desc(s, l));
+        }
+        println!("  {} files, {}", plan.total.files, mib(plan.total.bytes));
+        print_checks(&plan.checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], &[plan_line.to_string()])?;
+    let j = splitmerge::SmJournal { kind: plan.kind, disk, disk_guid: plan.disk_guid, steps: plan.steps, done: 0 };
+    // the journal exists before the first step, so a crash anywhere is resumable
+    write_journal(&o.journal, &j.to_text())?;
+    run_sm(j, o)
+}
+
+fn run_sm(j: splitmerge::SmJournal, o: &Opts) -> Result<(), String> {
+    let total = j.steps.len() as u64;
+    let mut ops = SmHostOps { disk: j.disk, fs: winfs::WinFs::new()? };
+    let t0 = std::time::Instant::now();
+    let cur = std::cell::Cell::new(0u64);
+    let last = std::cell::Cell::new(std::time::Instant::now());
+    let mut on_step = |n: u32, s: &splitmerge::Step| {
+        cur.set(n as u64);
+        if json::enabled() {
+            json::emit(&json::sm_step(n as u64, total, s, false));
+        } else {
+            eprintln!("step {n}/{total}: {:?}", s);
+        }
+        runlog::note(&[format!("step {n}/{total}: {s:?}")]);
+    };
+    let mut on_progress = |done: fmove::Tally, all: fmove::Tally| {
+        if done != all && last.get().elapsed().as_millis() < 250 {
+            return;
+        }
+        last.set(std::time::Instant::now());
+        let rate = (done.bytes as f64 / t0.elapsed().as_secs_f64().max(0.001)) as u64;
+        if json::enabled() {
+            json::emit(&json::sm_progress(cur.get(), done.files, all.files, done.bytes, all.bytes, rate));
+        } else {
+            eprint!("\r{}/{} files  {} / {}   ", done.files, all.files, mib(done.bytes), mib(all.bytes));
+        }
+    };
+    let r = splitmerge::run(&mut FileSmJournal(&o.journal), &mut ops, j, splitmerge::Crash { step: o.crash_after }, &mut on_step, &mut on_progress);
+    if !json::enabled() {
+        eprintln!();
+    }
+    r?;
+    if json::enabled() {
+        json::emit(&json::alloc_done(t0.elapsed().as_secs()));
+    } else {
+        println!("done in {}s", t0.elapsed().as_secs());
+    }
+    Ok(())
+}
+
+/// `resume` on a split/merge journal: show what is left, gate, run.
+fn resume_sm(j: splitmerge::SmJournal, o: &Opts) -> Result<(), String> {
+    check_system_disk(j.disk, o)?;
+    let d = Disk::open(j.disk, false)?;
+    let l = d.layout()?;
+    splitmerge::validate(&j, &l)?;
+    let id = d.identity();
+    let plan = splitmerge::Plan { kind: j.kind, disk_guid: j.disk_guid, steps: j.steps.clone(), checks: Vec::new(), total: fmove::Tally::default() };
+    let line = format!("resume {} on disk {}: step {}/{}", j.kind.name(), j.disk, j.done + 1, j.steps.len());
+    if json::enabled() {
+        json::emit(&json::sm_plan(j.disk, &plan, &sm_num(&l), &[], &id, o.apply, Some(j.done)));
+    } else {
+        println!("{line}");
+        for (i, s) in j.steps.iter().enumerate() {
+            println!("  {}. {}{}", i + 1, sm_desc(s, &l), if i < j.done { " (done)" } else { "" });
+        }
+        print!("{}", id.render("target"));
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], &[line])?;
+    drop(d);
+    run_sm(j, o)
 }
 
 fn check_system_disk(disk: u32, o: &Opts) -> Result<(), String> {
