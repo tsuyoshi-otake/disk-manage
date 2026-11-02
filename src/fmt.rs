@@ -104,12 +104,14 @@ fn wide(s: &str) -> Vec<u16> {
 /// itself) as `fs` ("NTFS" | "FAT32" | "EXFAT"), quick or full. `removable` picks the
 /// FMIFS media flag. Calls `progress(0..100)` as the driver reports, then resolves the
 /// DONE callback's verdict.
+/// `cluster` = bytes per allocation unit, or 0 for the fs driver's default.
 pub fn format(
     root: &str,
     fs: &str,
     label: Option<&str>,
     quick: bool,
     removable: bool,
+    cluster: u32,
     progress: impl FnMut(u32) + 'static,
 ) -> Result<(), String> {
     let fs = match fs.to_ascii_uppercase().as_str() {
@@ -133,7 +135,7 @@ pub fn format(
             fsn.as_ptr(),
             lab.as_ref().map_or(null(), |l| l.as_ptr()),
             quick as u8,
-            0, // cluster size 0: the fs picks its default
+            cluster, // 0: the fs picks its default
             on_cmd,
         );
     }

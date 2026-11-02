@@ -44,6 +44,10 @@ $expect = [ordered]@{
     BugNoVerify       = 'FileMove', 'NoLoss'            # a silently bad copy published, then the source deleted
     BugDeleteFirst    = 'FileMove', 'NoLoss'            # the source deleted before the copy is published
     BugInPlace        = 'FileMove', 'NeverRefused'      # copying under the final name: a torn copy blocks the rerun
+    ReclusterSafe     = 'Recluster', $null
+    ReclusterDefended = 'Recluster', $null              # a lying stage journal: the pre-format re-tally refuses, NoLoss holds
+    BugJournalEarly   = 'Recluster', 'NoLoss'           # staging journaled early with no re-tally: format erases P
+    BugWipeStage      = 'Recluster', 'NoLoss'           # the stage dropped while a file exists only there
 }
 $known = Get-ChildItem $PSScriptRoot -Filter *.cfg | ForEach-Object BaseName
 $unlisted = $known | Where-Object { -not $expect.Contains($_) }

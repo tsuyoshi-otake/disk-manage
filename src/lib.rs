@@ -60,6 +60,7 @@ pub mod runlog;
 pub mod fmove;
 /// `split` / `merge` (#17): plans, the journal and the step runner
 pub mod splitmerge;
+pub mod recluster;
 /// the message language, ja or en (#64)
 pub mod lang;
 /// the `--json` machine interface used by the GUI (docs/json-protocol.md)
