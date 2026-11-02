@@ -673,16 +673,68 @@ const K256: [u32; 64] = [
     0xc67178f2,
 ];
 
-fn sha256(data: &[u8]) -> [u8; 32] {
-    let mut h: [u32; 8] =
-        [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19];
-    let mut msg = data.to_vec();
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
+/// Streaming SHA-256: `update` any number of times, then `finish`.
+#[derive(Clone)]
+pub struct Sha256 {
+    h: [u32; 8],
+    buf: [u8; 64],
+    fill: usize,
+    len: u64,
+}
+
+impl Default for Sha256 {
+    fn default() -> Self {
+        Sha256 {
+            h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19],
+            buf: [0; 64],
+            fill: 0,
+            len: 0,
+        }
     }
-    msg.extend_from_slice(&(data.len() as u64).wrapping_mul(8).to_be_bytes());
-    for block in msg.chunks_exact(64) {
+}
+
+impl Sha256 {
+    pub fn update(&mut self, mut data: &[u8]) {
+        self.len = self.len.wrapping_add(data.len() as u64);
+        if self.fill > 0 {
+            let n = (64 - self.fill).min(data.len());
+            self.buf[self.fill..self.fill + n].copy_from_slice(&data[..n]);
+            self.fill += n;
+            data = &data[n..];
+            if self.fill < 64 {
+                return;
+            }
+            let b = self.buf;
+            self.block(&b);
+            self.fill = 0;
+        }
+        let mut blocks = data.chunks_exact(64);
+        for b in &mut blocks {
+            self.block(b.try_into().unwrap());
+        }
+        let rest = blocks.remainder();
+        self.buf[..rest.len()].copy_from_slice(rest);
+        self.fill = rest.len();
+    }
+
+    pub fn finish(mut self) -> [u8; 32] {
+        let bits = self.len.wrapping_mul(8);
+        let mut pad = vec![0x80u8];
+        while (self.fill + pad.len()) % 64 != 56 {
+            pad.push(0);
+        }
+        pad.extend_from_slice(&bits.to_be_bytes());
+        self.update(&pad);
+        debug_assert_eq!(self.fill, 0);
+        let mut out = [0u8; 32];
+        for (i, v) in self.h.iter().enumerate() {
+            out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
+        }
+        out
+    }
+
+    fn block(&mut self, block: &[u8; 64]) {
+        let h = &mut self.h;
         let mut w = [0u32; 64];
         for (i, b) in block.chunks_exact(4).enumerate() {
             w[i] = u32::from_be_bytes(b.try_into().unwrap());
@@ -718,11 +770,12 @@ fn sha256(data: &[u8]) -> [u8; 32] {
             *v = v.wrapping_add(x);
         }
     }
-    let mut out = [0u8; 32];
-    for (i, v) in h.iter().enumerate() {
-        out[i * 4..i * 4 + 4].copy_from_slice(&v.to_be_bytes());
-    }
-    out
+}
+
+pub fn sha256(data: &[u8]) -> [u8; 32] {
+    let mut s = Sha256::default();
+    s.update(data);
+    s.finish()
 }
 
 fn sha256_hex(data: &[u8]) -> String {
@@ -781,6 +834,28 @@ mod tests {
             sha256_hex(b"abcdbcdecdefdefgefghfghighijhijkijkljklmklmnlmnomnopnopq"),
             "248d6a61d20638b8e5c026930c3e6039a33ce45964ff2167f6ecedd419db06c1"
         );
+        // one million 'a's (FIPS 180-2 vector), fed in uneven pieces
+        let mut s = Sha256::default();
+        let mega = vec![b'a'; 1_000_000];
+        let mut rest = &mega[..];
+        for n in [1usize, 63, 64, 65, 127, 4096, 1].iter().cycle() {
+            if rest.is_empty() {
+                break;
+            }
+            let k = (*n).min(rest.len());
+            s.update(&rest[..k]);
+            rest = &rest[k..];
+        }
+        let hex: String = s.finish().iter().map(|b| format!("{b:02x}")).collect();
+        assert_eq!(hex, "cdc76e5c9914fb9281a1c7e284d73e67f1809a48a497200e046d39ccc7112cd0");
+        // every split point of a 200-byte message agrees with the one-shot hash
+        let msg: Vec<u8> = (0..200u8).collect();
+        for cut in 0..=msg.len() {
+            let mut s = Sha256::default();
+            s.update(&msg[..cut]);
+            s.update(&msg[cut..]);
+            assert_eq!(s.finish(), sha256(&msg), "cut at {cut}");
+        }
     }
 
     #[test]

@@ -618,13 +618,7 @@ pub fn prop_args(disk: u32, partition: u32, op: &PropOp, apply: bool, allow_syst
     let p = partition.to_string();
     let a = match op {
         PropOp::Letter { set } => match set {
-            Some(l) => {
-                let l = l.trim_end_matches(':');
-                if l.len() != 1 || !l.as_bytes()[0].is_ascii_alphabetic() {
-                    return Err("bad drive letter".into());
-                }
-                vec!["letter".into(), d, p, "--set".into(), l.to_ascii_uppercase()]
-            }
+            Some(l) => vec!["letter".into(), d, p, "--set".into(), one_letter(l)?],
             None => vec!["letter".into(), d, p, "--remove".into()],
         },
         PropOp::Label { label } => vec!["label".into(), d, p, label.clone()],
@@ -643,6 +637,78 @@ pub fn prop_args(disk: u32, partition: u32, op: &PropOp, apply: bool, allow_syst
         }
     };
     Ok(tail(a, apply, allow_system))
+}
+
+/// `partmove split` options (from the split wizard).
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct SplitOpts {
+    /// root folder names of the source partition, moved to the new one
+    pub dirs: Vec<String>,
+    pub label: Option<String>,
+    /// --letter X for the new partition; None + no_letter false = auto
+    pub letter: Option<String>,
+    #[serde(rename = "noLetter")]
+    pub no_letter: bool,
+}
+
+/// One drive letter, as "X", "x" or "X:", to its uppercase letter.
+fn one_letter(l: &str) -> Result<String, String> {
+    let l = l.trim_end_matches(':');
+    if l.len() != 1 || !l.as_bytes()[0].is_ascii_alphabetic() {
+        return Err("bad drive letter".into());
+    }
+    Ok(l.to_ascii_uppercase())
+}
+
+/// `partmove split <disk> <part> --dir <name>... [--label L] [--letter X | --no-letter] --journal <file>`
+///
+/// The wizard only offers root folders, so each dir must be one plain path component; the CLI
+/// resolves it against the partition's root.
+pub fn split_args(disk: u32, partition: u32, o: &SplitOpts, journal: &Path, apply: bool, allow_system: bool) -> Result<Vec<String>, String> {
+    if o.dirs.is_empty() {
+        return Err("split needs at least one folder".into());
+    }
+    let mut a = vec!["split".into(), disk.to_string(), partition.to_string()];
+    for d in &o.dirs {
+        if d.is_empty() || d == "." || d == ".." || d.contains(['\\', '/', ':']) {
+            return Err(format!("bad folder name: {d:?}"));
+        }
+        a.extend(["--dir".into(), d.clone()]);
+    }
+    if let Some(l) = o.label.as_deref().filter(|l| !l.is_empty()) {
+        a.extend(["--label".into(), l.into()]);
+    }
+    if let Some(l) = &o.letter {
+        a.extend(["--letter".into(), one_letter(l)?]);
+    } else if o.no_letter {
+        a.push("--no-letter".into());
+    }
+    a.extend(["--journal".into(), path_arg(journal)]);
+    Ok(tail(a, apply, allow_system))
+}
+
+/// `partmove merge <disk> <a> <b> --journal <file>`: B's files move into A, B is deleted, A grows.
+pub fn merge_args(disk: u32, a: u32, b: u32, journal: &Path, apply: bool, allow_system: bool) -> Vec<String> {
+    tail(
+        vec!["merge".into(), disk.to_string(), a.to_string(), b.to_string(), "--journal".into(), path_arg(journal)],
+        apply,
+        allow_system,
+    )
+}
+
+/// "X:\" for a volume letter given as "X" or "X:".
+pub fn drive_root(letter: &str) -> Result<String, String> {
+    Ok(format!("{}:\\", one_letter(letter)?))
+}
+
+/// Whether a root directory is offered in the split folder list: never the volume's own
+/// metadata folders, nor hidden+system ones (Windows' protected folders).
+pub fn offer_root_dir(name: &str, attrs: u32) -> bool {
+    const HIDDEN: u32 = 0x2;
+    const SYSTEM: u32 = 0x4;
+    let meta = ["System Volume Information", "$RECYCLE.BIN"].iter().any(|m| name.eq_ignore_ascii_case(m));
+    !meta && attrs & (HIDDEN | SYSTEM) != (HIDDEN | SYSTEM)
 }
 
 #[cfg(test)]
@@ -1124,5 +1190,60 @@ mod tests {
         );
         assert!(prop_args(0, 3, &PropOp::SetAttr { hidden: None, read_only: None, no_automount: None }, false, false).is_err());
         assert!(prop_args(0, 3, &PropOp::Letter { set: Some("AB".into()) }, false, false).is_err());
+    }
+
+    const J: &str = r"C:\ProgramData\disk-manage\partmove.journal";
+
+    fn argv(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn split_argv() {
+        let o = SplitOpts { dirs: vec!["Photos".into(), "My Videos".into()], label: Some("Media".into()), letter: Some("m:".into()), no_letter: false };
+        assert_eq!(
+            split_args(4, 2, &o, &jpath(), true, true).unwrap(),
+            argv(&["split", "4", "2", "--dir", "Photos", "--dir", "My Videos", "--label", "Media", "--letter", "M",
+                "--journal", J, "--allow-system-disk", "--apply", "--yes", "--json"])
+        );
+        let o = SplitOpts { dirs: vec!["-x".into()], label: Some(String::new()), letter: None, no_letter: true };
+        // a dash-led name is still a value: parse_opts takes the word after --dir unconditionally
+        assert_eq!(
+            split_args(4, 2, &o, &jpath(), false, false).unwrap(),
+            argv(&["split", "4", "2", "--dir", "-x", "--no-letter", "--journal", J, "--json"])
+        );
+        assert!(split_args(4, 2, &SplitOpts::default(), &jpath(), false, false).is_err());
+        for bad in ["", ".", "..", r"a\b", "a/b", "C:x"] {
+            let o = SplitOpts { dirs: vec![bad.into()], ..Default::default() };
+            assert!(split_args(4, 2, &o, &jpath(), false, false).is_err(), "{bad:?}");
+        }
+        let o = SplitOpts { dirs: vec!["a".into()], letter: Some("MN".into()), ..Default::default() };
+        assert!(split_args(4, 2, &o, &jpath(), false, false).is_err());
+    }
+
+    #[test]
+    fn merge_argv() {
+        assert_eq!(
+            merge_args(5, 1, 2, &jpath(), false, false),
+            argv(&["merge", "5", "1", "2", "--journal", J, "--json"])
+        );
+        assert_eq!(
+            merge_args(5, 1, 2, &jpath(), true, true),
+            argv(&["merge", "5", "1", "2", "--journal", J, "--allow-system-disk", "--apply", "--yes", "--json"])
+        );
+    }
+
+    #[test]
+    fn root_dirs() {
+        assert_eq!(drive_root("i:").unwrap(), r"I:\");
+        assert_eq!(drive_root("D").unwrap(), r"D:\");
+        assert!(drive_root("").is_err());
+        assert!(drive_root("12").is_err());
+        assert!(offer_root_dir("Photos", 0x10));
+        assert!(offer_root_dir("Hidden only", 0x12));
+        assert!(offer_root_dir("System only", 0x14));
+        assert!(!offer_root_dir("Protected", 0x16));
+        assert!(!offer_root_dir("system volume information", 0x10));
+        assert!(!offer_root_dir("$Recycle.Bin", 0x10));
     }
 }

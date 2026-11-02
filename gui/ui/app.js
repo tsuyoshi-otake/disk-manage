@@ -9,6 +9,7 @@ import { cloneScreen, moveScreen, runScreen, doneScreen, placementIntervals, mov
 import { allocScreen, stepLabel } from './alloc.js';
 import { createScreen, deleteScreen, formatScreen, resizeScreen, copyScreen, convertScreen, wipeScreen, recoverScreen } from './ops.js';
 import { mediaScreen } from './media.js';
+import { splitScreen, mergeScreen, smStepLabel, isSmOp, splitWhy, mergeWhyA, mergeNext } from './splitmerge.js';
 import { DISKS as _mockDisks, frozenEvents, frozenDone, setJournal, setPreos } from './mock.js';
 
 // index.html's splash is static Japanese, and the CSP (default-src 'self') rules out
@@ -28,6 +29,7 @@ const state = {
   // the per-partition/disk flows opened from the action bar (#11-#18)
   create: null, delete: null, format: null, resize: null,
   copy: null, convert: null, wipe: null, recover: null,
+  split: null, merge: null,
   media: null,
   run: null,
 };
@@ -84,7 +86,7 @@ function parseHash() {
 
 const MiB = 1 << 20;
 const KNOWN = new Set(['home', 'clone', 'move', 'alloc', 'resume', 'logs', 'media',
-  'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover']);
+  'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover', 'split', 'merge']);
 
 function render() {
   const { path, mods } = parseHash();
@@ -112,7 +114,7 @@ function render() {
     if (sub === 'run') el = runScreen(ensureRun('resume'));
     else if (sub === 'done') el = doneScreen(ensureDone('resume'));
     else el = resumeScreen(ctx);
-  } else if (['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe'].includes(root)) {
+  } else if (['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'split', 'merge'].includes(root)) {
     ensureOpState(root);
     // preview of the whole-disk wipe (and its stronger confirm)
     if (root === 'wipe' && mods.has('whole') && state.wipe.partition != null) { state.wipe.partition = null; state.wipe.plan = null; }
@@ -152,6 +154,7 @@ function render() {
 const OP_SCREENS = {
   create: createScreen, delete: deleteScreen, format: formatScreen, resize: resizeScreen,
   copy: copyScreen, convert: convertScreen, wipe: wipeScreen, recover: recoverScreen,
+  split: splitScreen, merge: mergeScreen,
 };
 
 // direct navigation (screenshots, reload): fabricate a sane default selection
@@ -185,6 +188,18 @@ function ensureOpState(root) {
     state.convert = { disk: d?.number, to: d?.style === 'gpt' ? 'mbr' : 'gpt', plan: null };
   } else if (root === 'recover') {
     state.recover = { disk: dataDisk?.number, deep: false, candidates: null, scanned: false, pick: null, plan: null };
+  } else if (root === 'split' || root === 'merge') {
+    // the first eligible partition, data disks before the system disk
+    const why = root === 'split' ? splitWhy : mergeWhyA;
+    const order = [...disks].sort((x, y) => (x.system ? 1 : 0) - (y.system ? 1 : 0));
+    let d = null, p = null;
+    for (const x of order) {
+      p = x.error ? null : (x.partitions ?? []).find((q) => !why(x, q));
+      if (p) { d = x; break; }
+    }
+    state[root] = root === 'split'
+      ? { disk: d?.number ?? null, partition: p?.number ?? null, dirs: [], label: '', letter: 'auto', plan: null }
+      : { disk: d?.number ?? null, a: p?.number ?? null, b: (d && p ? mergeNext(d, p)?.number : null) ?? null, plan: null };
   }
 }
 
@@ -250,7 +265,15 @@ function handleRunEvent(ev) {
     case 'plan':
       r.plan = ev;
       r.stepText = T('計画を確認しています', 'Checking the plan');
-      if (ev.steps) {
+      if (ev.steps && isSmOp(ev.op)) {
+        // split / merge (and their resume): one row per step, bytes per move step
+        const dd = state.disks?.find((x) => x.number === (ev.disk ?? state.journal?.disk));
+        r.parts = ev.steps.map((s) => ({
+          index: s.n, step: true, label: smStepLabel(s, dd), total: 0, done: 0,
+          state: ev.done_steps && s.n <= ev.done_steps ? 'done' : 'pending',
+        }));
+        r.overall.total = ev.bytes ?? 0;
+      } else if (ev.steps) {
         // allocate / alloc-resume plan: one row per composite step
         const dnum = ev.disk ?? state.journal?.disk;
         const dd = state.disks?.find((x) => x.number === dnum);
@@ -287,7 +310,10 @@ function handleRunEvent(ev) {
       r.stepText = T(`VSS スナップショットを作成中 (ボリューム ${ev.volumes}、ライター ${ev.writers})`, `Creating the VSS snapshot (${ev.volumes} volumes, ${ev.writers} writers)`);
       break;
     case 'step': {
-      if (ev.total == null) {
+      // allocate / split / merge number their steps (rows made from the plan);
+      // the small ops name a stage instead
+      const indexed = ev.n != null && r.parts.some((p) => p.step && p.index === ev.n);
+      if (!indexed) {
         // create/delete/convert/wipe/recover: a named stage, no byte counter
         const pt = { index: `s-${ev.name}`, step: true, label: ev.name, total: 0, done: 0, state: ev.state === 'done' ? 'done' : 'active' };
         const prev = r.parts.findIndex((p) => p.index === pt.index);
@@ -295,11 +321,14 @@ function handleRunEvent(ev) {
       } else {
         const pt = r.parts.find((p) => p.index === ev.n);
         if (pt) pt.state = ev.state === 'done' ? 'done' : 'active';
+        // split/merge only announce a step's start: the ones before it are finished
+        for (const p of r.parts) if (p.step && p.index < ev.n && p.state !== 'done') { p.state = 'done'; p.done = p.total; }
       }
       const dnum = r.plan?.disk ?? state.journal?.disk;
       const dd = state.disks?.find((x) => x.number === dnum);
       const s = (r.plan?.steps ?? []).find((x) => x.n === ev.n);
-      r.stepText = ev.name ? ev.name : s ? `${ev.n}/${ev.of}: ${stepLabel(s, dd)}` : T(`ステップ ${ev.n}/${ev.of}`, `Step ${ev.n}/${ev.of}`);
+      const sl = s && (isSmOp(r.plan?.op) ? smStepLabel(s, dd) : stepLabel(s, dd));
+      r.stepText = ev.name ? ev.name : s ? `${ev.n}/${ev.of}: ${sl}` : T(`ステップ ${ev.n}/${ev.of}`, `Step ${ev.n}/${ev.of}`);
       break;
     }
     case 'candidates':
@@ -323,7 +352,17 @@ function handleRunEvent(ev) {
       r.stepText = T('起動時実行を予約しました', 'Boot-time run scheduled');
       break;
     case 'progress':
-      if (r.kind === 'alloc' || (ev.step != null && r.parts.some((p) => p.step))) {
+      if (ev.files_total != null && ev.step != null) {
+        // split / merge file move: bytes of this move step; the overall bar sums
+        // the move steps (the plan's `bytes`, unknown on a resume until each step runs)
+        const pt = r.parts.find((p) => p.index === ev.step);
+        if (pt) { pt.done = ev.done; pt.total = ev.total ?? pt.total; pt.state = 'active'; }
+        const sum = (k) => r.parts.reduce((a, p) => a + (p[k] ?? 0), 0);
+        r.overall.done = sum('done');
+        r.overall.total = Math.max(r.plan?.bytes ?? 0, sum('total'));
+        r.rate = ev.rate ?? r.rate;
+        r.stepText = `${pt?.label ?? `#${ev.step}`} — ${S.sm.filesNow(ev.files, ev.files_total)}`;
+      } else if (r.kind === 'alloc' || (ev.step != null && r.parts.some((p) => p.step))) {
         const pt = r.parts.find((p) => p.index === ev.step);
         if (pt) { pt.done = ev.done; pt.total = ev.total ?? pt.total; pt.state = 'active'; }
         r.overall.done = ev.overall_done ?? r.overall.done;
@@ -386,7 +425,7 @@ function handleRunExit(ev) {
 function rerenderIfRun() {
   const root = ctx.route.split('/')[0];
   if (['clone', 'move', 'alloc', 'resume', 'media',
-    'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover'].includes(root)) render();
+    'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover', 'split', 'merge'].includes(root)) render();
 }
 
 // ---------- shell ----------
@@ -396,12 +435,12 @@ const NAV = [
   { key: 'clone', route: 'clone/source', ic: 'migrate', label: () => S.nav.clone, g: T('システムディスクを別のディスクへ丸ごと複製します (OS の SSD 移行)。', 'Clones the whole system disk to another disk (migrating the OS to an SSD).') },
   { key: 'move', route: 'move/disk', ic: 'move', label: () => S.nav.move, g: T('パーティションを同じディスク上の別の位置へずらします (例: C: を広げるため回復を後ろへ)。', 'Shifts a partition to another position on the same disk (e.g. recovery toward the end to extend C:).') },
   { key: 'alloc', route: 'alloc/target', ic: 'resize', label: () => S.nav.alloc, g: T('後ろのパーティションから空きを移して C: などを大きくします (空き領域の割り当て)。', 'Grows C: or another partition with space from a partition after it (free space allocation).') },
+  // a fresh start each time: the plan is cached in the flow's state
+  { key: 'split', route: 'split/disk', ic: 'split', label: () => S.nav.split, g: T('NTFS パーティションのフォルダを、そのパーティションを縮小して作った新しいパーティションへ切り出します。', 'Moves folders of an NTFS partition to a new partition made by shrinking it.'), reset: () => { state.split = null; } },
+  { key: 'merge', route: 'merge/disk', ic: 'merge', label: () => S.nav.merge, g: T('隣り合う 2 つの NTFS パーティションを、ファイルを移して 1 つにします。', 'Merges two adjacent NTFS partitions into one, moving the files over.'), reset: () => { state.merge = null; } },
   { key: 'media', route: 'media/dest', ic: 'boot', label: () => S.nav.media, g: T('partmove / ssdclone が使える起動用 WinPE メディアを作ります (Windows が起動しないときの rescue 環境)。', 'Creates bootable WinPE media with partmove / ssdclone (a rescue environment for when Windows does not start).') },
   { key: 'resume', route: 'resume', ic: 'resume', label: () => S.nav.resume, g: T('途中で止まった移動を続けます。ジャーナルがあるときだけバッジが付きます。', 'Continues a move that stopped halfway. A badge appears only when a journal exists.'), badge: () => (state.journal?.exists ? 1 : 0) },
   { key: 'logs', route: 'logs', ic: 'logs', label: () => S.nav.logs, g: T('実行ログのフォルダを開きます。', 'Opens the run log folder.') },
-];
-const PLANNED = [
-  [17, 'merge'],
 ];
 
 function buildShell() {
@@ -425,20 +464,16 @@ function buildShell() {
     h('div', { class: 'nav-group' },
       NAV.map((n) => h('button', {
         class: 'ni', 'data-route': n.route, 'data-test': `nav-${n.key}`, title: n.label(),
-        onclick: () => ctx.go(n.route),
+        onclick: () => {
+          if (!n.reset) { ctx.go(n.route); return; }
+          n.reset();
+          if (location.hash === `#${n.route}`) render(); else ctx.go(n.route);
+        },
         onmouseenter: () => guide.show(guide.section(n.label(), n.g, 'info')),
         onmouseleave: () => guide.show(),
       },
         icon(n.ic, 17), h('span', { class: 'ni-t' }, n.label()),
-        n.badge ? h('span', { class: 'ni-badge', id: `badge-${n.key}` }, '') : null))),
-    h('div', { class: 'nav-sep' }, h('span', {}, S.nav.planned)),
-    h('div', { class: 'nav-group dim' },
-      PLANNED.map(([num, ic]) => h('button', {
-        class: 'ni planned',
-        onmouseenter: () => guide.show(guide.section(S.planned[num], T(`GitHub issue #${num} として計画されています。まだ使えません。`, `Planned as GitHub issue #${num}. Not available yet.`), 'info')),
-        onmouseleave: () => guide.show(),
-        onclick: () => guide.stick(guide.section(S.planned[num], T(`GitHub issue #${num} として計画されています。まだ使えません。`, `Planned as GitHub issue #${num}. Not available yet.`), 'info')),
-      }, icon(ic, 15), h('span', { class: 'ni-t' }, S.planned[num])))));
+        n.badge ? h('span', { class: 'ni-badge', id: `badge-${n.key}` }, '') : null))));
 
   const guideEl = h('aside', { id: 'guide' },
     h('div', { class: 'g-head' },
@@ -495,6 +530,21 @@ async function applyMockMods(mods, path) {
     });
     try { state.journal = await invoke('journal_status'); } catch { state.journal = null; }
   }
+  if (mods.has('sjournal')) {
+    // a split stopped after its shrink + create: two folder moves left
+    const src = 'F1E20000-0001-4000-8000-0000000000CC', dst = 'E5F60000-0000-4000-8000-0000000000C4';
+    setJournal({
+      version: 1, exists: true, kind: 'split', disk: 5, disk_guid: 'C0DE5A11-0005-4005-8005-000000000005',
+      done_steps: 2, total_steps: 4,
+      steps: [
+        { n: 1, kind: 'resize', partition: 1, part_id: src, new_length: 476 * (1 << 30) },
+        { n: 2, kind: 'create', partition: 3, part_id: dst, start: 1048576 + 476 * (1 << 30), length: 124 * (1 << 30), label: 'Photos', letter: 'K:' },
+        { n: 3, kind: 'move', partition: 1, part_id: src, src: 'Photos', to_partition: 3, to_part_id: dst, dst: 'Photos' },
+        { n: 4, kind: 'move', partition: 1, part_id: src, src: 'Music', to_partition: 3, to_part_id: dst, dst: 'Music' },
+      ],
+    });
+    try { state.journal = await invoke('journal_status'); } catch { state.journal = null; }
+  }
   if (mods.has('misalign')) window.__MOCK_MISALIGN__ = true;
   if (mods.has('nocand')) window.__MOCK_NOCAND__ = true;
   // PreOS reservation states: #home:preos-queued / preos-interrupted /
@@ -520,7 +570,7 @@ async function applyMockMods(mods, path) {
     state.media = { kind: 'volume', letter: 'H:', path: '', overwrite: false, plan: null, planErr: null, oscdimg: undefined };
   }
   // op-flow defaults so preview routes (create/plan, wipe/run…) show a real state
-  const opRoots = ['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover'];
+  const opRoots = ['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover', 'split', 'merge'];
   const opRoot = opRoots.find((k) => path.startsWith(`${k}/`));
   if (opRoot) {
     ensureOpState(opRoot);
@@ -529,6 +579,11 @@ async function applyMockMods(mods, path) {
       const d = state.disks.find((x) => x.number === state.resize.disk);
       const p = (d?.partitions ?? []).find((x) => x.number === state.resize.partition);
       if (p) state.resize.size = Math.floor((p.length * 0.7) / MiB) * MiB;
+    }
+    // split previews past the folder step start with Photos picked;
+    // `:problems` adds Projects, whose in-use/cloud files fail the plan
+    if (state.split && path.startsWith('split/') && ['options', 'plan'].includes(path.split('/')[1]) && !state.split.dirs?.length) {
+      state.split.dirs = mods.has('problems') ? ['Photos', 'Projects'] : ['Photos'];
     }
     if (state.recover && path.startsWith('recover/pick')) {
       state.recover.candidates = window.__MOCK_NOCAND__ ? [] : [

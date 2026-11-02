@@ -46,6 +46,14 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     validation, confidence and labels, and the restore checks (inside the usable
     area, sector aligned, no overlap, free slot). The restore itself is a plain
     `create_partition` (basic data, fresh GUID) in main.rs.
+  - `fmove.rs`: the cross-volume file move behind split/merge (#17) over an `Fs` trait: each
+    file is copied to `<name>.dm-partial`, SHA-256 compared, renamed, and only then is the source
+    deleted, so a crash leaves every file whole on at least one side; on a rerun a name present on
+    both sides is hashed again and the source goes only if they match.
+  - `splitmerge.rs`: `partmove split` / `merge` (#17) — plans (split: shrink P, create Q in its
+    tail, move each folder; merge: move B's root into `A:\_merged_<label>`, delete B, extend A),
+    the `kind=split|merge` journal and the step runner; every step accepts its own result on redo
+    (create finishes a half-made Q; delete refuses while B holds anything but ROOT_SKIP).
   - `guid.rs`: GUIDs, including the `MOVING` type GUID.
   - `gpt.rs`: parse and build GPT.
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
@@ -78,6 +86,9 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     and the run log.
 - `src/win.rs`: every Win32 call (disk/volume IOCTLs, volume bitmap, retrieval pointers,
   SeBackupPrivilege). It is covered only by the VHDX/VMware tests.
+- `src/winfs.rs` (partmove binary): `fmove::Fs` on Win32 — BackupRead/BackupWrite (streams,
+  security, reparse data), the scan that refuses open files, EFS, hard links and unsupported
+  reparse tags, and the volume's free space + cluster size.
 - `src/fmt.rs` (partmove binary): the fmifs.dll `FormatEx` raw-dylib binding — the format
   engine itself (format.com/diskpart/PowerShell are never shelled out to).
 - `src/vss.rs`: the VSS requester (IVssBackupComponents through raw vtables, vssapi.dll via
@@ -100,6 +111,9 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   image went; after an ok run removes the queue, PreOS deletes the image (`preos_unstage`).
   ImageWhileNeeded: the image stays while a boot is armed/pinned or the queue is unfinished;
   BugUnstageEarly (deleting it when the steps finish, before the result) violates it.
+- `spec/FileMove.tla` models fmove::move_one under crashes and silently bad copies: NoLoss (each
+  file whole on at least one side), NeverRefused, Clean, Completes. BugNoVerify / BugDeleteFirst /
+  BugInPlace drop the hash compare, the delete-after-publish order, or the `.dm-partial` name.
 - `spec/Alloc.tla` models the alloc::run composite: every step can be cut off after its work but
   before `done` is journaled, so each must accept its own result on redo (resize_step: new length;
   move_step: already at the goal; win::winre_set: the state `reagentc /info` already shows).
@@ -166,6 +180,7 @@ pwsh -File tests\clone-vhdx-test.ps1          # ssdclone test.vhdx -> clone.vhdx
 pwsh -File tests\refuse-vhdx-test.ps1         # MBR / 512<->4Kn / dynamic disks refused with --apply, disks unchanged
 pwsh -File tests\partops-vhdx-test.ps1        # create -> format -> files+hashes -> delete + ESP/MSR/recovery refusals on a 4 GB VHDX
 pwsh -File tests\convert-vhdx-test.ps1        # MBR (primary + 2 logicals) -> GPT -> MBR round trip, hashes+chkdsk, --crash-after mid-write, re-run finishes
+pwsh -File tests\splitmerge-vhdx-test.ps1     # split 2 folders off (open-file refusal, --crash-after 4, resume) -> merge back (--crash-after 2, resume); hashes, ADS, junction, chkdsk
 pwsh -File tests\wipe-recover-vhdx-test.ps1   # 2 NTFS parts + files -> delete one -> recover --apply --pick -> hashes+chkdsk; wipe --verify the other + whole-disk wipe
 pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
 ```

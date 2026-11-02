@@ -1,5 +1,5 @@
 # Model-checks every config in this directory against its spec (PartMove.tla: the engine's
-# move; PreOS.tla: the PreOS session around it; Alloc.tla: the allocate composite). The good configs must pass (all invariants +
+# move; PreOS.tla: the PreOS session around it; Alloc.tla: the allocate composite; FileMove.tla: the split/merge file move). The good configs must pass (all invariants +
 # their temporal property); each Bug* config must break the invariant or property it was
 # written to break, so a spec that silently stopped modelling the bug fails here too.
 #   pwsh -File spec/tlc.ps1 [-Jar <tla2tools.jar>]
@@ -40,6 +40,10 @@ $expect = [ordered]@{
     BugResizeNoRedo   = 'Alloc', 'NeverRefused'         # a resize done but not journaled refuses the resume
     BugMoveNoRedo     = 'Alloc', 'NeverRefused'         # a move finished but not journaled refuses the resume
     BugWinreNoRedo    = 'Alloc', 'NeverRefused'         # reagentc refusing a no-op /disable or /enable on redo
+    FileMoveSafe      = 'FileMove', $null
+    BugNoVerify       = 'FileMove', 'NoLoss'            # a silently bad copy published, then the source deleted
+    BugDeleteFirst    = 'FileMove', 'NoLoss'            # the source deleted before the copy is published
+    BugInPlace        = 'FileMove', 'NeverRefused'      # copying under the final name: a torn copy blocks the rerun
 }
 $known = Get-ChildItem $PSScriptRoot -Filter *.cfg | ForEach-Object BaseName
 $unlisted = $known | Where-Object { -not $expect.Contains($_) }

@@ -687,6 +687,112 @@ pub fn alloc_done(seconds: u64) -> Obj {
     o
 }
 
+/// One split/merge step as JSON; `num` resolves a partition GUID to its current
+/// number (null for a partition that does not exist yet or any more).
+pub fn sm_step_json(n: u64, s: &crate::splitmerge::Step, num: &dyn Fn(&Guid) -> Option<u32>) -> Val {
+    use crate::splitmerge::Step;
+    let mut o = Obj::new();
+    o.num("n", n);
+    let opt = |g: &Guid| num(g).map(|v| Val::Num(v as u64)).unwrap_or(Val::Null);
+    match s {
+        Step::Resize { part, new_len } => {
+            o.str("kind", "resize").set("partition", opt(part)).str("part_id", &part.to_string()).num("new_length", *new_len);
+        }
+        Step::Create { part, start, len, label, letter } => {
+            o.str("kind", "create")
+                .set("partition", opt(part))
+                .str("part_id", &part.to_string())
+                .num("start", *start)
+                .num("length", *len)
+                .str("label", label)
+                .opt_str("letter", letter.map(|c| format!("{c}:")).as_deref());
+        }
+        Step::Move { from, src, to, dst } => {
+            o.str("kind", "move")
+                .set("partition", opt(from))
+                .str("part_id", &from.to_string())
+                .str("src", src)
+                .set("to_partition", opt(to))
+                .str("to_part_id", &to.to_string())
+                .str("dst", dst);
+        }
+        Step::Delete { part } => {
+            o.str("kind", "delete").set("partition", opt(part)).str("part_id", &part.to_string());
+        }
+    }
+    Val::Obj(o.0)
+}
+
+/// The `plan` event of `partmove split` / `merge`: steps, checks, what the file
+/// move carries, the files it would refuse (`problems`), and the disk identity.
+#[allow(clippy::too_many_arguments)]
+pub fn sm_plan(
+    disk: u32,
+    p: &crate::splitmerge::Plan,
+    num: &dyn Fn(&Guid) -> Option<u32>,
+    problems: &[(String, String)],
+    target: &DiskIdentity,
+    apply: bool,
+    resume: Option<usize>,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", p.kind.name())
+        .num("disk", disk as u64)
+        .arr("steps", p.steps.iter().enumerate().map(|(i, s)| sm_step_json(i as u64 + 1, s, num)).collect())
+        .arr("checks", p.checks.iter().map(check_json).collect())
+        .num("files", p.total.files)
+        .num("bytes", p.total.bytes)
+        .arr(
+            "problems",
+            problems
+                .iter()
+                .map(|(path, why)| {
+                    let mut e = Obj::new();
+                    e.str("path", path).str("why", why);
+                    Val::Obj(e.0)
+                })
+                .collect(),
+        )
+        .set("target", identity(target))
+        .bool("apply", apply);
+    if let Some(done) = resume {
+        o.bool("resume", true).num("done_steps", done as u64);
+    }
+    o
+}
+
+/// `{"event":"step","n":N,"of":M,"kind":…,"state":"start|done"}` for split/merge.
+pub fn sm_step(n: u64, total: u64, s: &crate::splitmerge::Step, done: bool) -> Obj {
+    use crate::splitmerge::Step;
+    let mut o = event("step");
+    o.num("n", n)
+        .num("of", total)
+        .str(
+            "kind",
+            match s {
+                Step::Resize { .. } => "resize",
+                Step::Create { .. } => "create",
+                Step::Move { .. } => "move",
+                Step::Delete { .. } => "delete",
+            },
+        )
+        .str("state", if done { "done" } else { "start" });
+    o
+}
+
+/// `{"event":"progress",…}` during a split/merge file move: files and bytes of this
+/// move step.
+pub fn sm_progress(step: u64, files: u64, files_total: u64, done: u64, total: u64, rate: u64) -> Obj {
+    let mut o = event("progress");
+    o.num("step", step)
+        .num("files", files)
+        .num("files_total", files_total)
+        .num("done", done)
+        .num("total", total)
+        .num("rate", rate);
+    o
+}
+
 /// The `plan` event of `partmove create`: the GPT entry that will be written (`part_id`
 /// is minted when the plan is made, so a dry run shows the exact write), the filesystem
 /// and letter the volume gets, and the check list.
@@ -1104,6 +1210,19 @@ pub fn alloc_journal_doc(j: &AllocJournal) -> Obj {
                 Val::Obj(o.0)
             }),
         );
+    o
+}
+
+/// `partmove journal --json` for a split/merge journal.
+pub fn sm_journal_doc(j: &crate::splitmerge::SmJournal, num: &dyn Fn(&Guid) -> Option<u32>) -> Obj {
+    let mut o = doc();
+    o.bool("exists", true)
+        .str("kind", j.kind.name())
+        .num("disk", j.disk as u64)
+        .str("disk_guid", &j.disk_guid.to_string())
+        .num("done_steps", j.done as u64)
+        .num("total_steps", j.steps.len() as u64)
+        .arr("steps", j.steps.iter().enumerate().map(|(i, s)| sm_step_json(i as u64 + 1, s, num)).collect());
     o
 }
 

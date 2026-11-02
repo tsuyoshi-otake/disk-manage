@@ -123,7 +123,7 @@ Whether a journal file holds an interrupted operation. Always a document, exit 0
  "phase":"copy","done":150,"length":300,"total":300,"from":100,"to":200,"chunk":50}
 ```
 
-- `kind`: `move` | `alloc` — which operation left the journal (a pre-allocate-era move
+- `kind`: `move` | `alloc` | `split` | `merge` — which operation left the journal (a pre-allocate-era move
   journal has no `kind`; readers may treat its absence as `move`).
 - `phase` (move only): `hide` | `copy` | `finish`.
 - `disk_guid`, `chunk` (**additions** to GUI-SPEC): the disk GUID the journal is bound to
@@ -148,7 +148,7 @@ Whether a journal file holds an interrupted operation. Always a document, exit 0
 - A journal file that exists but does not parse reports `{"version":1,"exists":true,
   "error":"…"}` (exit 0 — it is a status query, not a failure).
 
-`resume` reads `kind` itself: a plain `partmove resume` works for either journal kind.
+`resume` reads `kind` itself: a plain `partmove resume` works for every journal kind (`split`/`merge`: see below).
 
 ## `partmove move … --json` / `partmove resume … --json`
 
@@ -377,6 +377,42 @@ sources copy raw). JSON Lines. A dry run:
   the entry write leaves free-space garbage a re-run overwrites; a crash after it
   leaves a complete partition (only the NTFS extend may be missing — extend it
   with `Resize-Partition`).
+
+## `partmove split …` / `partmove merge … --json`
+
+`partmove split <disk#> <part#> --dir <folder> [--dir …] [--label L] [--letter X | --no-letter]`
+shrinks the partition, creates a new NTFS partition in its tail and moves the folders
+there. `partmove merge <disk#> <A#> <B#>` moves all of B (minus System Volume Information
+and $RECYCLE.BIN) into `A:\_merged_<B's label>`, deletes B and extends A over it. Files
+move one by one: copy to `<name>.dm-partial`, SHA-256 compare, rename, delete the source.
+
+JSON Lines. A dry run:
+
+```json
+{"event":"plan","op":"split","disk":4,
+ "steps":[
+   {"n":1,"kind":"resize","partition":2,"part_id":"…","new_length":1717567488},
+   {"n":2,"kind":"create","partition":null,"part_id":"…","start":…,"length":…,"label":"Photos","letter":"F:"},
+   {"n":3,"kind":"move","partition":2,"part_id":"…","src":"Photos","to_partition":null,"to_part_id":"…","dst":"Photos"}],
+ "checks":[{"id":"fs","status":"ok","name":"ファイルシステム","detail":"#2: NTFS","fix":"","action":null},…],
+ "files":131,"bytes":52428800,
+ "problems":[{"path":"\\\\?\\Volume{…}\\Photos\\a.jpg","why":"in use"}],
+ "target":{"number":4,"…":"…"},"apply":false}
+{"event":"dry_run"}
+```
+
+- `steps[].kind`: `resize` | `create` | `move` | `delete`. Partitions are bound by GUID
+  (`part_id`); `partition`/`to_partition` is the current number, `null` for the new
+  partition before it exists or a deleted one. In a merge `src` is `""` (the volume root).
+- `files`/`bytes`: what the moves carry. `problems`: files the scan refuses (in use, EFS,
+  hard links, unsupported reparse points such as cloud placeholders); any problem is a
+  `files` check with status `fail`.
+- With `--apply` (needs `--yes`), per step `{"event":"step","n":N,"of":M,"kind":…,"state":"start"}`,
+  during a move `{"event":"progress","step":N,"files":…,"files_total":…,"done":…,"total":…,"rate":…}`
+  (bytes in `done`/`total`, bytes/s in `rate`), and finally `{"event":"done","seconds":…}`.
+- The journal is `kind=split|merge`; `partmove journal --json` reports
+  `{"exists":true,"kind":"split","disk":…,"disk_guid":…,"done_steps":…,"total_steps":…,"steps":[…]}`
+  and `partmove resume` continues it (its plan event carries `"resume":true,"done_steps":N`).
 
 ## `partmove delete <disk#> <part#> --json`
 

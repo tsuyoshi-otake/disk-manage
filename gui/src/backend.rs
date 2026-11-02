@@ -281,6 +281,75 @@ pub async fn run_alloc(
     start_run(&app, &state, "partmove.exe", args)
 }
 
+// split / merge share the move journal: without --journal the CLI would write it to the
+// GUI's working directory, where resume never looks.
+#[tauri::command]
+pub async fn plan_split(disk: u32, partition: u32, opts: cli::SplitOpts, allow_system: Option<bool>) -> Result<Value, String> {
+    let args = cli::split_args(disk, partition, &opts, &journal_path(), false, allow_system.unwrap_or(false))?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn run_split(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    disk: u32,
+    partition: u32,
+    opts: cli::SplitOpts,
+    allow_system: Option<bool>,
+) -> Result<(), String> {
+    let args = cli::split_args(disk, partition, &opts, &journal_path(), true, allow_system.unwrap_or(false))?;
+    start_run(&app, &state, "partmove.exe", args)
+}
+
+#[tauri::command]
+pub async fn plan_merge(disk: u32, a: u32, b: u32, allow_system: Option<bool>) -> Result<Value, String> {
+    let args = cli::merge_args(disk, a, b, &journal_path(), false, allow_system.unwrap_or(false));
+    tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn run_merge(app: AppHandle, state: State<'_, AppState>, disk: u32, a: u32, b: u32, allow_system: Option<bool>) -> Result<(), String> {
+    let args = cli::merge_args(disk, a, b, &journal_path(), true, allow_system.unwrap_or(false));
+    start_run(&app, &state, "partmove.exe", args)
+}
+
+/// The root folders of a mounted volume, for the split wizard's folder list (read-only).
+#[tauri::command]
+pub async fn list_root_dirs(letter: String) -> Result<Value, String> {
+    let root = cli::drive_root(&letter)?;
+    tauri::async_runtime::spawn_blocking(move || {
+        let rd = std::fs::read_dir(&root).map_err(|e| crate::tr!("{root} を読み取れません: {e}", "could not read {root}: {e}"))?;
+        let mut dirs: Vec<String> = rd
+            .flatten()
+            .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
+            .filter_map(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                cli::offer_root_dir(&name, file_attrs(&e)).then_some(name)
+            })
+            .collect();
+        dirs.sort_by_key(|n| n.to_lowercase());
+        Ok(json!({ "root": root, "dirs": dirs.iter().map(|n| json!({ "name": n })).collect::<Vec<_>>() }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[cfg(windows)]
+fn file_attrs(e: &std::fs::DirEntry) -> u32 {
+    use std::os::windows::fs::MetadataExt;
+    e.metadata().map(|m| m.file_attributes()).unwrap_or(0)
+}
+
+#[cfg(not(windows))]
+fn file_attrs(_: &std::fs::DirEntry) -> u32 {
+    0
+}
+
 #[tauri::command]
 pub async fn run_clone(
     app: AppHandle,

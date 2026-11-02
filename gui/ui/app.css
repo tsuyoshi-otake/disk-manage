@@ -201,8 +201,6 @@ b, strong { font-weight: 600; }
   width: 3px; border-radius: 2px; background: var(--accent);
 }
 .ni.on { padding-left: 15px; }
-.ni.planned { color: var(--ink-3); font-size: 12.5px; padding: 5px 12px; }
-.ni.planned .ic { opacity: .7; }
 .ni-t { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .ni-badge {
   min-width: 17px; height: 17px; padding: 0 5px;
@@ -614,3 +612,17 @@ b, strong { font-weight: 600; }
 .prp-row .prp-c { display: flex; gap: 6px; align-items: center; }
 .prp-row select, .prp-row input[type=text] { font: inherit; padding: 4px 8px; }
 .prp-chg { color: var(--accent); font-weight: 600; }
+
+/* split / merge (#17) */
+.sm-dirs { display: flex; flex-direction: column; gap: 6px; margin-top: 4px; }
+.sm-dir {
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px; font-size: 13px; cursor: pointer;
+  border: 1px solid var(--border); border-radius: 10px; background: var(--surface-2);
+}
+.sm-dir:hover { border-color: var(--border-strong); }
+.sm-dir.on { border-color: var(--accent); background: var(--surface); }
+.sm-dir .ic { color: var(--ink-3); flex: none; }
+.sm-why-list { margin: 10px 0 0; padding-left: 20px; font-size: 12px; color: var(--ink-3); line-height: 1.6; }
+.sm-probs { margin: 0 0 12px; padding-left: 20px; font-size: 12.5px; color: var(--ink-2); line-height: 1.6; max-height: 220px; overflow: auto; }
+.sm-probs .mono { word-break: break-all; }
+.sm-probs .sm-why { margin-left: 8px; color: var(--danger); }

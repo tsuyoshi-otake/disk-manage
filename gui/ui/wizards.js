@@ -600,8 +600,15 @@ function moveQueued(ctx, st) {
 
 // ============================ RUN / DONE ==================================
 
+// a resumed split/merge reads like the op it continues, not like a move
+function textKind(run) {
+  const op = run?.plan?.op;
+  return run?.kind === 'resume' && (op === 'split' || op === 'merge') ? op : null;
+}
+
 // per-kind texts for the run screen (clone/move/alloc keep their bespoke copy)
 function runText(ctx, kind) {
+  kind = textKind(ctx.state.run) ?? kind;
   if (kind === 'clone') return { runTitle: S.clone.runTitle, why: S.clone.runWhy, powerBody: S.clone.powerBody, cancelBody: S.clone.cancelBody };
   if (kind === 'alloc') return { runTitle: S.alloc.runTitle, why: S.alloc.planSafe, powerBody: S.alloc.powerBody, cancelBody: S.alloc.cancelBody };
   if (S.op?.[kind]) return { runTitle: S.op[kind].runTitle, why: '', powerBody: S.op[kind].powerBody, cancelBody: S.op[kind].cancelBody };
@@ -650,7 +657,7 @@ export function runScreen(ctx, st) {
           stat(S.run.remain, run.done ? T('まもなく', 'Almost done') : eta(run.rate, run.overall.total - run.overall.done) ?? '—'),
           stat('', run.cmd ?? '')),
         h('div', { class: 'ro-step', 'data-test': 'run-now' }, icon('info', 14), h('span', {}, `${S.run.stepNow}: ${run.stepText}`))),
-      h('h3', { class: 'run-h' }, run.kind === 'alloc' ? T('ステップごと', 'By step') : S.run.perPart),
+      h('h3', { class: 'run-h' }, run.kind === 'alloc' || ['split', 'merge'].includes(run.plan?.op) ? T('ステップごと', 'By step') : S.run.perPart),
       rows,
       callout('info', 'power', S.clone.powerTitle, powerBody)),
     foot: failed || run.cancelled
@@ -672,7 +679,7 @@ export function doneScreen(ctx, st) {
     guide.section(T('完了', 'Done'), T('すべての処理が終わりました。下のチェックリストに沿って進めてください。', 'Everything is finished. Follow the checklist below.'), 'check')
   );
   const isAlloc = run?.kind === 'alloc';
-  const op = S.op?.[run?.kind];
+  const op = S.op?.[textKind(run) ?? run?.kind];
   // op flows pick their next-steps text from S.op (wipe/convert have variants)
   const opItems = op ? [
     op.next1,
@@ -700,7 +707,7 @@ export function doneScreen(ctx, st) {
         done?.seconds ? T(`所要時間: ${fmtDuration(done.seconds)}`, `Time taken: ${fmtDuration(done.seconds)}`) : null),
       h('h3', { class: 'run-h' }, S.clone.nextTitle),
       h('ol', { class: 'next-list' },
-        items.map((t) => h('li', {}, t)),
+        items.filter(Boolean).map((t) => h('li', {}, t)),
         extend ? h('li', {}, S.clone.next3, h('div', { class: 'cmdline' },
           h('code', {}, done.extend_c),
           btn(S.common.copy, { ic: 'copy', kind: 'ghost sm', onclick: (e) => copyBtn(e.currentTarget, done.extend_c) }))) : null,
