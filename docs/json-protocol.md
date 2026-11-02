@@ -582,6 +582,48 @@ run. JSON Lines. A dry run:
   Exit code is the verdict (0/1/2/3), not the apply success/failure split —
   an `error` event or a refused plan still exits 1.
 
+## `partmove fsconvert <disk#> <part#> --to ntfs [--force-system] [--apply --yes] --json`
+
+Converts a FAT/FAT32 partition's volume to NTFS in place with Windows' own
+`convert <X>: /fs:ntfs /x` — the drive letter is required, `/x` force-dismounts
+the volume, and the current label is answered to its stdin prompt. One-way:
+NTFS never converts back to FAT32 (a later stage may add the
+copy-onto-another-partition route). JSON Lines. A dry run:
+
+```json
+{"event":"plan","op":"fsconvert","disk":4,"partition":3,
+ "part_id":"a1b2c3d4-…","kind":"basic","type_name":"data",
+ "start":1048576,"length":2147483648,"volume":"E:\\","fs":"FAT32","to":"ntfs",
+ "used_bytes":1073741824,"free_bytes":1073741824,"need_bytes":52428800,
+ "checks":[{"id":"fs","status":"ok","name":"ファイルシステム","detail":"#3: FAT32","fix":"","action":null}],
+ "apply":false,"target":{…}}
+{"event":"dry_run"}
+```
+
+- `op` is `fsconvert`. `volume` is the letter convert runs on (null when the
+  volume has none — the `letter` check then fails). `fs` is the source
+  filesystem name, null when no volume covers the partition.
+- `used_bytes`/`free_bytes`/`need_bytes`: the volume's figures and the
+  estimate convert's NTFS metadata takes (~1% of used, 50 MiB floor) — all
+  null when the space could not be measured (the `space` check only warns
+  then; convert re-measures and refuses on its own).
+- `checks[]`: same shape as `allocate`'s. Partition protections come from
+  `delete`/`format`'s matrix (`windows`, `boot_esp`, `moving`, `esp`, `msr`,
+  `recovery`, `bitlocker`, `pagefile`, `volume` — `--force-system` degrades the
+  flag-checkable ones). `fsconvert`-specific ids: `fs` (`ok` only for FAT or
+  FAT32 — NTFS fails "already NTFS", exFAT/ReFS/no-volume fail "unsupported"),
+  `letter` (a drive letter for convert to open — `fail` when letterless, the
+  fix names `partmove letter`), `space` (`fail` under the estimate), `dirty`
+  (`warn` when the volume's dirty flag is set — `partmove check --repair`
+  first — or unreadable).
+- A `fail` check sends an `error` event after the plan — nothing is run.
+- Without `--apply`, `dry_run` closes the stream.
+- With `--apply --yes`: `plan`, `progress` `phase:"convert"` (`done`/`total`
+  are 0 — convert reports no progress, the event only marks the run started),
+  then `{"event":"fsconvert","target":"<letter>","code":0,"fs":"NTFS",
+  "seconds":…,"summary":[…]}` — `fs` read back after the run — then `done`.
+  A nonzero `code` or a read-back that is not NTFS is an `error` event, exit 1.
+
 ## `partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) --json`
 
 Shrinks or extends one NTFS partition in place — a single `Resize-Partition`,

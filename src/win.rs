@@ -604,6 +604,19 @@ pub fn volume_info(dev: &str) -> Option<(String, String)> {
     Some((wide_string(&label), wide_string(&fs)))
 }
 
+// CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 30, METHOD_BUFFERED, FILE_ANY_ACCESS)
+const FSCTL_IS_VOLUME_DIRTY: u32 = 0x0009_0078;
+
+/// The volume's dirty flag (VOLUME_IS_DIRTY in the returned bits): set after an
+/// unclean shutdown or by chkdsk's own decision, and what `convert` refuses on.
+/// `dev` is a volume GUID path or `\\.\X:`; a read-only open is enough.
+pub fn volume_dirty(dev: &str) -> Result<bool, String> {
+    let h = Handle::open(dev.trim_end_matches('\\'), false, 0)?;
+    let mut out = [0u8; 4];
+    h.ioctl(FSCTL_IS_VOLUME_DIRTY, &[], &mut out)?;
+    Ok(u32::from_le_bytes(out) & 1 != 0)
+}
+
 /// (total bytes, free bytes) of the volume at `dev`; None when it cannot be queried.
 pub fn volume_space(dev: &str) -> Option<(u64, u64)> {
     let root = wide(&format!("{}\\", dev.trim_end_matches('\\')));
@@ -2205,6 +2218,25 @@ pub fn oem_text(b: &[u8]) -> String {
         return String::from_utf8_lossy(b).into_owned();
     }
     String::from_utf16_lossy(&w[..m as usize])
+}
+
+/// The OEM-codepage bytes of `s` — the encoding console children read piped
+/// stdin in (convert's volume-label prompt). A character with no OEM mapping
+/// falls back to UTF-8 for the whole string.
+pub fn oem_bytes(s: &str) -> Vec<u8> {
+    use windows_sys::Win32::Globalization::{WideCharToMultiByte, CP_OEMCP};
+    let w = wide(s);
+    let n = unsafe { WideCharToMultiByte(CP_OEMCP, 0, w.as_ptr(), w.len() as i32, null_mut(), 0, null(), null_mut()) };
+    if n <= 0 {
+        return s.as_bytes().to_vec();
+    }
+    let mut b = vec![0u8; n as usize];
+    let m = unsafe { WideCharToMultiByte(CP_OEMCP, 0, w.as_ptr(), w.len() as i32, b.as_mut_ptr(), n, null(), null_mut()) };
+    if m <= 0 {
+        return s.as_bytes().to_vec();
+    }
+    b.truncate(m as usize);
+    b
 }
 
 #[cfg(test)]

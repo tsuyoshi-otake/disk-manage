@@ -5,7 +5,7 @@
 //!
 //! `PARTMOVE_TRACE=1` prints every stage to stderr with a timestamp as it starts.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::process::{Command, Output, Stdio};
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::cell::RefCell;
@@ -67,7 +67,28 @@ pub fn within<T: Send + 'static>(
 /// `ErrorKind::TimedOut` error. `None` waits as long as it takes. stdin is closed so a child
 /// that prompts fails instead of waiting for an answer.
 pub fn output(cmd: &mut Command, limit: Option<Duration>) -> std::io::Result<Output> {
-    let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    run(cmd, None, limit)
+}
+
+/// `output` with `input` piped to the child's stdin and then closed — for a
+/// child that legitimately asks on stdin, like convert's volume-label prompt.
+/// The write happens on its own thread so a child that never reads cannot
+/// deadlock the caller.
+pub fn output_in(cmd: &mut Command, input: &[u8], limit: Option<Duration>) -> std::io::Result<Output> {
+    run(cmd, Some(input.to_vec()), limit)
+}
+
+fn run(cmd: &mut Command, input: Option<Vec<u8>>, limit: Option<Duration>) -> std::io::Result<Output> {
+    let mut child = cmd
+        .stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    if let (Some(mut s), Some(input)) = (child.stdin.take(), input) {
+        std::thread::spawn(move || {
+            let _ = s.write_all(&input);
+        });
+    }
     let drain = |r: Option<Box<dyn Read + Send>>| {
         std::thread::spawn(move || {
             let mut buf = Vec::new();

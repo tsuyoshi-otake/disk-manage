@@ -55,6 +55,15 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     `ReadAt` (1 MiB blocks, contiguous unreadable blocks merged into
     offset/length ranges, throttled progress, never writes). main.rs runs
     chkdsk itself, or `/f /x` under `--repair --apply --yes`.
+  - `fsconvert.rs`: `partmove fsconvert` (issue #82 stage 1) — FAT/FAT32 -> NTFS
+    in place via Windows' `convert <X>: /fs:ntfs /x`. The volume checks (source
+    must be FAT/FAT32 — NTFS is "nothing to do", exFAT/ReFS unsupported; a
+    drive letter convert can open; ~1%-of-used + 50 MiB headroom for the NTFS
+    metadata; a dirty volume warns -> check --repair first) are pure here; the
+    partition protections come from `partops::protect_checks(Op::FsConvert)`.
+    main.rs answers convert's label prompt on stdin (OEM bytes) and reads the
+    filesystem name back after a code-0 run. One-way only — NTFS -> FAT32 is a
+    later stage (verified copy onto another partition).
   - `fmove.rs`: the cross-volume file move behind split/merge (#17) over an `Fs` trait: each
     file is copied to `<name>.dm-partial`, SHA-256 compared, renamed, and only then is the source
     deleted, so a crash leaves every file whole on at least one side; on a rerun a name present on
