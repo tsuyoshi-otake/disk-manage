@@ -528,6 +528,60 @@ JSON Lines:
   existing partition in the way — `fail`), `slot` (a free GPT entry — `fail`).
   Overlaps are always refused.
 
+## `partmove check <disk#> <part#> [--surface] [--repair] [--allow-system-disk] [--apply --yes] --json`
+
+Runs `chkdsk` on the partition's volume — read-only (no `/f`) by default — or,
+with `--surface`, reads the partition's whole byte range from the raw disk and
+reports the unreadable runs. `--surface` and `--repair` are exclusive;
+`--repair` runs `chkdsk /f /x` and needs `--apply --yes` (and, in `--json`,
+`--yes` like every apply). The process exit code mirrors chkdsk's:
+0 = clean, 1 = repaired, 2 = needs cleanup, 3 = errors or the check could not
+run. JSON Lines. A dry run:
+
+```json
+{"event":"plan","op":"check","disk":4,"partition":3,
+ "part_id":"a1b2c3d4-…","kind":"basic","type_name":"data",
+ "start":1048576,"length":2147483648,"volume":"E:\\","fs":"NTFS",
+ "surface":false,"repair":false,
+ "checks":[{"id":"fs","status":"ok","name":"ファイルシステム","detail":"#3: NTFS","fix":"","action":null}],
+ "apply":false,"target":{…}}
+{"event":"check","repair":false,"target":"E:","code":0,"verdict":"clean",
+ "summary":["…","…"]}
+```
+
+- `op` is `check`. `volume` is what chkdsk will be invoked on — the first drive
+  letter when the volume has one, else its `\\?\Volume{…}\` path (the plan shows
+  the volume's identity; chkdsk itself only accepts a letter or mount point,
+  so a letterless volume is refused by the `fs` check).
+- `fs`: the volume's filesystem name, null when no volume covers the partition.
+- `checks[]`: same shape as `allocate`'s. `id` values: `part` (exists — `fail`),
+  `fs` (`ok` only for a mounted NTFS volume: no covering volume, a non-NTFS
+  filesystem, and an NTFS volume with no drive letter are all `fail` — chkdsk
+  needs a letter to open it), `bitlocker` (the `-FVE-FS-` signature plus, when
+  encrypted, `manage-bde`'s protection state — `ok` for an unlocked or
+  plaintext volume, `fail` when locked or mid-conversion, `fail` closed when
+  the first sector cannot be read), `windows` (the partition the running
+  Windows lives on — `fail` for `--repair`, `warn` for a read-only check,
+  always `fail` when it cannot be identified).
+- A `fail` check sends an `error` event after the plan — nothing is run.
+- Without `--surface`: `{"event":"check","repair":<bool>,"target":"<volume>",
+  "code":<0-3>,"verdict":"clean|repaired|cleanup|errors","summary":[…]}`.
+  `summary` is chkdsk's output shrunk to its section headings and its final
+  report lines; `code` 4+ maps to `errors`.
+- With `--surface`: `progress` events `phase:"surface"` (`done`/`total` bytes,
+  `rate`), then `{"event":"surface","scanned":…,"bad_count":…,
+  "bad":[{"offset":…,"length":…},…]}` — `offset`/`length` are byte positions
+  inside the partition's start (not the disk's) of each unreadable run, merged
+  from the 1 MiB read blocks. Nothing is written and no volume is touched, so
+  the `fs`/`bitlocker` checks do not apply (the plan still shows what was
+  found); `windows` still does — reading raw sectors under the live system
+  partition's range is legal but the refusal rule stands for `--repair` only,
+  and a read-only surface scan keeps it a `warn`.
+- `--repair` writes (chkdsk /f locks + dismounts the volume); it is gated by
+  `--apply --yes`, the confirmation gate, and the run log like every apply.
+  Exit code is the verdict (0/1/2/3), not the apply success/failure split —
+  an `error` event or a refused plan still exits 1.
+
 ## `partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) --json`
 
 Shrinks or extends one NTFS partition in place — a single `Resize-Partition`,

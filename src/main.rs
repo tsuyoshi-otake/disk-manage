@@ -24,7 +24,7 @@ use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::lang::t as tl;
 use partmove::support::{self, PartType, Style};
 use partmove::tr;
-use partmove::{attr, bitlocker, blockers, confirm, convert, copy, fmove, guid, json, media, pagefile, partops, preos, recover, resize, runlog, splitmerge, wipe};
+use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, guid, json, media, pagefile, partops, preos, recover, resize, runlog, splitmerge, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -32,6 +32,9 @@ use win::Disk;
 use windows_sys::Win32::System::Ioctl::{PARTITION_STYLE_GPT, PARTITION_STYLE_MBR, PARTITION_STYLE_RAW};
 
 const MIB: u64 = 1 << 20;
+
+/// The process exit a command leaves for main to return (check mirrors chkdsk's exit code).
+static EXIT_CODE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Temp-write + fsync + durable-rename of a journal text (both journal kinds use it).
 fn write_journal(path: &Path, text: &str) -> Result<(), String> {
@@ -116,6 +119,7 @@ fn main() {
         Some("wipe") => cmd_wipe(&args[1..]),
         Some("recover") => cmd_recover(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
+        Some("check") => cmd_check(&args[1..]),
         Some("resume") => cmd_resume(&args[1..]),
         Some("preos") => cmd_preos(&args[1..]),
         Some("preos-run") => cmd_preos_run(),
@@ -158,6 +162,8 @@ fn main() {
                  partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) \
                  [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove convert <disk#> --to gpt|mbr [--apply] [--json] [--yes] [--log <file>]\n  \
+                 partmove check <disk#> <part#> [--surface] [--repair] \
+                 [--allow-system-disk] [--apply] [--json] [--yes] [--log <file>]\n  \
                  partmove split <disk#> <part#> --dir <folder> [--dir <folder>]... [--label <L>] [--letter <X> | --no-letter] \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove merge <disk#> <into part#> <merged part#> \
@@ -207,6 +213,11 @@ fn main() {
                  together): shrink down to Windows' floor of immovable files, extend only into the \
                  free space directly after — to grow a partition by taking space from a later one, \
                  use allocate. Sizes stay 1 MiB aligned.\n\
+                 check runs chkdsk on a partition's volume without repairs by default and \
+                 exits with its code (0 clean, 1 repaired, 2 cleanup due, 3 errors); --surface \
+                 instead reads the partition's whole range in 1 MiB blocks and lists the \
+                 unreadable ranges, --repair runs chkdsk /f and needs --apply (never the \
+                 running Windows' partition).\n\
                  convert switches a data disk between MBR and GPT without touching partition data \
                  (every partition keeps its byte range); re-running it finishes a crashed \
                  conversion. The disk that runs Windows is refused, always.\n\
@@ -231,6 +242,7 @@ fn main() {
     };
     runlog::finish(&r);
     match r {
+        Ok(()) => exit(EXIT_CODE.load(std::sync::atomic::Ordering::Relaxed) as i32),
         Err(e) if e == engine::SIMULATED_CRASH => {
             eprintln!("\n{e}");
             exit(99);
@@ -248,7 +260,6 @@ fn main() {
             eprintln!("error: {e}");
             exit(1);
         }
-        Ok(()) => {}
     }
 }
 
@@ -289,7 +300,7 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             "--force-system" => o.force_system = true,
             "--remove" => o.remove = true,
             // valueless per-command flags ride along in kv as (flag, "")
-            k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers" | "--trim" | "--verify" | "--deep" | "--preos" | "--status" | "--cancel" | "--rearm" | "--overwrite") => {
+            k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers" | "--trim" | "--verify" | "--deep" | "--preos" | "--status" | "--cancel" | "--rearm" | "--overwrite" | "--surface" | "--repair") => {
                 kv.push((k.to_string(), String::new()))
             }
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
@@ -4732,6 +4743,162 @@ fn cmd_recover(args: &[String]) -> Result<(), String> {
     } else {
         println!("done in {}s", t0.elapsed().as_secs());
     }
+    Ok(())
+}
+
+// ---- check: chkdsk against a partition's volume, or a raw surface scan ----
+
+/// Run chkdsk on `target` (a drive letter or a volume GUID path); a repair
+/// adds `/f /x` — /x answers the "force a dismount?" prompt there is no console
+/// for. Returns the verdict its exit code maps to and the tail of its output.
+fn chkdsk(target: &str, repair: bool) -> Result<(check::Verdict, Vec<String>), String> {
+    use std::process::Command;
+    let mut c = Command::new("chkdsk");
+    c.arg(target);
+    if repair {
+        c.arg("/f").arg("/x");
+    }
+    let out = partmove::deadline::output(&mut c, None).map_err(|e| format!("chkdsk {target}: {e}"))?;
+    let text = win::oem_text(&out.stdout) + &win::oem_text(&out.stderr);
+    Ok((check::Verdict::of(out.status.code()), check::summary(&text, 4)))
+}
+
+/// `check <disk#> <part#> [--surface] [--repair]`.
+fn cmd_check(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let has = |k: &str| kv.iter().any(|(key, _)| key == k);
+    if pos.len() != 2 {
+        return Err("need <disk#> <part#> [--surface] [--repair]".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    let surface = has("--surface");
+    let repair = has("--repair");
+    if surface && repair {
+        return Err("--surface does not go with --repair".into());
+    }
+    if o.apply && !repair {
+        return Err("--apply only goes with --repair".into());
+    }
+    if o.apply && !confirm::yes() {
+        // a repair always writes: require the token outright, in text mode too
+        return Err("--repair --apply requires --yes; nothing was written".into());
+    }
+    if o.apply {
+        // an unfinished move / allocate owns the layout until it is resumed
+        if o.journal.exists() {
+            return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+        }
+        check_system_disk(disk, &o)?;
+    }
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?.clone();
+    let running_windows = match win::system_partition() {
+        Some((dsk, st)) => Some(dsk == disk && st == p.start),
+        None if win::system_disk().ok() == Some(disk) => None,
+        None => Some(false),
+    };
+    let mut plan = check::plan(&l, pnum);
+    // the volume chkdsk runs on: its first letter, else the volume GUID path
+    let (mut volume, mut fs) = (None, None);
+    if !surface {
+        let vols = win::volumes()?;
+        let vol = win::find_volume(&vols, disk, p.start);
+        fs = vol.and_then(|v| win::volume_info(&v.dev)).map(|(_, fs)| fs);
+        let signed = {
+            let mut b = [0u8; 512];
+            Dev::read_at(&d, p.start, &mut b).map(|_| bitlocker::is_encrypted(&b))
+        };
+        let bde = match (&signed, vol) {
+            (Ok(true), Some(v)) => Some(bde_query(v)),
+            _ => None,
+        };
+        let letters: Vec<String> = vol.map(|v| win::volume_letters(&v.dev)).unwrap_or_default();
+        let host = check::Host { fs: fs.clone(), mounted: !letters.is_empty(), bitlocker: signed, bde, running_windows };
+        plan.checks.extend(check::host_checks(&plan, &host, repair));
+        // only a letter is a target chkdsk accepts; the GUID path still shows in the plan
+        volume = vol.map(|v| letters.first().cloned().unwrap_or_else(|| format!("{}\\", v.dev.trim_end_matches('\\'))));
+    } else {
+        plan.checks.push(check::windows(running_windows, false));
+    }
+    let id = d.identity();
+    let how = match (surface, repair) {
+        (true, _) => format!("surface scan of {} (read-only)", mib(p.length)),
+        (false, true) => format!("chkdsk {} /f /x (repair)", volume.as_deref().unwrap_or("?")),
+        (false, false) => format!("chkdsk {} (read-only)", volume.as_deref().unwrap_or("?")),
+    };
+    let plan_line = format!("check disk {disk}: partition #{pnum} — {how}");
+    if json::enabled() {
+        json::emit(&json::check_plan(disk, &p, surface, repair, volume.as_deref(), fs.as_deref(), &plan.checks, o.apply, &id));
+    } else {
+        println!("{plan_line}");
+        print_checks(&plan.checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    if surface {
+        let t0 = std::time::Instant::now();
+        let mut buf = d.buffer(check::CHUNK as usize);
+        let progress = phase_progress("surface");
+        let bad = check::surface(&d, p.start, p.length, buf.as_mut(), progress);
+        if json::enabled() {
+            json::emit(&json::surface_result(p.length, &bad));
+        } else {
+            eprintln!();
+            if bad.is_empty() {
+                println!("surface: {} scanned, all readable ({}s)", mib(p.length), t0.elapsed().as_secs());
+            } else {
+                println!("surface: {} scanned, {} bad range(s) ({}s):", mib(p.length), bad.len(), t0.elapsed().as_secs());
+                for b in &bad {
+                    println!("  unreadable at {} ({})", mib(b.offset), mib(b.length));
+                }
+            }
+        }
+        EXIT_CODE.store(if bad.is_empty() { 0 } else { 3 }, std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+    let target = volume.ok_or("check: no volume to run chkdsk on")?;
+    if !repair {
+        let t0 = std::time::Instant::now();
+        let (v, summary) = chkdsk(&target, false)?;
+        if json::enabled() {
+            json::emit(&json::check_result(false, &target, v, &summary));
+        } else {
+            println!("chkdsk {target} -> {}: {}", v.code(), v.describe());
+            for l in &summary {
+                println!("  {l}");
+            }
+            println!("done in {}s", t0.elapsed().as_secs());
+        }
+        EXIT_CODE.store(v.code(), std::sync::atomic::Ordering::Relaxed);
+        return Ok(());
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], std::slice::from_ref(&plan_line))?;
+    let t0 = std::time::Instant::now();
+    let (v, summary) = chkdsk(&target, true)?;
+    if json::enabled() {
+        json::emit(&json::check_result(true, &target, v, &summary));
+    } else {
+        println!("chkdsk {target} /f /x -> {}: {}", v.code(), v.describe());
+        for l in &summary {
+            println!("  {l}");
+        }
+    }
+    runlog::note(&[plan_line, format!("chkdsk {target} /f /x -> {}", v.code())]);
+    if json::enabled() {
+        json::emit(&json::attr_done("check", t0.elapsed().as_secs()));
+    } else {
+        println!("done in {}s", t0.elapsed().as_secs());
+    }
+    EXIT_CODE.store(v.code(), std::sync::atomic::Ordering::Relaxed);
     Ok(())
 }
 

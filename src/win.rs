@@ -2188,6 +2188,25 @@ pub fn ui_language() -> u16 {
     unsafe { windows_sys::Win32::Globalization::GetUserDefaultUILanguage() }
 }
 
+/// What a console child wrote in the OEM codepage (chkdsk and friends) as
+/// UTF-8; falls back to a lossy decode when the conversion cannot run.
+pub fn oem_text(b: &[u8]) -> String {
+    use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP};
+    if b.is_empty() {
+        return String::new();
+    }
+    let n = unsafe { MultiByteToWideChar(CP_OEMCP, 0, b.as_ptr(), b.len() as i32, null_mut(), 0) };
+    if n <= 0 {
+        return String::from_utf8_lossy(b).into_owned();
+    }
+    let mut w = vec![0u16; n as usize];
+    let m = unsafe { MultiByteToWideChar(CP_OEMCP, 0, b.as_ptr(), b.len() as i32, w.as_mut_ptr(), n) };
+    if m <= 0 {
+        return String::from_utf8_lossy(b).into_owned();
+    }
+    String::from_utf16_lossy(&w[..m as usize])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

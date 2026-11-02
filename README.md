@@ -41,6 +41,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 | **中断した作業を再開** | すべての手順を 1 本のジャーナルに記録し、電源断やエラーで止まっても続きから再開する | — |
 | **ドライブ文字・ラベル・属性** | ドライブ文字の割り当て/削除、ボリュームラベル、GPT パーティションタイプ・属性ビット (隠し/読み取り専用/自動マウントなし) の変更 | ドライブ文字の変更・ラベルの変更・パーティション属性 |
 | **アライメント確認** | 各パーティションが 1 MiB / 4 KiB 境界上にあるか調べ、ずれていれば修正する `move` コマンドを提示する | アライメントの確認 |
+| **ファイルシステムの検査・修復** | パーティションのボリュームに chkdsk を読み取り専用で実行し結果を返す (`check`)。`--surface` はパーティション全域を読み取って読めない範囲を一覧、`--repair --apply --yes` で chkdsk /f | エラーチェック / 修復、サーフェステスト |
 | **ディスク一覧** | ディスクとパーティションの配置・種類・使用率を図で表示する | ディスクマップ |
 
 安全のための仕組み:
@@ -564,6 +565,33 @@ partmove recover <disk#> [--deep] [--apply --pick <n>] ...
   `IOCTL_ATA_PASS_THROUGH`、NVMe Format は `IOCTL_STORAGE_PROTOCOL_COMMAND`
   経由になる)
 
+## check (ファイルシステムの検査・修復・サーフェステスト)
+
+パーティションのボリュームに対して chkdsk を実行する `check` (CLI のみ):
+
+```
+partmove check <disk#> <part#> [--surface] [--repair] [--allow-system-disk] [--apply] [--yes] [--json] [--log <file>]
+```
+
+- 既定は**読み取り専用**: `chkdsk <ボリューム>` を `/f` なしで実行し、終了コード
+  (0=問題なし・1=修復済み・2=クリーンアップ要・3=エラー/検査不能) と出力の
+  要約をテキストまたは `--json` で返す。プロセスの終了コードも同じ値
+- ボリュームがマウントされていない (ドライブ文字が無い)、NTFS 以外、BitLocker
+  がロック中または変換中、起動中の Windows のパーティションなどは、理由と
+  対処つきのチェック (Fail/Warn) として返し、chkdsk は実行しない。
+  ドライブ文字の無い NTFS は chkdsk が開けないため拒否 (先に `partmove letter`
+  で文字を割り当てる)
+- `--surface`: パーティションの全範囲を 1 MiB 単位で**読み取りだけ**して、
+  読めなかった範囲をオフセット/長さで一覧する (進捗は `--json` の `progress`
+  イベント `phase:"surface"`)。書き込み・ボリューム操作は一切しないので
+  NTFS 以外でも実行でき、読み取りはディスクの raw 読み取りをそのまま使う
+- `--repair`: `chkdsk /f /x` を実行する (ボリュームをロックして dismount する
+  ので起動中の Windows のパーティションでは必ず拒否)。`--apply --yes` が両方
+  必要で、`--apply` なしなら修復計画の dry run。実行ログにも記録される
+- `--allow-system-disk`: `--repair --apply` を起動中の Windows がある
+  ディスクに対して許す (既定ではシステムディスクへの apply を拒否。
+  読み取り専用の検査・`--surface` はシステムディスクでもできる)
+
 ## PreOS 実行 (`move --preos`) — C: も動かせる移動
 
 C: 自身を含む、動作中の Windows がロックできないボリュームの移動。v1 は
@@ -983,6 +1011,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (`copy`) | `tests/copy-vhdx-test.ps1`: ファイル + ハッシュを持つ NTFS VHDX のパーティションを、2 台目の VHDX へ同サイズでコピー → マウントしてハッシュ照合 + chkdsk。次に `+1 GiB` の `--size` 付きでコピー → 新 GUID・拡張されたボリューム・ハッシュ照合 + chkdsk。拒否 (元=先・BitLocker なし確認) も確認 | 管理者 pwsh で `pwsh -File tests\copy-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | PBT (wipe/recover) | `tests/wipe_pbt.rs`: ゼロ埋めが指定範囲をちょうど覆い範囲外は一切書かない (書き込み記録で検査)、`--verify` が任意位置の非ゼロを検出、crash-after で途中停止、システムディスクはフラグの有無に関わらず拒否。`tests/recover_pbt.rs`: スキャン位置が速いパスでは MiB 境界のみ・deep では全セクタのみ空き範囲内、合成 NTFS/FAT32/exFAT (ブートセクタ・バックアップ・$MFT・ラベル) の検出と信頼度、ジオメトリ破損では high にならないこと、重なり・位置外れ・スロット満杯の拒否 | `cargo test --release` |
 | VHDX (wipe/recover) | `tests/wipe-recover-vhdx-test.ps1`: NTFS ×2 とファイル/ハッシュの VHDX で、片方を delete → recover が検出 (速い/deep 両方、生きているパーティションの内側には候補なし) → `--apply --pick` で GPT エントリを新 GUID で再作成 → マウント → ハッシュ + chkdsk → もう片方を `wipe --verify --trim` → 範囲はゼロで復旧側は無傷 → 最後にディスク全体を wipe してテーブルも消滅 | 管理者 pwsh で `pwsh -File tests\wipe-recover-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
+| VHDX (check) | `tests/check-vhdx-test.ps1`: NTFS の VHDX で、健全なボリュームの `check` が verdict `clean` (終了コード 0) を返すこと、`--surface` がパーティション全域を読んで bad 0 件で終わること、FAT32・文字なし NTFS・引数の組み合わせ (`--surface`+`--repair`、`--apply` 単独、`--repair --apply` で `--yes` なし) の拒否を確認 | 管理者 pwsh で `pwsh -File tests\check-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
 | PBT (PreOS) | `tests/preos_pbt.rs`: キューの実行をランダムな位置で電源断 → 再開する状態機械。どの時点でも書き込み範囲の外 (キューのあるパーティション含む) は不変、ジャーナルは常に署名付きで読めて同じキューに属し進捗がピース境界にある、パーティションは重ならず MOVING 以外は元の内容のまま、完了後は移動先に元の内容がある。改ざんしたキュー/ジャーナルはディスクに触れずに拒否。ほかにキュー/ジャーナルの置き場 (`pick`) が書き込み範囲と重ならないこと、キューのテキスト形式の往復 | `cargo test --release` |
 | VMware (PreOS) | `tests/vmware/preos-test.ps1`: DISM 展開した Windows 11 を VMware で起動し、ゲストが Data パーティションの `move --preos` を予約 → 再起動 → WinRE 由来のイメージが実行して Windows に戻る → 配置・ハッシュ・`preos --status`・成功後にイメージ (`preos.wim`) が消えていることを確認 (以降の完了でも毎回)。次に予約 → 再起動 → コピー途中でホストが電源を切る → PreOS が自分を再武装しているのでそのまま PreOS で再開して完了 (`boot 2/3: armed`)、ハッシュ照合 (PreOS 開始前に落ちた場合は `interrupted` → `--rearm`)。続いて予約 → PreOS の起動ごとにコピー中 (VM プロセスの読み込み量がイメージの読み込み分 `-KillReadGateMB` を超えてから、書き込み量 `-KillWriteMB` で判定。VMware の書き込み量はゲストの書き込みより 2-3 倍遅れて増えるため) に 3 回電源を切る → 3 回目は再武装せず Windows が `interrupted` で起動 → `--cancel` の拒否 → `--rearm` (回数が 1 から) → 完了・ハッシュ照合。予約 → `--cancel` で bootsequence も消えることを確認。最後に稼働中の C: 自体を扱う: C: にファイルを書き、512 MiB オンライン縮小 → C: の `+256M` 移動を予約 → 再起動 → 移動した C: から Windows が起動し、位置・ハッシュ・`Repair-Volume -Scan`・WinRE (Enabled)・BCD (`partition=C:`) を確認、後ろの空きへ拡張して再スキャン。続いて C: の移動をもう一度予約し (イメージは C: の外)、PreOS の起動ごとにコピー中に 3 回電源を切る → 3 回目は再武装しないが、固定した起動の既定で 4 回目も PreOS → 完了 → 既定が元に戻ることを確認 (`cfall`)。ホストのメモリ不足で途中で止められないよう、`cargo mutants` や別の VM が動いている間、または空きメモリが `-MemMB` + 2 GB に満たないときは開始せず、実行中の空きメモリの最低値をログに出す。データファイルは位置から再計算できる内容 (`preos-data.cs`) で、不一致なら壊れたセクタとその由来を表示 | 管理者 pwsh で `pwsh -File tests\vmware\preos-test.ps1`。修正後は `pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,queue-run,crash,bootlimit,cancel,cmove,cfall"` (payload は指定した最初の段からやり直す。C: だけなら `-Stage payload,cmove`。`-KillAfterSec` で電源断の時刻、`-MemMB` で VM のメモリを調整) |
