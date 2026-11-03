@@ -318,6 +318,48 @@ pub async fn run_merge(app: AppHandle, state: State<'_, AppState>, disk: u32, a:
     start_run(&app, &state, "partmove.exe", args)
 }
 
+// ---------- backup / restore / image-info (#85) ----------
+
+#[tauri::command]
+pub async fn plan_backup(disk: u32, partition: u32, opts: cli::BackupOpts, allow_system: Option<bool>) -> Result<Value, String> {
+    let args = cli::backup_args(disk, partition, &opts, false, allow_system.unwrap_or(false))?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn run_backup(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, opts: cli::BackupOpts, allow_system: Option<bool>) -> Result<(), String> {
+    let args = cli::backup_args(disk, partition, &opts, true, allow_system.unwrap_or(false))?;
+    start_run(&app, &state, "partmove.exe", args)
+}
+
+/// `image-info` is a read-only document, so it runs one-shot even with --verify.
+#[tauri::command]
+pub async fn image_info(state: State<'_, AppState>, image: String, verify: Option<bool>, base: Option<String>) -> Result<Value, String> {
+    if running(&state) {
+        return Err(crate::tr!("別の操作が実行中です", "another operation is running"));
+    }
+    let args = cli::image_info_args(&image, verify.unwrap_or(false), base.as_deref())?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot_with("partmove.exe", args, cli::event_or_doc))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn plan_restore(image: String, disk: u32, opts: cli::RestoreOpts, allow_system: Option<bool>) -> Result<Value, String> {
+    let args = cli::restore_args(&image, disk, &opts, false, allow_system.unwrap_or(false))?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn run_restore(app: AppHandle, state: State<'_, AppState>, image: String, disk: u32, opts: cli::RestoreOpts, allow_system: Option<bool>) -> Result<(), String> {
+    let args = cli::restore_args(&image, disk, &opts, true, allow_system.unwrap_or(false))?;
+    start_run(&app, &state, "partmove.exe", args)
+}
+
 /// The root folders of a mounted volume, for the split wizard's folder list (read-only).
 #[tauri::command]
 pub async fn list_root_dirs(letter: String) -> Result<Value, String> {
