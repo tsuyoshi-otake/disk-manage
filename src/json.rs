@@ -975,6 +975,7 @@ pub fn backup_plan(
     left_out: &[String],
     checks: &[alloc::Check],
     apply: bool,
+    base: Option<&str>,
 ) -> Obj {
     let mut o = event("plan");
     o.str("op", "backup")
@@ -992,6 +993,7 @@ pub fn backup_plan(
         .arr("left_out", left_out.iter().map(|s| Val::Str(s.clone())).collect())
         .arr("checks", checks.iter().map(check_json).collect())
         .bool("apply", apply)
+        .opt_str("base", base)
         .set("source", identity(src));
     o
 }
@@ -1020,6 +1022,7 @@ pub fn restore_plan(
     o.str("op", "restore")
         .str("file", file)
         .bool("compressed", image.compressed)
+        .bool("incremental", image.incremental)
         .num("image_length", image.part_length)
         .num("image_bytes", image.data_bytes)
         .str("src_disk_guid", &image.disk_guid.to_string())
@@ -1053,20 +1056,14 @@ pub fn restore_done(seconds: u64) -> Obj {
     o
 }
 
-/// The `image` document of `partmove image-info`: head facts and the extent
-/// table summary. `sha256` is null without --verify.
-#[allow(clippy::too_many_arguments)]
-pub fn image_doc(
-    file: &str,
-    h: &crate::image::Head,
-    num_extents: u64,
-    file_len: u64,
-    sha256: Option<String>,
-    verify_seconds: Option<u64>,
-) -> Obj {
-    let mut o = doc();
-    o.str("file", file)
-        .num("image_version", crate::image::VERSION as u64)
+/// One member of an `image` document's chain: the head facts, the version-2
+/// chain fields when present, and its own sha256 when --verify proved it.
+fn image_member(path: &std::path::Path, img: &crate::image::Image, sha256: &Option<String>) -> Obj {
+    let h = &img.head;
+    let mut m = Obj::new();
+    m.str("file", &path.display().to_string())
+        .str("kind", if img.is_incremental() { "incremental" } else { "full" })
+        .num("image_version", h.version as u64)
         .bool("compressed", h.compressed)
         .num("sector_size", h.sector_size)
         .num("bps", h.bps)
@@ -1078,13 +1075,61 @@ pub fn image_doc(
         .str("type_name", h.ptype.type_name())
         .num("part_length", h.part_length)
         .num("data_bytes", h.data_bytes)
-        .num("extents", num_extents)
-        .num("file_len", file_len);
-    if let Some(s) = sha256 {
-        o.str("sha256", &s).bool("verified", true);
-        if let Some(sec) = verify_seconds {
-            o.num("verify_seconds", sec);
+        .num("extents", img.exts.len() as u64)
+        .num("file_len", img.file_len());
+    if let Some(h2) = &img.h2 {
+        m.str("id", &h2.id.to_string())
+            .num("created", h2.created)
+            .num("block_size", h2.block_size)
+            .num("num_blocks", h2.num_blocks);
+        if let Some(mm) = &img.map {
+            m.num("used_blocks", mm.used.iter().filter(|&&u| u).count() as u64);
         }
+        if img.is_incremental() {
+            m.str("base_name", &String::from_utf8_lossy(&h2.name))
+                .str("base_id", &h2.base_id.to_string())
+                .str("base_sha256", &h2.base_sha.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        }
+    }
+    if let Some(s) = sha256 {
+        m.str("sha256", s).bool("verified", true);
+    }
+    m
+}
+
+/// The `image` document of `partmove image-info`: the tip's head facts plus a
+/// `chain` array (oldest first) when the image is an incremental — each
+/// member's own sha256 is present only after --verify proved it.
+pub fn image_doc(
+    chain: &[(std::path::PathBuf, crate::image::Image)],
+    shas: &[Option<String>],
+    verify_seconds: Option<u64>,
+) -> Obj {
+    let (tip_path, tip) = chain.last().expect("a chain is never empty");
+    let h = &tip.head;
+    let mut o = doc();
+    o.str("file", &tip_path.display().to_string())
+        .str("kind", if tip.is_incremental() { "incremental" } else { "full" })
+        .num("image_version", h.version as u64)
+        .bool("compressed", h.compressed)
+        .num("sector_size", h.sector_size)
+        .num("bps", h.bps)
+        .num("cluster", h.cluster)
+        .num("total_sectors", h.total_sectors)
+        .str("disk_guid", &h.disk_guid.to_string())
+        .str("part_guid", &h.part_guid.to_string())
+        .str("type_guid", &h.ptype.to_string())
+        .str("type_name", h.ptype.type_name())
+        .num("part_length", h.part_length)
+        .num("data_bytes", h.data_bytes)
+        .num("extents", tip.exts.len() as u64)
+        .num("file_len", tip.file_len())
+        .arr("chain", chain.iter().enumerate().map(|(i, (p, img))| Val::Obj(image_member(p, img, &shas[i]).0)).collect());
+    if let Some(s) = &shas[chain.len() - 1] {
+        o.str("sha256", s).bool("verified", true);
+    }
+    if let Some(sec) = verify_seconds {
+        o.num("verify_seconds", sec);
     }
     o
 }

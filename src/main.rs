@@ -177,11 +177,11 @@ fn main() {
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove recluster <disk#> <part#> --cluster <bytes> --stage <X:\\dir> [--force-system] \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
-                 partmove backup <disk#> <part#> --to <image-file> [--compress] \
+                 partmove backup <disk#> <part#> --to <image-file> [--compress] [--base <earlier-image>] \
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove restore <image-file> <disk#> (--part <n> | --new) [--size <n>] [--offset <o>] \
-                 [--keep-guids] [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
-                 partmove image-info <image-file> [--verify] [--json]\n  \
+                 [--base <image>] [--keep-guids] [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove image-info <image-file> [--verify] [--base <image>] [--json]\n  \
                  partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove letter <disk#> <partition#> (--set <X> | --remove) \
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
@@ -326,7 +326,7 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             }
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
             | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount" | "--pick"
-            | "--dir" | "--iso" | "--out" | "--cluster" | "--stage" | "--part" | "--active") =>
+            | "--dir" | "--iso" | "--out" | "--cluster" | "--stage" | "--part" | "--active" | "--base") =>
             {
                 let v = args.get(i + 1).ok_or(format!("{k} needs a value"))?.clone();
                 match k {
@@ -4948,6 +4948,57 @@ fn img_read(f: &mut std::fs::File) -> impl FnMut(u64, &mut [u8]) -> Result<(), S
     }
 }
 
+/// Open + structurally parse one image file (cheap — the trailer is read, not
+/// proven; apply re-verifies every member before writing).
+fn parse_image_file(p: &std::path::Path) -> Result<image::Image, String> {
+    let mut f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+    let len = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?.len();
+    image::parse_image(&mut img_read(&mut f), len).map_err(|e| format!("{}: {e}", p.display()))
+}
+
+/// Walk an incremental image's recorded base links back to its full root: the
+/// tip's own link is the explicit `--base` when given, else the file name the
+/// image recorded; deeper links always resolve the recorded name inside the
+/// child's own folder. Returns the chain oldest-first, tip last — parsed, not
+/// yet proven (apply re-verifies every member before writing a byte).
+fn resolve_chain(tip_path: &std::path::Path, base_override: Option<&str>) -> Result<Vec<(PathBuf, image::Image)>, String> {
+    let mut out: Vec<(PathBuf, image::Image)> = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut cur_path = tip_path.to_path_buf();
+    loop {
+        let img = parse_image_file(&cur_path)?;
+        if !seen.insert(img.trailer) {
+            return Err("the base chain loops on itself".into());
+        }
+        let incremental = img.is_incremental();
+        out.push((cur_path.clone(), img));
+        if !incremental {
+            break; // reached the chain's full root
+        }
+        let img = &out.last().unwrap().1;
+        let h2 = img.h2.as_ref().ok_or("an incremental image without a version-2 head")?;
+        let parent_path = if let (1, Some(bo)) = (out.len(), base_override) {
+            PathBuf::from(bo)
+        } else {
+            let name = String::from_utf8(h2.name.clone()).map_err(|_| format!("{}: recorded base name is not UTF-8", cur_path.display()))?;
+            if name.is_empty() || std::path::Path::new(&name).file_name().and_then(|s| s.to_str()) != Some(name.as_str()) {
+                return Err(format!("{}: recorded base name {name:?} is not a plain file name", cur_path.display()));
+            }
+            cur_path.parent().map(|d| d.join(&name)).unwrap_or_else(|| PathBuf::from(&name))
+        };
+        let parent = parse_image_file(&parent_path)?;
+        if !image::same_source(&img.head, &parent.head) {
+            return Err(format!("{}: a different partition or geometry than {}", parent_path.display(), cur_path.display()));
+        }
+        if !image::link_ok(img, &parent) {
+            return Err(format!("{}: not the recorded base of {} (id or trailer-hash mismatch)", parent_path.display(), cur_path.display()));
+        }
+        cur_path = parent_path;
+    }
+    out.reverse();
+    Ok(out)
+}
+
 /// `partmove backup`: the checks/plan, then a VSS (or raw-bitmap) read of the
 /// used clusters into the image file. The source is opened read-only and is
 /// never written.
@@ -4957,13 +5008,14 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
     let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
     let has = |k: &str| kv.iter().any(|(key, _)| key == k);
     if pos.len() != 2 {
-        return Err("need <disk#> <part#> --to <image-file> [--compress]".into());
+        return Err("need <disk#> <part#> --to <image-file> [--compress] [--base <earlier-image>]".into());
     }
     let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
     let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
     let file = get("--to").ok_or("need --to <image-file>")?;
     let compress = has("--compress");
     let strict = has("--strict-writers");
+    let base_file = get("--base");
     if json::enabled() && o.apply && !confirm::yes() {
         return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
     }
@@ -5018,7 +5070,8 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
         used_est = Some(exts.iter().map(|e| e.len).sum());
         n_est = Some(exts.len() as u64);
     }
-    let est = image::estimate(used_est.unwrap_or(sp.length), n_est.unwrap_or(sp.length.div_ceil(RUN)), compress);
+    let bs = image::block_size(geom.map(|g| g.cluster_size).unwrap_or(ss));
+    let est = image::estimate(used_est.unwrap_or(sp.length), n_est.unwrap_or(sp.length.div_ceil(RUN)), compress, bs, sp.length);
     let facts = image::SrcFacts {
         ntfs: geom.is_some(),
         moving: sp.ptype == guid::MOVING,
@@ -5027,14 +5080,51 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
         dest_free,
         est,
     };
-    let checks = image::backup_checks(pnum, &facts);
+    let mut checks = image::backup_checks(pnum, &facts);
+    // --base: the plan only probes the named image's structure; the apply pass
+    // proves it fully before the new link is written
+    if let Some(bf) = base_file {
+        let probe_head = image::Head {
+            version: image::VERSION, compressed: false, incremental: false,
+            sector_size: ss,
+            bps: geom.map(|g| g.bytes_per_sector).unwrap_or(0),
+            cluster: geom.map(|g| g.cluster_size).unwrap_or(0),
+            total_sectors: geom.map(|g| g.total_sectors).unwrap_or(0),
+            disk_guid: raw.disk_guid, part_guid: sp.id, ptype: sp.ptype, attrs: sp.attrs,
+            part_length: sp.length, data_bytes: 0,
+        };
+        let same_out = std::fs::canonicalize(bf).ok() == std::fs::canonicalize(&fpath).ok();
+        let row = if same_out {
+            Err(tl("出力ファイルがベースそのものです", "the output file is the base itself").to_string())
+        } else {
+            (|| -> Result<image::Image, String> {
+                let mut bfile = std::fs::File::open(bf).map_err(|e| format!("{bf}: {e}"))?;
+                let blen = bfile.metadata().map_err(|e| format!("{bf}: {e}"))?.len();
+                image::parse_image(&mut img_read(&mut bfile), blen).map_err(|e| format!("{bf}: {e}"))
+            })()
+            .and_then(|bi| {
+                if image::same_source(&bi.head, &probe_head) { Ok(bi) } else { Err(tl("別のパーティションかジオメトリが違います", "a different partition or different geometry").to_string()) }
+            })
+        };
+        match row {
+            Ok(bi) => {
+                let kind = if bi.is_incremental() { tl("増分", "incremental") } else { tl("全量", "full") };
+                let nblocks = bi.h2.as_ref().map(|h| h.num_blocks).unwrap_or_else(|| image::num_blocks(bi.head.part_length, bs));
+                checks.push(alloc::Check::new("base", alloc::Status::Ok, tl("ベースイメージ", "Base image"), tr!("{kind}、{nblocks} ブロック", "{kind} image, {nblocks} blocks")));
+            }
+            Err(e) => checks.push(
+                alloc::Check::new("base", alloc::Status::Fail, tl("ベースイメージ", "Base image"), e)
+                    .fix(tl("同じパーティションの既存イメージを --base に指定してください", "--base needs an existing image of this same partition")),
+            ),
+        }
+    }
     let src_id = src.identity();
     let plan_line = format!(
         "backup disk {disk} #{}: {} {} -> {file} ({}, ~{})",
         sp.number, sp.ptype.type_name(), gib(sp.length), method, partops::mib(est)
     );
     if json::enabled() {
-        json::emit(&json::backup_plan(&src_id, disk, &ep, file, compress, est, used_est, method, &left_out, &checks, o.apply));
+        json::emit(&json::backup_plan(&src_id, disk, &ep, file, compress, est, used_est, method, &left_out, &checks, o.apply, base_file));
     } else {
         println!("{plan_line}");
         if !left_out.is_empty() {
@@ -5070,11 +5160,78 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
         bytes_per_sector: ss, cluster_size: ss, total_sectors: sp.length / ss,
     }), snap.as_ref().map(|(v, d)| (v, d.as_str())), mounted.is_none() && geom.is_some(), &mut left_out)?;
 
+    // the map geometry: fixed-size blocks of stored semantics, one SHA-256
+    // each, so the next incremental can diff without reading the base's bytes
+    let nb = image::num_blocks(sp.length, bs);
+    let mut buf = win::AlignedBuf::new(RUN as usize);
+
+    // --base: prove the base whole before it anchors the new link. A version-2
+    // base carries its map; a version-1 base's is re-derived from the stored
+    // extents — either way the diff below never reads the base's bytes again.
+    let mut base_map: Option<image::BlockMap> = None;
+    let mut base_id = guid::Guid([0; 16]);
+    let mut base_sha = [0u8; 32];
+    let mut base_name = Vec::new();
+    if let Some(bf) = base_file {
+        let mut bfile = std::fs::File::open(bf).map_err(|e| format!("base {bf}: {e}"))?;
+        let blen = bfile.metadata().map_err(|e| format!("base {bf}: {e}"))?.len();
+        let bi = image::verify_file(&mut img_read(&mut bfile), blen).map_err(|e| format!("base {bf}: {e}"))?;
+        base_map = Some(match &bi.map {
+            Some(m) => m.clone(),
+            None => image::map_from_extents(&mut img_read(&mut bfile), &bi.exts, &|i| bi.extent_pos(i), bi.head.compressed, bs, sp.length)?,
+        });
+        base_id = bi.id();
+        base_sha = bi.trailer;
+        base_name = std::path::Path::new(bf)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .ok_or_else(|| format!("base {bf}: no usable file name"))?
+            .as_bytes()
+            .to_vec();
+    }
+
+    // incremental: one hashing pass over the live domain bytes picks the
+    // blocks to store — every used block whose stored semantics changed or
+    // became used. Blocks that went free store nothing; the map says so.
+    let mut map_now: Option<image::BlockMap> = None;
+    let mut wexts: Vec<ImgExt> = Vec::new();
+    if let Some(bm) = &base_map {
+        let mut hasher = image::BlockHasher::new(bs, sp.length);
+        for e in &exts {
+            match e.src {
+                ImgSrc::Zero => hasher.feed_zero(e.off, e.len),
+                _ => {
+                    let b = &mut buf.as_mut()[..e.len as usize];
+                    match e.src {
+                        ImgSrc::Snap => clone::ReadAt::read_at(&snap.as_ref().unwrap().0, e.off, b)?,
+                        _ => clone::ReadAt::read_at(&src, sp.start + e.off, b)?,
+                    }
+                    hasher.feed(e.off, b);
+                }
+            }
+        }
+        let cur = hasher.finish();
+        let src_kind = if snap.is_some() { ImgSrc::Snap } else { ImgSrc::Disk };
+        wexts = cur
+            .changed_from(bm)
+            .into_iter()
+            .map(|b| ImgExt { off: b * bs, len: bs.min(sp.length - b * bs), stored: 0, src: src_kind })
+            .collect();
+        map_now = Some(cur);
+    }
+    let incr = base_map.is_some();
+    // a full writes the piece extents themselves (and keeps `exts` untouched);
+    // an incremental writes whole changed blocks but still needs `exts` — the
+    // pieces — to zero every uncovered range inside each stored block
+    let mut wexts = if incr { wexts } else { std::mem::take(&mut exts) };
+
     // head + table are known (num_extents, data_bytes) before the body lands
-    let n = exts.len() as u64;
-    let data_bytes: u64 = exts.iter().map(|e| e.len).sum();
+    let n = wexts.len() as u64;
+    let data_bytes: u64 = wexts.iter().map(|e| e.len).sum();
     let head = image::Head {
+        version: image::VERSION,
         compressed: compress,
+        incremental: incr,
         sector_size: ss,
         bps: geom.map(|g| g.bytes_per_sector).unwrap_or(0),
         cluster: geom.map(|g| g.cluster_size).unwrap_or(0),
@@ -5086,24 +5243,73 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
         part_length: sp.length,
         data_bytes,
     };
+    let h2 = image::Head2 {
+        id: win::new_guid()?,
+        base_id,
+        base_sha,
+        block_size: bs,
+        num_blocks: nb,
+        name: base_name,
+        created: std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+    };
 
-    // write <file>.tmp: head at 0, body at HEAD + n*SLOT (each extent's stored
-    // bytes recorded as it lands), then the table, then the SHA-256 trailer
+    // write <file>.tmp: head + head2 + name, the body after the table region
+    // (each extent's stored bytes recorded as it lands), then the table, the
+    // block maps and the SHA-256 trailer
+    let table_off = image::HEAD as u64 + image::preamble_len(&h2);
     let tmppath = PathBuf::from(format!("{file}.tmp"));
     let mut f = std::fs::OpenOptions::new()
         .read(true).write(true).create(true).truncate(true).open(&tmppath)
         .map_err(|e| format!("{}: {e}", tmppath.display()))?;
     f.write_all(&image::head_bytes(&head, n)).map_err(|e| format!("image write: {e}"))?;
-    f.seek(SeekFrom::Start(image::HEAD as u64 + n * image::SLOT as u64))
+    f.write_all(&image::head2_bytes(&h2)).map_err(|e| format!("image write: {e}"))?;
+    f.write_all(&h2.name).map_err(|e| format!("image write: {e}"))?;
+    f.seek(SeekFrom::Start(table_off + n * image::SLOT as u64))
         .map_err(|e| format!("image write: {e}"))?;
-    let mut buf = win::AlignedBuf::new(RUN as usize);
     let mut table = Vec::with_capacity(n as usize);
     let mut done: u64 = 0;
     let total = data_bytes;
     let t = std::time::Instant::now();
     let mut last_emit: Option<std::time::Instant> = None;
-    for e in &mut exts {
-        let stored = if e.src == ImgSrc::Zero {
+    let mut hasher = image::BlockHasher::new(bs, sp.length);
+    // for the incremental's whole-block reads, `pi` walks the piece list in
+    // step: pieces and stored blocks are both ascending
+    let mut pi = 0usize;
+    for e in &mut wexts {
+        let stored = if incr {
+            // a whole map block: read it, then keep only the real pieces —
+            // every uncovered range is zeros, the exact domain bytes the map
+            // hashed (zero-runs included)
+            let b = &mut buf.as_mut()[..e.len as usize];
+            match e.src {
+                ImgSrc::Snap => clone::ReadAt::read_at(&snap.as_ref().unwrap().0, e.off, b)?,
+                _ => clone::ReadAt::read_at(&src, sp.start + e.off, b)?,
+            }
+            while pi < exts.len() && exts[pi].off + exts[pi].len <= e.off {
+                pi += 1;
+            }
+            let mut cur = e.off;
+            let mut pj = pi;
+            while pj < exts.len() && exts[pj].off < e.off + e.len {
+                let p = &exts[pj];
+                if p.src != ImgSrc::Zero {
+                    let s = p.off.max(e.off);
+                    let en = (p.off + p.len).min(e.off + e.len);
+                    if cur < s {
+                        b[(cur - e.off) as usize..(s - e.off) as usize].fill(0);
+                    }
+                    if en > cur {
+                        cur = en;
+                    }
+                }
+                pj += 1;
+            }
+            if cur < e.off + e.len {
+                b[(cur - e.off) as usize..e.len as usize].fill(0);
+            }
+            image::encode_extent(b, compress)
+        } else if e.src == ImgSrc::Zero {
+            hasher.feed_zero(e.off, e.len);
             Vec::new()
         } else {
             let b = &mut buf.as_mut()[..e.len as usize];
@@ -5111,6 +5317,7 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
                 ImgSrc::Snap => clone::ReadAt::read_at(&snap.as_ref().unwrap().0, e.off, b)?,
                 _ => clone::ReadAt::read_at(&src, sp.start + e.off, b)?,
             }
+            hasher.feed(e.off, b);
             image::encode_extent(b, compress)
         };
         e.stored = stored.len() as u64;
@@ -5128,8 +5335,14 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
             eprint!("\r  {} imaged, {rate:.0} MiB/s   ", gib(done));
         }
     }
-    f.seek(SeekFrom::Start(image::HEAD as u64)).map_err(|e| format!("image write: {e}"))?;
+    let map = match map_now {
+        Some(m) => m,
+        None => hasher.finish(),
+    };
+    f.seek(SeekFrom::Start(table_off)).map_err(|e| format!("image write: {e}"))?;
     f.write_all(&image::table_bytes(&table)).map_err(|e| format!("image write: {e}"))?;
+    f.seek(SeekFrom::End(0)).map_err(|e| format!("image write: {e}"))?;
+    f.write_all(&map.bytes()).map_err(|e| format!("image write: {e}"))?;
     // the trailer hashes every byte before it
     f.seek(SeekFrom::Start(0)).map_err(|e| format!("image write: {e}"))?;
     let mut hash = partmove::preos::Sha256::default();
@@ -5146,15 +5359,16 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
     drop(f);
 
     // re-read + verify the .tmp: only a whole, hash-clean image earns the final name
-    let vres = (|| -> Result<(), String> {
+    let vres = (|| -> Result<u64, String> {
         let mut vf = std::fs::File::open(&tmppath).map_err(|e| format!("{}: {e}", tmppath.display()))?;
         let len = vf.metadata().map_err(|e| format!("image stat: {e}"))?.len();
-        image::verify_file(&mut img_read(&mut vf), len).map(|_| ())
+        image::verify_file(&mut img_read(&mut vf), len).map(|_| len)
     })();
-    match vres {
-        Ok(()) => {
+    let flen = match vres {
+        Ok(flen) => {
             win::rename_durable(&tmppath, &fpath)?;
-            runlog::note(&[plan_line, format!("wrote {} bytes image to {}", image::file_len(&table), file)]);
+            runlog::note(&[plan_line, format!("wrote {flen} bytes image to {file}")]);
+            flen
         }
         Err(e) => {
             let _ = std::fs::remove_file(&tmppath); // leave no final image on failed verification
@@ -5162,7 +5376,7 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
             if let Some(s) = set { drop(s); }
             return Err(format!("image verification failed; nothing was written to {file}: {e}"));
         }
-    }
+    };
     drop(snap);
     if let Some(s) = set {
         match s.complete() {
@@ -5171,7 +5385,7 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
         }
     }
     if json::enabled() {
-        json::emit(&json::backup_done(t0.elapsed().as_secs(), image::file_len(&table), file));
+        json::emit(&json::backup_done(t0.elapsed().as_secs(), flen, file));
     } else {
         println!("\r  {} -> {file} done in {}s                              ", gib(total), t0.elapsed().as_secs());
     }
@@ -5205,32 +5419,31 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
         None => None,
     };
     let keep_guids = has("--keep-guids");
+    let base_override = get("--base");
     if json::enabled() && o.apply && !confirm::yes() {
         return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
     }
     check_system_disk(disk, &o)?;
 
-    // structural check of the image before any plan: head, table, file length
+    // structural check of the image before any plan — and, for an incremental,
+    // of the whole chain it names back to its full root
     let mut f0 = std::fs::File::open(file).map_err(|e| format!("{file}: {e}"))?;
     let flen = f0.metadata().map_err(|e| format!("image stat: {e}"))?.len();
     if flen < (image::HEAD + image::TRAILER) as u64 {
         return Err(format!("{file}: not a partmove image (too small)"));
     }
-    let (head, num_extents) = {
-        let mut hb = vec![0u8; image::HEAD];
-        f0.read_exact(&mut hb).map_err(|e| format!("{file}: {e}"))?;
-        image::parse_head(&hb).map_err(|e| format!("{file}: {e}"))?
-    };
-    let exts = {
-        let mut tb = vec![0u8; (num_extents as usize) * image::SLOT];
-        f0.read_exact(&mut tb).map_err(|e| format!("{file}: {e}"))?;
-        let t = image::parse_table(&tb, num_extents).map_err(|e| format!("{file}: {e}"))?;
-        image::validate_table(&head, &t).map_err(|e| format!("{file}: {e}"))?;
-        if image::file_len(&t) != flen {
-            return Err(format!("{file}: image is {flen} bytes, its table accounts for {}", image::file_len(&t)));
+    let tip = image::parse_image(&mut img_read(&mut f0), flen).map_err(|e| format!("{file}: {e}"))?;
+    let head = tip.head.clone();
+    let exts = tip.exts.clone();
+    let (mut chain, mut chain_err): (Vec<(PathBuf, image::Image)>, Option<String>) = (vec![(PathBuf::from(file), tip)], None);
+    if head.incremental {
+        match resolve_chain(&PathBuf::from(file), base_override) {
+            Ok(c) => chain = c,
+            Err(e) => chain_err = Some(e),
         }
-        t
-    };
+    } else if base_override.is_some() {
+        chain_err = Some("--base only makes sense for an incremental image".into());
+    }
 
     let d = Disk::open(disk, false)?;
     d.check_source()?;
@@ -5251,7 +5464,18 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
             }
         }
     }
-    let plan = image::restore_plan(&head, disk, &l, mode, size, offset, keep_guids, &att_parts, &att_disks);
+    let mut plan = image::restore_plan(&head, disk, &l, mode, size, offset, keep_guids, &att_parts, &att_disks);
+    // the chain check lands in plan.checks so the JSON plan carries it too
+    if head.incremental || base_override.is_some() {
+        match &chain_err {
+            Some(e) => plan.checks.push(alloc::Check::new("chain", alloc::Status::Fail, tl("イメージチェーン", "Image chain"), e.clone())),
+            None => {
+                let n = chain.len();
+                let root = chain.first().map(|(p, _)| p.display().to_string()).unwrap_or_default();
+                plan.checks.push(alloc::Check::new("chain", alloc::Status::Ok, tl("イメージチェーン", "Image chain"), tr!("{n} イメージ（最古 {root}）", "{n} images (oldest {root})")));
+            }
+        }
+    }
     // the image's own partition GUID is reused only under --keep-guids
     let new_id = if keep_guids { head.part_guid } else { win::new_guid()? };
     let ntfs = head.bps != 0;
@@ -5293,12 +5517,40 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
     confirm::gate("partmove", &[("target", &dst_id)], std::slice::from_ref(&plan_line))?;
     let t0 = std::time::Instant::now();
 
-    // verify the whole image — SHA-256 trailer + every block chain — before a
-    // byte is written; a corrupt or truncated image refuses here, untouched
-    {
-        let len = f0.metadata().map_err(|e| format!("image stat: {e}"))?.len();
-        image::verify_file(&mut img_read(&mut f0), len)
-            .map_err(|e| format!("refusing to restore a corrupt image: {e}"))?;
+    // verify every chain file — SHA-256 trailer + every block chain — before
+    // a byte is written; one missing, corrupt or mislinked member refuses
+    // here, untouched
+    let mut files: Vec<std::fs::File> = Vec::with_capacity(chain.len());
+    let mut vchain: Vec<image::Image> = Vec::with_capacity(chain.len());
+    for (p, _) in &chain {
+        let mut pf = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        let plen = pf.metadata().map_err(|e| format!("{}: {e}", p.display()))?.len();
+        let vi = image::verify_file(&mut img_read(&mut pf), plen)
+            .map_err(|e| format!("{}: refusing to restore from a corrupt image: {e}", p.display()))?;
+        files.push(pf);
+        vchain.push(vi);
+    }
+    for w in vchain.windows(2) {
+        if !image::same_source(&w[0].head, &w[1].head) || !image::link_ok(&w[1], &w[0]) {
+            return Err("the verified image chain does not link; nothing was written".into());
+        }
+    }
+
+    // an incremental tip: resolve which chain member supplies each block —
+    // the newest image holding it wins; a version-1 root's map is re-derived
+    let mut writes: Option<Vec<image::Write>> = None;
+    if head.incremental {
+        let bs = vchain.last().unwrap().h2.as_ref().map(|h| h.block_size).ok_or("incremental without a version-2 head")?;
+        let mut maps: Vec<image::BlockMap> = Vec::with_capacity(vchain.len());
+        for (i, vi) in vchain.iter().enumerate() {
+            maps.push(match &vi.map {
+                Some(m) => m.clone(),
+                None => image::map_from_extents(&mut img_read(&mut files[i]), &vi.exts, &|k| vi.extent_pos(k), vi.head.compressed, bs, head.part_length)?,
+            });
+        }
+        let refs: Vec<&image::Image> = vchain.iter().collect();
+        let mrefs: Vec<&image::BlockMap> = maps.iter().collect();
+        writes = Some(image::resolve(&refs, &mrefs, bs, head.part_length).map_err(|e| format!("image chain: {e}"))?);
     }
 
     // the layout is re-read to prove the plan's assumptions still hold: for
@@ -5319,26 +5571,35 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
         dst_w.lock_volume(tgt_start, plan.length)?;
     }
 
-    // WriteData: each extent lands at its partition-relative offset, decoded
-    // (or zero-filled) and read back for comparison
-    let total = head.data_bytes;
+    // WriteData: each piece lands at its partition-relative offset, decoded
+    // (or zero-filled) and read back for comparison. For an incremental tip
+    // each block's newest supplier across the chain provides the bytes.
+    let total = writes.as_ref().map(|ws| ws.iter().map(|w| w.len).sum()).unwrap_or(head.data_bytes);
     let t = std::time::Instant::now();
     let mut last_emit: Option<std::time::Instant> = None;
     let mut done: u64 = 0;
-    for (i, e) in exts.iter().enumerate() {
-        let pos = image::extent_pos(&exts, i);
+    // (image index, extent index, slice into the decoded extent, target off, len)
+    let pieces: Vec<(usize, usize, u64, u64, u64)> = match &writes {
+        Some(ws) => ws.iter().map(|w| (w.img, w.ext, w.slice, w.off, w.len)).collect(),
+        None => exts.iter().enumerate().map(|(i, e)| (chain.len() - 1, i, 0, e.off, e.len)).collect(),
+    };
+    for (img_i, ext_i, slice, woff, wlen) in pieces {
+        let img = &vchain[img_i];
+        let e = &img.exts[ext_i];
+        let pos = img.extent_pos(ext_i);
         let mut stored = vec![0u8; e.stored as usize];
-        f0.seek(SeekFrom::Start(pos)).and_then(|_| f0.read_exact(&mut stored))
-            .map_err(|e| format!("image read: {e}"))?;
-        let raw = image::decode_extent(&stored, e.len, head.compressed)
+        files[img_i].seek(SeekFrom::Start(pos)).and_then(|_| files[img_i].read_exact(&mut stored))
+            .map_err(|err| format!("{}: {err}", chain[img_i].0.display()))?;
+        let raw = image::decode_extent(&stored, e.len, img.head.compressed)
             .map_err(|err| format!("extent at {}: {err}", e.off))?;
-        win::write_aligned(&dst_w, tgt_start + e.off, &raw)?;
-        // read back and compare — the write is verified extent by extent
-        let back = win::read_sector(&dst_w, tgt_start + e.off, e.len)?;
-        if back != raw {
-            return Err(format!("verify failed: extent at partition offset {}", e.off));
+        let body = &raw[slice as usize..(slice + wlen) as usize];
+        win::write_aligned(&dst_w, tgt_start + woff, body)?;
+        // read back and compare — the write is verified piece by piece
+        let back = win::read_sector(&dst_w, tgt_start + woff, wlen)?;
+        if back != body {
+            return Err(format!("verify failed: extent at partition offset {woff}"));
         }
-        done += e.len;
+        done += wlen;
         if json::enabled() {
             if done == total || last_emit.is_none_or(|x| x.elapsed().as_millis() >= 250) {
                 last_emit = Some(std::time::Instant::now());
@@ -5459,69 +5720,80 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
 fn cmd_image_info(args: &[String]) -> Result<(), String> {
     let (_o, kv) = parse_opts(args)?;
     let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
     let has = |k: &str| kv.iter().any(|(key, _)| key == k);
     if pos.len() != 1 {
-        return Err("need <image-file> [--verify]".into());
+        return Err("need <image-file> [--verify] [--base <image>]".into());
     }
     let file = pos[0].as_str();
     let verify = has("--verify");
-    let mut f = std::fs::File::open(file).map_err(|e| format!("{file}: {e}"))?;
-    let flen = f.metadata().map_err(|e| format!("image stat: {e}"))?.len();
-    if flen < (image::HEAD + image::TRAILER) as u64 {
-        return Err(format!("{file}: not a partmove image (too small)"));
+    let base_override = get("--base");
+    let tip = parse_image_file(std::path::Path::new(file))?;
+    if !tip.is_incremental() && base_override.is_some() {
+        return Err("--base only makes sense for an incremental image".into());
     }
-    let (head, num_extents) = {
-        let mut hb = vec![0u8; image::HEAD];
-        f.read_exact(&mut hb).map_err(|e| format!("{file}: {e}"))?;
-        image::parse_head(&hb).map_err(|e| format!("{file}: {e}"))?
+    // an incremental lists the chain it restores through; --base redirects the
+    // tip's own link
+    let chain = if tip.is_incremental() {
+        resolve_chain(std::path::Path::new(file), base_override)?
+    } else {
+        vec![(PathBuf::from(file), tip)]
     };
-    let n_exts = {
-        let mut tb = vec![0u8; (num_extents as usize) * image::SLOT];
-        f.read_exact(&mut tb).map_err(|e| format!("{file}: {e}"))?;
-        let t = image::parse_table(&tb, num_extents).map_err(|e| format!("{file}: {e}"))?;
-        image::validate_table(&head, &t).map_err(|e| format!("{file}: {e}"))?;
-        if image::file_len(&t) != flen {
-            return Err(format!("{file}: image is {flen} bytes, its table accounts for {}", image::file_len(&t)));
-        }
-        t.len() as u64
-    };
-    let mut sha: Option<String> = None;
+
+    // --verify proves every member's trailer (each one's own SHA-256 is the
+    // link the next child records)
+    let mut shas: Vec<Option<String>> = vec![None; chain.len()];
     let mut vsec: Option<u64> = None;
     if verify {
         let tv = std::time::Instant::now();
-        image::verify_file(&mut img_read(&mut f), flen)
-            .map_err(|e| format!("{file}: verification failed: {e}"))?;
-        sha = Some({
-            // re-hash to print it — verify_file already proved it matches
-            let mut h = partmove::preos::Sha256::default();
-            f.seek(SeekFrom::Start(0)).map_err(|e| format!("{file}: {e}"))?;
-            let mut hb = vec![0u8; 4 << 20];
-            let body = flen - image::TRAILER as u64;
-            let mut left = body;
-            while left > 0 {
-                let take = left.min(hb.len() as u64) as usize;
-                f.read_exact(&mut hb[..take]).map_err(|e| format!("{file}: {e}"))?;
-                h.update(&hb[..take]);
-                left -= take as u64;
-            }
-            h.finish().iter().map(|b| format!("{b:02x}")).collect::<String>()
-        });
+        for (i, (p, _)) in chain.iter().enumerate() {
+            let mut f = std::fs::File::open(p).map_err(|e| format!("{}: {e}", p.display()))?;
+            let len = f.metadata().map_err(|e| format!("{}: {e}", p.display()))?.len();
+            let vi = image::verify_file(&mut img_read(&mut f), len)
+                .map_err(|e| format!("{}: verification failed: {e}", p.display()))?;
+            shas[i] = Some(vi.trailer.iter().map(|b| format!("{b:02x}")).collect::<String>());
+        }
         vsec = Some(tv.elapsed().as_secs());
     }
+
     if json::enabled() {
-        println!("{}", json::image_doc(file, &head, n_exts, flen, sha, vsec).render());
+        println!("{}", json::image_doc(&chain, &shas, vsec).render());
     } else {
-        println!("image {file}:");
-        println!("  version {}  {}  sector {}", image::VERSION, if head.compressed { "deflate" } else { "raw" }, head.sector_size);
-        println!("  source disk {}  partition {}", head.disk_guid, head.part_guid);
-        println!("  type {} ({})  attrs {:#x}", head.ptype, head.ptype.type_name(), head.attrs);
-        println!("  partition length {}  data {}", mib(head.part_length), mib(head.data_bytes));
-        if head.bps != 0 {
-            println!("  NTFS {} bps  {} cluster  {} total sectors", head.bps, head.cluster, head.total_sectors);
+        for (i, (p, img)) in chain.iter().enumerate() {
+            let head = &img.head;
+            let flen = img.file_len();
+            let kind = if img.is_incremental() { "incremental" } else { "full" };
+            println!("image {} ({}):", p.display(), kind);
+            println!("  version {}  {}  sector {}", head.version, if head.compressed { "deflate" } else { "raw" }, head.sector_size);
+            if let Some(h2) = &img.h2 {
+                println!("  id {}  created {}", h2.id, h2.created);
+                if img.is_incremental() {
+                    println!(
+                        "  base {} ({})",
+                        String::from_utf8_lossy(&h2.name),
+                        if h2.base_id == guid::Guid([0; 16]) { "version-1, linked by hash" } else { "id linked" }
+                    );
+                }
+                if let Some(m) = &img.map {
+                    println!("  map {} blocks of {} bytes, {} used", m.used.len(), h2.block_size, m.used.iter().filter(|&&u| u).count());
+                }
+            }
+            println!("  source disk {}  partition {}", head.disk_guid, head.part_guid);
+            println!("  type {} ({})  attrs {:#x}", head.ptype, head.ptype.type_name(), head.attrs);
+            println!("  partition length {}  data {}", mib(head.part_length), mib(head.data_bytes));
+            if head.bps != 0 {
+                println!("  NTFS {} bps  {} cluster  {} total sectors", head.bps, head.cluster, head.total_sectors);
+            }
+            println!("  {} extents  {} bytes on disk", img.exts.len(), flen);
+            if let Some(s) = &shas[i] {
+                println!("  sha256 {s}  (verified in {}s)", vsec.unwrap_or(0));
+            }
+            if i == 0 && chain.len() > 1 {
+                println!("chain:");
+            }
         }
-        println!("  {} extents  {} bytes on disk", n_exts, flen);
-        if let Some(s) = &sha {
-            println!("  sha256 {s}  (verified in {}s)", vsec.unwrap_or(0));
+        if chain.len() > 1 {
+            println!("  {} images, oldest first — the last is the restore tip", chain.len());
         }
     }
     Ok(())
