@@ -44,7 +44,7 @@ export function freeLetters(state) {
 // One cached dry-run per key; render() paints the caller's summary plus the
 // CLI's check list (remedy buttons come from checkRows), and the foot advances
 // through the typed-confirmation gate into the run.
-export function opPlan(ctx, kind, { title, stepIdx, summary, cmd, args, runCmd, runArgs, runDesc, disk, strongConfirm, back }) {
+export function opPlan(ctx, kind, { title, stepIdx, summary, cmd, args, runCmd, runArgs, runDesc, disk, strongConfirm, confirm, back }) {
   const st = ctx.state[kind];
   guide.stick(
     guide.section(T('計画の確認', 'Review the plan'), T('ここまではまだ何も書き込んでいません。下の内容は実行するコマンドの「試し実行」の結果です。', 'Nothing has been written yet. What follows is the result of a dry run of the command that will run.'), 'info') +
@@ -72,19 +72,24 @@ export function opPlan(ctx, kind, { title, stepIdx, summary, cmd, args, runCmd, 
     if (!plan) return;
     const checks = plan.checks ?? [];
     const ok = !plan.blocked && !checks.some((c) => c.status === 'fail');
-    body.replaceChildren(
+    // replaceChildren does not skip nulls (it would print "null"): filter first
+    body.replaceChildren(...[
       summary(plan),
       checks.length ? h('div', { class: 'plan-lbl' }, T('実行前のチェック', 'Pre-run checks')) : null,
       checks.length ? h('div', { class: 'ck-list' }, checkRows(ctx, checks, recheck)) : null,
       checks.length
         ? (ok ? callout('safe', 'shield', S.alloc.chkOkAll)
               : callout('danger', 'error', S.alloc.blockedTitle, S.alloc.blockedBody))
-        : null);
+        // a blocked plan with no check list (schedule decisions): show the
+        // CLI's own refusal text so the reason still reaches the user
+        : plan.blocked ? callout('danger', 'error', S.alloc.blockedTitle, plan.blocked) : null].filter(Boolean));
     foot.replaceChildren(...wizNav(ctx, {
       back, nextLabel: T('確認へ進む', 'Continue to confirm'),
-      next: () => (strongConfirm
-        ? confirmDiskDialog({ disk, onOk: startRun })
-        : askConfirm(ctx, disk, S.op[kind].confirm, startRun)),
+      next: () => (confirm
+        ? confirm(startRun)
+        : strongConfirm
+          ? confirmDiskDialog({ disk, onOk: startRun })
+          : askConfirm(ctx, disk, S.op[kind].confirm, startRun)),
       nextDisabled: !ok, nextTitle: ok ? '' : T('赤い項目を直してから進んでください', 'Fix the red items before continuing'),
     }));
   };

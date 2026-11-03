@@ -521,6 +521,15 @@ b, strong { font-weight: 600; }
 .cmdline code { flex: 1; overflow-wrap: anywhere; user-select: all; }
 .done-btns { display: flex; gap: 10px; margin-top: 18px; }
 
+/* scheduled backups (#85) */
+.sched-kv { display: flex; gap: 10px; align-items: baseline; margin-bottom: 6px; font-size: 13px; }
+.sched-kv .k { flex: 0 0 150px; color: var(--ink-3); font-size: 12.5px; }
+.sched-kv .v { min-width: 0; overflow-wrap: anywhere; }
+.sched-acts { display: flex; gap: 8px; margin-top: 12px; }
+.home-head > .btn { flex-shrink: 0; white-space: nowrap; }
+.sched-vol { font-size: 11.5px; color: var(--ink-3); overflow-wrap: anywhere; margin-top: 8px; }
+.dow-row { display: flex; gap: 12px; flex-wrap: wrap; margin: 4px 0 12px; }
+
 /* resume / logs */
 .j-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 24px; margin: 10px 0 12px; }
 .jrow { display: flex; gap: 10px; padding: 5px 0; font-size: 13px; }

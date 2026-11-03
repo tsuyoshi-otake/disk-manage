@@ -360,6 +360,73 @@ pub async fn run_restore(app: AppHandle, state: State<'_, AppState>, image: Stri
     start_run(&app, &state, "partmove.exe", args)
 }
 
+/// `partmove schedule list --json` — a read-only document like `image_info`;
+/// refused while another operation is running.
+#[tauri::command]
+pub async fn schedule_list(state: State<'_, AppState>) -> Result<Value, String> {
+    if running(&state) {
+        return Err(crate::tr!("別の操作が実行中です", "another operation is running"));
+    }
+    tauri::async_runtime::spawn_blocking(|| run_oneshot_with("partmove.exe", cli::schedule_list_args(), cli::event_or_doc))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// `schedule add` dry run: answers with the `schedule_plan` event (definition
+/// + checks, incl. the executable-under-%ProgramFiles% and destination-ACL
+/// checks; a refused plan returns with `blocked` set).
+#[tauri::command]
+pub async fn plan_schedule_add(disk: u32, partition: u32, opts: cli::ScheduleOpts) -> Result<Value, String> {
+    let args = cli::schedule_add_args(disk, partition, &opts, false)?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot_with("partmove.exe", args, cli::sched_plan_or_doc))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// `schedule add --apply --yes` as the elevated GUI user: writes the definition
+/// + destination key under %ProgramData% and registers the Task Scheduler task.
+#[tauri::command]
+pub async fn run_schedule_add(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, opts: cli::ScheduleOpts) -> Result<(), String> {
+    let args = cli::schedule_add_args(disk, partition, &opts, true)?;
+    start_run(&app, &state, "partmove.exe", args)
+}
+
+/// `schedule run` dry run: answers with the `schedule_decision` event (the
+/// full/incr choice, base, output, retention deletions).
+#[tauri::command]
+pub async fn plan_schedule_run(name: String) -> Result<Value, String> {
+    let args = cli::schedule_run_args(&name, false)?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot_with("partmove.exe", args, cli::sched_plan_or_doc))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// `schedule run --apply --yes` — "run now": the same backup the task would do
+/// but as the elevated GUI user, not SYSTEM; the CLI's trust chain applies
+/// unchanged. Streams the decision then ordinary backup progress + backup_done.
+#[tauri::command]
+pub async fn run_schedule_run(app: AppHandle, state: State<'_, AppState>, name: String) -> Result<(), String> {
+    let args = cli::schedule_run_args(&name, true)?;
+    start_run(&app, &state, "partmove.exe", args)
+}
+
+/// `schedule remove` dry run: answers with the `schedule_decision` event
+/// (action `remove`); apply deletes only the task and the definition, never
+/// an image file.
+#[tauri::command]
+pub async fn plan_schedule_remove(name: String) -> Result<Value, String> {
+    let args = cli::schedule_remove_args(&name, false)?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot_with("partmove.exe", args, cli::sched_plan_or_doc))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn run_schedule_remove(app: AppHandle, state: State<'_, AppState>, name: String) -> Result<(), String> {
+    let args = cli::schedule_remove_args(&name, true)?;
+    start_run(&app, &state, "partmove.exe", args)
+}
+
 /// The root folders of a mounted volume, for the split wizard's folder list (read-only).
 #[tauri::command]
 pub async fn list_root_dirs(letter: String) -> Result<Value, String> {

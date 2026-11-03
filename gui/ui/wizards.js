@@ -718,7 +718,10 @@ export function doneScreen(ctx, st) {
           btn(S.common.copy, { ic: 'copy', kind: 'ghost sm', onclick: (e) => copyBtn(e.currentTarget, S.clone.extendCmd) }))) : null,
         movedNote ? h('li', { class: 'li-note' }, S.clone.movedNote) : null),
       h('div', { class: 'done-btns' },
-        btn(T('ディスク一覧へ戻る', 'Back to disk list'), { kind: 'primary', onclick: () => ctx.refresh().then(() => ctx.go('home')) }),
+        // schedule ops end back at the schedule list, which re-reads its document
+        ['schedule', 'schedrun', 'schedrm'].includes(run?.kind)
+          ? btn(S.op[run.kind].backToSched ?? T('予約バックアップの一覧へ戻る', 'Back to scheduled backups'), { kind: 'primary', test: 'done-home', onclick: () => { ctx.state.schedDoc = null; ctx.state.schedErr = null; ctx.refresh().then(() => ctx.go('schedules')); } })
+          : btn(T('ディスク一覧へ戻る', 'Back to disk list'), { kind: 'primary', onclick: () => ctx.refresh().then(() => ctx.go('home')) }),
         btn(T('ログを開く', 'Open logs'), { ic: 'folder', onclick: () => invoke('open_logs') }))),
     foot: null,
   });

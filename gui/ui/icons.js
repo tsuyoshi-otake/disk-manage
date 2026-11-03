@@ -36,6 +36,7 @@ const P = {
   power: 'M12 3v8 M8 6.3a8 8 0 1 0 8 0',
   cancel: 'M6 6l12 12 M18 6 6 18',
   play: 'M8 5v14l11-7Z',
+  sched: 'M5 5h14v14H5Z M5 9h14 M8 3v4 M16 3v4 M9 14l2 2 4-4',
 };
 export function iconHtml(name, size = 18, cls = '') {
   return `<svg class="ic ${cls}" width="${size}" height="${size}" viewBox="0 0 24 24" fill="none"

@@ -260,6 +260,11 @@ function actionBar(ctx) {
         disabled: !!backupWhy(d, p), title: backupWhy(d, p) ?? '',
         onclick: () => { ctx.state.backup = { disk: d.number, partition: p.number, to: '', incremental: false, base: '', compress: false, plan: null }; ctx.go('backup/options'); },
       }),
+      btn(S.home.actSchedule, {
+        ic: 'sched', test: 'act-sched',
+        disabled: !!backupWhy(d, p), title: backupWhy(d, p) ?? '',
+        onclick: () => { ctx.state.schedule = { disk: d.number, partition: p.number, dir: null, every: 'daily', days: [], at: '03:00', full_every: 7, keep_chains: 2, compress: false, name: '', plan: null }; ctx.go('schedule/options'); },
+      }),
       btn(S.home.actCopyP, {
         ic: 'copy', test: 'act-copy',
         disabled: !!copyWhy, title: copyWhy ?? '',

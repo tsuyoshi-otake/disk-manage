@@ -400,6 +400,46 @@ pub fn event_or_doc<I: IntoIterator<Item = Line>>(lines: I) -> Result<Value, Str
     Err("the CLI produced no JSON output".into())
 }
 
+/// `schedule add|run|remove` answer with a `schedule_plan` (add) or
+/// `schedule_decision` (run/remove) event where other commands emit `plan`.
+/// Like [`plan_or_doc`], but any trailing `error` lands in `blocked`: the
+/// decision detail still matters to the GUI (e.g. a refused add reports its
+/// checks; a refused run reports the backup it would have done).
+pub fn sched_plan_or_doc<I: IntoIterator<Item = Line>>(lines: I) -> Result<Value, String> {
+    let mut doc = None;
+    let mut plan: Option<Value> = None;
+    for l in lines {
+        match l {
+            Line::Doc(v) => doc = Some(v),
+            Line::Event(v) => match v.get("event").and_then(Value::as_str) {
+                Some("plan") | Some("schedule_plan") | Some("schedule_decision") => plan = Some(v),
+                Some("error") => {
+                    let msg = v.get("message").and_then(Value::as_str).unwrap_or("unknown error").to_string();
+                    return match plan {
+                        Some(mut p) => {
+                            p["blocked"] = Value::String(msg);
+                            Ok(p)
+                        }
+                        _ => Err(msg),
+                    };
+                }
+                _ => {}
+            },
+            Line::Noise(_) => {}
+        }
+    }
+    if let Some(v) = plan {
+        return Ok(v);
+    }
+    if let Some(v) = doc {
+        if let Some(e) = v.get("error").and_then(Value::as_str) {
+            return Err(e.to_string());
+        }
+        return Ok(v);
+    }
+    Err("the CLI produced no JSON output".into())
+}
+
 /// `partmove create` options (from the create wizard).
 #[derive(serde::Deserialize)]
 #[serde(default)]
@@ -768,6 +808,133 @@ pub fn restore_args(image: &str, disk: u32, o: &RestoreOpts, apply: bool, allow_
         a.push("--keep-guids".into());
     }
     Ok(tail(a, apply, allow_system))
+}
+
+/// `partmove schedule add` options (from the schedule wizard).
+#[derive(Clone, serde::Deserialize, Default)]
+#[serde(default)]
+pub struct ScheduleOpts {
+    /// the image folder (--dir); a folder that does not exist yet is created
+    /// by add, born SYSTEM/Administrators-only
+    pub dir: String,
+    /// "daily" or "weekly:<mon,tue,...>"
+    pub every: String,
+    /// "HH:MM" local time
+    pub at: String,
+    /// --full-every N; None = the CLI's default (7)
+    pub full_every: Option<u64>,
+    /// --keep-chains K; None = the CLI's default (2)
+    pub keep_chains: Option<u64>,
+    pub compress: bool,
+    /// --name; None = d<disk>p<part>
+    pub name: Option<String>,
+}
+
+/// `[A-Za-z0-9_-]{1,32}` — the name doubles as the task name and image-file
+/// prefix, so it stays inside every syntax that embeds it (schedule::valid_name).
+/// A leading `-` is refused too: it would parse as a flag, not a name.
+fn sched_name_ok(s: &str) -> bool {
+    !s.is_empty() && !s.starts_with('-') && s.len() <= 32
+        && s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+}
+
+const SCHED_DAYS: [&str; 7] = ["sun", "mon", "tue", "wed", "thu", "fri", "sat"];
+
+/// `daily` or `weekly:<mon,tue,...>` with at least one weekday (schedule::parse_every).
+fn sched_every_ok(s: &str) -> bool {
+    if s.eq_ignore_ascii_case("daily") {
+        return true;
+    }
+    let Some(rest) = s.strip_prefix("weekly:") else { return false };
+    let mut n = 0usize;
+    for d in rest.split(',') {
+        if !SCHED_DAYS.iter().any(|w| d.eq_ignore_ascii_case(w)) {
+            return false;
+        }
+        n += 1;
+    }
+    n > 0
+}
+
+/// strict `HH:MM` (schedule::parse_at).
+fn sched_at_ok(s: &str) -> bool {
+    if s.len() != 5 {
+        return false;
+    }
+    let Some((h, m)) = s.split_once(':') else { return false };
+    matches!(h.parse::<u8>(), Ok(h) if h <= 23) && matches!(m.parse::<u8>(), Ok(m) if m <= 59)
+}
+
+/// `partmove schedule add <disk> <part> --dir <folder> --every E --at T
+/// [--full-every N] [--keep-chains K] [--compress] [--name <id>]`
+///
+/// There is no --allow-system-disk: parse_opts accepts the global flag but
+/// cmd_sched_add never consults it — the source partition is only read, and
+/// backing up the running Windows' disk is the schedule's main use.
+pub fn schedule_add_args(disk: u32, partition: u32, o: &ScheduleOpts, apply: bool) -> Result<Vec<String>, String> {
+    no_flag_opt(&o.dir, "folder")?;
+    if !sched_every_ok(&o.every) {
+        return Err("every must be daily or weekly:<mon,tue,...>".into());
+    }
+    if !sched_at_ok(&o.at) {
+        return Err("at must be HH:MM".into());
+    }
+    if o.full_every.is_some_and(|n| n < 1) {
+        return Err("--full-every must be 1 or more".into());
+    }
+    if o.keep_chains.is_some_and(|n| n < 1) {
+        return Err("--keep-chains must be 1 or more".into());
+    }
+    let mut a = vec![
+        "schedule".into(),
+        "add".into(),
+        disk.to_string(),
+        partition.to_string(),
+        "--dir".into(),
+        o.dir.clone(),
+        "--every".into(),
+        o.every.clone(),
+        "--at".into(),
+        o.at.clone(),
+    ];
+    if let Some(n) = o.full_every {
+        a.extend(["--full-every".into(), n.to_string()]);
+    }
+    if let Some(k) = o.keep_chains {
+        a.extend(["--keep-chains".into(), k.to_string()]);
+    }
+    if o.compress {
+        a.push("--compress".into());
+    }
+    if let Some(n) = o.name.as_deref().filter(|n| !n.is_empty()) {
+        // a leading '-' survives the name rule but reads as a flag
+        if n.starts_with('-') || !sched_name_ok(n) {
+            return Err(format!("bad schedule name {n:?}"));
+        }
+        a.extend(["--name".into(), n.into()]);
+    }
+    Ok(tail(a, apply, false))
+}
+
+/// `partmove schedule list --json` — one document; the GUI reads it read-only.
+pub fn schedule_list_args() -> Vec<String> {
+    vec!["schedule".into(), "list".into(), "--json".into()]
+}
+
+/// `partmove schedule run <name> [--apply --yes] --json`
+pub fn schedule_run_args(name: &str, apply: bool) -> Result<Vec<String>, String> {
+    if !sched_name_ok(name) {
+        return Err(format!("bad schedule name {name:?}"));
+    }
+    Ok(tail(vec!["schedule".into(), "run".into(), name.into()], apply, false))
+}
+
+/// `partmove schedule remove <name> [--apply --yes] --json`
+pub fn schedule_remove_args(name: &str, apply: bool) -> Result<Vec<String>, String> {
+    if !sched_name_ok(name) {
+        return Err(format!("bad schedule name {name:?}"));
+    }
+    Ok(tail(vec!["schedule".into(), "remove".into(), name.into()], apply, false))
 }
 
 /// `partmove image-info <image> [--verify] [--base <img>]` (read-only document).
@@ -1396,5 +1563,137 @@ mod tests {
             ["image-info", r"E:\img\incr.pmimg", "--verify", "--base", r"E:\img\full.pmimg", "--json"]
         );
         assert!(image_info_args("--verify", false, None).is_err());
+    }
+
+    #[test]
+    fn schedule_add_argv() {
+        let o = ScheduleOpts {
+            dir: r"E:\backups".into(),
+            every: "daily".into(),
+            at: "03:30".into(),
+            ..Default::default()
+        };
+        // the plain dry run: defaults are the CLI's, not repeated
+        assert_eq!(
+            schedule_add_args(1, 4, &o, false).unwrap(),
+            argv(&["schedule", "add", "1", "4", "--dir", r"E:\backups", "--every", "daily", "--at", "03:30", "--json"])
+        );
+        // every option set, --apply carries --yes (the GUI confirms, the CLI does not)
+        let o = ScheduleOpts {
+            dir: r"E:\backups".into(),
+            every: "weekly:mon,fri".into(),
+            at: "23:59".into(),
+            full_every: Some(4),
+            keep_chains: Some(3),
+            compress: true,
+            name: Some("media".into()),
+        };
+        assert_eq!(
+            schedule_add_args(0, 2, &o, true).unwrap(),
+            argv(&["schedule", "add", "0", "2", "--dir", r"E:\backups", "--every", "weekly:mon,fri", "--at", "23:59",
+                "--full-every", "4", "--keep-chains", "3", "--compress", "--name", "media", "--apply", "--yes", "--json"])
+        );
+        // a scheduled backup never gets --allow-system-disk (the flag exists but
+        // the add command ignores it)
+        assert!(!schedule_add_args(0, 2, &o, true).unwrap().contains(&"--allow-system-disk".to_string()));
+    }
+
+    #[test]
+    fn schedule_add_validates() {
+        let base = ScheduleOpts {
+            dir: r"E:\backups".into(),
+            every: "daily".into(),
+            at: "03:00".into(),
+            ..Default::default()
+        };
+        // flag-looking or empty values
+        for bad in ["", "  ", "--apply", "--dir"] {
+            let o = ScheduleOpts { dir: bad.into(), ..base.clone() };
+            assert!(schedule_add_args(1, 4, &o, false).is_err(), "dir {bad:?}");
+        }
+        // every: only daily / weekly:<day,...> (>=1 day, CLI day names)
+        for bad in ["", "hourly", "weekly", "weekly:", "weekly:foo", "weekly:mon,foo", "--apply", "daily:extra"] {
+            let o = ScheduleOpts { every: bad.into(), ..base.clone() };
+            assert!(schedule_add_args(1, 4, &o, false).is_err(), "every {bad:?}");
+        }
+        for ok in ["daily", "DAILY", "weekly:mon", "weekly:sun,mon,tue,wed,thu,fri,sat"] {
+            let o = ScheduleOpts { every: ok.into(), ..base.clone() };
+            assert!(schedule_add_args(1, 4, &o, false).is_ok(), "every {ok:?}");
+        }
+        // at: strict HH:MM
+        for bad in ["", "3:00", "03:0", "24:00", "03:60", "--apply", "0300", "ab:cd"] {
+            let o = ScheduleOpts { at: bad.into(), ..base.clone() };
+            assert!(schedule_add_args(1, 4, &o, false).is_err(), "at {bad:?}");
+        }
+        let o = ScheduleOpts { at: "00:00".into(), ..base.clone() };
+        assert!(schedule_add_args(1, 4, &o, false).is_ok());
+        // full_every / keep_chains must be >= 1 when given
+        let o = ScheduleOpts { full_every: Some(0), ..base.clone() };
+        assert!(schedule_add_args(1, 4, &o, false).is_err());
+        let o = ScheduleOpts { keep_chains: Some(0), ..base.clone() };
+        assert!(schedule_add_args(1, 4, &o, false).is_err());
+        // name: [A-Za-z0-9_-]{1,32}, and not flag-looking
+        for bad in ["a b", "a/b", "--yes", "-x", "x".repeat(33).as_str()] {
+            let o = ScheduleOpts { name: Some(bad.into()), ..base.clone() };
+            assert!(schedule_add_args(1, 4, &o, false).is_err(), "name {bad:?}");
+        }
+        for ok in ["x", "d0p1", "a-b_c", "x".repeat(32).as_str()] {
+            let o = ScheduleOpts { name: Some(ok.into()), ..base.clone() };
+            assert!(schedule_add_args(1, 4, &o, false).is_ok(), "name {ok:?}");
+        }
+        // an empty name is the same as None (CLI default)
+        let o = ScheduleOpts { name: Some(String::new()), ..base.clone() };
+        assert!(!schedule_add_args(1, 4, &o, false).unwrap().contains(&"--name".to_string()));
+    }
+
+    #[test]
+    fn schedule_list_run_remove_argv() {
+        assert_eq!(schedule_list_args(), ["schedule", "list", "--json"]);
+        assert_eq!(
+            schedule_run_args("d1p4", false).unwrap(),
+            ["schedule", "run", "d1p4", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            schedule_run_args("d1p4", true).unwrap(),
+            ["schedule", "run", "d1p4", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        assert_eq!(
+            schedule_remove_args("media", true).unwrap(),
+            ["schedule", "remove", "media", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        for bad in ["", "a b", "x".repeat(33).as_str(), "--apply"] {
+            assert!(schedule_run_args(bad, false).is_err(), "run {bad:?}");
+            assert!(schedule_remove_args(bad, false).is_err(), "remove {bad:?}");
+        }
+    }
+
+    #[test]
+    fn sched_plan_or_doc_takes_schedule_events() {
+        // add answers with schedule_plan
+        let lines = vec![
+            Line::Event(json!({"event":"schedule_plan","action":"add","name":"d1p4","checks":[{"id":"exe","status":"ok"}]})),
+            Line::Event(json!({"event":"dry_run"})),
+        ];
+        assert_eq!(sched_plan_or_doc(lines).unwrap()["name"], "d1p4");
+        // run/remove answer with schedule_decision
+        let lines = vec![
+            Line::Event(json!({"event":"schedule_decision","action":"incr","name":"d1p4","base":"x.pmimg"})),
+            Line::Event(json!({"event":"dry_run"})),
+        ];
+        assert_eq!(sched_plan_or_doc(lines).unwrap()["action"], "incr");
+        // a refusal after the decision lands in blocked, not a bare error
+        let lines = vec![
+            Line::Event(json!({"event":"schedule_plan","action":"add","checks":[{"id":"exe","status":"fail","fix":"install"}]})),
+            Line::Event(json!({"event":"error","message":"pre-check failed: exe"})),
+        ];
+        let p = sched_plan_or_doc(lines).unwrap();
+        assert_eq!(p["blocked"], "pre-check failed: exe");
+        assert_eq!(p["checks"][0]["status"], "fail");
+        // an error with no decision still fails
+        let lines = vec![Line::Event(json!({"event":"error","message":"no schedule"}))];
+        assert_eq!(sched_plan_or_doc(lines).unwrap_err(), "no schedule");
+        // the list document passes through
+        let lines = vec![Line::Doc(json!({"version":1,"schedules":[]}))];
+        assert_eq!(sched_plan_or_doc(lines).unwrap()["version"], 1);
     }
 }

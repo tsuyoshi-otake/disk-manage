@@ -26,6 +26,8 @@ $routes = @(
   'wipe/options', 'wipe/plan', 'wipe/plan:whole', 'wipe/plan:whole,confirm', 'wipe/run:frozen', 'wipe/done',
   'recover/scan', 'recover/scan:frozen', 'recover/pick', 'recover/pick:nocand', 'recover/plan', 'recover/run:frozen', 'recover/done',
   'media/dest', 'media/dest:nooscdimg', 'media/options', 'media/plan', 'media/plan:media-exists', 'media/run:frozen', 'media/done',
+  'schedules', 'schedule/options', 'schedule/plan', 'schedule/plan:refused', 'schedule/run:frozen', 'schedule/done',
+  'schedrun/plan', 'schedrun/run:frozen', 'schedrun/done', 'schedrm/plan', 'schedrm/done',
   'home:misalign',
   'home:preos-queued', 'home:preos-interrupted', 'home:preos-done', 'home:preos-failed', 'home:preos-failed-flying', 'home:preos-missing',
   'logs'
