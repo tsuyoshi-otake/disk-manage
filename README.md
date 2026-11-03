@@ -11,8 +11,8 @@ Windows 用のディスク操作 CLI 2 本と、それを包む GUI (Rust)。
 > [!WARNING]
 > **実験段階です (v0.x)。** 正しさはモデル検査・プロパティベーステスト・ミューテーションテスト・
 > VHDX・VMware で検証していますが、**物理ディスクでの実績はまだ少数です** (システムディスクでの
-> `allocate` (C: を広げる) 2 件と、USB の SD カードでの `move`・`allocate`・`ssdclone`。起動時実行と
-> WinPE ブートメディアは VMware のみ。下記「検証」の「実機」)。
+> `allocate` (C: を広げる) 2 件と、USB の SD カードでの `move`・`allocate`・`ssdclone`。起動時実行・
+> WinPE ブートメディア・システムディスクの GPT 変換は VMware のみ。下記「検証」の「実機」)。
 > 使う前に必ずバックアップを取ってください。既知の制限は [Issues](../../issues) にあります。
 >
 > **本ソフトウェアは無保証です。データ消失を含め、使用によって生じたいかなる損害についても
@@ -33,7 +33,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 | **バックアップ・復元** | パーティションの使用中クラスタだけを独自形式のイメージファイルへ保存 (NTFS。稼働中の C: も VSS 経由)。別ディスクの空き領域へ新しいパーティションとして、または既存パーティションへの上書きで復元する | バックアップ / イメージの復元 |
 | **分割・結合** | フォルダを指定してパーティションを 2 つに分ける (後ろを縮めて新しいパーティションを作り、フォルダを移す)。隣り合う 2 つを 1 つにまとめる (後ろの中身をフォルダに移して消し、前を広げる)。ファイルは 1 つずつコピー・SHA-256 照合してから元を消す | パーティションの分割 / 結合 |
 | **パーティションの縮小・拡張** | NTFS パーティションをその場で縮小・拡張する。ファイルシステムと GPT エントリをいっしょに変え、拡張は直後の空き領域に限る | パーティションのサイズ変更 |
-| **MBR ⇔ GPT 変換** | データディスクのパーティション形式を、中身を消さずに切り替える。MBR の論理パーティションも位置を変えずに GPT 化できる。途中で落ちてもディスクは読め、再実行で完了する | MBR/GPT 変換 (データ損失なし) |
+| **MBR ⇔ GPT 変換** | データディスクのパーティション形式を、中身を消さずに切り替える。MBR の論理パーティションも位置を変えずに GPT 化できる。途中で落ちてもディスクは読め、再実行で完了する。稼働中の Windows のシステムディスクは MBR → GPT (UEFI 化) のみ、Windows 標準の mbr2gpt に変換を任せて前後のチェックと検証を行う (実験的、CLI) | MBR/GPT 変換 (データ損失なし) / システムディスクの GPT 変換 |
 | **消去・復元** | パーティションやディスク全体を 0 で上書きして消去する (読み戻し検査・TRIM つき)。削除したパーティションの痕跡を空き領域から探して書き戻す | ディスク・パーティションの消去 / パーティションの復元 |
 | **OS を SSD/HDD に移行** | 起動中の Windows のシステムディスクを VSS スナップショットから別のディスクへ複製し、そのまま起動できるようにする。複製先を大きくするなら C: を広げて複製 (`--grow-c`)。BitLocker のデータボリュームは暗号化したまま複製、C: は解除なしで平文として複製 (`--decrypt`) (実験的) | OS の移行 / ディスクのクローン |
 | **ページファイルの移動** | D: のページファイルが縮小を邪魔するとき、C: へ移して再起動するところまで GUI のボタンで行う | — |
@@ -59,8 +59,8 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 - 正しさは TLA+ のモデル検査、プロパティベーステスト、VHDX と VMware の仮想マシンでの通し試験で確かめている
   (下記「検証」)。
 
-まだできないこと (GUI の「今後追加予定」): 移動・allocate 以外の操作の起動時実行 (分割・結合・作成・削除・フォーマットの PreOS 対応は後の段階。移動と allocate は起動時実行で可能、実験的)、システムディスクの MBR ⇔ GPT 変換
-(データディスクは [`partmove convert`](#convert-mbr--gpt-変換) で可能)、GUI からのパーティションの分割・結合
+まだできないこと (GUI の「今後追加予定」): 移動・allocate 以外の操作の起動時実行 (分割・結合・作成・削除・フォーマットの PreOS 対応は後の段階。移動と allocate は起動時実行で可能、実験的)、システムディスクの GPT → MBR 変換
+(MBR → GPT 方向は `partmove convert <disk> --to gpt --allow-system-disk` で対応、CLI のみ。データディスクは [`partmove convert`](#convert-mbr--gpt-変換) で両方向可能)、GUI からのパーティションの分割・結合
 (CLI の [`partmove split` / `merge`](#split--merge-パーティションの分割結合) で可能)、GUI からの MBR パーティションの
 属性変更 (CLI の [`set-type` / `set-attr --active`](#ドライブ文字ラベルタイプ属性-letter--label--set-type--set-attr--align-check) で可能)。これらは今のところ Windows 標準の
 「ディスクの管理」や市販ソフトを使ってください。
@@ -599,7 +599,7 @@ partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) [--force-system] [--
 データディスクを対象にする:
 
 ```
-partmove convert <disk#> --to gpt|mbr [--apply] [--yes] [--log <file>] [--json]
+partmove convert <disk#> --to gpt|mbr [--allow-system-disk] [--apply] [--yes] [--log <file>] [--json]
 ```
 
 - すべてのパーティションの位置・長さ・内容はバイト単位でそのまま。書き換えるのは
@@ -615,9 +615,13 @@ partmove convert <disk#> --to gpt|mbr [--apply] [--yes] [--log <file>] [--json]
   終端が MBR の限界 (2^32 − 1 セクタ ≒ 512 B で 2 TiB) を超えるもの、MBR のタイプに
   対応しない GPT タイプのものは拒否。MSR は中身がファイルシステムでないときだけ
   「削除する」と計画に明記して落とす (MBR に MSR は存在しない)
-- **対象はデータディスクのみ**。Windows が動いているディスク、MBR のアクティブ
-  (起動) フラグ付きパーティション、使用中の ESP を含むディスクは拒否する
-  (システムディスクの変換 — mbr2gpt / bcdboot 相当 — は今後の予定)
+- **通常はデータディスクが対象**。MBR のアクティブ (起動) フラグ付きパーティションや
+  使用中の ESP を含むディスクは拒否する (下記のシステムディスク経路を参照)
+- **システムディスクの MBR → GPT 変換** (`--allow-system-disk` 付き、CLI のみ、実験的)。
+  変換そのものは Windows 標準の `%windir%\System32\mbr2gpt.exe` に任せ、partmove は
+  事前チェック・確認・実行ログ・事後検証と次の手順の案内を担当する (下記
+  「システムディスクの UEFI 化」参照)。GPT → MBR 方向は Windows 11 が UEFI 前提で
+  BIOS 用ブートコードを書く標準手段がないため拒否する
 - 書き込み順はクラッシュ安全: MBR → GPT は末尾のバックアップ GPT → 先頭の GPT →
   最後に LBA 0 を保護 MBR に書き換え、GPT → MBR は逆にまず LBA 0 に本物の MBR を書いてから
   GPT の名残を消す。どの 1 セクタの書き込みの途中で落ちても、ディスクは必ずどちらかの
@@ -627,6 +631,49 @@ partmove convert <disk#> --to gpt|mbr [--apply] [--yes] [--log <file>] [--json]
   パーティションの位置・タイプが計画どおりか照合してから完了とする
 - ボリューム ID が変わるためドライブ文字は変わることがある。BitLocker ボリュームの
   内容はそのまま引き継がれるが、計画時に警告を出す
+
+### システムディスクの UEFI 化 (MBR → GPT)
+
+稼働中の Windows が載っているディスクを MBR から GPT に変換し、UEFI 起動に切り替えられる
+ようにする (CLI のみ・実験的)。変換そのものは Windows 標準の
+`%windir%\System32\mbr2gpt.exe` に任せ、partmove は事前チェック・確認・実行ログ・
+事後検証と次の手順の案内だけを受け持つ:
+
+```
+partmove convert <disk#> --to gpt --allow-system-disk [--apply] [--yes] [--log <file>] [--json]
+```
+
+- 対象は**稼働中の Windows が載っている MBR ディスクのみ**。
+  `--allow-system-disk` をデータディスクに付けても拒否する。`--to mbr` は常に拒否
+  (Windows 11 は UEFI/GPT 前提で、BIOS 用ブートコードを書く標準手段がないため)。
+  すでに GPT なら「変換の必要なし」で終わる
+- 事前チェック (自前の MBR 解析 + ホスト情報、不明ならすべて失敗扱い):
+  基本パーティション 3 個以下・拡張/論理なし・アクティブがちょうど 1 個・
+  GPT 領域 (先頭 34 / 末尾 33 セクタ) が空いている・型バイトが Windows の対応表にある
+  (0x07/0x0B/0x0C → 基本データ、0x27 → 回復)、実行中のファームウェアが BIOS、
+  OS パーティションが ESP 用に縮小可能 (512e なら 100 MiB、4Kn なら 260 MiB + 余裕)、
+  BCD の既定エントリが実行中の Windows を指す、BitLocker が解除済みか保護中断中
+  (保護が有効なボリューム・暗号化途中・ロック中は拒否。中断の仕方
+  `Suspend-BitLocker -RebootCount 0` を案内)、PreOS 予約がない、
+  `mbr2gpt.exe` が存在する。高速スタートアップ有効時とファームウェア切替の必要は警告
+- **dry run でも** `mbr2gpt /validate /disk:N /allowFullOS /logs:<一時フォルダ>` を実行し、
+  戻り値とログ末尾をチェックに載せる (validate は書き込まない)
+- `--apply` はいつもの確認ゲート (対象の識別 + 確認、計画行に「以後 UEFI 起動のみ」と明記)
+  + 実行ログ。`mbr2gpt /convert` を動かし、終了コード
+  (0 成功 / … / 100 = GPT 化成功だが BCD の一部未復元) と出力を記録する
+- 成功後は `IOCTL_DISK_UPDATE_PROPERTIES` で読み直して検証: GPT になったこと、
+  各パーティションの開始位置が不変、OS パーティションのみ ESP 分縮小、
+  ESP がちょうど 1 つ増えて旧 OS 範囲内・他と重ならない、0x27 が回復型+属性を保持、
+  旧システムパーティションが基本データになることを確認する
+- 終了コードが失敗でもレイアウトを読み直し、「まだ MBR (BIOS 起動はそのまま)」か
+  「GPT になった」かの実状態とログの場所を表示する
+- 成功後の案内: 完全シャットダウン (`shutdown /r /t 0`、高速スタートアップ有効時は
+  `powercfg /h off` のあと `shutdown /s /t 0`) → ファームウェアを UEFI 起動に切替 →
+  BitLocker を中断していたら保護機能の削除・再作成して再開。旧システムパーティション
+  (基本データになり、UEFI での初回起動後にドライブ文字が付くことがある) の
+  文字は `partmove letter <disk> <part#> --remove --apply --allow-system-disk` で外せる
+  (番号は変換後の GPT での番号で、案内にはその番号で表示する)。**ファームウェアや
+  BCD・レジストリの設定をこちらから自動で変えることはない**
 
 ## wipe / recover (消去・削除パーティションの復旧)
 
@@ -1120,7 +1167,7 @@ ssdclone clone 0 N --decrypt --apply
 |---|---|
 | Windows 11, ベーシック GPT ディスク, 512e (論理セクタ 512 B) | **検証済み**。Windows 11 評価版 (26300) のシステムディスクを VSS 経由で複製し、複製のみで起動することを VMware で確認 (下記)。ホスト上の VHDX テストも通る |
 | 4Kn (論理セクタ 4096 B) | **検証済み (VHDX)**。4Kn VHDX で partmove の移動と 4Kn → 4Kn の複製が通る。物理 4Kn ディスクでは未検証 |
-| MBR ディスク | **拒否** (移動・複製・作成など)。`disk N is an MBR disk` と分かりやすく失敗する。ただしデータディスクなら `partmove convert --to gpt` で中身を消さずに GPT 化できる ([convert](#convert-mbr--gpt-変換)。システムディスクの変換は未対応) |
+| MBR ディスク | **拒否** (移動・複製・作成など)。`disk N is an MBR disk` と分かりやすく失敗する。ただしデータディスクなら `partmove convert --to gpt` で中身を消さずに GPT 化できる ([convert](#convert-mbr--gpt-変換)。稼働中のシステムディスクの MBR → GPT は `--to gpt --allow-system-disk` で mbr2gpt 経由、GPT → MBR は未対応) |
 | ダイナミックディスク (LDM)・Storage Spaces | **拒否**。GPT タイプ GUID / MBR タイプバイトで検出し `dynamic disks are not supported` / `Storage Spaces are not supported`。ボリュームが他のディスクにまたがりうるメタデータをツールが解釈しないため (単体テストで網羅。実ディスクでの確認はこの Windows では `convert dynamic` が使えず未実施) |
 | 論理セクタサイズが違う複製 (512 ↔ 4Kn) | **拒否**。GPT と NTFS ブートセクタの LBA は論理セクタ単位のため |
 | Windows 10 | **一部のみ確認** (拒否はしない)。Windows 10 22H2 評価版は、デュアルブート VM の 2 つ目の OS として、partmove で動かしたパーティションからそのまま起動することを確認 (下記「デュアルブート」)。Windows 10 上で partmove・ssdclone・GUI を実行するのは未検証 |
@@ -1165,6 +1212,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | 表示言語 (日本語・英語) | — | ✅ | — | 英語版 Windows 11 の VM で、GUI がそのまま英語で起動し、ログ画面の「診断ファイルを作る」が通って画面に日本語が残っていない (`-Stage diaggui -GuiLang en`)。`DISK_MANAGE_LANG=ja` では同じ VM で日本語になる (GUI の VM テストはこれで日本語の文言を照合)。モック UI の全 82 画面を英語で表示して日本語が残らないこと、英語モードの CLI のチェック・BitLocker の案内に日本語が残らないこと (`tests/lang_en.rs`) も確認 |
 | VSS スナップショット | ✅ | ✅ | ✅ 読み取りのみ | 実機は X: (HDD) で `examples/vss_probe.rs` |
 | MBR ⇔ GPT 変換 (`convert`) | ✅ 512e / 4Kn | — | — | プライマリ + 論理 ×2 の往復、両方向の途中クラッシュ → 再実行で完了、ハッシュ + chkdsk。クラッシュ安全性と変換規則は PBT でも検証 (下記) |
+| システムディスクの MBR → GPT (`convert --allow-system-disk`、mbr2gpt 経由) | — | ✅ BIOS → UEFI | — | 実験的。BIOS 起動の MBR の Windows 11 (System Reserved アクティブ + Windows + 回復 0x27、SATA) で、フラグなし・`--json --apply` で `--yes` なし・BitLocker の保護が有効な間 (dry run と `--apply`) の拒否を確認 (どれもディスクは MBR のまま) → 保護を中断すると dry run が警告つきで通り `mbr2gpt /validate` も成功 → `--apply` で mbr2gpt が 23 秒で完了、partmove の事後検証も OK (C: がちょうど 100 MiB 縮んでその直後に ESP、全パーティションの開始位置は不変、回復は回復タイプのまま) → VM のファームウェアを UEFI に切り替えて起動: `winload.efi` で起動・GPT・データのハッシュ一致・`Repair-Volume -Scan` NoErrorsFound・C: は FullyEncrypted (保護は中断のまま)・WinRE 有効・`--to mbr` の拒否 → 保護機能の削除・再作成。旧 System Reserved は基本データになり、UEFI での初回起動でドライブ文字 (D:) が付いた (`tests/vmware/mbr2gpt-test.ps1`) |
 | パーティション/ディスクの消去 (`wipe`)、削除パーティションの復旧 (`recover`) | ✅ | — | — | 削除した NTFS を速い/deep スキャンで検出 (信頼度 high・ラベル) → 新 GUID で復旧 → ハッシュ + chkdsk。パーティションの `wipe --verify --trim` (VHDX で TRIM 実行)、ディスク全体の wipe でテーブルも消滅。消去範囲・検出・拒否ルールは PBT でも検証 |
 | 4Kn ディスク | ✅ | — | — | |
 | 起動時実行 (`move --preos`、データパーティション) | — | ✅ | — | 予約 → 再起動 → WinRE 由来のイメージで移動 → Windows に戻る。予約の取り消し (`--cancel`) で bootsequence も消える |
@@ -1197,6 +1245,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (縮小の妨げ) | `tests/shadows-vhdx-test.ps1`: NTFS VHDX のボリュームにシャドウ コピーを作り (Win32_ShadowCopy.Create)、`partmove shadows` が一覧に出すこと、下限より小さい `resize` が `blocker_shadow` 行 (`shadows_delete` アクション付き) で拒否されること、`--delete` の dry run では残り `--apply` で消えること、消した後は行が出ないことを確認。ページファイル・休止状態の行はホスト自体を変えるため VMware で確認する | 管理者 pwsh で `pwsh -File tests\shadows-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | ステートフル PBT (convert) | `tests/convert_pbt.rs`: ランダムな MBR ディスク (プライマリ + EBR チェーンの論理パーティション) と GPT ディスクで、各書き込み呼び出しの直後にクラッシュを注入 (セクタ単位の破れた書き込み)。どの時点で落ちても「MBR または GPT として読め、すべてのパーティションが範囲・内容ともに届く」ことを毎ステップ検査し、最後に 1 回の完走で変換が終わること (liveness) を確かめる | `cargo test --release` |
 | VHDX (convert) | `tests/convert-vhdx-test.ps1`: プライマリ + 論理 ×2 の MBR VHDX にファイルとハッシュを記録 → `convert gpt` → ハッシュ照合 + chkdsk → `convert mbr` (並列 3 個 → 3 プライマリ) → ハッシュ照合 + chkdsk。さらに両方向の途中クラッシュ → 取り外し/再接続で読めることを確認 → 再実行で完了、システムディスクの拒否 | 管理者 pwsh で `pwsh -File tests\convert-vhdx-test.ps1 [-SectorSize 4096] [-Dir <作業フォルダ>]` |
+| VMware (mbr2gpt) | `tests/vmware/mbr2gpt-test.ps1`: ホストで 32 GB の固定 VHD を MBR で作り (System Reserved 500 MB アクティブ + Windows + 回復 1 GB (0x27) + 末尾 8 MB の空き)、Windows 11 を DISM 展開して `bcdboot /f BIOS` + `bootsect /nt60 /mbr` で BIOS 起動にし (ホストのディスクに触れないよう、対象は接続した VHD の文字だけ)、VMware (BIOS、SATA) で起動。ゲストが C: を BitLocker (パスワード保護、TPM なし) で暗号化し、拒否 (`--allow-system-disk` なし、`--json --apply` で `--yes` なし、保護が有効な間の dry run / `--apply`) とそのたびにディスクが MBR のままであることを確認 → 保護を中断して dry run (`/validate` 成功) → `--apply --yes` → 事後検証 (位置・ESP・ハッシュ) → 電源断。ホストが VMX を `firmware = "efi"` に書き換えて起動し、ゲストがファームウェア UEFI・GPT・`{current}` が `winload.efi`・ハッシュ・`Repair-Volume -Scan`・WinRE・BitLocker の状態・`--to mbr` の拒否・保護機能の再作成を確認 | 管理者 pwsh で `pwsh -Command "& tests\vmware\mbr2gpt-test.ps1"` (約 90 分、`-Dir` 既定 `X:\Virtual Machines\mbr2gpt-test`)。変換は元に戻せないので、修正後の再実行は MBR のままのディスク (作り直すかビルド直後のコピー) で `-Stage payload,convert,uefi` |
 | PBT (`copy`) | `tests/copy_pbt.rs`: first-fit 配置・`--offset`・サイズ規則 (小さい `--size` の拒否、大きい `--size` の grow フラグ)・拒否 (元=先、BitLocker、MOVING、MSR+`--letter`、空きなし)・新エントリが新 GUID + 元のタイプ/属性を持ち文字なしなら no_automount が立つ・ステップ列が「コピー → 検証 → GPT 書き込み」の順で、クラッシュが半途のパーティションを残さないこと (コミット点は GPT 書き込み 1 回) | `cargo test --release` |
 | VHDX (`copy`) | `tests/copy-vhdx-test.ps1`: ファイル + ハッシュを持つ NTFS VHDX のパーティションを、2 台目の VHDX へ同サイズでコピー → マウントしてハッシュ照合 + chkdsk。次に `+1 GiB` の `--size` 付きでコピー → 新 GUID・拡張されたボリューム・ハッシュ照合 + chkdsk。拒否 (元=先・BitLocker なし確認) も確認 | 管理者 pwsh で `pwsh -File tests\copy-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (backup/restore) | `tests/backup-vhdx-test.ps1`: ファイル・ハッシュ・ADS・ジャンクションを持つ NTFS VHDX → 無圧縮と `--compress` のバックアップ → `image-info --verify` → 別 VHDX の空き領域へ `restore --new` (新 GUID・公開順・ハッシュ + chkdsk) → 大きい既存パーティションへの `restore --part` 上書き (GPT エントリ不変・NTFS が拡張・ハッシュ + chkdsk)。1 バイト破損したイメージと出力先 = 対象上が何も書かずに拒否されること、稼働中の C: は VSS 経由のドライランのみ (--apply はディスク 0 では絶対に実行しない) も確認 | 管理者 pwsh で `pwsh -File tests\backup-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
@@ -1257,6 +1306,18 @@ v0.3.2 はそこへ `/setreimage` して「指定されたパスに有効なイ�
 イメージを移動先の回復パーティションへコピーし直してから `/setreimage` + `/enable` し、有効化を
 確かめてから System32 側を消す。VM で v0.3.2 の失敗を再現し、v0.3.3 の `resume` で WinRE が
 移動先で有効になり C: が広がること、再起動後も有効なことを確認。
+
+システムディスクの GPT 変換 (2026-11-03, `tests/vmware/mbr2gpt-test.ps1`, Windows 11 Enterprise 評価版 26300): PASS。
+BIOS 起動の 32 GiB の MBR ディスク (`System Reserved 500 MiB (アクティブ) | C: | 回復 1 GiB (0x27)`、SATA) で、
+C: を BitLocker (パスワード保護) で暗号化した状態から始めた。`--allow-system-disk` なし、`--json --apply` で
+`--yes` なし、保護が有効な間の dry run と `--apply` はいずれも拒否され、ディスクは MBR のまま。保護を中断すると
+dry run は警告 (BitLocker 中断中・高速スタートアップ・ファームウェア切替) つきで通り、`mbr2gpt /validate` も成功。
+`--apply --yes` で mbr2gpt は 23 秒で完了し、partmove の読み直しで C: がちょうど 100 MiB (104,857,600 バイト) 縮み、
+その直後に ESP、3 つのパーティションの開始位置は不変、回復は回復タイプ + 属性のまま、を確認。VMX を
+`firmware = "efi"` に書き換えて起動すると `{current}` は `winload.efi`、テストデータのハッシュ一致、
+`Repair-Volume -Scan` は NoErrorsFound、C: は FullyEncrypted (保護は中断のまま)、WinRE は新しい番号 (partition4)
+で有効、`--to mbr` は拒否。保護機能を削除・再作成 (パスワード + 回復パスワード) できた。旧 System Reserved は
+基本データになり、UEFI での初回起動でドライブ文字 D: が付いた (案内どおり `partmove letter` で外せる)。
 
 実機 (2026-10-26): 完了。SATA SSD 480 GB のシステムディスク (UEFI, GPT,
 `MSR | EFI | C: Win11 | 回復 | D: | 回復`) で、稼働中の Windows 11 から GUI の「C: を広げる」で D: → C: へ
@@ -1350,7 +1411,8 @@ tests/                         PBT (Rust) と VHDX / VMware の結合テスト (
 - **プルリクエスト:** 小さな修正はそのまま、大きな変更は先に Issue で方針を相談してください。
   `cargo test --release` が通ること、ディスクに書き込む処理を変えたら VHDX / VMware のテスト
   (上記「検証」) で確かめたことを書き添えてください。
-- **手伝ってほしいこと:** 「まだできないこと」に挙げた機能 (システムディスクの MBR ⇔ GPT 変換など)、
+- **手伝ってほしいこと:** 「まだできないこと」に挙げた機能 (移動・allocate 以外の起動時実行など)、
+  BIOS/MBR の実機でのシステムディスクの GPT 変換 (`convert --allow-system-disk`) の報告、
   コード署名 ([#8](../../issues/8))、
   Windows 10・NVMe (RST / VMD)・4Kn の物理ディスクでの検証、英語版の README、英語 UI の文言の改善。
 

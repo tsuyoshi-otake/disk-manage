@@ -2013,6 +2013,86 @@ pub fn bcd_delete(entry: &str) -> Result<(), String> {
     bcdedit(&["/delete", entry]).map(|_| ())
 }
 
+// ---- system conversion (issue #87): the facts `convert --allow-system-disk`
+// gathers before handing the disk to mbr2gpt.exe, and the tool itself.
+
+/// The firmware the running Windows booted under: $env:firmware_type
+/// (GetFirmwareType): "UEFI" or "BIOS" (Legacy). Err when it cannot be read.
+pub fn firmware_type() -> Result<String, String> {
+    powershell("$env:firmware_type")
+}
+
+/// Whether fast startup (hibernate-boot) is enabled: HiberbootEnabled under
+/// Session Manager\Power. Ok(None) when the value is absent or unreadable.
+pub fn fast_startup() -> Result<Option<bool>, String> {
+    let out = powershell(
+        "$ErrorActionPreference='Stop'; \
+         (Get-ItemProperty 'HKLM:\\SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Power' -Name HiberbootEnabled).HiberbootEnabled",
+    )?;
+    Ok(match out.trim() {
+        "1" => Some(true),
+        "0" => Some(false),
+        _ => None,
+    })
+}
+
+/// The Windows build number (mbr2gpt.exe ships since 15063 / 1703).
+pub fn windows_build() -> Result<u32, String> {
+    powershell("(Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion').CurrentBuild")?
+        .trim()
+        .parse()
+        .map_err(|_| "unexpected CurrentBuild value".into())
+}
+
+/// %SystemRoot%\System32\mbr2gpt.exe when present (Windows 10 1703+).
+pub fn mbr2gpt_path() -> Option<std::path::PathBuf> {
+    let root = std::env::var_os("SystemRoot").map_or_else(|| std::path::PathBuf::from(r"C:\Windows"), std::path::PathBuf::from);
+    let p = root.join(r"System32\mbr2gpt.exe");
+    p.is_file().then_some(p)
+}
+
+/// mbr2gpt's bound: /validate answers in seconds; /convert shrinks the OS
+/// partition, builds the ESP and rewrites the BCD — minutes, not forever.
+const MBR2GPT: std::time::Duration = std::time::Duration::from_secs(900);
+
+/// Run %windir%\System32\mbr2gpt.exe <args>: (exit code, combined output).
+/// A nonzero exit code is NOT an error here — the caller reads it.
+pub fn mbr2gpt(args: &[String]) -> Result<(i32, String), String> {
+    use std::process::Command;
+    let exe = mbr2gpt_path().ok_or("no %SystemRoot%\\System32\\mbr2gpt.exe")?;
+    match partmove::deadline::output(Command::new(exe).args(args), Some(MBR2GPT)) {
+        Ok(o) => Ok((o.status.code().unwrap_or(-1), format!("{}{}", oem_text(&o.stdout), oem_text(&o.stderr)))),
+        Err(e) => Err(format!("mbr2gpt: {e}")),
+    }
+}
+
+/// The {bootmgr} default entry's osdevice (`partition=…`): the partition the
+/// boot manager hands off to, checked against the running Windows' partition.
+pub fn bcd_default_osdevice() -> Result<String, String> {
+    let out = bcdedit(&["/enum", "{bootmgr}"])?;
+    let def = bcd_field(&out, "default").ok_or("{bootmgr} has no default entry")?;
+    let out = bcdedit(&["/enum", &def])?;
+    bcd_field(&out, "osdevice").ok_or_else(|| format!("{def} has no osdevice"))
+}
+
+/// A BCD `partition=…` value resolved to (disk, byte offset) of its first
+/// extent — `partition=C:` and `partition=\Device\HarddiskVolumeN` both. None
+/// for ramdisk/locate forms and references that do not resolve to a volume.
+pub fn bcd_partition_ref(s: &str) -> Option<(u32, u64)> {
+    let v = s.trim().strip_prefix("partition=")?;
+    let dev = if let Some(l) = v.strip_suffix(':') {
+        if l.len() != 1 {
+            return None;
+        }
+        format!(r"\\.\{l}:")
+    } else {
+        let rest = v.strip_prefix(r"\Device\HarddiskVolume")?;
+        format!(r"\\.\HarddiskVolume{rest}")
+    };
+    let h = Handle::open_query(&dev, 0).ok()?;
+    disk_extents(&h).ok()?.first().map(|e| (e.0, e.1))
+}
+
 /// Run one bcdedit command of the media build's list (partmove::media builds
 /// the full arg vectors). Every one must already be scoped to `store` —
 /// `/createstore <store>` creates the file, everything else carries
