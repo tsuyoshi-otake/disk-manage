@@ -16,23 +16,29 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GetLastError, ERROR_ALREADY_EXISTS, FILETIME, ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION, GENERIC_READ,
-    GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, LocalFree, ERROR_ALREADY_EXISTS, FILETIME, ERROR_NO_MORE_FILES, ERROR_SHARING_VIOLATION,
+    GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     BackupRead, BackupWrite, CreateDirectoryW, CreateFileW, FileBasicInfo, FileDispositionInfo, FileFullDirectoryInfo,
     FileFullDirectoryRestartInfo, FlushFileBuffers, GetDiskFreeSpaceExW, GetDiskFreeSpaceW, GetFileAttributesW,
     GetFileInformationByHandle, GetFileInformationByHandleEx, GetFileSizeEx, GetFullPathNameW, GetVolumePathNameW,
-    MoveFileExW, SetFileInformationByHandle, SetFileTime, BackupSeek, BACKUP_DATA, BACKUP_REPARSE_DATA, BACKUP_SPARSE_BLOCK,
-    BY_HANDLE_FILE_INFORMATION, COMPRESSION_FORMAT_DEFAULT, COMPRESSION_FORMAT_NONE, CREATE_NEW, DELETE,
-    FILE_ATTRIBUTE_ARCHIVE, FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED,
-    FILE_ATTRIBUTE_HIDDEN, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_OFFLINE,
-    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY,
+    FindClose, FindFirstStreamW, FindNextStreamW, MoveFileExW, ReadFile, SetFileInformationByHandle, SetFileTime,
+    WriteFile, BackupSeek, BACKUP_DATA, BACKUP_REPARSE_DATA, BACKUP_SPARSE_BLOCK, BY_HANDLE_FILE_INFORMATION,
+    COMPRESSION_FORMAT_DEFAULT, COMPRESSION_FORMAT_NONE, CREATE_NEW, DELETE, FILE_ATTRIBUTE_ARCHIVE,
+    FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_HIDDEN,
+    FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_NOT_CONTENT_INDEXED, FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE, FILE_ATTRIBUTE_SYSTEM, FILE_ATTRIBUTE_TEMPORARY,
     FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_FLAG_SEQUENTIAL_SCAN, FILE_FULL_DIR_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, INVALID_FILE_ATTRIBUTES, MOVEFILE_WRITE_THROUGH,
-    OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, GetVolumeInformationW, INVALID_FILE_ATTRIBUTES,
+    MOVEFILE_WRITE_THROUGH, OPEN_EXISTING, READ_CONTROL, SYNCHRONIZE, WRITE_DAC, WRITE_OWNER, WIN32_FIND_STREAM_DATA,
+    FindStreamInfoStandard,
 };
+use windows_sys::Win32::Security::{
+    GetAce, GetSecurityDescriptorDacl, ACCESS_ALLOWED_ACE, ACL, DACL_SECURITY_INFORMATION, INHERITED_ACE,
+};
+use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
 use windows_sys::Win32::System::Ioctl::FSCTL_SET_COMPRESSION;
 use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -654,6 +660,147 @@ pub fn scan(root: &str, skip: &[&str]) -> Result<(Vec<Entry>, Vec<Problem>), Str
     Ok((items.iter().map(Item::entry).collect(), problems))
 }
 
+/// `path` carries at least one alternate data stream (the default `::$DATA`
+/// is not counted). Links are never asked — FAT drops them whole anyway.
+fn has_ads(path: &str) -> bool {
+    let Ok(p) = long(path) else { return false };
+    let w = wide(&p);
+    let mut data: WIN32_FIND_STREAM_DATA = unsafe { std::mem::zeroed() };
+    let h = unsafe { FindFirstStreamW(w.as_ptr(), FindStreamInfoStandard, &mut data as *mut _ as *mut c_void, 0) };
+    if h == INVALID_HANDLE_VALUE {
+        return false;
+    }
+    loop {
+        let n = data.cStreamName.iter().position(|c| *c == 0).unwrap_or(data.cStreamName.len());
+        let name = String::from_utf16_lossy(&data.cStreamName[..n]);
+        // stream names arrive as ":<name>:$DATA"; the unnamed one is "::$DATA"
+        if name != "::$DATA" {
+            unsafe { FindClose(h) };
+            return true;
+        }
+        if unsafe { FindNextStreamW(h, &mut data as *mut _ as *mut c_void) } == 0 {
+            break;
+        }
+    }
+    unsafe { FindClose(h) };
+    false
+}
+
+/// `path`'s DACL holds at least one ACE that is not inherited — a permission
+/// FAT32 cannot carry (an all-inherited DACL converts to "everyone" anyway).
+fn has_nondefault_acl(path: &str) -> bool {
+    let Ok(p) = long(path) else { return false };
+    let w = wide(&p);
+    let (mut sd, mut dacl) = (null_mut(), null_mut::<ACL>());
+    let r = unsafe {
+        GetNamedSecurityInfoW(w.as_ptr(), SE_FILE_OBJECT, DACL_SECURITY_INFORMATION, null_mut(), null_mut(), &mut dacl, null_mut(), &mut sd)
+    };
+    if r != 0 || sd.is_null() {
+        return false;
+    }
+    let out = (|| {
+        let (mut present, mut acl, mut _defaulted) = (0, null_mut::<ACL>(), 0);
+        if unsafe { GetSecurityDescriptorDacl(sd, &mut present, &mut acl, &mut _defaulted) } == 0 || present == 0 || acl.is_null() {
+            return false;
+        }
+        let count = unsafe { (*acl).AceCount };
+        for i in 0..count as u32 {
+            let mut ace: *mut ACCESS_ALLOWED_ACE = null_mut();
+            if unsafe { GetAce(acl, i, &mut ace as *mut _ as *mut *mut c_void) } == 0 || ace.is_null() {
+                continue;
+            }
+            if unsafe { (*ace).Header.AceFlags } & INHERITED_ACE as u8 == 0 {
+                return true;
+            }
+        }
+        false
+    })();
+    unsafe { LocalFree(sd) };
+    out
+}
+
+/// What `scan_fat` hands back: the walk entries, every FAT loss, and the
+/// fatal move problems.
+pub type FatScan = (Vec<Entry>, Vec<partmove::fsconvert::FatProblem>, Vec<Problem>);
+
+/// `scan` for the NTFS -> FAT32 conversion (#82): the same fatal move
+/// problems, plus every entry's FAT losses — what converts with less metadata
+/// and what is dropped outright. `winfs::scan`'s EFS/hard-link fatals become
+/// `FatProblem`s here: on FAT32 they are accepted losses, not refusals.
+pub fn scan_fat(root: &str, skip: &[&str]) -> Result<FatScan, String> {
+    use partmove::fsconvert::{FatKind, FatProblem};
+    backup_privileges()?;
+    let (_, items) = walk_items(root, skip)?;
+    let mut losses: Vec<FatProblem> = Vec::new();
+    let mut problems = Vec::new();
+    for it in &items {
+        let path = join(root, &it.rel);
+        let kind = it.kind();
+        let mut loss = |k: FatKind| losses.push(FatProblem { rel: it.rel.clone(), kind: k });
+        let mut fatal = |w: String| problems.push(Problem { path: path.clone(), why: w });
+        if it.attrs & FILE_ATTRIBUTE_REPARSE_POINT != 0 && it.tag != IO_REPARSE_TAG_SYMLINK && it.tag != IO_REPARSE_TAG_MOUNT_POINT {
+            fatal(format!("reparse point with tag 0x{:08x} (not a symlink or junction)", it.tag));
+            continue;
+        }
+        // what can never reach FAT32
+        if it.attrs & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+            loss(FatKind::Efs);
+        }
+        if kind == Kind::Link {
+            loss(FatKind::Link);
+        }
+        match partmove::fsconvert::fat_path_bad(&it.rel) {
+            Some("path too long") => loss(FatKind::LongPath),
+            Some(_) => loss(FatKind::BadName),
+            None => {}
+        }
+        if kind == Kind::File && it.size > partmove::fsconvert::MAX_FAT32_FILE {
+            loss(FatKind::TooBig);
+        }
+        // what converts with less than it has on NTFS
+        if it.attrs & FILE_ATTRIBUTE_COMPRESSED != 0 {
+            loss(FatKind::Compressed);
+        }
+        if it.attrs & FILE_ATTRIBUTE_SPARSE_FILE != 0 {
+            loss(FatKind::Sparse);
+        }
+        if kind != Kind::Link {
+            if has_ads(&path) {
+                loss(FatKind::AltStreams);
+            }
+            if has_nondefault_acl(&path) {
+                loss(FatKind::Acl);
+            }
+        }
+        // the exclusive opens also tell links and in-use apart
+        if kind == Kind::Dir {
+            match open_raw(&path, DELETE | FILE_READ_ATTRIBUTES, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) {
+                Ok(_) => {}
+                Err(ERROR_SHARING_VIOLATION) => fatal("folder is in use by another process".into()),
+                Err(e) => fatal(format!("cannot be opened (Win32 error {e})")),
+            }
+            continue;
+        }
+        if kind == Kind::Link {
+            continue; // a link's target open check is meaningless: it converts to nothing
+        }
+        match open_raw(&path, DELETE | GENERIC_READ, 0, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) {
+            Ok(h) => {
+                let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+                if unsafe { GetFileInformationByHandle(h.0, &mut info) } == 0 {
+                    fatal(last_err("file information"));
+                } else if info.nNumberOfLinks > 1 {
+                    loss(FatKind::HardLink);
+                }
+                unsafe { CloseHandle(h.0) };
+            }
+            Err(ERROR_SHARING_VIOLATION) => fatal("open in another process".into()),
+            Err(e) => fatal(format!("cannot be opened exclusively (Win32 error {e})")),
+        }
+    }
+    Ok((items.iter().map(Item::entry).collect(), losses, problems))
+}
+
 /// Free bytes (for this caller, so quotas count) and the cluster size of the
 /// volume holding `root`.
 pub fn space(root: &str) -> Result<(u64, u64), String> {
@@ -685,12 +832,46 @@ pub struct WinFs {
     /// time `dir_meta` runs, deleting the moved children has bumped the source's
     /// last-write time. A re-run after a crash only sees the bumped times.
     dir_times: RefCell<HashMap<String, [i64; 3]>>,
+    /// Lowercased rels the NTFS -> FAT32 conversion drops (the accepted
+    /// losses); an ancestor's drop covers its whole subtree.
+    drops: std::collections::BTreeSet<String>,
+    /// Per-volume-root FAT flag cache (a FAT target can only take plain data).
+    fat: RefCell<HashMap<String, bool>>,
 }
 
 impl WinFs {
     pub fn new() -> Result<WinFs, String> {
         backup_privileges()?;
-        Ok(WinFs { sacl: enable_privilege("SeSecurityPrivilege"), dir_times: RefCell::default() })
+        Ok(WinFs { sacl: enable_privilege("SeSecurityPrivilege"), dir_times: RefCell::default(), drops: Default::default(), fat: RefCell::default() })
+    }
+
+    /// The accepted-loss rels `carries` skips — from the fsconvert journal's
+    /// drop set, so a resumed run drops exactly what the plan listed.
+    pub fn set_drops(&mut self, d: std::collections::BTreeSet<String>) {
+        self.drops = d;
+    }
+
+    /// Whether the volume holding `path` is FAT of any flavor: only the
+    /// default stream plus basic attributes/timestamps can be written there.
+    fn fat_of(&self, path: &str) -> bool {
+        let Ok(p) = long(path) else { return false };
+        let w = wide(&p);
+        let mut vol = vec![0u16; p.len() + 64];
+        if unsafe { GetVolumePathNameW(w.as_ptr(), vol.as_mut_ptr(), vol.len() as u32) } == 0 {
+            return false; // cannot tell → treat as a full-fidelity target
+        }
+        let n = vol.iter().position(|c| *c == 0).unwrap_or(vol.len());
+        let root = String::from_utf16_lossy(&vol[..n]);
+        if let Some(v) = self.fat.borrow().get(&root) {
+            return *v;
+        }
+        let mut fs = [0u16; 64];
+        let ok = unsafe {
+            GetVolumeInformationW(wide(&root).as_ptr(), null_mut(), 0, null_mut(), null_mut(), null_mut(), fs.as_mut_ptr(), fs.len() as u32)
+        };
+        let v = ok != 0 && String::from_utf16_lossy(&fs).trim_end_matches('\0').starts_with("FAT");
+        self.fat.borrow_mut().insert(root, v);
+        v
     }
 
     fn sec(&self) -> u32 {
@@ -702,6 +883,74 @@ impl WinFs {
         let attrs = basic(&h, path)?.FileAttributes;
         let st = hash_stream(&h, path)?;
         st.finish(size_of_handle(&h, attrs, path)?)
+    }
+
+    /// The digest of the default stream only — what `copy_plain` wrote, what
+    /// `hash` must compare on a FAT path.
+    fn hash_plain(&self, path: &str) -> Result<Hash, String> {
+        let h = open_quiet(path, GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_SEQUENTIAL_SCAN)?;
+        let mut sha = Sha256::default();
+        let mut buf = vec![0u8; 1 << 20];
+        loop {
+            let mut n = 0u32;
+            if unsafe { ReadFile(h.0, buf.as_mut_ptr(), buf.len() as u32, &mut n, null_mut()) } == 0 {
+                return Err(last_err(&format!("read {path}")));
+            }
+            if n == 0 {
+                break;
+            }
+            sha.update(&buf[..n as usize]);
+        }
+        Ok(sha.finish())
+    }
+
+    /// FAT32-side copy: the default stream only — no ADS, ACL, EFS,
+    /// compression, sparse or reparse handling exists on FAT. Attributes and
+    /// timestamps are the subset FAT honors.
+    fn copy_plain(&mut self, src: &str, dst: &str) -> Result<Hash, String> {
+        let s = open_quiet(src, GENERIC_READ, FILE_SHARE_READ, FILE_FLAG_SEQUENTIAL_SCAN)?;
+        let info = basic(&s, src)?;
+        if info.FileAttributes & FILE_ATTRIBUTE_ENCRYPTED != 0 {
+            return Err(format!("{src} is efs-encrypted; it is not copied"));
+        }
+        let d = match open_raw(dst, GENERIC_WRITE | GENERIC_READ, 0, CREATE_NEW, FILE_FLAG_BACKUP_SEMANTICS) {
+            Ok(d) => d,
+            Err(e) => return Err(format!("create {dst} failed (Win32 error {e})")),
+        };
+        // from here dst is ours: any failure removes it
+        let r = (|| {
+            let mut sha = Sha256::default();
+            let mut buf = vec![0u8; 1 << 20];
+            loop {
+                let mut n = 0u32;
+                if unsafe { ReadFile(s.0, buf.as_mut_ptr(), buf.len() as u32, &mut n, null_mut()) } == 0 {
+                    return Err(last_err(&format!("read {src}")));
+                }
+                if n == 0 {
+                    break;
+                }
+                sha.update(&buf[..n as usize]);
+                let mut off = 0usize;
+                while off < n as usize {
+                    let mut w = 0u32;
+                    if unsafe { WriteFile(d.0, buf[off..].as_ptr(), (n as usize - off) as u32, &mut w, null_mut()) } == 0 {
+                        return Err(last_err(&format!("write {dst}")));
+                    }
+                    if w == 0 {
+                        return Err(format!("write {dst} wrote nothing"));
+                    }
+                    off += w as usize;
+                }
+            }
+            set_basic(&d, &info, dst)?;
+            flush(&d, dst)?;
+            Ok(sha.finish())
+        })();
+        if r.is_err() {
+            drop(d);
+            let _ = self.remove(dst);
+        }
+        r
     }
 
     /// Everything after `d` exists: the streams, compression, then the
@@ -760,6 +1009,10 @@ impl Fs for WinFs {
     }
 
     fn copy(&mut self, src: &str, dst: &str) -> Result<Hash, String> {
+        if self.fat_of(dst) {
+            // FAT holds the default stream only — plain data + basic meta
+            return self.copy_plain(src, dst);
+        }
         let sec = self.sec();
         // share read only: no writer may change the data between the copy and the hash
         let s = open_quiet(src, GENERIC_READ | READ_CONTROL | sec, FILE_SHARE_READ, FILE_FLAG_SEQUENTIAL_SCAN)?;
@@ -798,7 +1051,12 @@ impl Fs for WinFs {
     }
 
     fn hash(&self, path: &str) -> Result<Hash, String> {
-        self.hash_of(path)
+        match attrs_of(path)? {
+            Some(a) if a & FILE_ATTRIBUTE_REPARSE_POINT != 0 => self.hash_of(path),
+            // a non-link's digest is its logical data — identical on NTFS and
+            // FAT, so cross-filesystem verify still matches
+            _ => self.hash_plain(path),
+        }
     }
 
     fn rename(&mut self, from: &str, to: &str) -> Result<(), String> {
@@ -852,6 +1110,15 @@ impl Fs for WinFs {
         if let Some([c, a, w]) = self.dir_times.borrow().get(&src.to_lowercase()) {
             (info.CreationTime, info.LastAccessTime, info.LastWriteTime) = (*c, *a, *w);
         }
+        if self.fat_of(dst) {
+            // FAT dirs take attributes and times only — no ACLs/streams exist
+            let d = open(dst, GENERIC_WRITE | GENERIC_READ, SHARE_ALL)?;
+            if basic(&d, dst)?.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
+                return Err(format!("{dst} is not a directory"));
+            }
+            set_basic(&d, &info, dst)?;
+            return flush(&d, dst);
+        }
         let d = open(dst, GENERIC_WRITE | GENERIC_READ | WRITE_OWNER | WRITE_DAC | sec, SHARE_ALL)?;
         if basic(&d, dst)?.FileAttributes & FILE_ATTRIBUTE_DIRECTORY == 0 {
             return Err(format!("{dst} is not a directory"));
@@ -865,5 +1132,19 @@ impl Fs for WinFs {
         }
         set_basic(&d, &info, dst)?;
         flush(&d, dst)
+    }
+
+    fn carries(&self, e: &Entry, dst: &str) -> bool {
+        // the entry or one of its ancestors sits in the accepted-loss drop set
+        let mut p = e.rel.to_lowercase();
+        loop {
+            if self.drops.contains(&p) {
+                return false;
+            }
+            let Some((a, _)) = p.rsplit_once('\\') else { break };
+            p = a.to_string();
+        }
+        // a link can never land on a FAT volume
+        e.kind != Kind::Link || !self.fat_of(dst)
     }
 }

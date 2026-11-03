@@ -166,8 +166,8 @@ fn main() {
                  partmove convert <disk#> --to gpt|mbr [--apply] [--json] [--yes] [--log <file>]\n  \
                  partmove check <disk#> <part#> [--surface] [--repair] \
                  [--allow-system-disk] [--apply] [--json] [--yes] [--log <file>]\n  \
-                 partmove fsconvert <disk#> <part#> --to ntfs [--force-system] \
-                 [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove fsconvert <disk#> <part#> --to ntfs|fat32 [--stage <X:\\dir>] [--accept-loss] [--force-system] \
+                 [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove split <disk#> <part#> --dir <folder> [--dir <folder>]... [--label <L>] [--letter <X> | --no-letter] \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove merge <disk#> <into part#> <merged part#> \
@@ -226,7 +226,11 @@ fn main() {
                  running Windows' partition).\n\
                  fsconvert converts a FAT/FAT32 partition's volume to NTFS in place via \
                  Windows' own convert /fs:ntfs (needs a drive letter and free space for the \
-                 NTFS metadata). It is one-way — there is no in-place path back to FAT32.\n\
+                 NTFS metadata). That direction is one-way — there is no in-place path back.\n\
+                 --to fat32 instead stages every file on another NTFS volume (--stage), \
+                 reformats the volume FAT32 and moves the files back. Files over 4 GiB are \
+                 refused outright; streams, ACLs, links, EFS, compression and sparse state \
+                 are listed as losses and need --accept-loss. A crash resumes via `resume`.\n\
                  convert switches a data disk between MBR and GPT without touching partition data \
                  (every partition keeps its byte range); re-running it finishes a crashed \
                  conversion. The disk that runs Windows is refused, always.\n\
@@ -309,7 +313,7 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             "--force-system" => o.force_system = true,
             "--remove" => o.remove = true,
             // valueless per-command flags ride along in kv as (flag, "")
-            k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers" | "--trim" | "--verify" | "--deep" | "--preos" | "--status" | "--cancel" | "--rearm" | "--overwrite" | "--surface" | "--repair") => {
+            k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers" | "--trim" | "--verify" | "--deep" | "--preos" | "--status" | "--cancel" | "--rearm" | "--overwrite" | "--surface" | "--repair" | "--accept-loss") => {
                 kv.push((k.to_string(), String::new()))
             }
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
@@ -702,6 +706,26 @@ fn cmd_journal(args: &[String]) -> Result<(), String> {
                     json::emit(&json::rc_journal_doc(&j, &num));
                 } else {
                     println!("journal {}: recluster disk {}, step {}/{} done", o.journal.display(), j.disk, j.done, j.steps.len());
+                }
+            }
+            Err(e) => {
+                if json::enabled() {
+                    let mut o = json::doc();
+                    o.bool("exists", true).str("error", &e);
+                    json::emit(&o);
+                } else {
+                    println!("journal {} does not parse: {e}", o.journal.display());
+                }
+            }
+        },
+        Some(t) if t.starts_with("kind=fsconvert") => match fsconvert::FcJournal::from_text(t) {
+            Ok(j) => {
+                let l = Disk::open(j.disk, false).and_then(|d| d.layout()).ok();
+                let num = |g: &guid::Guid| l.as_ref().and_then(|l| l.find_id(g)).map(|p| p.number);
+                if json::enabled() {
+                    json::emit(&json::fc_journal_doc(&j, &num));
+                } else {
+                    println!("journal {}: fsconvert disk {}, step {}/{} done", o.journal.display(), j.disk, j.done, j.steps.len());
                 }
             }
             Err(e) => {
@@ -1963,6 +1987,9 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
     }
     if text.starts_with("kind=recluster") {
         return resume_rc(recluster::Journal::from_text(&text)?, &o);
+    }
+    if text.starts_with("kind=fsconvert") {
+        return resume_fc(fsconvert::FcJournal::from_text(&text)?, &o);
     }
     if text.starts_with("kind=alloc") {
         return resume_alloc(AllocJournal::from_text(&text)?, &o);
@@ -5269,9 +5296,20 @@ fn cmd_fsconvert(args: &[String]) -> Result<(), String> {
     }
     let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
     let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
-    let to = get("--to").ok_or("need --to ntfs")?;
-    if to != "ntfs" {
-        return Err("--to must be ntfs: only FAT/FAT32 -> NTFS is supported (there is no in-place way back)".into());
+    let to = get("--to").ok_or("need --to ntfs|fat32")?;
+    match to {
+        "ntfs" => {}
+        "fat32" => {
+            let stage = match get("--stage") {
+                Some(v) => v.trim_end_matches('\\').to_string(),
+                None => return Err("need --stage <X:\\dir> for NTFS -> FAT32".into()),
+            };
+            return cmd_fat32(&o, disk, pnum, &stage, kv.iter().any(|(k, _)| k == "--accept-loss"));
+        }
+        _ => return Err("--to must be ntfs or fat32".into()),
+    }
+    if get("--stage").is_some() || kv.iter().any(|(k, _)| k == "--accept-loss") {
+        return Err("--stage and --accept-loss belong to --to fat32".into());
     }
     if json::enabled() && o.apply && !confirm::yes() {
         return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
@@ -5374,6 +5412,268 @@ fn cmd_fsconvert(args: &[String]) -> Result<(), String> {
         println!("done in {}s", t0.elapsed().as_secs());
     }
     Ok(())
+}
+
+// ---- NTFS -> FAT32: the staged conversion (#82, stage 2) ----
+// Same shape as recluster: the verified stage folder holds everything, the
+// volume is reformatted FAT32 by FormatEx (GPT entry, label and letters
+// untouched), and the contents move back. `kind=fsconvert` journal drives
+// `resume`; the drop set inside it records the accepted losses.
+
+struct FileFcJournal<'a>(&'a Path);
+
+impl fsconvert::FcStore for FileFcJournal<'_> {
+    fn save(&mut self, j: &fsconvert::FcJournal) -> Result<(), String> {
+        write_journal(self.0, &j.to_text())
+    }
+    fn remove(&mut self) -> Result<(), String> {
+        std::fs::remove_file(self.0).map_err(|e| format!("remove journal: {e}"))
+    }
+}
+
+struct FcHostOps {
+    disk: u32,
+    fs: winfs::WinFs,
+    removable: bool,
+}
+
+impl fsconvert::FcOps for FcHostOps {
+    fn layout(&self) -> Result<engine::Layout, String> {
+        Disk::open(self.disk, false)?.layout()
+    }
+    fn root(&self, part: &guid::Guid) -> Result<String, String> {
+        let l = self.layout()?;
+        let p = l.find_id(part).ok_or("partition gone")?;
+        let vols = win::volumes()?;
+        let v = win::find_volume(&vols, self.disk, p.start).ok_or(format!("partition #{} has no volume", p.number))?;
+        Ok(v.dev.trim_end_matches('\\').to_string())
+    }
+    fn fs(&mut self) -> &mut dyn fmove::Fs {
+        &mut self.fs
+    }
+    fn fs_of(&self, part: &guid::Guid) -> Result<String, String> {
+        let root = self.root(part)?;
+        win::volume_info(&root).map(|(_, f)| f).ok_or_else(|| format!("cannot read the filesystem of {root}"))
+    }
+    fn format(&mut self, part: &guid::Guid, label: &str) -> Result<(), String> {
+        let root = self.root(part)?;
+        fmt::format(&fmt_root(&root), "FAT32", (!label.is_empty()).then_some(label), true, self.removable, 0, fmt_progress())?;
+        if !json::enabled() {
+            eprintln!();
+        }
+        runlog::note(&["formatted FAT32 (fsconvert)".to_string()]);
+        Ok(())
+    }
+}
+
+fn fc_desc(s: &fsconvert::FcStep, l: &engine::Layout) -> String {
+    use fsconvert::FcStep;
+    let n = |g: &guid::Guid| l.find_id(g).map(|p| format!("#{}", p.number)).unwrap_or_else(|| "(gone)".into());
+    match s {
+        FcStep::Stage { part } => tr!("{} の全ファイルを退避フォルダへ移す", "move every file on {} to the stage folder", n(part)),
+        FcStep::Format { part, label } => tr!(
+            "{} を FAT32 で再フォーマットする (ラベル {})",
+            "reformat {} as FAT32 (label {})",
+            n(part),
+            if label.is_empty() { "-".to_string() } else { label.clone() }
+        ),
+        FcStep::Restore { part } => tr!("退避フォルダの中身を {} へ戻す", "move the stage folder's contents back to {}", n(part)),
+    }
+}
+
+/// `partmove fsconvert <disk#> <part#> --to fat32 --stage <X:\dir>
+/// [--accept-loss]` — NTFS -> FAT32 via a verified stage folder.
+fn cmd_fat32(o: &Opts, disk: u32, pnum: u32, stage: &str, accept_loss: bool) -> Result<(), String> {
+    // --stage names a folder on a different volume: a drive-letter path or a
+    // \\?\Volume{guid}\ path, never a volume root (it is removed when done)
+    let stage_root = stage_volume_root(stage).ok_or("bad --stage: give an absolute path like X:\\dir")?;
+    if stage_root == stage {
+        return Err("bad --stage: name a folder, not the volume root".into());
+    }
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    if o.journal.exists() {
+        return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+    }
+    check_system_disk(disk, o)?;
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?.clone();
+    let vols = win::volumes()?;
+    let mut checks = check::plan(&l, pnum).checks;
+    let (st, extra) = part_status(&d, &p, &vols);
+    checks.extend(extra);
+    checks.extend(partops::protect_checks(partops::Op::FsConvert, &p.ptype, &st, o.force_system));
+    let root = win::find_volume(&vols, disk, p.start).map(|v| v.dev.trim_end_matches('\\').to_string());
+    let p_letters: Vec<String> = root.as_deref().map(win::volume_letters).unwrap_or_default();
+    // the journal must survive the format: refuse it on the partition's own
+    // letters or inside the stage folder
+    let jpath = o.journal.to_string_lossy().to_ascii_lowercase();
+    if p_letters.iter().any(|l| jpath.starts_with(&l.to_ascii_lowercase())) || jpath.starts_with(&stage.to_ascii_lowercase()) {
+        return Err("the journal file must not be on the partition or inside --stage".into());
+    }
+    // which volume holds --stage: its own drive letter, a \\?\Volume{guid}
+    // root, or P itself (when P holds the letter the stage path names)
+    let stage_same: Option<bool> = if stage_root.starts_with("\\\\?\\") {
+        root.as_deref().map(|r| stage_root.trim_end_matches('\\').eq_ignore_ascii_case(r))
+    } else {
+        Some(p_letters.iter().any(|l| l.eq_ignore_ascii_case(stage_root.trim_end_matches('\\'))))
+    };
+    let stage_dev = stage_dev(&vols, &stage_root, disk);
+    let stage_fs = stage_dev.as_deref().and_then(|dev| win::volume_info(dev).map(|(_, fs)| fs));
+    let (stage_free, stage_cluster) = match stage_dev.as_deref().and_then(win::volume_space) {
+        Some((_, free)) => (Some(free), winfs::space(&stage_root).map(|(_, c)| c).unwrap_or(4096)),
+        None => (None, 4096),
+    };
+    let fs = root.as_deref().and_then(|r| win::volume_info(r).map(|(_, f)| f));
+    // the pre-scan always runs before apply: every loss is listed, the >4 GiB
+    // files refuse outright, the fatal move problems come back as `problems`
+    let (mut losses, mut problems, mut carriable) = (Vec::new(), Vec::new(), Vec::new());
+    if let Some(r) = &root
+        && fs.as_deref() == Some("NTFS")
+    {
+        let (entries, ls, probs) = winfs::scan_fat(r, splitmerge::ROOT_SKIP)?;
+        (losses, problems) = (ls, probs);
+        carriable = entries;
+    }
+    let drops = fsconvert::drop_set(&losses);
+    let used = fmove::tally(&carriable.iter().filter(|e| !fsconvert::drop_covers(&drops, &e.rel)).cloned().collect::<Vec<_>>());
+    let plist: Vec<(String, String)> = problems.iter().map(|p| (p.path.clone(), p.why.clone())).collect();
+    let label = root.as_deref().and_then(win::volume_info).map(|(lab, _)| lab).unwrap_or_default();
+    let host = fsconvert::FatHost {
+        fs,
+        stage_same,
+        stage_fs,
+        stage_free,
+        stage_cluster,
+        used,
+        problems: problems.len(),
+        big: losses.iter().filter(|p| p.kind == fsconvert::FatKind::TooBig).count(),
+        losses,
+        accept_loss,
+    };
+    let mut plan = fsconvert::fat32_plan(&l, pnum, &host, stage, &label);
+    plan.checks.splice(0..0, checks);
+    let id = d.identity();
+    let num = |g: &guid::Guid| l.find_id(g).map(|p| p.number);
+    let line = format!("fsconvert disk {disk}: partition #{pnum} — NTFS -> FAT32 via {stage}");
+    if json::enabled() {
+        json::emit(&json::fc_plan(disk, pnum, &plan, &num, stage, &host.losses, &plist, accept_loss, &id, o.apply, None));
+    } else {
+        println!("{line}");
+        for (i, s) in plan.steps.iter().enumerate() {
+            println!("  {}. {}", i + 1, fc_desc(s, &l));
+        }
+        println!("  {} files, {}", plan.total.files, mib(plan.total.bytes));
+        if !host.losses.is_empty() {
+            for p in &host.losses {
+                println!("  loss: {} ({})", p.rel, p.kind.name());
+            }
+        }
+        for (path, why) in &plist {
+            println!("  refuse: {path} ({why})");
+        }
+        print_checks(&plan.checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate(
+        "partmove",
+        &[("target", &id)],
+        std::slice::from_ref(&format!("{line} — reformats #{pnum} as FAT32; the files live in {stage} until they are moved back")),
+    )?;
+    let j = fsconvert::FcJournal {
+        disk,
+        disk_guid: plan.disk_guid,
+        stage: stage.to_string(),
+        moved: fmove::Tally::default(),
+        steps: plan.steps,
+        drops: plan.drops,
+        done: 0,
+    };
+    write_journal(&o.journal, &j.to_text())?;
+    run_fc(j, o)
+}
+
+fn run_fc(j: fsconvert::FcJournal, o: &Opts) -> Result<(), String> {
+    let total = j.steps.len() as u64;
+    let removable = Disk::open(j.disk, false).map(|d| d.identity().removable).unwrap_or(false);
+    let mut wfs = winfs::WinFs::new()?;
+    wfs.set_drops(j.drops.iter().cloned().collect());
+    let mut ops = FcHostOps { disk: j.disk, fs: wfs, removable };
+    let t0 = std::time::Instant::now();
+    let cur = std::cell::Cell::new(0u64);
+    let last = std::cell::Cell::new(std::time::Instant::now());
+    let mut on_step = |n: u32, s: &fsconvert::FcStep| {
+        cur.set(n as u64);
+        if json::enabled() {
+            json::emit(&json::fc_step(n as u64, total, s, false));
+        } else {
+            eprintln!("step {n}/{total}: {:?}", s);
+        }
+        runlog::note(&[format!("step {n}/{total}: {s:?}")]);
+    };
+    let mut on_progress = |done: fmove::Tally, all: fmove::Tally| {
+        if done != all && last.get().elapsed().as_millis() < 250 {
+            return;
+        }
+        last.set(std::time::Instant::now());
+        let rate = (done.bytes as f64 / t0.elapsed().as_secs_f64().max(0.001)) as u64;
+        if json::enabled() {
+            json::emit(&json::sm_progress(cur.get(), done.files, all.files, done.bytes, all.bytes, rate));
+        } else {
+            eprint!("\r{}/{} files  {} / {}   ", done.files, all.files, mib(done.bytes), mib(all.bytes));
+        }
+    };
+    let r = fsconvert::fc_run(&mut FileFcJournal(&o.journal), &mut ops, j, fsconvert::FcCrash { step: o.crash_after }, &mut on_step, &mut on_progress);
+    if !json::enabled() {
+        eprintln!();
+    }
+    r?;
+    if json::enabled() {
+        json::emit(&json::alloc_done(t0.elapsed().as_secs()));
+    } else {
+        println!("done in {}s", t0.elapsed().as_secs());
+    }
+    Ok(())
+}
+
+/// `resume` on an fsconvert journal: show what is left, gate, run.
+fn resume_fc(j: fsconvert::FcJournal, o: &Opts) -> Result<(), String> {
+    check_system_disk(j.disk, o)?;
+    let d = Disk::open(j.disk, false)?;
+    let l = d.layout()?;
+    fsconvert::fc_validate(&j, &l)?;
+    let id = d.identity();
+    let num = |g: &guid::Guid| l.find_id(g).map(|p| p.number);
+    let line = format!("resume fsconvert on disk {}: step {}/{}", j.disk, j.done + 1, j.steps.len());
+    if json::enabled() {
+        let pnum = j.steps.first().map(|s| match s {
+            fsconvert::FcStep::Stage { part } | fsconvert::FcStep::Format { part, .. } | fsconvert::FcStep::Restore { part } => num(part).unwrap_or(0),
+        });
+        let plan = fsconvert::FatPlan { disk_guid: j.disk_guid, steps: j.steps.clone(), checks: Vec::new(), total: j.moved, drops: j.drops.clone() };
+        json::emit(&json::fc_plan(j.disk, pnum.unwrap_or(0), &plan, &num, &j.stage, &[], &[], false, &id, o.apply, Some(j.done)));
+    } else {
+        println!("{line}");
+        for (i, s) in j.steps.iter().enumerate() {
+            println!("  {}. {}{}", i + 1, fc_desc(s, &l), if i < j.done { " (done)" } else { "" });
+        }
+        print!("{}", id.render("target"));
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], &[line])?;
+    drop(d);
+    run_fc(j, o)
 }
 
 /// Copy the registered WinRE boot entry onto our own one-shot entry pointing at

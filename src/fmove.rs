@@ -59,6 +59,13 @@ pub trait Fs {
     fn remove(&mut self, path: &str) -> Result<(), String>;
     /// Gives `dst` the directory metadata of `src` (after its contents moved).
     fn dir_meta(&mut self, src: &str, dst: &str) -> Result<(), String>;
+    /// Whether `e` can be carried to `dst` at all: when false the source is
+    /// removed without a copy — an accepted loss, it never reaches the
+    /// destination (a link or an over-4 GiB file heading for FAT32). Always
+    /// true for a full-fidelity move.
+    fn carries(&self, _e: &Entry, _dst: &str) -> bool {
+        true
+    }
 }
 
 pub fn join(root: &str, rel: &str) -> String {
@@ -116,19 +123,31 @@ pub fn move_tree(
         let s = join(src, &e.rel);
         let d = join(dst, &e.rel);
         match e.kind {
-            Kind::Dir => fs.mkdir(&d)?,
+            Kind::Dir => {
+                if fs.carries(e, &d) {
+                    fs.mkdir(&d)?;
+                }
+            }
             Kind::File | Kind::Link => {
-                move_one(fs, &s, &d)?;
-                done.files += 1;
-                done.bytes += e.size;
-                progress(done);
+                if fs.carries(e, &d) {
+                    move_one(fs, &s, &d)?;
+                    done.files += 1;
+                    done.bytes += e.size;
+                    progress(done);
+                } else {
+                    // an accepted loss: the source goes without a copy
+                    fs.remove(&s)?;
+                }
             }
         }
     }
     // deepest first, so a parent is empty when its turn comes
     for e in entries.iter().rev().filter(|e| e.kind == Kind::Dir) {
         let s = join(src, &e.rel);
-        fs.dir_meta(&s, &join(dst, &e.rel))?;
+        let d = join(dst, &e.rel);
+        if fs.carries(e, &d) {
+            fs.dir_meta(&s, &d)?;
+        }
         fs.remove(&s)?;
     }
     if remove_root {
@@ -180,6 +199,10 @@ pub mod mem {
         pub budget: Option<usize>,
         /// corrupt the data of the next copy (a bad cable, a lying disk)
         pub corrupt_next: bool,
+        /// lowercase rel paths `carries` drops (the conversion's accepted losses)
+        pub drops: std::collections::BTreeSet<String>,
+        /// volume roots whose fs is FAT: links cannot be carried into them
+        pub fat: std::collections::BTreeSet<String>,
     }
 
     pub const CRASH: &str = "crash";
@@ -304,6 +327,19 @@ pub mod mem {
                 Some(Node::Dir) => Ok(()),
                 _ => Err(format!("{dst} is not a directory")),
             }
+        }
+        fn carries(&self, e: &Entry, dst: &str) -> bool {
+            // the entry or one of its ancestors sits in the drop set
+            let mut p = e.rel.to_lowercase();
+            loop {
+                if self.drops.contains(&p) {
+                    return false;
+                }
+                let Some((a, _)) = p.rsplit_once('\\') else { break };
+                p = a.to_string();
+            }
+            // a link cannot land on a FAT volume
+            !(e.kind == Kind::Link && self.fat.iter().any(|r| dst == *r || dst.starts_with(&format!("{r}\\"))))
         }
     }
 }
