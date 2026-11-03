@@ -429,6 +429,9 @@ pub enum Op {
     /// recluster (issue #84): stages the files, then formats — so the
     /// partition must have a volume, like Format
     Recluster,
+    /// restore --part (issue #85): overwrites an existing partition's bytes
+    /// with an image — the data is destroyed, like Format
+    Restore,
 }
 
 /// How an in-use pagefile on the partition's volume shows up.
@@ -473,6 +476,7 @@ pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec
         Op::Wipe => crate::lang::t("消去", "wipe"),
         Op::FsConvert => crate::lang::t("変換", "convert"),
         Op::Recluster => crate::lang::t("クラスタサイズ変更", "recluster"),
+        Op::Restore => crate::lang::t("上書き復元", "overwrite with the image"),
     };
     let mut v = Vec::new();
     let flag = |id: &'static str, name: &str, detail: String| -> Check {
@@ -586,7 +590,7 @@ pub fn protect_checks(op: Op, ptype: &Guid, st: &PartStatus, force: bool) -> Vec
                 "no volume found on the partition; there is no volume to {act}"
             ),
         )),
-        (Op::Delete | Op::Wipe, true) => v.push(Check::new(
+        (Op::Delete | Op::Wipe | Op::Restore, true) => v.push(Check::new(
             "volume",
             Status::Ok,
             crate::lang::t("ボリューム", "Volume"),

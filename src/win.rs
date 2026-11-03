@@ -1568,6 +1568,46 @@ pub fn resize_partition(disk: u32, part: u32, new_len: u64) -> Result<(), String
     .map(|_| ())
 }
 
+// CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 15, BUFFERED, ANY_ACCESS)
+const FSCTL_EXTEND_VOLUME: u32 = 0x0009_00F0;
+// CTL_CODE(FILE_DEVICE_FILE_SYSTEM, 25, BUFFERED, ANY_ACCESS)
+const FSCTL_GET_NTFS_VOLUME_DATA: u32 = 0x0009_0064;
+
+/// The mounted NTFS's own size in bytes (NumberSectors * BytesPerSector from
+/// FSCTL_GET_NTFS_VOLUME_DATA), or None when the volume is not a mounted NTFS.
+/// Diagnostics only: tells a stale pre-write mount from the restored image's fs.
+fn ntfs_mounted_size(dev: &str) -> Option<u64> {
+    let h = Handle::open(dev, false, 0).ok()?;
+    // NTFS_VOLUME_DATA_BUFFER: NumberSectors @8, BytesPerSector @40 (u32)
+    let mut buf = [0u8; 96];
+    h.ioctl(FSCTL_GET_NTFS_VOLUME_DATA, &[], &mut buf).ok()?;
+    let sectors = u64::from_le_bytes(buf[8..16].try_into().ok()?);
+    let bps = u32::from_le_bytes(buf[40..44].try_into().ok()?);
+    Some(sectors * bps as u64)
+}
+
+/// FSCTL_EXTEND_VOLUME: grow a mounted NTFS to `sectors` (what diskpart's
+/// `extend filesystem` does). `restore --part` onto a bigger partition lands
+/// the filesystem at the image's size; this extends it in place once the
+/// volume is mounted again. `dev` is the volume's device path. The docs mark
+/// the input buffer unused, but the filesystem driver wants the new volume
+/// size in sectors — a NULL buffer comes back ERROR_INVALID_PARAMETER. The
+/// filesystem mount lags the volume object's surfacing — retry briefly.
+pub fn extend_volume(dev: &str, sectors: u64) -> Result<(), String> {
+    let mut last = String::new();
+    for _ in 0..40 {
+        match Handle::open(dev, true, 0)
+            .and_then(|h| h.ioctl(FSCTL_EXTEND_VOLUME, &sectors.to_le_bytes(), &mut []))
+        {
+            Ok(_) => return Ok(()),
+            Err(e) => last = e,
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    let size = ntfs_mounted_size(dev).map(|n| format!(" (mounted fs is {n} bytes)")).unwrap_or_default();
+    Err(format!("{last}{size}"))
+}
+
 /// Where reagentc says the running Windows' WinRE lives, as (disk, partition
 /// number). `reagentc /info` is localized, but the WinRE location line carries a
 /// locale-independent \\?\GLOBALROOT\device\harddiskN\partitionM path — absent
