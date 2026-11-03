@@ -26,6 +26,9 @@
 #       VHD at V: with a folder just like add's; nothing is written to either
 #   h. a definition whose GUIDs resolve to nothing fails cleanly
 #   i. remove deletes task + definition, leaves the images
+# Along the way the dry runs of add/list/run/remove print their --json output
+# as `JSON <tag> rc=N: ...` lines - the GUI's samples. Each dry run is checked
+# to have changed nothing.
 param([string]$Mode = 'sched-1')
 $ErrorActionPreference = 'Continue'
 $dir = 'C:\ssdtest'
@@ -74,6 +77,17 @@ function Refused([string]$exe, [string]$why, [string]$want, [string[]]$rest) {
     if ($r.Rc -eq 0) { Fail "$why was not refused" }
     if ((Flat $r.Out) -notmatch [regex]::Escape($want)) { Fail "$why refused for another reason (exit $($r.Rc))" }
     Say "$why refused as expected"
+}
+# a dry run's --json output, one COM1 line per output line; returns it flat
+# so the caller can check what it planned
+function Sample([string]$tag, [string]$exe, [string[]]$rest) {
+    $o = & $exe @rest --json 2>&1
+    $rc = $LASTEXITCODE
+    foreach ($l in @($o)) {
+        $s = "$l".Trim()
+        if ($s) { Say "JSON $tag rc=$($rc): $s" }
+    }
+    return (Flat $o)
 }
 function DataPart {
     $d = (Get-Disk | Select-Object -First 1).Number
@@ -194,7 +208,7 @@ Show (Get-Partition | Sort-Object DiskNumber, Offset | Format-Table DiskNumber, 
 & schtasks.exe /Delete /TN "\disk-manage\backup-$name-x" /F 2>$null | Out-Null
 & schtasks.exe /Delete /TN "\disk-manage\backup-$name-vol" /F 2>$null | Out-Null
 & net.exe user pmadmin /delete 2>$null | Out-Null
-foreach ($n in 'data', 'data-x', 'data-vol', 'bad') {
+foreach ($n in 'data', 'data-x', 'data-vol', 'bad', 'broken') {
     foreach ($e in 'txt', 'last.txt', 'lock') { Remove-Item -Force "$sdir\$n.$e" -ErrorAction SilentlyContinue }
 }
 # junctions go first and by rmdir: PS 5.1's Remove-Item -Recurse on a junction
@@ -217,6 +231,10 @@ Remove-Item -Recurse -Force $srcdir -ErrorAction SilentlyContinue
 Refused $pm 'add from C:\ssdtest' 'not under' `
     @('schedule', 'add', "$($dp.Disk)", "$($dp.Part.PartitionNumber)", '--dir', $bdir, '--every', 'daily', '--at', '03:30', '--name', $name, '--apply', '--yes')
 if (Test-Path $bdir) { Fail "the refused add created $bdir" }
+# its dry run: the plan the GUI shows, with the exe check failing
+$j = Sample 'add-refused' $pm @('schedule', 'add', "$($dp.Disk)", "$($dp.Part.PartitionNumber)", '--dir', $bdir, '--every', 'weekly:mon,fri', '--at', '03:30', '--name', $name)
+if ($j -notmatch '"schedule_plan"') { Fail 'the dry run of add from C:\ssdtest printed no plan' }
+if (Test-Path $bdir) { Fail "the add dry run created $bdir" }
 
 # -- b: the installed exe registers the definition and the SYSTEM task
 New-Item -ItemType Directory -Force 'C:\Program Files\disk-manage' | Out-Null
@@ -230,6 +248,9 @@ New-Item -ItemType Directory -Force (Split-Path $log) | Out-Null
 if (-not (Test-Path $log)) { Set-Content $log 'leftover run log' }
 & icacls.exe $log /setowner pmadmin | Out-Null
 $at = (Get-Date).AddMinutes(3).ToString('HH:mm')
+$j = Sample 'add-plan' $pmf @('schedule', 'add', "$($dp.Disk)", "$($dp.Part.PartitionNumber)", '--dir', $bdir, '--every', 'daily', '--at', $at, '--full-every', '2', '--keep-chains', '1', '--name', $name)
+if ($j -notmatch '"schedule_plan"') { Fail 'the dry run of add printed no plan' }
+if ((Test-Path $bdir) -or (Test-Path "$sdir\$name.txt")) { Fail 'the add dry run created the destination or the definition' }
 Say "adding schedule $name (daily at $at, full-every 2, keep-chains 1)"
 Pmf schedule add "$($dp.Disk)" "$($dp.Part.PartitionNumber)" --dir $bdir --every daily --at $at --full-every 2 --keep-chains 1 --name $name --apply --yes | Out-Null
 if (-not (Test-Path "$sdir\$name.txt")) { Fail "no definition at $sdir\$name.txt" }
@@ -270,6 +291,7 @@ foreach ($p in $log, "$sdir\$name.txt") {
     if ($own -ne 'BUILTIN\Administrators') { Fail "$p owned by $own, not BUILTIN\Administrators" }
 }
 Say 'partmove.log + definition owned by BUILTIN\Administrators'
+$null = Sample 'list-new' $pmf @('schedule', 'list')
 
 # --dir on the source partition itself: the same refusal backup gives. A new
 # folder, so the destination check alone decides - and add, refused, must not
@@ -321,6 +343,8 @@ New-Mark "$($dp.Part.DriveLetter):\" '1' 8
 Pmf backup "$($dp.Disk)" "$($dp.Part.PartitionNumber)" --to $forged --apply --yes | Out-Null
 & icacls.exe $forged /grant '*S-1-5-32-545:(W)' | Out-Null
 Say "planted $(Split-Path -Leaf $forged): newer, valid, Users-writable"
+$j = Sample 'run-incr' $pmf @('schedule', 'run', $name)
+if ($j -notmatch '"action"\s*:\s*"incr"' -or $j -notmatch [regex]::Escape($full1.Name)) { Fail "the dry run does not plan an incremental on $($full1.Name)" }
 Say 'Data changed; schtasks /Run -> expecting an incremental on the scheduled full'
 & schtasks.exe /Run /TN $task | Out-Null
 $h = Wait-Last 'ok' 'incr' $h 8
@@ -335,6 +359,13 @@ Say "incremental $($incr1.Name) on $($full1.Name) verified"
 $lst = Flat (Pmf schedule list)
 if ($lst -notmatch 'last:\s*ok' -or $lst -notmatch 'incr') { Say $lst; Fail 'schedule list does not show the last run' }
 Say 'schedule list shows last: ok incr'
+$null = Sample 'list-ok' $pmf @('schedule', 'list')
+# full-every 2 is reached and keep-chains 1: the next run is a full that
+# retires the first chain
+$j = Sample 'run-full' $pmf @('schedule', 'run', $name)
+if ($j -notmatch '"action"\s*:\s*"full"' -or $j -notmatch [regex]::Escape($full1.Name) -or $j -notmatch [regex]::Escape($incr1.Name)) {
+    Fail 'the dry run does not plan a full that retires the first chain'
+}
 
 # -- e: change Data again, /Run -> a new full; the old chain retires
 New-Mark "$($dp.Part.DriveLetter):\" '2' 8
@@ -430,6 +461,7 @@ Say "refused as expected: $($h.error)"
 $ic = (& icacls.exe $bdir) -join "`n"
 if ($ic -match 'Users') { Say $ic; Fail 'Users write on the destination was not removed' }
 Say 'destination ACL restored'
+$null = Sample 'list-error' $pmf @('schedule', 'list')
 
 # -- g3: the destination must still be the volume add vetted, carrying the
 # key add left there. A user who can plug in a stick can give it the
@@ -510,6 +542,9 @@ if (-not $hv -or ($lv -and $hv.started -eq $lv.started) -or $hv.state -ne 'error
 }
 if (@(Get-ChildItem -Force $vdir).Count -ne 0) { Fail "the refused run wrote into $vdir" }
 Say "refused as expected, nothing written to VHD C: $($hv.error)"
+$null = Sample 'list-vol' $pmf @('schedule', 'list')
+$null = Sample 'run-vol' $pmf @('schedule', 'run', $vn)
+if (@(Get-ChildItem -Force $vdir).Count -ne 0) { Fail "the dry run wrote into $vdir" }
 Drop-VolVhd $vc
 Pmf schedule remove $vn --apply --yes | Out-Null
 if (Test-Path "$sdir\$vn.txt") { Fail "$vn survived remove" }
@@ -541,10 +576,19 @@ created=1
 "@
 $acl = Get-Acl "$sdir\$name.txt"; Set-Acl "$sdir\bad.txt" $acl
 Refused $pmf 'run of a definition with dead GUIDs' 'no partition matches' @('schedule', 'run', 'bad', '--apply', '--yes')
-Remove-Item -Force "$sdir\bad.txt", "$sdir\bad.last.txt", "$sdir\bad.lock", "$bdir\bad.dest-key" -ErrorAction SilentlyContinue
+# and one list cannot parse (the GUI offers only Remove for it); with bad
+# (no task, last error) and data, the list sample covers every row state
+Set-Content "$sdir\broken.txt" "kind=schedule`nversion=1`nname=broken"
+Set-Acl "$sdir\broken.txt" $acl
+$j = Sample 'list-bad' $pmf @('schedule', 'list')
+if ($j -notmatch '"valid"\s*:\s*false') { Fail 'schedule list does not show the broken definition as invalid' }
+Remove-Item -Force "$sdir\bad.txt", "$sdir\bad.last.txt", "$sdir\bad.lock", "$bdir\bad.dest-key", "$sdir\broken.txt" -ErrorAction SilentlyContinue
 
 # -- i: remove deletes task + definition, never an image
 $left = (Images).Count
+$j = Sample 'remove-plan' $pmf @('schedule', 'remove', $name)
+if ($j -notmatch '"action"\s*:\s*"remove"') { Fail 'the remove dry run does not plan a remove' }
+if (-not (Test-Path "$sdir\$name.txt")) { Fail 'the remove dry run deleted the definition' }
 Pmf schedule remove $name --apply --yes | Out-Null
 if (& schtasks.exe /Query /TN $task /XML 2>$null) { Fail 'the task survived remove' }
 if (Test-Path "$sdir\$name.txt") { Fail 'the definition survived remove' }

@@ -10,7 +10,8 @@ import { allocScreen, stepLabel } from './alloc.js';
 import { createScreen, deleteScreen, formatScreen, resizeScreen, copyScreen, convertScreen, wipeScreen, recoverScreen } from './ops.js';
 import { mediaScreen } from './media.js';
 import { splitScreen, mergeScreen, smStepLabel, isSmOp, splitWhy, mergeWhyA, mergeNext } from './splitmerge.js';
-import { backupScreen, restoreScreen } from './backup.js';
+import { backupScreen, restoreScreen, backupWhy } from './backup.js';
+import { schedulesScreen, scheduleScreen, schedRunScreen, schedRemoveScreen } from './sched.js';
 import { DISKS as _mockDisks, frozenEvents, frozenDone, setJournal, setPreos } from './mock.js';
 
 // index.html's splash is static Japanese, and the CSP (default-src 'self') rules out
@@ -32,6 +33,10 @@ const state = {
   copy: null, convert: null, wipe: null, recover: null,
   split: null, merge: null,
   media: null,
+  // scheduled backups (#85): the read-only list document + the add/run/remove
+  // flows (add wizard opens from the partition action bar)
+  schedule: null, schedrun: null, schedrm: null,
+  schedDoc: null, schedErr: null,
   run: null,
 };
 
@@ -86,8 +91,9 @@ function parseHash() {
 }
 
 const MiB = 1 << 20;
-const KNOWN = new Set(['home', 'clone', 'move', 'alloc', 'resume', 'logs', 'media',
-  'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover', 'split', 'merge']);
+const KNOWN = new Set(['home', 'clone', 'move', 'alloc', 'resume', 'logs', 'media', 'schedules',
+  'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover', 'split', 'merge',
+  'schedule', 'schedrun', 'schedrm']);
 
 function render() {
   const { path, mods } = parseHash();
@@ -95,6 +101,8 @@ function render() {
   ctx.mods = mods;
   applyTheme();
   window.__MOCK_FROZEN__ = mods.has('frozen');
+  // #schedule/plan:refused — preview the uninstalled-exe add refusal
+  window.__MOCK_ADD_REFUSED__ = mods.has('refused');
   const [root, sub] = path.split('/');
   const screen = document.getElementById('screen');
   screen.replaceChildren();
@@ -115,7 +123,9 @@ function render() {
     if (sub === 'run') el = runScreen(ensureRun('resume'));
     else if (sub === 'done') el = doneScreen(ensureDone('resume'));
     else el = resumeScreen(ctx);
-  } else if (['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'split', 'merge', 'backup', 'restore'].includes(root)) {
+  } else if (root === 'schedules') {
+    el = schedulesScreen(ctx);
+  } else if (['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'split', 'merge', 'backup', 'restore', 'schedule', 'schedrun', 'schedrm'].includes(root)) {
     ensureOpState(root);
     // preview of the whole-disk wipe (and its stronger confirm)
     if (root === 'wipe' && mods.has('whole') && state.wipe.partition != null) { state.wipe.partition = null; state.wipe.plan = null; }
@@ -156,6 +166,7 @@ const OP_SCREENS = {
   create: createScreen, delete: deleteScreen, format: formatScreen, resize: resizeScreen,
   copy: copyScreen, convert: convertScreen, wipe: wipeScreen, recover: recoverScreen,
   split: splitScreen, merge: mergeScreen, backup: backupScreen, restore: restoreScreen,
+  schedule: scheduleScreen, schedrun: schedRunScreen, schedrm: schedRemoveScreen,
 };
 
 // direct navigation (screenshots, reload): fabricate a sane default selection
@@ -166,7 +177,7 @@ function ensureOpState(root) {
   const firstPart = (d) => (d?.partitions ?? []).find((p) => p.kind === 'basic' && p.volume);
   const freeSeg = (d) => segmentsOf(d ?? {}).find((s) => s.kind === 'free');
   const st = state[root];
-  if (st != null && st.disk != null) return;
+  if (st != null && (st.disk != null || st.name != null)) return;
   if (root === 'create') {
     const d = disks.find((x) => x.style === 'gpt' && freeSeg(x)) ?? dataDisk;
     const seg = freeSeg(d) ?? { start: 0, length: 1 << 30 };
@@ -208,6 +219,19 @@ function ensureOpState(root) {
   } else if (root === 'restore') {
     const d = disks.find((x) => !x.system && !x.error) ?? dataDisk;
     state.restore = { image: '', base: '', verify: true, info: null, mode: 'new', disk: d?.number ?? null, partition: null, size: null, keepGuids: false, plan: null };
+  } else if (root === 'schedule') {
+    // the first backup-eligible partition (data disks before the system disk)
+    const order = [...disks].sort((x, y) => (x.system ? 1 : 0) - (y.system ? 1 : 0));
+    let d = null, p = null;
+    for (const x of order) {
+      p = x.error ? null : (x.partitions ?? []).find((q) => !backupWhy(x, q));
+      if (p) { d = x; break; }
+    }
+    state.schedule = { disk: d?.number ?? null, partition: p?.number ?? null, dir: null, every: 'daily', days: [], at: '03:00', full_every: 7, keep_chains: 2, compress: false, name: '', plan: null };
+  } else if (root === 'schedrun' || root === 'schedrm') {
+    const name = (state.schedDoc?.schedules ?? []).find((s) => s.valid !== false)?.name
+      ?? (state.schedDoc?.schedules ?? [])[0]?.name ?? 'data';
+    state[root] = { name, plan: null, planErr: null };
   }
 }
 
@@ -401,6 +425,18 @@ function handleRunEvent(ev) {
       if (pt) { pt.done = pt.total; pt.state = 'done'; pt.verified = ev.verified; }
       break;
     }
+    case 'schedule_plan':
+    case 'schedule_decision':
+      // schedule add/run/remove lead off with their plan/decision instead of
+      // `plan`; a schedule run then emits ordinary backup progress + done
+      r.plan = ev;
+      r.stepText = T('計画を確認しています', 'Checking the plan');
+      // a run (full/incr decision) writes one image: one progress row for it
+      if (ev.action === 'full' || ev.action === 'incr') {
+        const file = String(ev.output ?? '').split(/[\\/]/).pop() || ev.name;
+        r.parts = [{ index: 1, total: 0, done: 0, state: 'active', label: `${ev.name} — ${file}` }];
+      }
+      break;
     case 'done':
       r.done = ev;
       if (r.kind !== 'clone') {
@@ -432,8 +468,9 @@ function handleRunExit(ev) {
 
 function rerenderIfRun() {
   const root = ctx.route.split('/')[0];
-  if (['clone', 'move', 'alloc', 'resume', 'media',
-    'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover', 'split', 'merge'].includes(root)) render();
+  if (['clone', 'move', 'alloc', 'resume', 'media', 'backup', 'restore',
+    'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover', 'split', 'merge',
+    'schedule', 'schedrun', 'schedrm'].includes(root)) render();
 }
 
 // ---------- shell ----------
@@ -447,6 +484,7 @@ const NAV = [
   { key: 'split', route: 'split/disk', ic: 'split', label: () => S.nav.split, g: T('NTFS パーティションのフォルダを、そのパーティションを縮小して作った新しいパーティションへ切り出します。', 'Moves folders of an NTFS partition to a new partition made by shrinking it.'), reset: () => { state.split = null; } },
   { key: 'merge', route: 'merge/disk', ic: 'merge', label: () => S.nav.merge, g: T('隣り合う 2 つの NTFS パーティションを、ファイルを移して 1 つにします。', 'Merges two adjacent NTFS partitions into one, moving the files over.'), reset: () => { state.merge = null; } },
   { key: 'restore', route: 'restore/image', ic: 'restore', label: () => S.nav.restore, g: T('バックアップしたイメージ (.pmimg) を復元します。増分チェーンの確認・検証もできます。', 'Restores a saved image (.pmimg). Shows and verifies incremental chains too.'), reset: () => { state.restore = null; } },
+  { key: 'schedules', route: 'schedules', ic: 'sched', label: () => S.nav.schedules, g: T('タスクスケジューラに登録した予約バックアップの一覧です。今すぐ実行・削除もここから。', 'The scheduled backups registered in Task Scheduler. Run-now and remove live here too.') },
   { key: 'media', route: 'media/dest', ic: 'boot', label: () => S.nav.media, g: T('partmove / ssdclone が使える起動用 WinPE メディアを作ります (Windows が起動しないときの rescue 環境)。', 'Creates bootable WinPE media with partmove / ssdclone (a rescue environment for when Windows does not start).') },
   { key: 'resume', route: 'resume', ic: 'resume', label: () => S.nav.resume, g: T('途中で止まった移動を続けます。ジャーナルがあるときだけバッジが付きます。', 'Continues a move that stopped halfway. A badge appears only when a journal exists.'), badge: () => (state.journal?.exists ? 1 : 0) },
   { key: 'logs', route: 'logs', ic: 'logs', label: () => S.nav.logs, g: T('実行ログのフォルダを開きます。', 'Opens the run log folder.') },

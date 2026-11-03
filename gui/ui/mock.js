@@ -870,6 +870,155 @@ function planDisk(d) {
   };
 }
 
+// ==================== scheduled backups (#85) ==============================
+// The list rows cover every state the screen renders: ok, a failed run
+// (including a swapped-out destination volume), never run, no task, an
+// invalid definition file, and a source disk that is no longer connected.
+// Field names mirror `schedule list`/`schedule_plan`/`schedule_decision` in
+// docs/json-protocol.md.
+const SCHED_GUID = 'D11A0000-DEAD-4000-8000-000000000099'; // a detached disk
+function mockScheds() {
+  return [
+    {
+      name: 'data', disk_guid: 'B3A5E001-0000-4000-8000-000000000000',
+      part_guid: 'B3A5E001-1005-4005-8005-000000000005',
+      dir: 'F:\\disk-manage-backups', dest_volume: '\\\\?\\Volume{f}\\',
+      every: 'daily', at: '03:00', full_every: 7, keep_chains: 2, compress: false,
+      created: 1793746703, task: true, next_run: '2026-11-05 03:00', valid: true,
+      last: { state: 'ok', ended: 1793747092, backup: 'incr', file: 'data-20261104-030004-incr.pmimg', error: '' },
+    },
+    {
+      name: 'media', disk_guid: 'F1E20000-0000-4000-8000-000000000000',
+      part_guid: 'F1E20000-0002-4000-8000-0000000000CD',
+      dir: 'E:\\sched', dest_volume: '\\\\?\\Volume{vol-media-e4}\\',
+      every: 'weekly:mon,fri', at: '22:30', full_every: 4, keep_chains: 1, compress: true,
+      created: 1793659800, task: true, next_run: '2026-11-07 22:30', valid: true,
+      last: {
+        state: 'error', ended: 1793826604, backup: 'none', file: '',
+        // the real run-vol refusal text
+        error: '--dir E:\\sched: the drive now holds volume \\\\?\\Volume{9f2c7b10-1111-4111-8111-000000000042}, not \\\\?\\Volume{vol-media-e4} that the schedule was added with; refusing to write there (remove the schedule and add it again to use this volume)',
+      },
+    },
+    {
+      name: 'archive', disk_guid: 'F1E20000-0000-4000-8000-000000000000',
+      part_guid: 'F1E20000-0001-4000-8000-0000000000CC',
+      dir: 'F:\\disk-manage-backups', dest_volume: '\\\\?\\Volume{f}\\',
+      every: 'weekly:sun', at: '04:15', full_every: 2, keep_chains: 3, compress: false,
+      created: 1793830000, task: true, next_run: '2026-11-09 04:15', valid: true,
+    },
+    {
+      name: 'old-pc', disk_guid: '5CA11ED-0000-4000-8000-000000000000',
+      part_guid: SCHED_GUID,
+      dir: 'D:\\disk-manage-backups', dest_volume: '\\\\?\\Volume{vol-gone}\\',
+      every: 'daily', at: '01:00', full_every: 7, keep_chains: 2, compress: false,
+      created: 1793000000, task: true, next_run: '2026-11-05 01:00', valid: true,
+      last: {
+        state: 'error', ended: 1793259600, backup: 'none', file: '',
+        error: "no partition matches the schedule's disk/partition GUIDs (5ca11ed-0000-4000-8000-000000000000 / d11a0000-dead-4000-8000-000000000099) — the drive may be detached",
+      },
+    },
+    {
+      name: 'broken', valid: false,
+      error: 'bad schedule definition: missing at',
+    },
+    {
+      name: 'notask', disk_guid: 'D11A0000-0000-4000-8000-0000000000BB',
+      part_guid: 'D11A0000-0002-4000-8000-0000000000BB',
+      dir: 'F:\\disk-manage-backups', dest_volume: '\\\\?\\Volume{f}\\',
+      every: 'daily', at: '05:00', full_every: 7, keep_chains: 1, compress: false,
+      created: 1792600000, task: false, next_run: '2026-11-05 05:00', valid: true,
+      last: { state: 'ok', ended: 1793310000, backup: 'full', file: 'notask-20261102-050012-full.pmimg', error: '' },
+    },
+  ];
+}
+
+// `schedule add`'s dry run: a `schedule_plan` event — or the same plan with
+// `blocked` when a check fails (the trailing CLI error lands there, like the
+// executable-not-installed refusal).
+function schedPlanMock({ disk: dnum, partition, opts = {} }) {
+  const d = disk(dnum);
+  const p = (d?.partitions ?? []).find((x) => x.number === partition);
+  if (!d || !p) return err('no such partition');
+  const name = (opts.name ?? '').trim() || `d${dnum}p${partition}`;
+  const dir = (opts.dir ?? 'D:\\disk-manage-backups').replace(/[\\/]+$/, '');
+  const root = dir.split(/[\\/]/)[0] ?? 'D:';
+  const fat = /^[EH]:$/i.test(root); // mock FAT/exFAT volumes (E:, H:)
+  const exePath = window.__MOCK_ADD_REFUSED__
+    ? 'C:\\ssdtest\\partmove.exe is not under C:\\Program Files'
+    : 'C:\\Program Files\\disk-manage\\partmove.exe';
+  const refused = !!window.__MOCK_ADD_REFUSED__;
+  const checks = [
+    chk('exe', refused ? 'fail' : 'ok', 'Executable', exePath,
+      refused ? 'run the installed partmove.exe (under %ProgramFiles%)' : ''),
+    chk('name', 'ok', 'Name', name),
+    chk('task', 'ok', 'Task', `\\disk-manage\\backup-${name}`),
+    chk('dir', 'ok', 'Folder', `${dir} (created by add, changeable only by SYSTEM/Administrators)`),
+    chk('dir-acl', fat ? 'warn' : 'ok', 'Folder ACLs',
+      fat ? 'not supported — the image cannot get a SYSTEM/Administrators-only DACL'
+          : 'supported (scheduled images get a SYSTEM/Administrators-only DACL)',
+      fat ? 'prefer an NTFS destination so images cannot be read by other users' : ''),
+    chk('fs', 'ok', 'Filesystem', `#${partition}: NTFS`),
+    chk('dest', 'ok', 'Output file', 'the image file is on another volume'),
+  ];
+  const plan = {
+    event: 'schedule_plan', op: 'schedule', action: 'add', name,
+    task: `\\disk-manage\\backup-${name}`,
+    disk_guid: `${dnum}1sk-0000-4000-8000-0000000000${dnum}0`.toUpperCase(),
+    part_guid: p.id ?? 'C0DE5A11-0000-4000-8000-000000000000',
+    dir, dest_volume: `\\\\?\\Volume{vol-${root.replace(':', '').toLowerCase()}}\\`,
+    every: opts.every ?? 'daily', at: opts.at ?? '03:00',
+    full_every: opts.full_every ?? 7, keep_chains: opts.keep_chains ?? 2,
+    compress: !!opts.compress, next_run: `2026-11-05 ${opts.at ?? '03:00'}`,
+    definition: `C:\\ProgramData\\disk-manage\\schedules\\${name}.txt`,
+    checks, apply: false,
+  };
+  if (refused) plan.blocked = `pre-check failed: Executable — ${exePath}`;
+  return P(plan);
+}
+
+function schedRow(name) { return mockScheds().find((r) => r.name === name); }
+
+// `schedule run`'s dry run: the `schedule_decision` event. `data` previews an
+// incremental (with its base), `notask` a full whose retention deletes the
+// older chain. A pre-decision refusal (swapped destination volume, detached
+// source) is a bare `error` event — the CLI never emits the decision.
+function schedRunPlanMock(name) {
+  const row = schedRow(name);
+  if (!row) return err(`no schedule ${JSON.stringify(name)} (no definition, no task)`);
+  if (row.valid === false) return err(row.error ?? 'invalid schedule definition');
+  const now = '20261104-220000';
+  const base = { event: 'schedule_decision', op: 'schedule', name, chains: 1, keep_chains: row.keep_chains, delete: [], apply: false };
+  if (name === 'media') {
+    return err(`--dir ${row.dir}: the drive now holds volume \\\\?\\Volume{9f2c7b10-1111-4111-8111-000000000042}, not \\\\?\\Volume{vol-media-e4} that the schedule was added with; refusing to write there (remove the schedule and add it again to use this volume)`);
+  }
+  if (name === 'old-pc') {
+    return err(`no partition matches the schedule's disk/partition GUIDs (5ca11ed-0000-4000-8000-000000000000 / ${SCHED_GUID.toLowerCase()}) — the drive may be detached`);
+  }
+  if (name === 'data') {
+    return P({
+      ...base, action: 'incr', base: 'data-20261104-030004-full.pmimg',
+      output: `${row.dir}\\data-${now}-incr.pmimg`, chains: 1,
+    });
+  }
+  // notask / archive: a new chain — keep_chains 1 previews the retention list
+  return P({
+    ...base, action: 'full', output: `${row.dir}\\${name}-${now}-full.pmimg`,
+    chains: 2, keep_chains: 1,
+    delete: [`${name}-20261102-050012-full.pmimg`, `${name}-20261103-050009-incr.pmimg`],
+  });
+}
+
+function schedRemovePlanMock(name) {
+  const row = schedRow(name);
+  if (!row) return err(`no schedule ${JSON.stringify(name)} (no definition, no task)`);
+  return P({
+    event: 'schedule_decision', op: 'schedule', action: 'remove', name,
+    base: null,
+    output: `C:\\ProgramData\\disk-manage\\schedules\\${name}.txt`,
+    chains: 0, keep_chains: 0, delete: [], apply: false,
+  });
+}
+
 function imageDocMock(a) {
   if (window.__MOCK_IMGBAD__) return err(T('チェーンが壊れています: sys-i1.pmimg の SHA-256 が一致しません', 'the chain is broken: sys-i1.pmimg SHA-256 mismatch'));
   const incr = /i2|incr/i.test(a.image ?? '');
@@ -1102,6 +1251,37 @@ export function invoke(cmd, a = {}) {
       const plan = mergePlanSync(a);
       return typeof plan === 'string' ? err(plan) : smRun('merge', plan);
     }
+    case 'schedule_list': return P({ version: 1, schedules: mockScheds() });
+    case 'plan_schedule_add': return schedPlanMock(a);
+    case 'plan_schedule_run': return schedRunPlanMock(a.name);
+    case 'plan_schedule_remove': return schedRemovePlanMock(a.name);
+    case 'run_schedule_add':
+      return schedPlanMock(a).then((plan) => {
+        if (plan.blocked) { emit('run-event', { event: 'schedule_plan', ...plan, apply: true }); emit('run-event', { event: 'error', message: plan.blocked }); emit('run-exit', { code: 2, stderr: plan.blocked }); return; }
+        // the real add --apply ends with its plan line and exit 0 (no `done` event)
+        simulate('schedule', [{ event: 'schedule_plan', ...plan, apply: true }], 1200);
+      });
+    case 'run_schedule_run':
+      return schedRunPlanMock(a.name).then((dec) => {
+        const evs = [{ event: 'schedule_decision', ...dec, apply: true }];
+        const total = 40 * GiB;
+        evs.push({ event: 'vss', set_id: '{C0DE5A11-0000-4000-8000-0000000000AA}', volumes: 1, writers: 8, failed: 0, failed_writers: [] });
+        for (let i = 0; i <= 6; i++) {
+          const done = Math.round((total * i) / 6);
+          evs.push({ event: 'progress', partition: 0, done, total, overall_done: done, overall_total: total, rate: 700 * MiB });
+        }
+        evs.push({ event: 'done', op: 'backup', seconds: 34, bytes: Math.round(total * 0.6), file: dec.output });
+        simulate('schedrun', evs, 9000);
+      }).catch((e) => {
+        // a pre-decision refusal is an `error` event then a non-zero exit
+        const msg = e?.message ?? String(e);
+        at(300, () => emit('run-event', { event: 'error', message: msg }));
+        at(600, () => emit('run-exit', { code: 1, stderr: msg }));
+      });
+    case 'run_schedule_remove':
+      return schedRemovePlanMock(a.name).then((dec) => {
+        simulate('schedrm', [{ event: 'schedule_decision', ...dec, apply: true }], 1000);
+      });
     case 'image_info': return imageDocMock(a);
     case 'plan_backup': return backupPlanMock(a);
     case 'run_backup': return backupRunMock(a);
@@ -1300,6 +1480,38 @@ export function frozenEvents(kind) {
       { event: 'progress', phase: 'write', done: Math.round(total * 0.55), total },
     ];
   }
+  if (kind === 'schedule') {
+    return [
+      {
+        event: 'schedule_plan', op: 'schedule', action: 'add', name: 'd3p2',
+        task: '\\disk-manage\\backup-d3p2', disk_guid: 'D11A0000-0000-4000-8000-0000000000BB',
+        part_guid: 'D11A0000-0002-4000-8000-0000000000BB', dir: 'F:\\disk-manage-backups',
+        dest_volume: '\\\\?\\Volume{f}\\', every: 'daily', at: '03:00', full_every: 7,
+        keep_chains: 2, compress: false, next_run: '2026-11-05 03:00',
+        definition: 'C:\\ProgramData\\disk-manage\\schedules\\d3p2.txt', checks: [], apply: true,
+      },
+    ];
+  }
+  if (kind === 'schedrun') {
+    const total = 40 * GiB;
+    return [
+      {
+        event: 'schedule_decision', op: 'schedule', action: 'incr', name: 'data',
+        base: 'data-20261104-030004-full.pmimg', output: 'F:\\disk-manage-backups\\data-20261104-220000-incr.pmimg',
+        chains: 1, keep_chains: 2, delete: [], apply: true,
+      },
+      { event: 'progress', partition: 0, done: Math.round(total * 0.42), total, overall_done: Math.round(total * 0.42), overall_total: total, rate: 700 * MiB },
+    ];
+  }
+  if (kind === 'schedrm') {
+    return [
+      {
+        event: 'schedule_decision', op: 'schedule', action: 'remove', name: 'data',
+        output: 'C:\\ProgramData\\disk-manage\\schedules\\data.txt',
+        chains: 0, keep_chains: 0, delete: [], apply: true,
+      },
+    ];
+  }
   const j = { length: 107374182400, from: 105906176, to: 358615252992 };
   return [
     { event: 'plan', disk: 3, partition: 2, part_id: 'D11A0000-0002-4000-8000-0000000000BB', type_name: 'basic', length: j.length, from: j.from, to: j.to, direction: 'right', distance: j.to - j.from, chunk: 256 * MiB, aligned: true, resume: kind === 'resume', target: { number: 3, model: 'CT500MX500SSD1', serial: '2028E4AB91C7', size: 500107862016, bus: 'SATA' } },
@@ -1323,6 +1535,9 @@ export function frozenDone(kind) {
     split: { event: 'done', seconds: 734 }, merge: { event: 'done', seconds: 1260 },
   }[kind];
   if (short) return [short, { __exit: true, code: 0 }];
+  if (kind === 'schedule') return [{ event: 'done', seconds: 0.4 }, { __exit: true, code: 0 }];
+  if (kind === 'schedrm') return [{ event: 'done', seconds: 0.3 }, { __exit: true, code: 0 }];
+  if (kind === 'schedrun') return [{ event: 'done', op: 'backup', seconds: 34, bytes: 25769803776, file: 'F:\\disk-manage-backups\\data-20261104-220000-incr.pmimg' }, { __exit: true, code: 0 }];
   if (kind === 'media') return [{ event: 'done', seconds: 96.3 }, { __exit: true, code: 0 }];
   return [{ event: 'done', start: 358615252992, seconds: 380 }, { __exit: true, code: 0 }];
 }
