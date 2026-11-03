@@ -1107,19 +1107,40 @@ an existing warning/error would:
   PowerShell command line) = how to extend C: after booting the target;
   `bitlocker_reenable` = a `--decrypt` clone happened: re-enable BitLocker on the target.
 
-## `partmove move … --preos --json` / `partmove preos … --json`
+## `partmove move|allocate … --preos --json` / `partmove preos … --json`
 
-`move --preos` plans and confirms on the host exactly like `move`, then instead
-of running it writes a signed queue (on a partition disjoint from every range
-the move writes), stages a WinRE-derived image, and arms a one-shot BCD entry.
-JSON Lines — the `plan` event is the move's, then:
+`move --preos` plans and confirms on the host exactly like `move`; `allocate
+--preos` (#86) does the same as `allocate`, then — while Windows still runs —
+executes the donor `shrink` online (the same `Resize-Partition` the online
+path uses) and only then writes the signed queue (on a partition disjoint
+from every range the operation writes), stages a WinRE-derived image, and
+arms a one-shot BCD entry, last. The queue's `steps_done` therefore starts at
+1 whenever a shrink existed — the shrink object stays in `steps[]` for the
+record, and the image is only ever asked for the rest (`move`/`extend`; a
+queue whose shrink is still pending is refused as stale or crafted). Should
+anything after the online shrink fail, the command errors out with nothing
+queued or armed and the message says the donor is already smaller and the
+freed space sits unallocated. `kind` is `shrink`, `move`, or `extend` (the
+same step objects the `allocate` `plan` event uses — a `winre_*` step can
+never be queued, and a plan that would need one is refused while it is still
+on the host). JSON Lines — the `plan` event is the command's own, then:
 
 ```json
-{"event":"queue","id":"7c0…","disk":0,"disk_guid":"…","steps_total":1,"steps_done":0,
- "steps":[{"n":1,"op":"move","partition":3,"part_id":"…","from":…,"to":…,"length":…}]}
+{"event":"queue","id":"7c0…","disk":0,"disk_guid":"…","steps_total":4,"steps_done":1,
+ "steps":[{"n":1,"kind":"shrink","partition":7,"from_length":…,"new_length":…},
+  {"n":2,"kind":"move","partition":7,"type":"ebd0a0a2-…","kind_name":"basic","from":…,"to":…,"length":…},
+  {"n":3,"kind":"move","partition":6,"type":"ebd0a0a2-…","kind_name":"basic","from":…,"to":…,"length":…},
+  {"n":4,"kind":"extend","partition":5,"from_length":…,"new_length":…}]}
 {"event":"queued","id":"7c0…","site":"recovery","site_disk":0,"site_partition":4,
  "wim":"\\Recovery\\disk-manage\\preos.wim","bcd":"{…}"}
 ```
+
+Inside the image `preos-run` replays the queue through the shared `alloc::run`
+composite runner: moves are journaled copies like `move`'s own; the extend is
+one `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` for the GPT length while the volume is
+down plus `FSCTL_EXTEND_VOLUME` once it resurfaces — diskpart is never used in
+PreOS (its NTFS shrink was seen to fail in the image with no diagnosable
+output), and there is no PowerShell `Resize-Partition` and no reagentc there.
 
 `partmove preos --status --json` emits one document. `status` is `idle` (no
 reservation), `queued` (queue written, no journal yet), `interrupted` (a journal
@@ -1139,7 +1160,8 @@ files when present:
 
 `preos --cancel --json` emits `{"event":"cancelled"}` (refused with an error while a move is half done: `interrupted`, or `failed` with a journal); after a failed run with a move in flight, `--rearm` removes `result.txt` and re-arms; `preos --rearm --json`
 emits `{"event":"armed","message":"…"}`. A GUI "restart and run" action is just
-`move --preos --apply --yes` followed by a system restart — no extra plumbing.
+`move --preos --apply --yes` (or `allocate … --preos --apply --yes`) followed by
+a system restart — no extra plumbing.
 
 ## `partmove media … --json`
 

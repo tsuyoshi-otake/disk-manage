@@ -629,16 +629,36 @@ pub fn run<D: Dev, S: AllocStore, O: Ops>(
 fn resize_step<D: Dev, O: Ops>(d: &D, ops: &mut O, part: &Guid, from_len: u64, new_len: u64) -> Result<(), String> {
     let l = d.layout()?;
     let p = l.find_id(part).ok_or_else(|| "journal's partition is gone".to_string())?;
-    if p.length == new_len {
+    // A crash may land between the partition-length write and the filesystem
+    // extend (Resize-Partition does the second half itself; the PreOS path
+    // writes the GPT entry and FSCTL_EXTEND_VOLUME separately). At the goal
+    // length the step is done only when an NTFS on it already reaches the end;
+    // a short fs falls through so the op can redo just the extend.
+    if p.length == new_len && fs_covers(d, p.start, new_len) {
         return Ok(());
     }
-    if p.length != from_len {
+    if p.length != from_len && p.length != new_len {
         return Err(format!(
             "partition length is {} bytes, neither the plan's {} nor the goal {}; refusing",
             p.length, from_len, new_len
         ));
     }
     ops.resize(part, new_len)
+}
+
+/// Whether the filesystem on the partition at `start` already fills `len`
+/// bytes. NTFS's BPB `total_sectors` is the volume size and may sit one sector
+/// short of the partition (the backup boot sector is outside the filesystem).
+/// A non-NTFS boot sector means only the partition length was ever written, so
+/// the fs counts as covering it; an unreadable sector means redo the step.
+fn fs_covers<D: Dev>(d: &D, start: u64, len: u64) -> bool {
+    let mut boot = [0u8; 512];
+    match d.read_at(start, &mut boot) {
+        Ok(()) => crate::clone::NtfsGeom::parse(&boot)
+            .map(|g| g.total_sectors * g.bytes_per_sector + g.bytes_per_sector >= len)
+            .unwrap_or(true),
+        Err(_) => false,
+    }
 }
 
 fn move_step<D: Dev, S: AllocStore>(
@@ -1252,5 +1272,49 @@ mod tests {
         assert_eq!((by(4).start, by(4).length), (70 * MIB, 20 * MIB));
         assert_eq!((by(3).start,), (60 * MIB,));
         assert_eq!((by(2).length,), (50 * MIB,));
+    }
+
+    /// fs coverage on redo (#86): a partition already at the goal length counts
+    /// as done only when an NTFS on it reaches the end — a still-short fs falls
+    /// through so the op finishes just the extend (a crash between the GPT
+    /// write and FSCTL_EXTEND_VOLUME in PreOS, or inside Resize-Partition's own
+    /// two halves on the host).
+    #[test]
+    fn resize_step_needs_the_fs_to_reach_the_end() {
+        let (mem, _) = world();
+        let (part_id, from_len, new_len) = (g(2), 30 * MIB, 50 * MIB);
+        let ntfs = |mem: &Mem, secs: u64| {
+            let mut d = mem.data.borrow_mut();
+            let b = &mut d[10 * MIB as usize..10 * MIB as usize + 512];
+            b[3..11].copy_from_slice(b"NTFS    ");
+            b[0x0B..0x0D].copy_from_slice(&512u16.to_le_bytes());
+            b[0x0D] = 8;
+            b[0x28..0x30].copy_from_slice(&secs.to_le_bytes());
+            b[510..512].copy_from_slice(&[0x55, 0xAA]);
+        };
+        FakeOps::set_len(&mem, &part_id, new_len);
+        let mut ops = Fake { mem: &mem, calls: std::cell::RefCell::new(Vec::new()) };
+        // a covering NTFS: done, no op — also one sector short, the backup
+        // boot sector convention
+        for secs in [new_len / 512, new_len / 512 - 1] {
+            ntfs(&mem, secs);
+            resize_step(&mem, &mut ops, &part_id, from_len, new_len).unwrap();
+            assert!(ops.calls.borrow().is_empty(), "covered fs at {secs} sectors called ops");
+        }
+        // a short fs: the op reruns so its idempotent redo can finish the extend
+        ntfs(&mem, 10);
+        resize_step(&mem, &mut ops, &part_id, from_len, new_len).unwrap();
+        assert_eq!(ops.calls.borrow().as_slice(), [format!("resize:{new_len}")].as_slice());
+        // a non-NTFS boot sector: the resize only ever wrote the length —
+        // nothing fs-side to redo
+        for b in mem.data.borrow_mut()[10 * MIB as usize..10 * MIB as usize + 512].iter_mut() {
+            *b = 0;
+        }
+        ops.calls.borrow_mut().clear();
+        resize_step(&mem, &mut ops, &part_id, from_len, new_len).unwrap();
+        assert!(ops.calls.borrow().is_empty());
+        // a length that is neither recorded one is still refused
+        FakeOps::set_len(&mem, &part_id, 40 * MIB);
+        assert!(resize_step(&mem, &mut ops, &part_id, from_len, new_len).is_err());
     }
 }

@@ -119,9 +119,26 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   - `preos.rs`: PreOS execution (issue #14) — the signed queue (`kind=preos` text +
     SHA-256 trailer), where it may live (ESP → recovery → data → another disk, disjoint
     from every range the op writes, verified at queue time and again at PreOS start),
-    `result.txt`, and the move-only runner over `alloc::run`. `partmove move --preos`
-    reserves on the host; `partmove preos-run` in the staged WinRE-derived image runs it
-    and `wpeutil reboot`s; `preos --status/--cancel/--rearm` manage the reservation.
+    `result.txt`, and the composite runner over `alloc::run` — steps may be Move,
+    done Shrink, or Extend (issue #86; `allocate --preos` shrinks the donor online
+    on the host while reserving — the image's diskpart was seen to fail an NTFS
+    shrink with no diagnosable output — and records the step done=1 in the queue;
+    a queue whose shrink is still pending is refused as stale by
+    `Journal::validate` and again by `preos::run`. The queued extend runs in the
+    image as `Disk::set_part_length` (one IOCTL_DISK_SET_DRIVE_LAYOUT_EX while the
+    volume is locked+dismounted) then `win::extend_volume` (FSCTL_EXTEND_VOLUME)
+    after the remount wait — the restore --part flow; `alloc::resize_step`
+    accepts a partition already at new_len only when the NTFS on it reaches the
+    end, so a crash between the halves redoes just the filesystem extend. The
+    Winre* bracket can never be queued — no reagentc in PreOS — and nothing in
+    PreOS calls diskpart or PowerShell). `Journal::validate` replays each
+    partition's (start, length) states through the queued steps: the live disk may
+    sit at any reachable state no earlier than the done prefix, and an `inner`
+    journal delegates its partition's check to the engine. `partmove move --preos`
+    / `allocate --preos` reserve on the host; `partmove preos-run` in the staged
+    WinRE-derived image runs it and `wpeutil reboot`s; `preos
+    --status/--cancel/--rearm` manage the reservation. split/merge/create/delete/
+    format PreOS support is a later phase.
   - `media.rs`: `partmove media` (issue #14) — hand-booted WinPE media built from the same
     local winre.wim: the four-file UEFI tree (bootx64.efi, boot.sdi, boot.wim, generated
     BCD last), the --to/--dir/--iso refusal rules, and the bcdedit/oscdimg argument
@@ -155,7 +172,11 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
 - `spec/PartMove.tla` models engine.rs. `tests/pbt.rs` checks the same invariants (JournalSound,
   SourceIntact, MountableIsWhole, Done, termination).
 - `spec/PreOS.tla` models the PreOS session (reserve/cancel/rearm/bootsequence/run/power loss/
-  media boot) with each move abstracted to src/moving/dst. NoOrphanMove is why `preos --cancel`
+  media boot). Each queued step — Move or Extend (an allocate queue's Shrink is a
+  host-side step before queueing, represented by the done prefix, so the model is
+  unchanged) — is abstracted to src/moving/dst (for a resize, "moving" is the
+  half-run unbootable state; the model's inner-journal accounting is then
+  conservative, since a real resize leaves no MOVING type and no inner). NoOrphanMove is why `preos --cancel`
   refuses while a move is in flight (`preos::cancel_refusal`). SelfArm: each PreOS boot counts
   itself in boots.txt and re-arms its own next boot below `preos::MAX_BOOTS` (`preos_self_arm`;
   NoLoop, SysMoveSelfArm). Without the pin, BugSysMoveNoMedia (no self-arm), BugSysMoveBootLimit
