@@ -6,7 +6,7 @@
 # part; its serial output lands in <Dir>\serial-preos-*.log as `guest | ...`.
 #
 # Elevated, from the repo root:  pwsh -File tests\vmware\preos-test.ps1 [-Stage <stage>[,<stage>...]]
-#   all (default): build, provision, payload, queue-run, crash, bootlimit, cancel, cmove, cfall, bde, bdemove, bdec, diag
+#   all (default): build, provision, payload, queue-run, crash, bootlimit, cancel, calloc, cmove, cfall, bde, bdemove, bdec, diag
 #   build:     fixed VHD (ESP, MSR, Windows, Recovery, Data + free tail) + DISM apply, then provision
 #   provision: boot files, WinRE, payload, unattend; detach -> VMDK descriptor
 #   payload:   new partmove.exe + preos-guest.ps1 into the installed disk (re-test after a change)
@@ -21,6 +21,12 @@
 #              run interrupted, --cancel is refused, --rearm restarts the count and finishes it
 #   cancel:    guest queues a move then `preos --cancel` before any restart; the next boot
 #              must be a plain Windows boot (nothing queued), then powers off
+#   calloc:    `allocate --preos` (#86): an ask that must move the live WinRE is refused;
+#              then the guest makes two partitions in the free tail and queues
+#              `--from StagF --to Data` — StagF shrinks online in Windows while
+#              the queue is reserved, then the staged image runs the 2 moves +
+#              the direct extend (GPT entry + FSCTL_EXTEND_VOLUME, no diskpart);
+#              the guest checks every partition's new geometry, files and scans
 #   cmove:     the running Windows' own C: — the guest writes tagged files on C:, shrinks C:
 #              by 512 MiB (online `resize`), queues `move --preos` of C: by +256 MiB and
 #              restarts; Windows must then boot from the moved C: and the guest verifies its
@@ -50,7 +56,7 @@ param(
     # Recovery and Data volumes (Esp,Win,Rec,Data)
     [string[]]$Letters = @('V', 'W', 'Y', 'Q'),
     [int]$SourceGB = 40,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec', 'diag')] [string[]]$Stage = 'all',
+    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec', 'diag')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 120,
     # seconds to wait after the guest's restart-for-PreOS line before the hard
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
@@ -334,8 +340,12 @@ function Payload {
         }
         Copy-Item -Force $exe, "$PSScriptRoot\preos-guest.ps1", "$PSScriptRoot\preos-data.cs" "$($win.DriveLetter):\ssdtest\"
         # fresh tagged data on Data (the guest re-hashes it in queue-run-1)
-        $data = Get-Partition -DiskNumber $n | Where-Object { $_.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -and $_.Size -lt 4GB }
-        if (-not $data) { throw "no Data partition on the test disk (a failed run may have left it MOVING)" }
+        # the partition labelled Data: a failed calloc can leave its Stag partitions
+        # behind, and they are small basic-data partitions too
+        $cand = @(Get-Partition -DiskNumber $n | Where-Object { $_.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -and $_.Size -lt 4GB })
+        $data = @($cand | Where-Object { ($_ | Get-Volume -ErrorAction SilentlyContinue).FileSystemLabel -eq 'Data' }) | Select-Object -First 1
+        if (-not $data -and $cand.Count -eq 1) { $data = $cand[0] }
+        if (-not $data) { throw "no single Data partition on the test disk ($($cand.Count) candidates; a failed run may have left it MOVING)" }
         if (-not $data.DriveLetter) {
             if (Test-Path "$($L.Data):\") { throw "drive $($L.Data): is in use" }
             $data | Set-Partition -NewDriveLetter $L.Data
@@ -343,7 +353,7 @@ function Payload {
         }
         Write-TestData "$($data.DriveLetter):"
         # a re-test starts the guest's phases over, at the first stage asked for
-        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec', 'diag') | Where-Object { Has $_ } | Select-Object -First 1
+        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec', 'diag') | Where-Object { Has $_ } | Select-Object -First 1
         if (-not $first) { $first = 'queue-run' }
         Set-Content -Encoding ascii "$($win.DriveLetter):\ssdtest\mode" "$first-1"
         Write-Host "refreshed $($win.DriveLetter):\ssdtest"
@@ -472,6 +482,10 @@ if (Has 'all', 'bootlimit') {
 if (Has 'all', 'cancel') {
     Write-Vmx 'serial-preos-cancel.log'
     Start-Vm 'serial-preos-cancel.log' 'PHASE cancel OK'
+}
+if (Has 'all', 'calloc') {
+    Write-Vmx 'serial-preos-calloc.log'
+    Start-Vm 'serial-preos-calloc.log' 'PHASE calloc OK'
 }
 if (Has 'all', 'cmove') {
     Write-Vmx 'serial-preos-cmove.log'

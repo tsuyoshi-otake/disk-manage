@@ -171,6 +171,32 @@ impl Dev for MemDev {
     }
 }
 
+/// The resize ops a composite queue exercises on the in-memory disk, standing
+/// in for the image's GPT-length write + FSCTL_EXTEND_VOLUME (#86): setting
+/// the GPT length is atomic — the recorded length is always the old or the
+/// new one, never a partial write, and the same injected fault budget can cut
+/// the call anywhere.
+struct MemOps<'a> {
+    dev: &'a MemDev,
+}
+
+impl alloc::Ops for MemOps<'_> {
+    fn resize(&mut self, part: &Guid, new_len: u64) -> Result<(), String> {
+        let l = self.dev.layout()?;
+        if l.find_id(part).is_none_or(|p| p.length == new_len) {
+            return Ok(());
+        }
+        let crash = self.dev.fault.tick();
+        if !crash || self.dev.fault.coin() {
+            self.dev.layout.borrow_mut().parts.iter_mut().find(|p| p.id == *part).ok_or("no such partition")?.length = new_len;
+        }
+        if crash { Err(CRASH.into()) } else { Ok(()) }
+    }
+    fn winre(&mut self, _: bool, _: u32) -> Result<(), String> {
+        Err("no reagentc in the test".into())
+    }
+}
+
 struct MemStore {
     text: Rc<RefCell<Option<String>>>,
     fault: Fault,
@@ -247,7 +273,7 @@ impl World {
             vec![Step::Move { num: 2, part: j.part_id, orig_type: j.orig_type, from: j.old_start, to: j.new_start, length: j.length }],
         );
         q.validate(&layout).expect("fresh queue validates");
-        let writes = q.written_ranges();
+        let writes = q.written_ranges(&layout);
         assert!(preos::system_part(&layout, &writes).is_none(), "fixture writes must miss ESP/MSR");
         let sites = vec![
             Site { disk: DISK, disk_guid: id(0), class: Class::Esp, part_id: id(1), number: 1, start: 0, length: Geo::ESP },
@@ -304,16 +330,18 @@ impl World {
         let l = self.layout();
         q.validate(&l)?;
         assert!(
-            !preos::overlaps(&q.written_ranges(), self.site.start, self.site.length),
+            !preos::overlaps(&q.written_ranges(&l), self.site.start, self.site.length),
             "the site overlaps pending writes"
         );
         let j = q.resume_from(self.journal.borrow().as_deref())?;
         j.validate(&l)?;
         self.dev.fault.budget.set(budget);
         let mut store = MemStore { text: self.journal.clone(), fault: self.dev.fault.clone() };
+        let mut ops = MemOps { dev: &self.dev };
         let r = preos::run(
             &self.dev,
             &mut store,
+            &mut ops,
             &j,
             alloc::Crash { step: None, chunks },
             &mut |_, _, _| {},
@@ -547,9 +575,11 @@ impl StateMachineTest for World {
                             let mut j = preos::Journal::from_signed(t).unwrap();
                             j.disk_guid = id(77);
                             let mut store = MemStore { text: w.journal.clone(), fault: w.dev.fault.clone() };
+                            let mut ops = MemOps { dev: &w.dev };
                             let r = preos::run(
                                 &w.dev,
                                 &mut store,
+                                &mut ops,
                                 &j,
                                 alloc::Crash { step: None, chunks: None },
                                 &mut |_, _, _| {},
@@ -669,5 +699,258 @@ proptest! {
                 });
             }
         prop_assert_eq!(preos::Journal::from_signed(&q.to_signed()).unwrap().to_text(), q.to_text());
+    }
+}
+
+// ---- the allocate --preos composite (#86): shrink + move + extend in one queue ----
+
+/// Composite fixture: #1 ESP | gap1 | #2 target | #3 donor | tail | #4 queue —
+/// `allocate --from 3 --to 2 --size S` plans [Shrink #3, Move #3 right by S,
+/// Extend #2]. The donor sits immediately behind the target so the freed span
+/// lands exactly where the extend takes it.
+#[derive(Clone)]
+struct CGeo {
+    len2: u64,   // target, bytes
+    len3: u64,   // donor, bytes (> shift)
+    shift: u64,  // the size moved over, bytes
+    gap1: u64,
+    qlen: u64,
+    seed: u64,
+}
+
+impl CGeo {
+    const ESP: u64 = MIB;
+    fn t0(&self) -> u64 {
+        Self::ESP + self.gap1
+    }
+    fn d0(&self) -> u64 {
+        self.t0() + self.len2
+    }
+    fn q0(&self) -> u64 {
+        self.d0() + self.len3 + self.gap1
+    }
+    fn disk_size(&self) -> u64 {
+        self.q0() + self.qlen
+    }
+}
+
+struct CWorld {
+    dev: MemDev,
+    queue_text: String,
+    journal: Rc<RefCell<Option<String>>>,
+    site: Site,
+    geo: CGeo,
+    orig_disk: Vec<u8>,
+    orig_data: HashMap<Guid, Vec<u8>>,
+}
+
+impl CWorld {
+    fn new(g: &CGeo) -> CWorld {
+        let rng = Cell::new(g.seed);
+        let disk: Vec<u8> = (0..g.disk_size()).map(|_| xorshift(&rng) as u8).collect();
+        let parts = vec![
+            Part { number: 1, start: 0, length: CGeo::ESP, ptype: guid::EFI, id: id(1) },
+            Part { number: 2, start: g.t0(), length: g.len2, ptype: guid::BASIC_DATA, id: id(2) },
+            // the donor is already shrunk: the host ran that step online while
+            // the queue was reserved, so the disk starts post-shrink
+            Part { number: 3, start: g.d0(), length: g.len3 - g.shift, ptype: guid::BASIC_DATA, id: id(3) },
+            Part { number: 4, start: g.q0(), length: g.qlen, ptype: guid::RECOVERY, id: id(4) },
+        ];
+        let mut orig_data = HashMap::new();
+        for p in &parts {
+            orig_data.insert(p.id, disk[p.start as usize..(p.start + p.length) as usize].to_vec());
+        }
+        let layout = Layout { disk_guid: id(0), usable_start: 0, usable_end: g.disk_size(), parts };
+        // the host side: the composite alloc::plan would emit for --size shift,
+        // with the online shrink already recorded done (PreOS never sees a
+        // pending shrink — a queue carrying one is refused as stale)
+        let mut q = preos::Journal::initial(
+            DISK,
+            id(0),
+            id(9),
+            vec![
+                Step::Shrink { num: 3, part: id(3), from_len: g.len3, new_len: g.len3 - g.shift },
+                Step::Move {
+                    num: 3,
+                    part: id(3),
+                    orig_type: guid::BASIC_DATA,
+                    from: g.d0(),
+                    to: g.d0() + g.shift,
+                    length: g.len3 - g.shift,
+                },
+                Step::Extend { num: 2, part: id(2), from_len: g.len2, new_len: g.len2 + g.shift },
+            ],
+        );
+        q.done = 1;
+        q.validate(&layout).expect("fresh composite queue validates");
+        let writes = q.written_ranges(&layout);
+        let sites = vec![
+            Site { disk: DISK, disk_guid: id(0), class: Class::Esp, part_id: id(1), number: 1, start: 0, length: CGeo::ESP },
+            Site { disk: DISK, disk_guid: id(0), class: Class::Recovery, part_id: id(4), number: 4, start: g.q0(), length: g.qlen },
+        ];
+        let site = preos::pick(DISK, &writes, &sites).expect("fixture must leave a site").clone();
+        CWorld {
+            dev: MemDev {
+                data: RefCell::new(disk.clone()),
+                layout: Rc::new(RefCell::new(layout)),
+                fault: Fault { budget: Rc::new(Cell::new(None)), rng: Rc::new(Cell::new(g.seed ^ 0x9e37)) },
+            },
+            queue_text: q.to_signed(),
+            journal: Rc::new(RefCell::new(None)),
+            site,
+            geo: g.clone(),
+            orig_disk: disk,
+            orig_data,
+        }
+    }
+
+    fn layout(&self) -> Layout {
+        self.dev.layout.borrow().clone()
+    }
+
+    fn queue(&self) -> preos::Journal {
+        preos::Journal::from_signed(&self.queue_text).expect("the queue must always parse")
+    }
+
+    fn done(&self) -> bool {
+        self.journal.borrow().is_none() && {
+            let l = self.layout();
+            let d = l.find_id(&id(3)).unwrap();
+            let t = l.find_id(&id(2)).unwrap();
+            d.start == self.geo.d0() + self.geo.shift && d.length == self.geo.len3 - self.geo.shift && t.length == self.geo.len2 + self.geo.shift
+        }
+    }
+
+    /// Same flow as the move-only world's attempt: validate -> disjointness ->
+    /// resume -> run — plus the composite's own site re-check.
+    fn attempt(&self, budget: Option<u64>, chunks: Option<u64>) -> Result<(), String> {
+        if self.done() {
+            return Ok(());
+        }
+        let q = self.queue();
+        let l = self.layout();
+        q.validate(&l)?;
+        assert!(
+            !preos::overlaps(&q.written_ranges(&l), self.site.start, self.site.length),
+            "the site overlaps pending writes"
+        );
+        let j = q.resume_from(self.journal.borrow().as_deref())?;
+        j.validate(&l)?;
+        self.dev.fault.budget.set(budget);
+        let mut store = MemStore { text: self.journal.clone(), fault: self.dev.fault.clone() };
+        let mut ops = MemOps { dev: &self.dev };
+        let r = preos::run(&self.dev, &mut store, &mut ops, &j, alloc::Crash { step: None, chunks }, &mut |_, _, _| {}, &mut |_, _, _| {});
+        self.dev.fault.budget.set(None);
+        r
+    }
+
+    fn check(&self) {
+        let g = &self.geo;
+        let disk = self.dev.data.borrow();
+        let l = self.layout();
+
+        // the ESP and the queue partition are outside every write range: never
+        // touched (the extend writes the span the move freed, inside its own)
+        assert!(disk[..CGeo::ESP as usize] == self.orig_disk[..CGeo::ESP as usize], "ESP bytes changed");
+        let q0 = g.q0() as usize;
+        assert!(disk[q0..q0 + g.qlen as usize] == self.orig_disk[q0..q0 + g.qlen as usize], "queue partition bytes changed");
+        let gap_end = g.t0() as usize;
+        assert!(disk[CGeo::ESP as usize..gap_end] == self.orig_disk[CGeo::ESP as usize..gap_end], "gap bytes changed");
+
+        // the durable records: same discipline as the move-only queue
+        let q = self.queue();
+        assert_eq!(self.queue_text, q.to_signed());
+        if let Some(t) = self.journal.borrow().as_deref() {
+            let j = preos::Journal::from_signed(t).expect("journal must always parse signed");
+            assert_eq!(j.id, q.id, "journal bound to a different queue");
+            assert_eq!(j.steps, q.steps, "journal steps diverged from the queue");
+            assert!(j.done <= j.steps.len());
+        }
+
+        // partitions never overlap, and a non-MOVING one holds its kept bytes:
+        // the donor's content is always its orig prefix (shrink keeps the head,
+        // the move slides it); the target's first len2 bytes never change
+        let mut sorted = l.parts.clone();
+        sorted.sort_by_key(|p| p.start);
+        for w in sorted.windows(2) {
+            assert!(w[0].start + w[0].length <= w[1].start, "partitions overlap");
+        }
+        for p in &l.parts {
+            if p.ptype == guid::MOVING {
+                assert_eq!(p.id, id(3), "only the donor can be mid-move");
+                continue;
+            }
+            let at = &disk[p.start as usize..(p.start + p.length) as usize];
+            let orig = &self.orig_data[&p.id];
+            match p.id {
+                _ if p.id == id(3) => {
+                    assert!(p.length <= g.len3, "donor grew mid-run");
+                    assert!(*at == orig[..p.length as usize], "donor's kept prefix damaged");
+                }
+                _ if p.id == id(2) => {
+                    assert!(p.length >= g.len2, "target shrank");
+                    assert!(at[..g.len2 as usize] == orig[..], "target's data damaged");
+                }
+                _ => assert!(at == orig.as_slice(), "partition {} damaged", p.number),
+            }
+        }
+
+        // when done: the donor moved exactly, the target grew exactly
+        if self.done() {
+            let at = &disk[(g.d0() + g.shift) as usize..(g.d0() + g.len3) as usize];
+            assert!(*at == self.orig_data[&id(3)][..(g.len3 - g.shift) as usize], "moved donor has wrong contents");
+        }
+    }
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig { cases: 100, failure_persistence: None, ..ProptestConfig::default() })]
+
+    /// The allocate --preos composite (shrink + move + extend in one signed
+    /// queue) drives to completion through injected crashes at every journal
+    /// and device boundary — and refuses tampered records without touching
+    /// the disk.
+    #[test]
+    fn preos_composite_crash_resume(
+        len2 in 2u64..8,
+        len3 in 4u64..12,
+        shift in 1u64..4,
+        gap1 in 1u64..4,
+        budgets in prop::collection::vec(any::<u64>(), 3..14),
+        seed in any::<u64>(),
+    ) {
+        let len2 = len2 * MIB;
+        let len3 = len3 * MIB;
+        let shift = shift * MIB;
+        prop_assume!(len3 > shift);
+        let g = CGeo { len2, len3, shift, gap1: gap1 * MIB, qlen: MIB, seed };
+        let w = CWorld::new(&g);
+        w.check();
+
+        // crash-injected attempts: each may die anywhere; the next resumes
+        for (i, b) in budgets.iter().enumerate() {
+            w.dev.fault.rng.set(seed ^ (i as u64));
+            match w.attempt(Some(*b), None) {
+                Ok(()) => assert!(w.done(), "a clean attempt left steps undone"),
+                Err(e) => assert!(e == CRASH || e == engine::SIMULATED_CRASH, "unexpected failure: {e}"),
+            }
+            w.check();
+        }
+        // a clean run always finishes
+        w.attempt(None, None).expect("clean run must succeed");
+        assert!(w.done());
+        w.check();
+
+        // a tampered queue refuses before anything else changes
+        let before = w.dev.data.borrow().clone();
+        let mut bad = w.queue();
+        match &mut bad.steps[0] {
+            Step::Shrink { part, .. } => *part = id(99),
+            _ => unreachable!(),
+        }
+        let bad = preos::Journal::from_signed(&bad.to_signed()).unwrap();
+        assert!(bad.validate(&w.layout()).is_err(), "foreign-part queue validated");
+        assert!(preos::Journal::from_signed(&w.queue_text.replace("disk=7", "disk=8")).is_err(), "edited queue parsed");
+        assert_eq!(*w.dev.data.borrow(), before, "refusal touched the disk");
     }
 }

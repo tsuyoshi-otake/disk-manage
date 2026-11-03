@@ -1,17 +1,21 @@
 //! PreOS execution (issue #14): operations on volumes a running Windows cannot
 //! lock (C: itself) run inside a WinRE-derived image booted once through a
 //! temporary BCD entry. This module is the Win32-free half: the queue/journal/
-//! result file formats, where those files may live, and the move-only composite
-//! runner. Everything that talks to DISM, bcdedit, reagentc or volumes lives in
-//! thin wrappers in win.rs / main.rs.
+//! result file formats, where those files may live, and the composite runner
+//! (moves, plus the extend a queue may still carry — the donor shrink runs
+//! online on the host while the queue is reserved and is recorded done, so a
+//! pending Shrink is a stale or crafted queue). Everything that talks to DISM,
+//! bcdedit, reagentc or volumes lives in thin wrappers in win.rs / main.rs.
 //!
 //! Files, under `\disk-manage\preos` on the chosen storage partition:
 //!
 //! - `queue.txt`: the confirmed operation — the composite journal's initial
-//!   state (`kind=preos`, move steps only in v1) plus a `sha256=` line over the
-//!   body. Written once by the host, never mutated: it is the user-consented
-//!   plan, and tampering is caught by the hash, by the strict parser and by the
-//!   GUID/offset/length validation against the live layout.
+//!   state (`kind=preos`; Move, done Shrink and Extend steps — the Winre*
+//!   bracket is never queued since reagentc does not exist in PreOS) plus a
+//!   `sha256=` line
+//!   over the body. Written once by the host, never mutated: it is the
+//!   user-consented plan, and tampering is caught by the hash, by the strict
+//!   parser and by the GUID/offset/length validation against the live layout.
 //! - `journal.txt`: the same format, carrying progress (`done`, the embedded
 //!   engine journal of the in-flight move). Created by `preos-run`, updated per
 //!   chunk like every other journal, removed when the run completes.
@@ -83,10 +87,15 @@ pub const BCD_DESC: &str = "disk-manage PreOS";
 pub const WINPESHL_INI: &str = "[LaunchApps]\r\nX:\\partmove.exe, preos-run\r\n";
 pub const STARTNET_CMD: &str = "@echo off\r\nX:\\partmove.exe preos-run\r\nwpeutil reboot\r\n";
 
-/// The durable queue/journal record. `steps` is v1-scoped to `Step::Move` only
-/// (Shrink/Extend/Winre* need a live Windows). `done` counts finished steps;
-/// while a move runs, `inner` is that move's engine journal — same contract as
-/// the allocate composite, so progress, crash and resume all reuse it.
+/// The durable queue/journal record. `steps` carries Move, done Shrink and
+/// Extend (issue #86: `allocate --preos` shrinks the donor online while
+/// reserving and records that step done — PreOS itself runs only moves and
+/// the direct GPT-write + FSCTL_EXTEND_VOLUME extend; the Winre* steps are
+/// refused — reagentc does not exist in PreOS). `done` counts finished steps;
+/// while a move runs, `inner` is that move's engine journal — same contract
+/// as the allocate composite, so progress, crash and resume all reuse it. A
+/// resize step journals nothing of its own: its GPT length is always either
+/// the old or the new value, which the redo accepts.
 #[derive(Clone, Debug)]
 pub struct Journal {
     /// the disk number as seen when the queue was written (display only; the
@@ -192,10 +201,12 @@ impl Journal {
             }
             steps.push(alloc::parse_step(v).ok_or("journal: bad step")?);
         }
-        // the host-side steps have no PreOS implementation — Resize-Partition,
-        // reagentc and VSS do not exist there. Refuse them outright so a queue
-        // can never ask for one.
-        if steps.iter().any(|s| !matches!(s, Step::Move { .. })) {
+        // the Winre* steps have no PreOS implementation — reagentc does not
+        // exist there. Refuse them outright so a queue can never ask for one
+        // (reserve refuses a plan that needs them). A recorded-done Shrink and
+        // an Extend are fine: the shrink ran online on the host before the
+        // queue existed, the extend is a GPT write + FSCTL_EXTEND_VOLUME.
+        if steps.iter().any(|s| matches!(s, Step::WinreDisable { .. } | Step::WinreEnable { .. })) {
             return Err("journal: holds a step PreOS cannot run".into());
         }
         let inner = match inner {
@@ -291,33 +302,135 @@ impl Journal {
         if self.done > self.steps.len() {
             return Err("journal: done beyond steps".into());
         }
+        // A Shrink is never queued pending: `allocate --preos` runs it online
+        // while reserving and records it in the done prefix — the image has no
+        // NTFS shrink to run. A pending one is a stale or crafted queue.
+        if self.steps[self.done..].iter().any(|s| matches!(s, Step::Shrink { .. })) {
+            return Err("queue holds an unfinished shrink: a shrink runs on the host before the queue is written".into());
+        }
+        // Per partition, replay the steps into the sequence of (start, length)
+        // states they put it through: entry 0 is the first step's recorded
+        // pre-state, each later entry that step's post-state. A resize records
+        // no position — its states' starts stay unknown (None) until a move's
+        // recorded `from` pins them (a resize never moves a partition, so every
+        // earlier state sat there too). The live partition must sit at one of
+        // those states, no earlier than what the done prefix says — a step may
+        // finish behind the record's back (its redo converges), but a
+        // recorded-done step's effect must be on the disk. A step whose
+        // recorded pre-state disagrees with the replay so far is a queue that
+        // contradicts itself, and a GPT type other than the move's recorded one
+        // — MOVING only at a pending move's source — means the disk changed on
+        // its own. The partition an `inner` move journal is in flight on is
+        // skipped entirely: the engine validates that journal itself.
+        use std::collections::HashMap;
+        let inner_part = if self.inner.is_some() {
+            match self.steps.get(self.done) {
+                Some(Step::Move { part, .. }) => Some(*part),
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let mut cur: HashMap<Guid, (Option<u64>, u64)> = HashMap::new();
+        let mut seqs: HashMap<Guid, Vec<(Option<u64>, u64)>> = HashMap::new();
+        let mut touched: HashMap<Guid, Vec<usize>> = HashMap::new();
+        let mut move_pre: HashMap<Guid, Vec<(u64, u64)>> = HashMap::new();
+        let mut orig: HashMap<Guid, Guid> = HashMap::new();
         for (i, s) in self.steps.iter().enumerate() {
-            let Step::Move { num, part, orig_type, from, to, length } = *s else {
-                return Err("journal: holds a step PreOS cannot run".into());
+            match *s {
+                Step::Move { num, part, orig_type, from, to, length } => {
+                    l.find_id(&part).ok_or_else(|| format!("queued partition #{num} is gone; refusing"))?;
+                    let at = *cur.entry(part).or_insert_with(|| {
+                        seqs.insert(part, vec![(Some(from), length)]);
+                        (Some(from), length)
+                    });
+                    if at.1 != length || at.0.is_some_and(|s| s != from) {
+                        let start = at.0.map(|s| s.to_string()).unwrap_or_else(|| "?".into());
+                        return Err(format!(
+                            "journal: move #{num} expects partition #{num} at {from} ({length} bytes), the queued steps leave it at {start} ({})",
+                            at.1
+                        ));
+                    }
+                    if at.0.is_none() {
+                        // a resize-only prefix: every earlier state of this
+                        // partition sat where the move finds it — pin them
+                        for st in seqs.get_mut(&part).unwrap().iter_mut() {
+                            st.0.get_or_insert(from);
+                        }
+                        cur.insert(part, (Some(from), length));
+                    }
+                    match orig.entry(part) {
+                        std::collections::hash_map::Entry::Vacant(e) => {
+                            e.insert(orig_type);
+                        }
+                        std::collections::hash_map::Entry::Occupied(e) if *e.get() != orig_type => {
+                            return Err(format!("journal: move #{num} disagrees on partition #{num}'s type"));
+                        }
+                        _ => {}
+                    }
+                    if i >= self.done {
+                        move_pre.entry(part).or_default().push((from, length));
+                    }
+                    cur.insert(part, (Some(to), length));
+                    seqs.get_mut(&part).unwrap().push((Some(to), length));
+                    touched.entry(part).or_default().push(i);
+                }
+                Step::Shrink { num, part, from_len, new_len } | Step::Extend { num, part, from_len, new_len } => {
+                    l.find_id(&part).ok_or_else(|| format!("queued partition #{num} is gone; refusing"))?;
+                    let at = *cur.entry(part).or_insert_with(|| {
+                        seqs.insert(part, vec![(None, from_len)]);
+                        (None, from_len)
+                    });
+                    if at.1 != from_len {
+                        return Err(format!(
+                            "journal: resize #{num} expects partition #{num} at {from_len} bytes, the queued steps leave it at {}",
+                            at.1
+                        ));
+                    }
+                    cur.insert(part, (at.0, new_len));
+                    seqs.get_mut(&part).unwrap().push((at.0, new_len));
+                    touched.entry(part).or_default().push(i);
+                }
+                Step::WinreDisable { .. } | Step::WinreEnable { .. } => {
+                    return Err("journal: holds a step PreOS cannot run".into());
+                }
+            }
+        }
+        for (part, seq) in &seqs {
+            if Some(*part) == inner_part {
+                continue; // in flight: the engine validates the inner journal
+            }
+            let p = l.find_id(part).expect("checked above");
+            let applied = touched[part].iter().filter(|&&i| i < self.done).count();
+            let Some(at) = seq.iter().position(|s| s.1 == p.length && s.0.is_none_or(|x| x == p.start)) else {
+                return Err(format!(
+                    "partition #{} is at {} ({} bytes), no state the queued steps reach; refusing",
+                    p.number, p.start, p.length
+                ));
             };
-            let p = l.find_id(&part).ok_or_else(|| format!("queued partition #{num} is gone; refusing"))?;
-            let at_to = p.start == to && p.length == length && p.ptype == orig_type;
-            if i < self.done {
-                if !at_to {
-                    return Err(format!("move #{num} is recorded done but partition #{num} is not at {to}; refusing"));
+            if at < applied {
+                return Err(format!(
+                    "partition #{} is at {} ({} bytes), before a step recorded done; refusing",
+                    p.number, p.start, p.length
+                ));
+            }
+            // MOVING at a pending move's source is its own interrupted state —
+            // the queue itself carries no inner journal to check it against, the
+            // resume journal does (and the engine re-validates it). Anywhere
+            // else, or any other type, is a change the queue did not make.
+            if p.ptype == guid::MOVING {
+                if !move_pre.get(part).is_some_and(|v| v.contains(&(p.start, p.length))) {
+                    return Err(format!("partition #{} is MOVING with no pending move there; refusing", p.number));
                 }
-            } else if self.inner.is_some() && i == self.done {
-                // the in-flight move: the engine validates the inner journal itself
-            } else {
-                // MOVING at the source is this move's own interrupted state — the
-                // queue itself carries no inner journal to check it against, the
-                // resume journal does (and the engine re-validates it)
-                let at_from = p.start == from && p.length == length && (p.ptype == orig_type || p.ptype == guid::MOVING);
-                if !at_from && !at_to {
-                    return Err(format!(
-                        "partition #{num} is at {} ({} bytes, type {}), the queue expects {} ({} bytes); refusing",
-                        p.start,
-                        p.length,
-                        p.ptype.type_name(),
-                        from,
-                        length
-                    ));
-                }
+            } else if let Some(t) = orig.get(part)
+                && p.ptype != *t
+            {
+                return Err(format!(
+                    "partition #{} has type {}, the queue expects {}; refusing",
+                    p.number,
+                    p.ptype.type_name(),
+                    t.type_name()
+                ));
             }
         }
         Ok(())
@@ -340,21 +453,27 @@ impl Journal {
     }
 
     /// Byte ranges the still-pending steps write: each move covers
-    /// [min(from,to), max(from,to)+length). The queue/journal partition and the
-    /// ESP/MSR refusal are checked against these.
-    pub fn written_ranges(&self) -> Vec<(u64, u64)> {
-        write_ranges(&self.steps[self.done.min(self.steps.len())..])
+    /// [min(from,to), max(from,to)+length), each resize the partition's whole
+    /// current extent (a shrink moves file data inside it; an extend writes the
+    /// grown fs's metadata). The queue/journal partition and the ESP/MSR
+    /// refusal are checked against these; `l` is the live layout, which the
+    /// resize steps' positions come from.
+    pub fn written_ranges(&self, l: &Layout) -> Vec<(u64, u64)> {
+        write_ranges(&self.steps[self.done.min(self.steps.len())..], l)
     }
 }
 
 /// Byte ranges a step list writes (see `Journal::written_ranges`).
-pub fn write_ranges(steps: &[Step]) -> Vec<(u64, u64)> {
+pub fn write_ranges(steps: &[Step], l: &Layout) -> Vec<(u64, u64)> {
     steps
         .iter()
         .filter_map(|s| match s {
             Step::Move { from, to, length, .. } => {
                 let lo = (*from).min(*to);
                 Some((lo, from.max(to) + length - lo))
+            }
+            Step::Shrink { part, from_len, new_len, .. } | Step::Extend { part, from_len, new_len, .. } => {
+                l.find_id(part).map(|p| (p.start, (*from_len).max(*new_len)))
             }
             _ => None,
         })
@@ -591,19 +710,6 @@ impl HostState {
     }
 }
 
-/// alloc::Ops unreachable by construction (move-only queues); keeps the shared
-/// runner total even on a hand-written step list that slipped past the parser.
-struct NoOps;
-
-impl alloc::Ops for NoOps {
-    fn resize(&mut self, _: &Guid, _: u64) -> Result<(), String> {
-        Err("Resize-Partition is not available in PreOS".into())
-    }
-    fn winre(&mut self, _: bool, _: u32) -> Result<(), String> {
-        Err("reagentc is not available in PreOS".into())
-    }
-}
-
 /// The AllocStore the shared runner sees: every composite save lands back as the
 /// PreOS journal (id re-attached, the format kept self-contained).
 struct StoreShim<'a, S: Store> {
@@ -620,24 +726,33 @@ impl<S: Store> alloc::AllocStore for StoreShim<'_, S> {
     }
 }
 
-/// Run (or resume) the queued moves through the shared composite runner: journal
+/// Run (or resume) the queued steps through the shared composite runner: journal
 /// GUID checks, per-step crash safety and the engine's chunked copy are exactly
-/// `alloc::run`'s — only the host-delegated steps are absent (a move-only queue
-/// never reaches `ops`).
-pub fn run<D: Dev, S: Store>(
+/// `alloc::run`'s. `ops` performs the resize steps (main.rs's PreosOps — a GPT
+/// entry write + FSCTL_EXTEND_VOLUME for an extend; a shrink never arrives:
+/// the host ran it online while reserving and a pending one is refused).
+/// Winre* steps can never arrive (the parser refuses them) and are refused
+/// again here so a hand-built journal cannot run one.
+pub fn run<D: Dev, S: Store, O: alloc::Ops>(
     d: &D,
     store: &mut S,
+    ops: &mut O,
     j: &Journal,
     crash: alloc::Crash,
     on_step: &mut dyn FnMut(u32, &Step, bool),
     on_progress: &mut dyn FnMut(u64, u64, u64),
 ) -> Result<(), String> {
-    if j.steps.iter().any(|s| !matches!(s, Step::Move { .. })) {
+    if j.steps.iter().any(|s| matches!(s, Step::WinreDisable { .. } | Step::WinreEnable { .. })) {
         return Err("journal: holds a step PreOS cannot run".into());
     }
+    // belt: validate refuses a pending shrink too — the host shrinks online
+    // while reserving and records the step done; a pending one here is a stale
+    // or crafted queue, never a step the image could run
+    if j.steps[j.done.min(j.steps.len())..].iter().any(|s| matches!(s, Step::Shrink { .. })) {
+        return Err("journal: holds a shrink the host never ran".into());
+    }
     let mut shim = StoreShim { store, id: j.id };
-    let mut ops = NoOps;
-    alloc::run(d, &mut shim, &mut ops, j.as_alloc(), crash, on_step, on_progress)
+    alloc::run(d, &mut shim, ops, j.as_alloc(), crash, on_step, on_progress)
 }
 
 /// Seconds since the Unix epoch as `YYYY-MM-DDThh:mm:ssZ` (for result.txt).
@@ -826,6 +941,68 @@ mod tests {
         )
     }
 
+    /// The composite `allocate --from 5 --to 3 --size 10` queues (#86): shrink
+    /// the donor #5 [90,140) to 40, slide it right into the freed span so the
+    /// gap lands behind the target #3 [20,60), extend #3 to 50.
+    fn composite() -> Journal {
+        Journal::initial(
+            0,
+            g(0),
+            g(9),
+            vec![
+                Step::Shrink { num: 5, part: g(5), from_len: 50, new_len: 40 },
+                Step::Move { num: 5, part: g(5), orig_type: guid::BASIC_DATA, from: 90, to: 100, length: 40 },
+                Step::Extend { num: 3, part: g(3), from_len: 40, new_len: 50 },
+            ],
+        )
+    }
+
+    /// A Dev/Store/Ops that do nothing: for tests of run()'s own refusals only —
+    /// it must refuse a Winre-carrying journal before any real call.
+    struct NullDev;
+    impl Dev for NullDev {
+        type Buf = Vec<u8>;
+        fn buffer(&self, len: usize) -> Vec<u8> {
+            vec![0; len]
+        }
+        fn sector_size(&self) -> u64 {
+            512
+        }
+        fn layout(&self) -> Result<Layout, String> {
+            Err("unused".into())
+        }
+        fn set_part(&self, _: &Guid, _: u64, _: Guid) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn read_at(&self, _: u64, _: &mut [u8]) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn write_at(&self, _: u64, _: &[u8]) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn lock_volume(&self, _: u64, _: u64) -> Result<(), String> {
+            Err("unused".into())
+        }
+    }
+    struct NullStore;
+    impl Store for NullStore {
+        fn save(&mut self, _: &Journal) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn remove(&mut self) -> Result<(), String> {
+            Err("unused".into())
+        }
+    }
+    struct NullOps;
+    impl alloc::Ops for NullOps {
+        fn resize(&mut self, _: &Guid, _: u64) -> Result<(), String> {
+            Err("unused".into())
+        }
+        fn winre(&mut self, _: bool, _: u32) -> Result<(), String> {
+            Err("unused".into())
+        }
+    }
+
     #[test]
     fn sha256_known_vectors() {
         assert_eq!(sha256_hex(b""), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
@@ -933,6 +1110,96 @@ mod tests {
         assert!(q.validate(&layout()).is_err(), "done past the steps");
     }
 
+    /// The composite's whole reachable-state space, per journal `done`:
+    /// (done, donor #5 at, target #3 len, expected verdict). A real queue
+    /// starts at done=1 — the host already shrank while reserving — so done=0
+    /// (a pending Shrink) is a stale or crafted queue and always refused.
+    #[test]
+    fn composite_validate_state_machine() {
+        let (d0, l3, l5, s) = (90u64, 40u64, 50u64, 10u64);
+        let cases = [
+            // done=0: whatever the disk says, a pending shrink is refused
+            (0, (d0, l5), l3, false),
+            (0, (d0, l5 - s), l3, false),
+            (0, (d0 + s, l5 - s), l3, false),
+            (0, (d0 + s, l5 - s), l3 + s, false),
+            // done=1 (shrink recorded done): the donor may not be unshrunk
+            (1, (d0, l5), l3, false),     // recorded done but the effect is missing
+            (1, (d0, l5 - s), l3, true),  // exactly post-shrink — how the host leaves it
+            (1, (d0 + s, l5 - s), l3, true), // a step finished behind the record's back
+            (1, (d0 + s, l5 - s), l3 + s, true),
+            (1, (d0, l5 - 5), l3, false), // a length no step produces
+            (1, (d0 + 5, l5 - s), l3, false), // a position no step produces
+            (1, (d0, l5 - s), l3 + s, true), // target already grown: its step redoes to a no-op
+            // done=2 (move too): the donor must be at its destination
+            (2, (d0, l5 - s), l3, false),
+            (2, (d0 + s, l5 - s), l3, true),
+            (2, (d0 + s, l5 - s), l3 + s, true),
+            // done=3: all effects must show
+            (3, (d0 + s, l5 - s), l3, false),
+            (3, (d0 + s, l5 - s), l3 + s, true),
+        ];
+        for (done, (dstart, dlen), tlen, ok) in cases {
+            let mut q = composite();
+            q.done = done;
+            let mut l = layout();
+            l.parts[4].start = dstart;
+            l.parts[4].length = dlen;
+            l.parts[2].length = tlen;
+            assert_eq!(
+                q.validate(&l).is_ok(),
+                ok,
+                "done={done} donor@{dstart}+{dlen} target={tlen}: {:?}",
+                q.validate(&l)
+            );
+        }
+        // a MOVING donor at its pending move's source: tolerated (resume checks it)
+        let mut q = composite();
+        q.done = 1; // the host already shrank — the donor sits post-shrink
+        let mut l = layout();
+        l.parts[4].length = 40;
+        l.parts[4].ptype = guid::MOVING;
+        assert!(q.validate(&l).is_ok(), "MOVING at the pending move's source");
+        // ...but not on the target (no move touches it) and not at a foreign place
+        l.parts[2].ptype = guid::MOVING;
+        assert!(q.validate(&l).is_err(), "MOVING on a partition with no queued move");
+    }
+
+    /// A queue whose Shrink is still pending cannot have come from this tool —
+    /// `allocate --preos` shrinks online while reserving and writes done=1.
+    /// Validate and the runner both refuse it before a byte is written (#86).
+    #[test]
+    fn a_pending_shrink_is_a_stale_queue() {
+        let q = composite(); // done=0
+        let mut l = layout();
+        l.parts[4].length = 40; // even in the exact post-shrink state, refuse
+        assert!(q.validate(&l).is_err());
+        assert!(q.validate(&layout()).is_err());
+        assert!(
+            run(&NullDev, &mut NullStore, &mut NullOps, &q, alloc::Crash { step: None, chunks: None }, &mut |_, _, _| {}, &mut |_, _, _| {})
+                .is_err()
+        );
+    }
+
+    /// A queue that contradicts itself — a step whose recorded pre-state is not
+    /// where the steps before it leave the partition — is refused.
+    #[test]
+    fn composite_self_consistent_or_refused() {
+        // move.from / move.length must be the shrink's post-state (90, 40) —
+        // done=1 so the pending-shrink refusal is not what errs first
+        for (from, length) in [(91u64, 40u64), (90, 50)] {
+            let mut q = composite();
+            q.done = 1;
+            q.steps[1] = Step::Move { num: 5, part: g(5), orig_type: guid::BASIC_DATA, from, to: 100, length };
+            assert!(q.validate(&layout()).is_err(), "contradictory pre-state {from}+{length} accepted");
+        }
+        // a resize's from_len must be where the earlier steps leave the partition
+        let mut q = composite();
+        q.done = 1;
+        q.steps[2] = Step::Extend { num: 3, part: g(3), from_len: 41, new_len: 50 };
+        assert!(q.validate(&layout()).is_err(), "contradictory from_len accepted");
+    }
+
     #[test]
     fn class_of_type_guid() {
         assert_eq!(Class::of(&guid::EFI), Some(Class::Esp));
@@ -959,26 +1226,50 @@ mod tests {
 
     #[test]
     fn written_ranges_are_the_pending_moves_spans() {
+        let l = layout();
         let mut q = queue(); // [20,60) -> 60
         q.steps.push(Step::Move { num: 5, part: g(5), orig_type: guid::BASIC_DATA, from: 90, to: 85, length: 50 });
-        assert_eq!(q.written_ranges(), vec![(20, 80), (85, 55)]);
+        assert_eq!(q.written_ranges(&l), vec![(20, 80), (85, 55)]);
         q.done = 1;
-        assert_eq!(q.written_ranges(), vec![(85, 55)], "a done step writes nothing more");
+        assert_eq!(q.written_ranges(&l), vec![(85, 55)], "a done step writes nothing more");
         q.done = 2;
-        assert!(q.written_ranges().is_empty());
+        assert!(q.written_ranges(&l).is_empty());
         q.done = 3; // never sliced past the end
-        assert!(q.written_ranges().is_empty());
+        assert!(q.written_ranges(&l).is_empty());
+    }
+
+    #[test]
+    fn written_ranges_cover_the_resizes() {
+        // the composite allocate queues (#86): a shrink and an extend each
+        // write the partition's whole current extent — its file data moves
+        // inside it / the grown fs's metadata is written across it
+        let l = layout();
+        let mut q = composite(); // [Shrink #5 50->40, Move #5 90->100 len 40, Extend #3 40->50]
+        // even a stale done=0 queue counts the shrink's whole extent, so its
+        // site pick stays safe
+        assert_eq!(q.written_ranges(&l), vec![(90, 50), (90, 50), (20, 50)]);
+        q.done = 1; // the real shape: shrink done, move + extend pending
+        assert_eq!(q.written_ranges(&l), vec![(90, 50), (20, 50)]);
+        // and a queue site inside one is refused by pick just like a move's
+        let mut q = composite();
+        q.done = 1;
+        let sites = vec![
+            Site { disk: 0, disk_guid: g(0), class: Class::Recovery, part_id: g(4), number: 4, start: 70, length: 10 },
+            Site { disk: 0, disk_guid: g(0), class: Class::Data, part_id: g(40), number: 6, start: 95, length: 3 },
+        ];
+        assert_eq!(pick(0, &q.written_ranges(&l), &sites).unwrap().number, 4, "a site inside the donor's extent is not eligible");
+        assert!(pick(0, &q.written_ranges(&l), &sites[1..]).is_none());
     }
 
     #[test]
     fn writes_hit_esp_and_msr() {
         let l = layout();
         // moving C: to the free gap at 60 does not touch ESP [1,2) or MSR [2,18)
-        assert!(system_part(&l, &queue().written_ranges()).is_none());
+        assert!(system_part(&l, &queue().written_ranges(&l)).is_none());
         // sliding a partition over the ESP does
-        let w = write_ranges(&[Step::Move { num: 5, part: g(5), orig_type: guid::BASIC_DATA, from: 90, to: 1, length: 50 }]);
+        let w = write_ranges(&[Step::Move { num: 5, part: g(5), orig_type: guid::BASIC_DATA, from: 90, to: 1, length: 50 }], &l);
         assert_eq!(system_part(&l, &w).unwrap().number, 1);
-        let w = write_ranges(&[Step::Move { num: 3, part: g(3), orig_type: guid::BASIC_DATA, from: 20, to: 2, length: 40 }]);
+        let w = write_ranges(&[Step::Move { num: 3, part: g(3), orig_type: guid::BASIC_DATA, from: 20, to: 2, length: 40 }], &l);
         assert_eq!(system_part(&l, &w).unwrap().number, 2);
     }
 
@@ -994,7 +1285,7 @@ mod tests {
             length: len,
         };
         // same-disk order: ESP, recovery, data — first non-written wins
-        let writes = queue().written_ranges(); // [20,100)
+        let writes = queue().written_ranges(&layout()); // [20,100)
         let sites = vec![
             site(0, Class::Data, 5, 90, 50),      // overlaps the write
             site(0, Class::Recovery, 4, 120, 10), // overlaps the write
@@ -1002,7 +1293,7 @@ mod tests {
         ];
         assert_eq!(pick(0, &writes, &sites).unwrap().class, Class::Esp);
         // ESP taken by the write -> recovery next
-        let w2 = write_ranges(&[Step::Move { num: 3, part: g(3), orig_type: guid::BASIC_DATA, from: 20, to: 2, length: 2 }]);
+        let w2 = write_ranges(&[Step::Move { num: 3, part: g(3), orig_type: guid::BASIC_DATA, from: 20, to: 2, length: 2 }], &layout());
         let sites = vec![site(0, Class::Data, 5, 140, 10), site(0, Class::Esp, 1, 2, 4), site(0, Class::Recovery, 4, 110, 10)];
         assert_eq!(pick(0, &w2, &sites).unwrap().class, Class::Recovery);
         // everything on the op disk written -> another disk's partition
@@ -1179,10 +1470,24 @@ mod tests {
     }
 
     #[test]
-    fn non_move_step_refused() {
-        let mut j = queue();
-        j.steps.push(Step::WinreEnable { num: 4, part: g(4) });
-        assert!(Journal::from_text(&j.to_text()).is_err());
+    fn winre_steps_are_refused_resizes_parse() {
+        // the Winre* bracket can never be queued (no reagentc in PreOS); the
+        // shrink ran online on the host before the queue and the extend is a
+        // GPT write + FSCTL_EXTEND_VOLUME in the image (#86): parse ok,
+        // validate binds
+        for s in [Step::WinreDisable { num: 4, part: g(4) }, Step::WinreEnable { num: 4, part: g(4) }] {
+            let mut j = queue();
+            j.steps.push(s);
+            assert!(Journal::from_text(&j.to_text()).is_err());
+        }
+        let q = composite();
+        assert_eq!(Journal::from_text(&q.to_text()).unwrap().to_text(), q.to_text());
+        assert_eq!(Journal::from_signed(&q.to_signed()).unwrap().to_text(), q.to_text());
+        // a Winre step slipped past the parser is refused by validate too
+        let mut bad = composite();
+        bad.steps[0] = Step::WinreDisable { num: 5, part: g(5) };
+        assert!(bad.validate(&layout()).is_err());
+        assert!(run(&NullDev, &mut NullStore, &mut NullOps, &bad, alloc::Crash { step: None, chunks: None }, &mut |_, _, _| {}, &mut |_, _, _| {}).is_err());
     }
 
     #[test]

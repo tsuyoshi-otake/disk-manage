@@ -9,6 +9,9 @@
 # bootlimit-1 -> restart -> [host powers off 3 PreOS boots] -> bootlimit-2 -> --rearm -> restart
 #             -> [PreOS finishes] -> bootlimit-3 -> off
 # cancel-1    -> off
+# calloc-1    -> refused composite that must move the live WinRE; create StagE/StagF in the
+#                free tail, queue `allocate --from StagF --to Data --preos` -> restart
+#             -> [PreOS runs Shrink+Move+Move+Extend] -> calloc-2 (geometry + files) -> off
 # cmove-1     -> shrink C:, queue C: +256MiB -> restart -> [PreOS moves C:] -> cmove-2 -> off
 # cfall-1     -> as cmove-1 -> restart -> [host powers off 3 PreOS boots mid-copy; the pinned
 #                boot default brings a 4th] -> cfall-2 (as cmove-2 + default given back) -> off
@@ -54,8 +57,12 @@ function Pm {
 # the data partition (label 'Data', never the Windows volume) on the system disk
 function DataPart {
     $d = (Get-Disk | Select-Object -First 1).Number
-    $p = Get-Partition -DiskNumber $d | Where-Object { $_.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -and $_.Size -lt 4GB }
-    if (-not $p) { Fail 'no Data partition found' }
+    # the partition labelled Data (Stag partitions from calloc are small basic data
+    # too); a locked BitLocker Data shows no label, so a single candidate also counts
+    $c = @(Get-Partition -DiskNumber $d | Where-Object { $_.GptType -eq '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -and $_.Size -lt 4GB })
+    $p = @($c | Where-Object { ($_ | Get-Volume -ErrorAction SilentlyContinue).FileSystemLabel -eq 'Data' }) | Select-Object -First 1
+    if (-not $p -and $c.Count -eq 1) { $p = $c[0] }
+    if (-not $p) { Fail "no single Data partition found ($($c.Count) candidates)" }
     return @{ Disk = $d; Part = $p }
 }
 # DataPart with room behind it to move right: each pass moves Data right (+512M,
@@ -73,9 +80,10 @@ function RoomyDataPart {
 }
 function Hashes([string]$root) {
     $sha = [Security.Cryptography.SHA256]::Create()
-    # Windows rewrites System Volume Information on its own between boots
+    # Windows rewrites System Volume Information on its own between boots, and the
+    # shell drops $RECYCLE.BIN\<SID>\desktop.ini on a volume it first sees after one
     Get-ChildItem $root -Recurse -File -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.FullName -notmatch '\\System Volume Information\\' } |
+        Where-Object { $_.FullName -notmatch '\\(System Volume Information|\$RECYCLE\.BIN)\\' } |
         Sort-Object FullName | ForEach-Object {
             $f = [IO.File]::OpenRead($_.FullName)
             try { $h = [BitConverter]::ToString($sha.ComputeHash($f)) -replace '-' } finally { $f.Close() }
@@ -305,8 +313,106 @@ switch ($mode) {
         if ($st -notmatch 'no PreOS queue') { Fail "still queued after --cancel: $st" }
         $bm = (& bcdedit.exe /enum '{bootmgr}' | Out-String)
         if ($bm -match 'bootsequence') { Fail "bootsequence still armed after --cancel" }
-        Set-Content -Encoding ascii "$dir\mode" 'cmove-1'
+        Set-Content -Encoding ascii "$dir\mode" 'calloc-1'
         Say 'PHASE cancel OK'
+        Off
+    }
+    'calloc-1' {
+        # allocate --preos (#86): the donor shrinks online while the queue is
+        # reserved (the staged image has no NTFS shrink), then the queue —
+        # written with the shrink already done — slides the in-between
+        # partition right and extends the target. Two new partitions in the
+        # free tail make the donor so every write range sits behind Data and
+        # the staged image can live on C:. A failed previous attempt can leave
+        # a queue, a result, an image and the Stag partitions: clean all of it
+        if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
+        if ((Status) -notmatch 'no PreOS queue') { Fail 'a leftover queue survived --cancel' }
+        # leftover Stag partitions from a previous attempt go first, highest number
+        # first so the numbers of the ones still to delete do not shift
+        $d = (Get-Disk | Select-Object -First 1).Number
+        $stale = @(Get-Partition -DiskNumber $d -ErrorAction SilentlyContinue | Where-Object {
+            $lbl = ''
+            if ($_.DriveLetter) { $lbl = (Get-Volume -DriveLetter $_.DriveLetter -ErrorAction SilentlyContinue).FileSystemLabel }
+            ([string]$_.DriveLetter) -in 'E','F' -or $lbl -in 'StagE','StagF'
+        } | Sort-Object PartitionNumber -Descending)
+        foreach ($q in $stale) {
+            Say "deleting leftover partition #$($q.PartitionNumber) (letter $($q.DriveLetter)) from a previous run"
+            Pm delete $d $q.PartitionNumber --apply --yes --allow-system-disk | Out-Null
+        }
+        # the phases before (and an earlier calloc) move Data right and grow it:
+        # take it back to 2 GiB and against the partition in front of it, so the
+        # two 1200 MiB Stag partitions always fit behind it
+        $dp = DataPart
+        if ($dp.Disk -ne $d) { Fail "Data is on disk $($dp.Disk), expected $d" }
+        if ($dp.Part.Size -gt 2GB) {
+            Say "Data is $([math]::Floor($dp.Part.Size / 1MB)) MiB: shrinking it back to 2048 MiB online first"
+            Pm resize $d $dp.Part.PartitionNumber --size 2G --apply --yes --allow-system-disk | Out-Null
+            $dp = DataPart
+        }
+        $tail = (Get-Disk -Number $d).Size - $dp.Part.Offset - $dp.Part.Size
+        $prev = Get-Partition -DiskNumber $d | Where-Object { $_.Offset -lt $dp.Part.Offset } | Sort-Object Offset | Select-Object -Last 1
+        $gap = [math]::Floor(($dp.Part.Offset - $prev.Offset - $prev.Size) / 1MB)
+        if ($tail -lt 2500MB -and $gap -gt 0) {
+            Say "only $([math]::Floor($tail / 1MB)) MiB behind Data: moving it back by $gap MiB first"
+            Pm move $d $dp.Part.PartitionNumber --by "-${gap}M" --apply --yes --allow-system-disk | Out-Null
+            $dp = DataPart
+        }
+        # a C: ask slides the live WinRE's recovery partition: the queue cannot
+        # carry the disable/enable bracket (no reagentc in PreOS) — refused
+        $cnum = (Get-Partition -DriveLetter C).PartitionNumber
+        Refused 'allocate --preos that must move the live WinRE' 'reagentc' allocate $d --from $dp.Part.PartitionNumber --to $cnum --size 512M --preos --apply --yes --allow-system-disk
+        if ((Status) -notmatch 'no PreOS queue') { Fail 'the refused allocate left a queue' }
+        # StagE between the target and the donor slides right; StagF (the donor)
+        # shrinks online at reservation, then slides right into its own freed tail
+        Pm create $d --size 1200M --fs ntfs --label StagE --letter E --apply --yes --allow-system-disk | Out-Null
+        Pm create $d --size 1200M --fs ntfs --label StagF --letter F --apply --yes --allow-system-disk | Out-Null
+        if (-not ('PreosData' -as [type])) { Add-Type -Path "$dir\preos-data.cs" }
+        foreach ($t in 'E', 'F') { foreach ($i in 1..2) { [IO.File]::WriteAllBytes("${t}:\stag$i.bin", [PreosData]::Make($i * 10 + [int][char]$t, 16MB)) } }
+        $e = Get-Partition -DriveLetter E; $f = Get-Partition -DriveLetter F
+        Set-Content "$dir\alloc-before.txt" "$($dp.Part.PartitionNumber) $($dp.Part.Offset) $($dp.Part.Size) $($e.PartitionNumber) $($e.Offset) $($e.Size) $($f.PartitionNumber) $($f.Offset) $($f.Size)"
+        Hashes 'E:\' | Export-Csv -NoTypeInformation "$dir\ehashes.csv"
+        Hashes 'F:\' | Export-Csv -NoTypeInformation "$dir\fhashes.csv"
+        Say "queueing: allocate disk $d --from #$($f.PartitionNumber) --to #$($dp.Part.PartitionNumber) --size 512M"
+        $o = Pm allocate $d --from $f.PartitionNumber --to $dp.Part.PartitionNumber --size 512M --preos --apply --yes --allow-system-disk
+        $fl = Flat $o
+        foreach ($step in 'shrink', 'move', 'extend') {
+            if ($fl -notmatch $step) { Fail "the queued plan shows no $step step" }
+        }
+        if ((Status) -notmatch 'queued') { Fail 'allocate not queued' }
+        Set-Content -Encoding ascii "$dir\mode" 'calloc-2'
+        Restart
+    }
+    'calloc-2' {
+        # this boot is the main check: Windows came up after the staged image ran
+        # the composite and the queue reported every step done
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "status not done after allocate --preos: $st" }
+        CheckUnstaged $st
+        $w = (Get-Content "$dir\alloc-before.txt") -split ' '
+        $dp = DataPart
+        $e = Get-Partition -DriveLetter E; $f = Get-Partition -DriveLetter F
+        if ($dp.Part.Offset -ne [int64]$w[1]) { Fail "Data moved: at $($dp.Part.Offset), was $($w[1])" }
+        if ($dp.Part.Size -ne ([int64]$w[2] + 536870912)) { Fail "Data size $($dp.Part.Size), expected $([int64]$w[2] + 536870912)" }
+        if ($e.Offset -ne ([int64]$w[4] + 536870912)) { Fail "StagE at $($e.Offset), expected $($w[4]) + 512MiB" }
+        if ($e.Size -ne [int64]$w[5]) { Fail "StagE size $($e.Size), expected $($w[5])" }
+        if ($f.Offset -ne ([int64]$w[7] + 536870912)) { Fail "StagF at $($f.Offset), expected $($w[7]) + 512MiB" }
+        if ($f.Size -ne ([int64]$w[8] - 536870912)) { Fail "StagF size $($f.Size), expected $($w[8]) - 512MiB" }
+        foreach ($t in 'E', 'F') {
+            $a = (Hashes "${t}:\" | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+            $b = (Import-Csv "$dir\$($t.ToLower())hashes.csv" | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+            if ($a -ne $b) { Fail "files on ${t}: changed" }
+            $scan = Repair-Volume -DriveLetter $t -Scan
+            if ("$scan" -ne 'NoErrorsFound') { Fail "${t}: scan: $scan" }
+        }
+        $scan = Repair-Volume -DriveLetter $dp.Part.DriveLetter -Scan
+        if ("$scan" -ne 'NoErrorsFound') { Fail "Data scan after the PreOS extend: $scan" }
+        Say "composite verified: Data +512MiB at its offset, StagE/StagF moved +512MiB, StagF -512MiB"
+        # the staging partitions served their turn: drop them so later phases see
+        # the same disk the rest of the suite was written for
+        Pm delete $dp.Disk $f.PartitionNumber --apply --yes --allow-system-disk | Out-Null
+        Pm delete $dp.Disk $e.PartitionNumber --apply --yes --allow-system-disk | Out-Null
+        Set-Content -Encoding ascii "$dir\mode" 'cmove-1'
+        Say 'PHASE calloc OK'
         Off
     }
     { $_ -in 'cmove-1', 'cfall-1' } {

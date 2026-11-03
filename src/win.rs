@@ -334,6 +334,20 @@ impl Disk {
         Ok(())
     }
 
+    /// One GPT entry's byte length, through the same layout-write path as
+    /// `set_part`: PreOS's extend grows the partition this way (#86). The
+    /// volume on it must already be locked and dismounted (`lock_volume`) —
+    /// the same rule `delete_partition` documents for a layout write.
+    pub fn set_part_length(&self, id: &Guid, new_len: u64) -> Result<(), String> {
+        self.update_gpt_entry(
+            id,
+            |e| {
+                e.PartitionLength = new_len as i64;
+            },
+            |e| e.PartitionLength as u64 == new_len,
+        )
+    }
+
     /// One GPT entry's attribute bits, through the same layout-write path as `set_part`.
     pub fn set_attrs(&self, id: &Guid, attrs: u64) -> Result<(), String> {
         self.update_gpt_entry(
@@ -1392,6 +1406,38 @@ impl Disk {
 /// (Resize-Partition, supported-size queries) to Windows itself.
 pub fn powershell(script: &str) -> Result<String, String> {
     powershell_within(script, None)
+}
+
+/// `diskpart /s` needs an absolute script path, so it goes to the temp dir
+/// (writable in WinPE's ramdisk too). One hour: a big shrink's file moves can
+/// take a while, but not forever.
+const DISKPART: std::time::Duration = std::time::Duration::from_secs(3600);
+
+/// `diskpart /s <script>` — no longer used by PreOS: the image's NTFS shrink
+/// and extend run on direct IOCTLs (a shrink happens online on the host while
+/// the queue is reserved; an extend is `set_part_length` + `extend_volume`),
+/// after diskpart's shrink was seen to fail inside the WinRE-derived image
+/// with no diagnosable output (#86). Kept for the diagnostics callers may
+/// still need; its error keeps the exit code and the tail of BOTH streams —
+/// diskpart writes its real errors to stdout, so picking only stderr loses
+/// exactly what mattered.
+pub fn diskpart(lines: &[String]) -> Result<String, String> {
+    use std::process::Command;
+    let script = std::env::temp_dir().join("partmove-diskpart.txt");
+    std::fs::write(&script, lines.join("\r\n") + "\r\n").map_err(|e| format!("{}: {e}", script.display()))?;
+    match partmove::deadline::output(Command::new("diskpart").arg("/s").arg(&script), Some(DISKPART)) {
+        Ok(o) if o.status.success() => Ok(format!("{}{}", oem_text(&o.stdout), oem_text(&o.stderr))),
+        Ok(o) => {
+            let tail = |s: &str| s.trim_end().lines().rev().take(20).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+            Err(format!(
+                "diskpart (exit {}):\nstdout:\n{}\nstderr:\n{}",
+                o.status.code().map_or_else(|| "?".into(), |c| c.to_string()),
+                tail(&oem_text(&o.stdout)),
+                tail(&oem_text(&o.stderr)),
+            ))
+        }
+        Err(e) => Err(format!("diskpart: {e}")),
+    }
 }
 
 /// `powershell`, killed after `limit` (a query, not long work like Resize-Partition).

@@ -1,19 +1,29 @@
 ------------------------------ MODULE PreOS ------------------------------
 (* Model of the PreOS session (src/main.rs preos_reserve / preos_cancel /
    preos_rearm / preos_run_inner / preos_self_arm, src/preos.rs, the alloc::run
-   composite runner). One queue of N move steps. Each move is abstracted to
-   what PartMove.tla proves about it: a partition is "src", "moving" (MOVING
-   type + masked boot sectors, only its engine journal knows where the copy
-   stands) or "dst", and a move started again from its journal always
-   finishes. Power can fail at any point (bounded by MaxCrashes); the one-shot
-   `bcdedit /bootsequence` entry is consumed by the boot that uses it. Step
-   SysStep (0 = none) moves the running Windows' own C:, which Windows cannot
-   boot from while it is "moving".
+   composite runner). One queue of N steps — `move --preos` queues one Move;
+   `allocate --preos` (#86) queues the composite it cannot do online (the
+   donor's Shrink runs on the host while the queue is reserved and is recorded
+   in the done prefix — the model's steps are what the image runs: Moves and
+   the direct Extend. A Winre* bracket can never be queued: reagentc does not
+   exist in PreOS).
+   Each step is abstracted the same way: a partition is "src", "moving", or
+   "dst". For a Move, "moving" is the MOVING type + masked boot sectors that
+   PartMove.tla proves finishable from the engine journal (jinner). For an
+   Extend it is the run-in-progress state the resize leaves if cut —
+   a half-resized volume Windows cannot boot from either (the model keeps the
+   inner journal set for it too; NoOrphanMove is then conservative, since a
+   real resize makes no MOVING type and no inner). Step SysStep (0 = none)
+   works on the running Windows' own C: — moves it or resizes it — which
+   Windows cannot boot from while it is "moving".
+
+   Power can fail at any point (bounded by MaxCrashes); the one-shot
+   `bcdedit /bootsequence` entry is consumed by the boot that uses it.
 
    With SelfArm, each PreOS boot counts itself (boots.txt) and, below
    MaxBoots, arms the next restart back into PreOS; the run's end disarms.
    With Fallback (#63), the staged image (at any boot count) also makes its
-   entry {bootmgr}'s default before the step that moves C: (default.txt keeps
+   entry {bootmgr}'s default before the step that works on C: (default.txt keeps
    the old one) and gives it back once that step is done or the run ends: a
    power loss while WinPE boots, or past the boot limit, then still comes
    back to PreOS instead of to a Windows that cannot start.
@@ -24,7 +34,7 @@
 EXTENDS Naturals
 
 CONSTANTS N,           \* steps in the queue
-          SysStep,     \* the step that moves C: (0 = no step does)
+          SysStep,     \* the step that works on C: — moves or resizes it (0 = none)
           MaxCrashes,
           HasMedia,    \* TRUE: the user has `partmove media` WinPE media to boot
           CancelGuard, \* TRUE: `preos --cancel` refuses while a move is in flight
@@ -57,7 +67,7 @@ VARIABLES part,      \* step -> "src" | "moving" | "dst"           (disk)
 
 vars == <<part, queue, jexists, jdone, jinner, result, boots, state, armed, fallback, boot, pc, cur, crashes, image>>
 
-\* Windows can come up unless the partition it lives on is half moved
+\* Windows can come up unless the partition it lives on is mid-step
 Bootable == SysStep = 0 \/ part[SysStep] # "moving"
 
 Init == /\ part = [i \in Steps |-> "src"]
@@ -68,8 +78,9 @@ Init == /\ part = [i \in Steps |-> "src"]
 -----------------------------------------------------------------------------
 (* Host side, in the running Windows *)
 
-\* move --preos --apply: queue, state file, staged image, armed (rolled back as a
-\* whole on failure, so modelled as one step); refused while any queue exists
+\* move/allocate --preos --apply: queue, state file, staged image, armed (rolled
+\* back as a whole on failure, so modelled as one step); refused while any
+\* queue exists
 Reserve == /\ boot = "windows" /\ ~state /\ \A i \in Steps : part[i] = "src"
            /\ queue' = TRUE /\ state' = TRUE /\ armed' = TRUE /\ image' = TRUE
            /\ UNCHANGED <<part, jexists, jdone, jinner, result, boots, boot, pc, cur, crashes, fallback>>
@@ -132,12 +143,14 @@ RunStart == /\ InPE /\ pc = "run"
 
 \* one step of alloc::run: the durable journal exists before the first mutation;
 \* a step whose partition already sits at its goal is done "behind the journal's
-\* back"; otherwise the engine starts / resumes it (Hide makes it "moving") ...
+\* back"; otherwise it starts / resumes — a Move's Hide makes it "moving", an
+\* Extend's run is its own "moving" (no MOVING type, but just as
+\* unbootable mid-write) ...
 \* booted from the staged entry (bcd_self_entry); the media has none to pin
 Staged == SelfArm /\ boot = "preos"
 
-\* preos_pin, in on_step before the C: step: save the old default, then set ours.
-\* A resumed step finds the pin already in place.
+\* preos_pin, in on_step before the C: step (move or resize alike): save the
+\* old default, then set ours. A resumed step finds the pin already in place.
 PinBoot == /\ Fallback /\ InPE /\ pc = "step" /\ cur = SysStep /\ cur <= N
            /\ part[cur] # "dst" /\ Staged /\ ~fallback
            /\ fallback' = TRUE

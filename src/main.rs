@@ -149,7 +149,7 @@ fn main() {
                  partmove media (--to <letter>: | --dir <folder> [--iso <file>] | --iso <file>) \
                  [--overwrite] [--apply] [--json] [--yes] [--log <file>]\n  \
                  partmove allocate <disk#> --from <part#> --to <part#> --size <n> \
-                 [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 [--journal <file>] [--preos] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove create <disk#> --size <n> [--offset <o>] [--type data|esp|msr|recovery] \
                  [--fs ntfs|fat32|exfat|none] [--label <l>] [--letter <X>|--no-letter] \
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
@@ -1023,20 +1023,42 @@ fn cmd_allocate(args: &[String]) -> Result<(), String> {
                 )),
         );
     }
+    let preos = kv.iter().any(|(k, _)| k == "--preos");
     if p.steps.iter().any(|s| matches!(s, alloc::Step::WinreDisable { .. })) {
-        p.checks.push(alloc::Check::new(
-            "winre",
-            alloc::Status::Ok,
-            "WinRE",
-            "the live WinRE partition moves; it is disabled first, re-enabled and verified after",
-        ));
+        if preos {
+            // a queue cannot carry the Winre* bracket — there is no reagentc in
+            // PreOS. The user takes WinRE down first, the same end state the
+            // online run's bracket produces
+            p.checks.push(
+                alloc::Check::new(
+                    "winre",
+                    alloc::Status::Fail,
+                    "WinRE",
+                    tr!(
+                        "移動する回復パーティションが実行中の WinRE ですが、PreOS に reagentc はなく WinRE の無効化・再有効化をキューに入れられません",
+                        "the moving recovery partition is the live WinRE, but PreOS has no reagentc, so disabling and re-enabling it cannot be queued"
+                    ),
+                )
+                .fix(tl(
+                    "先に reagentc /disable を実行してから予約し直してください。実行後、移動した回復パーティションで reagentc /setreimage ... /enable として再有効化します",
+                    "run reagentc /disable first, then reserve again; afterwards re-enable it at the moved recovery partition (reagentc /setreimage ... /enable)",
+                )),
+            );
+        } else {
+            p.checks.push(alloc::Check::new(
+                "winre",
+                alloc::Status::Ok,
+                "WinRE",
+                "the live WinRE partition moves; it is disabled first, re-enabled and verified after",
+            ));
+        }
     }
-    let max_size = host_checks(&d, &l, &vols, &mut p);
+    let max_size = host_checks(&d, &l, &vols, &mut p, preos);
     let id = d.identity();
     if json::enabled() {
         json::emit(&json::alloc_plan(disk, &p, max_size, &id, o.apply, None));
     } else {
-        print_alloc_plan(&p, max_size);
+        print_alloc_plan(&p, max_size, preos);
         print!("{}", id.render("target"));
     }
     if !p.ok() {
@@ -1054,6 +1076,9 @@ fn cmd_allocate(args: &[String]) -> Result<(), String> {
     let plan_line = format!("allocate disk {disk}: take {} from #{donor}, give to #{target}", gib(size));
     confirm::gate("partmove", &[("target", &id)], &[plan_line])?;
     drop(d);
+    if preos {
+        return preos_reserve_alloc(&p, disk, &l);
+    }
     run_alloc(p.journal(disk), &o)
 }
 
@@ -1088,7 +1113,16 @@ fn winre_for(disk: u32, l: &engine::Layout, donor: u32, target: u32, size: u64) 
 
 /// The checks only the host can answer (volumes, pagefiles, BitLocker, shrinkable
 /// space); appends them to the plan and returns the donor's shrinkable bytes.
-fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc::Plan) -> Option<u64> {
+/// `preos` is --preos: the plan is queued, not run online. One check only binds
+/// a live Windows and is downgraded — the running Windows' own partition can
+/// move (PreOS moves it). Everything else still binds, the shrink floor
+/// included: the donor shrink itself runs online while the queue is reserved
+/// (#86), so its floor is the same as an online run's. Kept checks:
+/// pagefile/hibernation refusals, BitLocker (a moved encrypted partition still
+/// refuses; an encrypted donor follows the host resize rule — the shrink is
+/// online; an encrypted target refuses — the image cannot extend ciphertext),
+/// and everything else.
+fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc::Plan, preos: bool) -> Option<u64> {
     use alloc::{Check, Status};
     if p.steps.is_empty() {
         return None; // nonsense geometry: nothing host-side is worth querying
@@ -1151,6 +1185,17 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 let r = if moved {
                     let name = vol(num).and_then(|v| win::volume_letters(&v.dev).into_iter().next());
                     Err(bitlocker::move_refusal(&name.unwrap_or(format!("#{num}"))))
+                } else if preos && num == p.target {
+                    // the extend runs inside the image and WinPE has no
+                    // BitLocker driver: FSCTL_EXTEND_VOLUME cannot reach
+                    // ciphertext. Only the target lands here — the donor's
+                    // shrink runs online on the host while reserving (#86), so
+                    // an encrypted donor follows the host rule below.
+                    Err(tl(
+                        "暗号化されたボリュームは PreOS で拡張できません (BitLocker のドライバがありません)。先に解除してください",
+                        "an encrypted volume cannot be extended in PreOS (there is no BitLocker driver); decrypt it first",
+                    )
+                    .into())
                 } else {
                     match vol(num).map(bde_query) {
                         Some((name, Ok(s))) => bitlocker::check_resizable(&name, &s),
@@ -1192,6 +1237,17 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
         .collect();
     if sys_hit.is_empty() {
         p.checks.push(Check::new("system", Status::Ok, tl("実行中の Windows", "Running Windows"), "not moved"));
+    } else if preos {
+        p.checks.push(Check::new(
+            "system",
+            Status::Warn,
+            tl("実行中の Windows", "Running Windows"),
+            tr!(
+                "{} は起動中の Windows 自身のパーティションです。PreOS で動かします (実行中はブートエントリを PreOS に固定します)",
+                "{} is the running Windows' own partition; it moves in PreOS (the boot default pins to PreOS while it is in flight)",
+                sys_hit.join(", ")
+            ),
+        ));
     } else {
         p.checks.push(
             Check::new(
@@ -1205,8 +1261,8 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                 ),
             )
             .fix(tl(
-                "Windows が使用中のため、起動中は動かせません。allocate は起動時実行 (PreOS) に対応していません",
-                "Windows is using it, so it cannot move while Windows runs; allocate has no boot-time run (PreOS)",
+                "Windows が使用中のため、起動中は動かせません。--preos を付けると起動時実行 (PreOS) に予約できます",
+                "Windows is using it, so it cannot move while Windows runs; --preos queues it for a boot-time (PreOS) run instead",
             )),
         );
     }
@@ -1408,9 +1464,20 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
             if shrink_amt > 0 {
                 p.checks.push(Check::new(
                     "shrink",
-                    Status::Fail,
+                    if preos { Status::Warn } else { Status::Fail },
                     tl("縮小可能な量", "Shrinkable space"),
-                    tr!("#{} を縮められる量を Windows から取得できませんでした ({e})", "cannot get from Windows how far #{} can shrink ({e})", p.donor),
+                    if preos {
+                        // unmeasurable is not unshrinkable: the reservation's
+                        // online shrink tries anyway and aborts cleanly — the
+                        // disk is untouched until it succeeds
+                        tr!(
+                            "#{} を縮められる量を Windows から取得できませんでした ({e})。予約時のオンライン縮小がそのまま試行します",
+                            "cannot get from Windows how far #{} can shrink ({e}); the reservation's online shrink tries anyway",
+                            p.donor
+                        )
+                    } else {
+                        tr!("#{} を縮められる量を Windows から取得できませんでした ({e})", "cannot get from Windows how far #{} can shrink ({e})", p.donor)
+                    },
                 ));
             }
             (p.free > 0).then_some(p.free)
@@ -1429,6 +1496,13 @@ impl alloc::Ops for HostOps<'_> {
         // the journal stores GUIDs; resolve the number fresh from the current layout
         let l = Dev::layout(self.d)?;
         let p = l.find_id(part).ok_or("resize: partition gone")?;
+        if p.length == new_len {
+            // resize_step calls us here only when the filesystem is still
+            // short: the partition already reaches — extend just the fs. Rare
+            // on the host (a crash inside Resize-Partition between its halves);
+            // the PreOS path splits the two deliberately.
+            return extend_fs_volume(self.d.number, p.start, new_len, self.d.sector_size as u64);
+        }
         win::resize_partition(self.d.number, p.number, new_len)
     }
     fn winre(&mut self, enable: bool, num: u32) -> Result<(), String> {
@@ -1436,14 +1510,52 @@ impl alloc::Ops for HostOps<'_> {
     }
 }
 
-/// What a step does, for the text plan and the step log lines.
-fn step_desc(s: &alloc::Step) -> String {
+/// The filesystem half of an extend once the partition itself reaches
+/// `new_len`: wait for the volume and its NTFS to (re)mount, give it a letter
+/// when automount did not, then FSCTL_EXTEND_VOLUME. Shared by the host's
+/// resize redo and the PreOS extend (#86); restore --part does the same dance.
+fn extend_fs_volume(disk: u32, start: u64, new_len: u64, ss: u64) -> Result<(), String> {
+    let d2 = Disk::open(disk, false)?;
+    d2.refresh();
+    let Some(dev) = win::wait_volume(disk, start)? else {
+        return Err("the resized volume never surfaced; extend its NTFS later".into());
+    };
+    let mut fs_up = false;
+    for _ in 0..40 {
+        if let Some((_, fs)) = win::volume_info(&dev)
+            && fs.eq_ignore_ascii_case("ntfs")
+        {
+            fs_up = true;
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(250));
+    }
+    if !fs_up {
+        return Err("the resized volume's NTFS never mounted; extend it later".into());
+    }
+    let mut letters = win::volume_letters(&dev);
+    if letters.is_empty()
+        && let Some(c) = win::free_letters().into_iter().next()
+    {
+        win::assign_letter(&dev, c)?;
+        letters = win::volume_letters(&dev);
+    }
+    let c = letters.first().cloned().ok_or("the volume never got a letter to extend through")?;
+    win::extend_volume(&format!("\\\\.\\{c}"), new_len / ss)
+}
+
+/// What a step does, for the text plan and the step log lines. Under --preos
+/// the shrink runs online while the queue is reserved (the staged image has no
+/// NTFS shrink — diskpart's failed there, #86) and the extend runs in the
+/// image as a GPT-entry length write plus FSCTL_EXTEND_VOLUME.
+fn step_desc(s: &alloc::Step, preos: bool) -> String {
     match s {
         alloc::Step::WinreDisable { num, .. } => {
             format!("reagentc /disable   (recovery partition #{num} is the live WinRE)")
         }
         alloc::Step::Shrink { num, from_len, new_len, .. } => {
-            format!("shrink #{num}: {} -> {}   (Resize-Partition)", gib(*from_len), gib(*new_len))
+            let via = if preos { "NTFS resize online, before the queue" } else { "NTFS resize" };
+            format!("shrink #{num}: {} -> {}   ({via})", gib(*from_len), gib(*new_len))
         }
         alloc::Step::Move { num, from, to, .. } => {
             format!("move #{num} right {}   (journaled copy)", gib(to - from))
@@ -1452,12 +1564,13 @@ fn step_desc(s: &alloc::Step) -> String {
             format!("reagentc /setreimage + /enable    (recovery partition #{num} at its new home; Winre.wim copied back first if /disable took it off)")
         }
         alloc::Step::Extend { num, from_len, new_len, .. } => {
-            format!("extend #{num}: {} -> {}   (Resize-Partition)", gib(*from_len), gib(*new_len))
+            let via = if preos { "GPT entry + FSCTL_EXTEND_VOLUME in the image" } else { "NTFS resize" };
+            format!("extend #{num}: {} -> {}   ({via})", gib(*from_len), gib(*new_len))
         }
     }
 }
 
-fn print_alloc_plan(p: &alloc::Plan, max_size: Option<u64>) {
+fn print_alloc_plan(p: &alloc::Plan, max_size: Option<u64>, preos: bool) {
     let taken = p.size.saturating_sub(p.free);
     if p.free > 0 && taken > 0 {
         println!(
@@ -1488,7 +1601,7 @@ fn print_alloc_plan(p: &alloc::Plan, max_size: Option<u64>) {
         }
     }
     for (i, s) in p.steps.iter().enumerate() {
-        println!("  {:>2}. {}", i + 1, step_desc(s));
+        println!("  {:>2}. {}", i + 1, step_desc(s, preos));
     }
 }
 
@@ -1523,7 +1636,7 @@ fn run_alloc(j: AllocJournal, o: &Opts) -> Result<(), String> {
         if json::enabled() {
             json::emit(&json::alloc_step(n as u64, total_steps, s, done));
         } else {
-            eprintln!("step {n}/{total_steps}: {} {}", step_desc(s), if done { "done" } else { "running" });
+            eprintln!("step {n}/{total_steps}: {} {}", step_desc(s, false), if done { "done" } else { "running" });
         }
         if let alloc::Step::Move { length, .. } = s {
             if done {
@@ -1636,7 +1749,7 @@ fn resume_alloc(j: AllocJournal, o: &Opts) -> Result<(), String> {
         json::emit(&json::alloc_plan(j.disk, &plan, None, &id, o.apply, Some(j.done)));
     } else {
         println!("{text}");
-        print_alloc_plan(&plan, None);
+        print_alloc_plan(&plan, None, false);
         print!("{}", id.render("target"));
     }
     if !o.apply {
@@ -5716,11 +5829,40 @@ fn unmount_queue(disk: u32, part: u32) {
     let _ = std::fs::remove_dir_all(programdata_dir().join("preos-qmount"));
 }
 
-/// `move --preos`: the confirmed move becomes a PreOS queue instead of running
-/// now. All checks run on the host before anything is staged; the queue exists
-/// first, then the image, then the BCD entry — a failure anywhere rolls the
-/// whole reservation back (preos_cleanup is idempotent).
-fn preos_reserve(j: &Journal, l: &engine::Layout, pnum: u32) -> Result<(), String> {
+/// `move --preos`/`allocate --preos`: the confirmed plan becomes a PreOS queue
+/// instead of running now. All checks run on the host before anything is
+/// staged; the queue exists first, then the image, then the BCD entry — a
+/// failure anywhere rolls the whole reservation back (preos_cleanup is
+/// idempotent). `system` is the GUID of the running Windows' own partition when
+/// a queued step touches it: that step gets the boot default pinned while it
+/// is in flight (#63).
+fn preos_reserve_plan(q: &preos::Journal, l: &engine::Layout, system: Option<&guid::Guid>) -> Result<(), String> {
+    let (writes, sites, site) = preos_reserve_checks(q, l, true)?;
+    match preos_reserve_inner(q, &site, system, &writes, &sites) {
+        Err(e) => {
+            if let Ok(Some(st)) = load_state() {
+                let _ = preos_cleanup(&st);
+                // a rolled-back reservation is no queue: the next one must not be refused
+                let _ = std::fs::remove_file(preos_state_path());
+            }
+            Err(e)
+        }
+        Ok(()) => Ok(()),
+    }
+}
+
+/// What `preos_reserve_checks` settles: the pending steps' write ranges, the
+/// candidate sites, and the one picked for the queue.
+type ReserveSite = (Vec<(u64, u64)>, Vec<preos::Site>, preos::Site);
+
+/// The reservation's refusals that write nothing — an unfinished queue, a write
+/// over the ESP/MSR, no safe place for the queue — and the site it picks (a
+/// queue PreOS finished ok is history and is cleared here). allocate --preos
+/// runs them before its online shrink as well, so they refuse with the disk
+/// unchanged. `validate`: false only for that early pass — the queue still
+/// holds the shrink pending, which `Journal::validate` refuses by design; the
+/// queue is validated after the shrink, on the post-shrink layout.
+fn preos_reserve_checks(q: &preos::Journal, l: &engine::Layout, validate: bool) -> Result<ReserveSite, String> {
     if let Some(st) = load_state()? {
         // a queue PreOS finished successfully is history: clear it and go on.
         // Anything else (queued, interrupted, failed) is the user's to look at
@@ -5735,18 +5877,14 @@ fn preos_reserve(j: &Journal, l: &engine::Layout, pnum: u32) -> Result<(), Strin
         preos_cleanup(&st)?;
         std::fs::remove_file(preos_state_path()).map_err(|e| format!("{}: {e}", preos_state_path().display()))?;
     }
-    let q = preos::Journal::initial(
-        j.disk,
-        j.disk_guid,
-        win::new_guid()?,
-        vec![alloc::Step::Move { num: pnum, part: j.part_id, orig_type: j.orig_type, from: j.old_start, to: j.new_start, length: j.length }],
-    );
     // same validation PreOS repeats before its first write: catch a stale plan now
-    q.validate(l)?;
-    let writes = q.written_ranges();
+    if validate {
+        q.validate(l)?;
+    }
+    let writes = q.written_ranges(l);
     if let Some(p) = preos::system_part(l, &writes) {
         return Err(format!(
-            "the move would write over partition #{} ({}): that cannot be queued for PreOS",
+            "the operation would write over partition #{} ({}): that cannot be queued for PreOS",
             p.number,
             p.ptype.type_name()
         ));
@@ -5761,23 +5899,92 @@ fn preos_reserve(j: &Journal, l: &engine::Layout, pnum: u32) -> Result<(), Strin
             Disk::open(s.disk, false).and_then(|d| Dev::read_at(&d, s.start, &mut b)).is_ok_and(|_| !bitlocker::is_encrypted(&b))
         })
         .collect();
-    let site = preos::pick(j.disk, &writes, &sites)
-        .ok_or("no partition is outside the move's write ranges and unencrypted: nowhere safe to keep the queue")?
+    let site = preos::pick(q.disk, &writes, &sites)
+        .ok_or("no partition is outside the operation's write ranges and unencrypted: nowhere safe to keep the queue")?
         .clone();
+    Ok((writes, sites, site))
+}
+
+fn preos_reserve(j: &Journal, l: &engine::Layout, pnum: u32) -> Result<(), String> {
+    let q = preos::Journal::initial(
+        j.disk,
+        j.disk_guid,
+        win::new_guid()?,
+        vec![alloc::Step::Move { num: pnum, part: j.part_id, orig_type: j.orig_type, from: j.old_start, to: j.new_start, length: j.length }],
+    );
     // a C: move gets the boot default pinned while it is in flight (#63)
-    let system = win::system_partition() == Some((j.disk, j.old_start));
+    let system = (win::system_partition() == Some((j.disk, j.old_start))).then_some(&j.part_id);
     // an encrypted C: gets here only with its protectors suspended (cmd_move)
-    match preos_reserve_inner(&q, &site, system.then_some(&j.part_id), &writes, &sites) {
-        Err(e) => {
-            if let Ok(Some(st)) = load_state() {
-                let _ = preos_cleanup(&st);
-                // a rolled-back reservation is no queue: the next one must not be refused
-                let _ = std::fs::remove_file(preos_state_path());
-            }
-            Err(e)
+    preos_reserve_plan(&q, l, system)
+}
+
+/// `allocate --preos` (#86): the donor shrink runs online right here —
+/// Resize-Partition shrinks even the running C:, while the staged image's
+/// diskpart was seen to fail on an NTFS shrink with no diagnosable output.
+/// Order: (the confirmation gate and the host checks already ran) the
+/// write-free reservation refusals on the whole plan → shrink →
+/// re-read the layout and verify the result → write the queue with the shrink
+/// recorded done (`Journal::validate`'s done-prefix model expects exactly
+/// that) → stage the image → arm the boot, last. A failure after the shrink
+/// leaves the freed space unallocated and the queue unarmed — the error says
+/// so and how to go on. The moves and the extend stay queued for the image.
+fn preos_reserve_alloc(p: &alloc::Plan, disk: u32, l: &engine::Layout) -> Result<(), String> {
+    let mut q = preos::Journal::initial(disk, p.disk_guid, win::new_guid()?, p.steps.clone());
+    // alloc plans shrink only the donor, as the first step — run it online.
+    // Every step the host finishes is journaled done so the queue carries only
+    // what PreOS can run.
+    // an unfinished queue, an ESP/MSR write or no safe site refuses now, before
+    // the shrink changes the disk (q.done is still 0: the whole plan's write
+    // ranges cover the post-shrink ones, so what passes here passes again below;
+    // validate waits for the post-shrink layout)
+    preos_reserve_checks(&q, l, false)?;
+    let mut l = l.clone();
+    if let Some(alloc::Step::Shrink { num, part, new_len, from_len }) = q.steps.first().cloned() {
+        println!(
+            "shrinking #{num} online first ({} -> {}): the PreOS image cannot shrink NTFS",
+            gib(from_len),
+            gib(new_len)
+        );
+        win::resize_partition(disk, num, new_len).map_err(|e| {
+            format!(
+                "the online donor shrink failed: {e}\nnothing was queued or armed — the disk is unchanged; \
+                 retry `partmove allocate` online or reduce --size"
+            )
+        })?;
+        // verify against the real table, then queue on the post-shrink layout
+        l = Dev::layout(&Disk::open(disk, false)?)?;
+        let now = l.find_id(&part).map(|p| p.length).unwrap_or(0);
+        if now != new_len {
+            return Err(format!(
+                "the shrink left #{num} at {} bytes, expected {new_len}\nthe freed space stays unallocated and nothing was queued or armed; \
+                 run `partmove resize` to grow the partition back, or reserve again",
+                now
+            ));
         }
-        Ok(()) => Ok(()),
+        q.done = 1;
     }
+    // the boot default pins while a step works on the running Windows' own
+    // partition — mid-move that partition cannot boot Windows (#63)
+    let system = match win::system_partition() {
+        Some((sd, sstart)) if sd == disk => l
+            .parts
+            .iter()
+            .find(|p| p.start == sstart)
+            .map(|p| p.id)
+            .filter(|id| q.steps.iter().any(|s| *s.part_guid() == *id)),
+        _ => None,
+    };
+    let r = preos_reserve_plan(&q, &l, system.as_ref());
+    if q.done > 0 && let Err(e) = &r {
+        // the donor already gave its space back: say so, say it is free and
+        // safe, and say how to go on — nothing is armed
+        return Err(format!(
+            "{e}\nthe donor shrink already ran online: #{num_or} is smaller now and the freed space sits unallocated — \
+             nothing was armed and no reboot will run the rest. `partmove resize` grows it back, or reserve the allocate again.",
+            num_or = p.donor,
+        ));
+    }
+    r
 }
 
 fn preos_reserve_inner(
@@ -6956,7 +7163,11 @@ fn preos_status() -> Result<(), String> {
             }
         }
         "queued" => {
-            println!("a move is queued for PreOS{}", if armed.is_some() { " and the next restart is armed" } else { "" });
+            let what = match queue.as_ref().map(|q| q.steps.as_slice()) {
+                Some([alloc::Step::Move { .. }]) | None => "a move",
+                Some(_) => "an operation",
+            };
+            println!("{what} is queued for PreOS{}", if armed.is_some() { " and the next restart is armed" } else { "" });
             println!("restart Windows to run it, or `partmove preos --cancel` to undo the reservation");
         }
         _ => println!("the reservation's queue file is gone or unreadable; `partmove preos --cancel` cleans up"),
@@ -7266,6 +7477,52 @@ fn preos_unpin(dir: &Path) {
     }
 }
 
+/// The resize ops available inside the staged WinRE-derived image: no
+/// PowerShell, and diskpart's NTFS shrink was seen to fail there with no
+/// diagnosable output — so PreOS never resizes through diskpart (#86). The
+/// donor shrink ran online on the host while the queue was reserved (the
+/// queue records it done; a pending one is refused by `Journal::validate`
+/// before this can run). What is left for the image is the extend: one
+/// `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` for the GPT entry's length while the
+/// volume is down, then `FSCTL_EXTEND_VOLUME` once it resurfaces — the flow
+/// restore --part proved on VHDX.
+/// WinRE steps never reach this (a queue carrying one is refused at parse).
+struct PreosOps<'a> {
+    d: &'a Disk,
+}
+
+impl alloc::Ops for PreosOps<'_> {
+    fn resize(&mut self, part: &guid::Guid, new_len: u64) -> Result<(), String> {
+        let l = Dev::layout(self.d)?;
+        let p = l.find_id(part).ok_or("resize: partition gone")?;
+        if p.length > new_len {
+            // a shrink is a host-side step, done before the queue exists —
+            // this is a stale or crafted queue; fail closed, touch nothing
+            return Err("a shrink is a host-side step: the queue should have recorded it done".into());
+        }
+        if p.length < new_len {
+            // grow the GPT entry in one layout write while the volume is down —
+            // delete_partition documents the same lock/dismount-first rule. The
+            // lock rides on a second handle so releasing it lets the volume
+            // resurface for the filesystem extend below.
+            let dl = Disk::open(self.d.number, false)?;
+            dl.lock_volume(p.start, p.length)?;
+            let w = self.d.set_part_length(part, new_len);
+            drop(dl);
+            w?;
+        }
+        // p.length == new_len here — whether we just wrote it or a crash
+        // already had. resize_step calls us only when the fs is still short:
+        // mount-wait + FSCTL_EXTEND_VOLUME finish the step (and make it
+        // idempotent: a rerun after a crash between the halves redoes just
+        // this extend).
+        extend_fs_volume(self.d.number, p.start, new_len, self.d.sector_size as u64)
+    }
+    fn winre(&mut self, _: bool, _: u32) -> Result<(), String> {
+        Err("reagentc is not available in PreOS".into())
+    }
+}
+
 /// Everything after the queue parsed: match the disk by GUID, re-verify the
 /// journal partition's disjointness, resume or start the moves. `pin`: the C:
 /// partition the queue moves and this boot's staged entry, for preos_pin.
@@ -7285,7 +7542,7 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path, pin: O
         .iter()
         .find(|(d, _, _)| *d == dnum)
         .ok_or("the queue's volume has no extent on the queued disk")?;
-    if preos::overlaps(&q.written_ranges(), off, len) {
+    if preos::overlaps(&q.written_ranges(l), off, len) {
         return Err("the queue's own partition now overlaps a write range; refusing".into());
     }
     // an existing journal.txt continues an interrupted run — signed, same queue
@@ -7315,7 +7572,7 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path, pin: O
     let d = Disk::open(dnum, true)?;
     let n = j.steps.len();
     let mut on_step = |i: u32, s: &alloc::Step, done: bool| {
-        let line = format!("step {i}/{n}: {} {}", step_desc(s), if done { "done" } else { "running" });
+        let line = format!("step {i}/{n}: {} {}", step_desc(s, true), if done { "done" } else { "running" });
         println!("{line}");
         preos_log(dir, &line);
         // spec/PreOS.tla PinBoot / Unpin: the boot default is ours while C: is in flight
@@ -7343,7 +7600,8 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path, pin: O
             }
         }
     };
-    preos::run(&d, &mut FilePreosJournal(&dir.join(preos::JOURNAL_FILE)), &j, alloc::Crash { step: None, chunks: None }, &mut on_step, &mut on_progress)
+    let mut ops = PreosOps { d: &d };
+    preos::run(&d, &mut FilePreosJournal(&dir.join(preos::JOURNAL_FILE)), &mut ops, &j, alloc::Crash { step: None, chunks: None }, &mut on_step, &mut on_progress)
 }
 
 // ---- WinPE boot media (issue #14): partmove media ----
