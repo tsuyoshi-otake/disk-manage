@@ -119,6 +119,10 @@ pub struct Part {
     pub logical: bool,
     /// the MBR 0x80 boot flag (MBR source only)
     pub boot: bool,
+    /// which of the four LBA-0 slots holds the entry (primaries, MBR source only)
+    pub slot: Option<usize>,
+    /// the EBR's LBA holding the entry (logicals, MBR source only)
+    pub ebr: Option<u64>,
 }
 
 impl Part {
@@ -127,11 +131,21 @@ impl Part {
     }
 }
 
+/// One of the four LBA-0 slots as parsed (the extended container included —
+/// it is a primary-slot entry even though it is not a usable partition).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MbrSlot {
+    pub ptype: u8,
+    pub boot: bool,
+}
+
 /// The parsed MBR side of a disk.
 #[derive(Debug)]
 pub struct MbrTable {
     /// LBA 0 offset 440 — Windows keys MBR volumes by signature + offset
     pub signature: u32,
+    /// the four LBA-0 slots; None when the slot's type byte is 0
+    pub slots: [Option<MbrSlot>; 4],
     /// primaries and logicals, in disk-offset order
     pub parts: Vec<Part>,
     /// every EBR sector of the logical chain — live MBR metadata the GPT writes
@@ -195,7 +209,8 @@ fn parse_mbr(d: &dyn Sectors, s0: &[u8]) -> Result<MbrTable, String> {
     let total = d.total_lba();
     let mut parts = Vec::new();
     let mut ext: Option<(u64, u64)> = None;
-    for i in 0..4 {
+    let mut slots = [None; 4];
+    for (i, slot) in slots.iter_mut().enumerate() {
         let e = raw_entry(s0, 446 + 16 * i);
         if e.ptype == 0 {
             continue; // an unused slot's other bytes are ignored, like Windows
@@ -206,6 +221,7 @@ fn parse_mbr(d: &dyn Sectors, s0: &[u8]) -> Result<MbrTable, String> {
         if e.lba == 0 || e.count == 0 || e.lba + e.count > total {
             return Err(format!("partition entry {} (type 0x{:02x}) is outside the disk", i + 1, e.ptype));
         }
+        *slot = Some(MbrSlot { ptype: e.ptype, boot: e.boot_flag == 0x80 });
         if matches!(e.ptype, 0x05 | 0x0F) {
             if ext.is_some() {
                 return Err("more than one extended partition".into());
@@ -220,6 +236,8 @@ fn parse_mbr(d: &dyn Sectors, s0: &[u8]) -> Result<MbrTable, String> {
                 gpt_type: Guid([0; 16]),
                 logical: false,
                 boot: e.boot_flag == 0x80,
+                slot: Some(i),
+                ebr: None,
             });
         }
     }
@@ -272,6 +290,8 @@ fn parse_mbr(d: &dyn Sectors, s0: &[u8]) -> Result<MbrTable, String> {
                     gpt_type: Guid([0; 16]),
                     logical: true,
                     boot: e0.boot_flag == 0x80,
+                    slot: None,
+                    ebr: Some(cur),
                 });
             }
             if e1.ptype == 0 {
@@ -292,7 +312,7 @@ fn parse_mbr(d: &dyn Sectors, s0: &[u8]) -> Result<MbrTable, String> {
     for (i, p) in parts.iter_mut().enumerate() {
         p.number = i as u32 + 1;
     }
-    Ok(MbrTable { signature: u32_at(s0, 440), parts, ebr_lbas, extended: ext })
+    Ok(MbrTable { signature: u32_at(s0, 440), slots, parts, ebr_lbas, extended: ext })
 }
 
 /// Read a GPT — primary first, then the backup (Windows recovers from the
@@ -326,6 +346,144 @@ pub fn inspect(d: &dyn Sectors) -> Result<Table, String> {
         return Ok(Table::Gpt(GptTable { disk_guid, parts }));
     }
     Ok(Table::Mbr(parse_mbr(d, &s0)?))
+}
+
+/// --- MBR attribute edits (issue #87) ----------------------------------------
+///
+/// `set-type` rewrites one entry's type byte; `set-attr --active` rewrites the
+/// MBR slots' boot flags (one primary on, every other primary off — BIOS boots
+/// at most one). Both are single-sector writes that keep every other byte of
+/// the table — signature, positions, lengths and the EBR links — so the write
+/// is checked by patching a copy of the sector as read, comparing the read-back
+/// byte-for-byte, and re-parsing the table for `same_geometry`.
+///
+/// Where a partition's table entry sits: (sector LBA, offset of the 16-byte
+/// entry inside the sector). A primary lives in LBA 0 (its `slot`); a
+/// logical's entry is slot 0 of its EBR.
+pub fn entry_loc(p: &Part) -> Result<(u64, usize), String> {
+    if p.logical {
+        let ebr = p.ebr.ok_or("internal: a logical partition without an EBR")?;
+        Ok((ebr, 446))
+    } else {
+        let slot = p.slot.ok_or("internal: a primary without an MBR slot")?;
+        Ok((0, 446 + 16 * slot))
+    }
+}
+
+/// The MBR types that head a logical-partition chain rather than holding data.
+/// (0x85 is the Linux flavour; parse_mbr reads it as a plain entry, but no
+/// command may retag it either.)
+pub fn is_extended_type(t: u8) -> bool {
+    matches!(t, 0x05 | 0x0F | 0x85)
+}
+
+/// One planned MBR attribute write: byte edits inside sector `lba`.
+#[derive(Debug)]
+pub struct MbrAttr {
+    /// the sector to patch — LBA 0 for primaries and every --active change,
+    /// the EBR's LBA for a logical's type
+    pub lba: u64,
+    /// (byte offset, new value) inside the sector; empty means nothing to do
+    pub edits: Vec<(usize, u8)>,
+    /// the LBA-0 slots an --active on also turns off — named in the plan
+    pub cleared: Vec<usize>,
+}
+
+impl MbrAttr {
+    /// whether the write changes anything on disk
+    pub fn changed(&self) -> bool {
+        !self.edits.is_empty()
+    }
+}
+
+/// `sec` with `edits` applied — the image the write must produce, and what the
+/// read-back is compared against byte-for-byte: every byte the plan did not
+/// name is preserved by construction (signature, positions, lengths, links).
+pub fn patch(sec: &[u8], edits: &[(usize, u8)]) -> Vec<u8> {
+    let mut v = sec.to_vec();
+    for &(off, val) in edits {
+        v[off] = val;
+    }
+    v
+}
+
+/// The geometry that must not move under an attribute write: the signature,
+/// the extended container's range, the EBR chain and every partition's
+/// position + length. Type bytes and boot flags are excluded — the write
+/// itself changes them.
+pub fn same_geometry(a: &MbrTable, b: &MbrTable) -> bool {
+    a.signature == b.signature
+        && a.extended == b.extended
+        && a.ebr_lbas == b.ebr_lbas
+        && a.parts.iter().map(|p| (p.start_lba, p.len_lba)).eq(b.parts.iter().map(|p| (p.start_lba, p.len_lba)))
+}
+
+/// The table exactly as the plan read it — the stricter pre-write check, so a
+/// concurrent change between the plan and the write is caught (fail closed).
+pub fn same_table(a: &MbrTable, b: &MbrTable) -> bool {
+    same_geometry(a, b) && a.slots == b.slots && a.parts == b.parts
+}
+
+/// A basic MBR disk only: a dynamic (LDM) or Storage Spaces entry anywhere in
+/// the four slots refuses both commands — its volumes are described by
+/// metadata this table does not carry.
+fn check_mbr_disk(m: &MbrTable) -> Result<(), String> {
+    for s in m.slots.iter().flatten() {
+        if let Some((_, why)) = support::foreign(support::PartType::Mbr(s.ptype)) {
+            return Err(format!("the disk carries a 0x{:02x} entry: {why}", s.ptype));
+        }
+    }
+    Ok(())
+}
+
+/// `set-type` on an MBR disk: patch the entry's type byte. The extended
+/// container itself is refused before this (it is not in `parts`); a type that
+/// would head a chain, empty the slot, or mark the disk dynamic is refused
+/// here.
+pub fn mbr_type_write(m: &MbrTable, p: &Part, to: u8) -> Result<MbrAttr, String> {
+    check_mbr_disk(m)?;
+    if to == 0 {
+        return Err("type 0x00 marks an empty MBR slot: it is not a usable type".into());
+    }
+    if is_extended_type(to) {
+        return Err("an extended-container type heads a logical chain: it cannot be set on a data partition".into());
+    }
+    if to == support::MBR_LDM {
+        return Err("type 0x42 marks a dynamic (LDM) disk: refusing".into());
+    }
+    if is_extended_type(p.mbr_type) {
+        return Err("the extended container anchors the logical chain: its type cannot change".into());
+    }
+    let (lba, off) = entry_loc(p)?;
+    let edits = if p.mbr_type == to { Vec::new() } else { vec![(off + 4, to)] };
+    Ok(MbrAttr { lba, edits, cleared: Vec::new() })
+}
+
+/// `set-attr --active` on an MBR primary: the four slots' boot flags after the
+/// write — the target `on`, every other slot `off`. A logical partition has no
+/// active flag in the BIOS sense and is refused.
+pub fn mbr_active_write(m: &MbrTable, p: &Part, on: bool) -> Result<MbrAttr, String> {
+    check_mbr_disk(m)?;
+    if p.logical {
+        return Err("a logical partition cannot be marked active".into());
+    }
+    let slot = p.slot.ok_or("internal: a primary without an MBR slot")?;
+    let mut edits = Vec::new();
+    let mut cleared = Vec::new();
+    for (i, s) in m.slots.iter().enumerate() {
+        let Some(s) = s else { continue };
+        // `on` also clears every other flag (BIOS boots at most one primary);
+        // `off` touches only the target — clearing an unrelated active flag
+        // could unboot a real boot partition
+        let want = if on { i == slot } else { i != slot && s.boot };
+        if s.boot != want {
+            edits.push((446 + 16 * i, if want { 0x80 } else { 0x00 }));
+        }
+        if on && i != slot && s.boot {
+            cleared.push(i);
+        }
+    }
+    Ok(MbrAttr { lba: 0, edits, cleared })
 }
 
 /// MBR type byte -> GPT type GUID. None when no safe mapping exists.
@@ -496,6 +654,8 @@ fn already_gpt(g: GptTable) -> Plan {
             gpt_type: e.ptype,
             logical: false,
             boot: false,
+            slot: None,
+            ebr: None,
         })
         .collect();
     Plan {
@@ -713,6 +873,8 @@ fn plan_to_mbr(g: GptTable, d: &dyn Sectors) -> Result<Plan, String> {
             gpt_type: e.ptype,
             logical: false,
             boot: false,
+            slot: None,
+            ebr: None,
         };
         if e.ptype == guid::MOVING {
             checks.push(Check::new(
@@ -921,4 +1083,268 @@ pub fn plan_lines(p: &Plan, ss: u64) -> String {
         );
     }
     s
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::RefCell;
+
+    struct MemDisk {
+        secs: RefCell<Vec<Vec<u8>>>,
+    }
+
+    impl Sectors for MemDisk {
+        fn sector_size(&self) -> u64 {
+            512
+        }
+        fn total_lba(&self) -> u64 {
+            self.secs.borrow().len() as u64
+        }
+        fn read_at(&self, lba: u64, buf: &mut [u8]) -> Result<(), String> {
+            let secs = self.secs.borrow();
+            let s = secs.get(lba as usize).ok_or("read past the disk")?;
+            buf.copy_from_slice(&s[..buf.len()]);
+            Ok(())
+        }
+        fn write_at(&self, lba: u64, buf: &[u8]) -> Result<(), String> {
+            let mut secs = self.secs.borrow_mut();
+            let s = secs.get_mut(lba as usize).ok_or("write past the disk")?;
+            s[..buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+    }
+
+    /// LBA 0: signature 0x55AA + a disk signature + the 16-byte slots given as
+    /// (type, lba, count, boot).
+    fn mbr_sector(entries: &[(u8, u32, u32, bool)]) -> Vec<u8> {
+        let mut s = vec![0u8; 512];
+        s[510] = 0x55;
+        s[511] = 0xAA;
+        s[440..444].copy_from_slice(&0x1122_3344u32.to_le_bytes());
+        for (i, &(t, lba, cnt, boot)) in entries.iter().enumerate() {
+            let o = 446 + 16 * i;
+            s[o] = if boot { 0x80 } else { 0 };
+            s[o + 4] = t;
+            s[o + 8..o + 12].copy_from_slice(&lba.to_le_bytes());
+            s[o + 12..o + 16].copy_from_slice(&cnt.to_le_bytes());
+        }
+        s
+    }
+
+    /// An EBR: entry 0 describes a logical (lba relative to this EBR), entry 1
+    /// links the next EBR (lba relative to the container start).
+    fn ebr_sector(e0: (u8, u32, u32), e1: Option<(u8, u32)>) -> Vec<u8> {
+        let mut s = vec![0u8; 512];
+        s[510] = 0x55;
+        s[511] = 0xAA;
+        let (t, lba, cnt) = e0;
+        s[446 + 4] = t;
+        s[454..458].copy_from_slice(&lba.to_le_bytes());
+        s[458..462].copy_from_slice(&cnt.to_le_bytes());
+        if let Some((t, lba)) = e1 {
+            s[462 + 4] = t;
+            s[470..474].copy_from_slice(&lba.to_le_bytes());
+            s[474..478].copy_from_slice(&1000u32.to_le_bytes());
+        }
+        s
+    }
+
+    /// primary(0x07, active) | extended(0x0F) with two logicals | primary(0x0B)
+    fn mbr_disk() -> (MemDisk, MbrTable) {
+        let mut secs = vec![vec![0u8; 512]; 4096];
+        secs[0] = mbr_sector(&[(0x07, 2048, 400, true), (0x0B, 3000, 500, false), (0x0F, 100, 1000, false)]);
+        secs[100] = ebr_sector((0x07, 64, 200), Some((0x05, 500)));
+        secs[600] = ebr_sector((0x0B, 64, 200), None);
+        let d = MemDisk { secs: RefCell::new(secs) };
+        let Table::Mbr(m) = inspect(&d).unwrap() else { panic!("not MBR") };
+        (d, m)
+    }
+
+    fn at(m: &MbrTable, start: u64) -> &Part {
+        m.parts.iter().find(|p| p.start_lba == start).unwrap()
+    }
+
+    #[test]
+    fn mbr_type_parse() {
+        use crate::attr::parse_mbr_type as p;
+        assert_eq!(p("0x07"), Some(0x07));
+        assert_eq!(p("0X83"), Some(0x83));
+        assert_eq!(p("0b"), Some(0x0B));
+        assert_eq!(p("data"), Some(0x07));
+        assert_eq!(p("esp"), Some(0xEF));
+        assert_eq!(p("efi"), Some(0xEF));
+        assert_eq!(p("recovery"), Some(0x27));
+        assert_eq!(p("recov"), Some(0x27));
+        assert_eq!(p("0x00"), Some(0x00)); // parses; the write refuses it
+        assert_eq!(p("msr"), None);
+        assert_eq!(p("0x100"), None);
+        assert_eq!(p("zz"), None);
+        assert_eq!(p(""), None);
+        assert_eq!(p("ebd0a0a2-b9e5-4433-87c0-68b6b72699c7"), None);
+    }
+
+    #[test]
+    fn mbr_parse_slots_and_ebr() {
+        let (_d, m) = mbr_disk();
+        assert_eq!(m.signature, 0x1122_3344);
+        assert_eq!(m.slots[0], Some(MbrSlot { ptype: 0x07, boot: true }));
+        assert_eq!(m.slots[1], Some(MbrSlot { ptype: 0x0B, boot: false }));
+        assert_eq!(m.slots[2], Some(MbrSlot { ptype: 0x0F, boot: false }));
+        assert_eq!(m.slots[3], None);
+        assert_eq!(m.extended, Some((100, 1000)));
+        assert_eq!(m.parts.len(), 4);
+        let p1 = at(&m, 2048);
+        assert_eq!((p1.slot, p1.ebr, p1.boot, p1.logical), (Some(0), None, true, false));
+        let l1 = at(&m, 164);
+        assert_eq!((l1.slot, l1.ebr, l1.logical), (None, Some(100), true));
+        let l2 = at(&m, 664);
+        assert_eq!(l2.ebr, Some(600));
+        assert_eq!(m.ebr_lbas, vec![100, 600]);
+    }
+
+    #[test]
+    fn mbr_type_write_plans() {
+        let (_d, m) = mbr_disk();
+        // primary: one byte in LBA 0 at slot 0's type field
+        let w = mbr_type_write(&m, at(&m, 2048), 0x0B).unwrap();
+        assert_eq!(w.lba, 0);
+        assert_eq!(w.edits, vec![(446 + 4, 0x0B)]);
+        assert!(w.changed());
+        // second primary sits in slot 1
+        let w = mbr_type_write(&m, at(&m, 3000), 0x83).unwrap();
+        assert_eq!(w.edits, vec![(446 + 16 + 4, 0x83)]);
+        // a logical's type byte lives in its EBR, not LBA 0
+        let w = mbr_type_write(&m, at(&m, 164), 0x0C).unwrap();
+        assert_eq!(w.lba, 100);
+        assert_eq!(w.edits, vec![(446 + 4, 0x0C)]);
+        // same type -> nothing to do
+        let w = mbr_type_write(&m, at(&m, 2048), 0x07).unwrap();
+        assert!(!w.changed());
+    }
+
+    #[test]
+    fn mbr_type_write_refusals() {
+        let (_d, m) = mbr_disk();
+        assert!(mbr_type_write(&m, at(&m, 2048), 0x00).unwrap_err().contains("empty"));
+        for t in [0x05u8, 0x0F, 0x85] {
+            assert!(mbr_type_write(&m, at(&m, 2048), t).unwrap_err().contains("extended"), "type {t:#x}");
+        }
+        assert!(mbr_type_write(&m, at(&m, 2048), 0x42).unwrap_err().contains("dynamic"));
+        // an entry already typed as a container cannot be retagged
+        let mut secs = vec![vec![0u8; 512]; 4096];
+        secs[0] = mbr_sector(&[(0x07, 2048, 400, false), (0x85, 3000, 500, false)]);
+        let d = MemDisk { secs: RefCell::new(secs) };
+        let Table::Mbr(linux) = inspect(&d).unwrap() else { panic!() };
+        let p = linux.parts.iter().find(|p| p.mbr_type == 0x85).unwrap();
+        assert!(mbr_type_write(&linux, p, 0x07).unwrap_err().contains("container"));
+        // a dynamic disk refuses everything
+        let mut secs = vec![vec![0u8; 512]; 4096];
+        secs[0] = mbr_sector(&[(0x42, 2048, 400, false), (0x07, 3000, 500, false)]);
+        let d = MemDisk { secs: RefCell::new(secs) };
+        let Table::Mbr(ldm) = inspect(&d).unwrap() else { panic!() };
+        let p = ldm.parts.iter().find(|p| p.mbr_type == 0x07).unwrap();
+        assert!(mbr_type_write(&ldm, p, 0x0B).unwrap_err().contains("not supported"));
+        assert!(mbr_active_write(&ldm, p, true).unwrap_err().contains("not supported"));
+    }
+
+    #[test]
+    fn mbr_active_write_plans() {
+        let (_d, m) = mbr_disk();
+        // turning slot 1 on clears slot 0 — the whole plan lands in LBA 0
+        let w = mbr_active_write(&m, at(&m, 3000), true).unwrap();
+        assert_eq!(w.lba, 0);
+        assert_eq!(w.edits, vec![(446, 0x00), (446 + 16, 0x80)]);
+        assert_eq!(w.cleared, vec![0]);
+        // clearing the already-active slot touches just its byte
+        let w = mbr_active_write(&m, at(&m, 2048), false).unwrap();
+        assert_eq!(w.edits, vec![(446, 0x00)]);
+        assert!(w.cleared.is_empty());
+        // inactive -> off is a no-op; the active target -> on is too
+        assert!(!mbr_active_write(&m, at(&m, 3000), false).unwrap().changed());
+        let w = mbr_active_write(&m, at(&m, 2048), true).unwrap();
+        assert!(!w.changed());
+        // a logical has no active flag
+        assert!(mbr_active_write(&m, at(&m, 164), true).unwrap_err().contains("logical"));
+    }
+
+    #[test]
+    fn mbr_active_on_also_clears_a_stale_second_flag() {
+        // two slots marked active (broken but parseable): `on` still normalises
+        let mut secs = vec![vec![0u8; 512]; 4096];
+        secs[0] = mbr_sector(&[(0x07, 2048, 400, true), (0x0B, 3000, 500, true)]);
+        let d = MemDisk { secs: RefCell::new(secs) };
+        let Table::Mbr(m) = inspect(&d).unwrap() else { panic!() };
+        let w = mbr_active_write(&m, at(&m, 2048), true).unwrap();
+        assert_eq!(w.edits, vec![(446 + 16, 0x00)]);
+        assert_eq!(w.cleared, vec![1]);
+    }
+
+    #[test]
+    fn inspect_refusals() {
+        // no 0x55AA -> foreign
+        let d = MemDisk { secs: RefCell::new(vec![vec![0u8; 512]; 64]) };
+        assert!(matches!(inspect(&d), Ok(Table::Foreign(_))));
+        // 0xEE first entry but no GPT -> the protective-MBR error
+        let mut secs = vec![vec![0u8; 512]; 64];
+        let mut s0 = mbr_sector(&[(0xEE, 1, 63, false)]);
+        s0[440..444].copy_from_slice(&0u32.to_le_bytes());
+        secs[0] = s0;
+        let d = MemDisk { secs: RefCell::new(secs) };
+        assert!(inspect(&d).unwrap_err().contains("claims GPT"));
+        // a bad boot flag fails the parse
+        let mut secs = vec![vec![0u8; 512]; 64];
+        let mut s0 = mbr_sector(&[(0x07, 8, 40, false)]);
+        s0[446] = 0x55;
+        secs[0] = s0;
+        let d = MemDisk { secs: RefCell::new(secs) };
+        assert!(inspect(&d).unwrap_err().contains("bad boot flag"));
+        // an entry running past the disk end
+        let mut secs = vec![vec![0u8; 512]; 64];
+        secs[0] = mbr_sector(&[(0x07, 60, 40, false)]);
+        let d = MemDisk { secs: RefCell::new(secs) };
+        assert!(inspect(&d).unwrap_err().contains("outside the disk"));
+    }
+
+    #[test]
+    fn geometry_and_table_equality() {
+        let (_d, m) = mbr_disk();
+        let mut other = mbr_disk().1;
+        assert!(same_table(&m, &other));
+        // a type byte or a boot flag moves: same geometry, different table
+        other.parts[0].mbr_type = 0x0B;
+        assert!(same_geometry(&m, &other));
+        assert!(!same_table(&m, &other));
+        other.slots[1].as_mut().unwrap().boot = true;
+        assert!(same_geometry(&m, &other));
+        assert!(!same_table(&m, &other));
+        // a moved partition changes the geometry
+        other.parts[0].start_lba += 8;
+        assert!(!same_geometry(&m, &other));
+        let mut sig = mbr_disk().1;
+        sig.signature = 0;
+        assert!(!same_geometry(&m, &sig));
+    }
+
+    #[test]
+    fn patch_then_reparse_shows_the_edit() {
+        let (d, m) = mbr_disk();
+        // set-type 0x0B on the second primary + active on it: patch LBA 0,
+        // write it back, re-parse — the change shows, geometry does not move
+        let p = at(&m, 3000);
+        let w1 = mbr_type_write(&m, p, 0x83).unwrap();
+        let w2 = mbr_active_write(&m, p, true).unwrap();
+        let mut sec = d.sector(0).unwrap();
+        for w in [&w1, &w2] {
+            sec = patch(&sec, &w.edits);
+        }
+        d.write_at(0, &sec).unwrap();
+        let Table::Mbr(after) = inspect(&d).unwrap() else { panic!() };
+        assert!(same_geometry(&m, &after));
+        let p2 = after.parts.iter().find(|p| p.start_lba == 3000).unwrap();
+        assert_eq!(p2.mbr_type, 0x83);
+        assert!(p2.boot);
+        assert!(!after.parts.iter().find(|p| p.start_lba == 2048).unwrap().boot);
+        assert_eq!(after.signature, m.signature);
+    }
 }

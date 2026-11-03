@@ -64,6 +64,42 @@ pub fn parse_type(s: &str) -> Option<Guid> {
     }
 }
 
+/// The `--type` argument of `set-type` on an MBR disk: a hex byte
+/// (`0x07` NTFS/exFAT, `0x0B`/`0x0C` FAT32, `0x06`/`0x0E` FAT16, `0x83` Linux…)
+/// or an alias — `data` = 0x07, `esp` = 0xEF, `recovery` = 0x27. A bare `0x00`
+/// parses (the write-side refuses it: it means an empty slot, not a type).
+pub fn parse_mbr_type(s: &str) -> Option<u8> {
+    match s.to_ascii_lowercase().as_str() {
+        "data" => Some(0x07),
+        "recovery" | "recov" => Some(0x27),
+        "esp" | "efi" => Some(0xEF),
+        t => {
+            let t = t.strip_prefix("0x").unwrap_or(t);
+            if t.is_empty() || t.len() > 2 {
+                return None;
+            }
+            u8::from_str_radix(t, 16).ok()
+        }
+    }
+}
+
+/// What an MBR type byte is usually called, for plan lines.
+pub fn mbr_type_name(t: u8) -> &'static str {
+    match t {
+        0x00 => "empty",
+        0x05 | 0x0F | 0x85 => "extended",
+        0x06 | 0x0E => "fat16",
+        0x07 => "ntfs",
+        0x0B | 0x0C => "fat32",
+        0x27 => "recovery",
+        0x42 => "ldm",
+        0x82 => "linux-swap",
+        0x83 => "linux",
+        0xEF => "esp",
+        _ => "unknown",
+    }
+}
+
 /// How protected a partition is against a type/attribute change.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Guard {

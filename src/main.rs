@@ -187,10 +187,10 @@ fn main() {
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove label <disk#> <partition#> <label> \
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
-                 partmove set-type <disk#> <partition#> --type <data|recovery|esp|msr|GUID> \
+                 partmove set-type <disk#> <partition#> --type <data|recovery|esp|msr|GUID|0xHH> \
                  [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove set-attr <disk#> <partition#> [--hidden on|off] [--read-only on|off] \
-                 [--no-automount on|off] [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 [--no-automount on|off] [--active on|off] [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove pagefile [--off <drive>]... [--apply] [--json] [--yes] [--log <file>]\n\
                  partmove hibernate [--off] [--apply] [--json] [--yes] [--log <file>]\n\
                  partmove shadows [--delete <volume>]... [--apply] [--json] [--yes] [--log <file>]\n\
@@ -326,7 +326,7 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             }
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
             | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount" | "--pick"
-            | "--dir" | "--iso" | "--out" | "--cluster" | "--stage" | "--part") =>
+            | "--dir" | "--iso" | "--out" | "--cluster" | "--stage" | "--part" | "--active") =>
             {
                 let v = args.get(i + 1).ok_or(format!("{k} needs a value"))?.clone();
                 match k {
@@ -3004,22 +3004,33 @@ fn check_attr_guard(disk: u32, pnum: u32, start: u64, cur: guid::Guid, o: &Opts,
     }
 }
 
-/// `set-type`: rewrite a partition's GPT type GUID in a single layout update
-/// (the same path `move` retags through, with the same read-back check).
+/// `set-type`: rewrite a partition's type — the GPT type GUID on a GPT disk
+/// (the same path `move` retags through, with the same read-back check), or
+/// the MBR type byte on an MBR disk (one patched sector, read-back verified).
 fn cmd_set_type(args: &[String]) -> Result<(), String> {
-    let (o, kv, disk, pnum) = attr_head(args, 2, "need <disk#> <partition#> --type <data|recovery|esp|msr|GUID>")?;
-    let new_t = match kv.iter().find(|(k, _)| k == "--type") {
-        Some((_, v)) => attr::parse_type(v).ok_or_else(|| format!("bad --type {v:?}"))?,
-        None => return Err("need --type <data|recovery|esp|msr|GUID>".into()),
+    let (o, kv, disk, pnum) = attr_head(args, 2, "need <disk#> <partition#> --type <data|recovery|esp|msr|GUID|0xHH>")?;
+    let tstr = match kv.iter().find(|(k, _)| k == "--type") {
+        Some((_, v)) => v.clone(),
+        None => return Err("need --type <data|recovery|esp|msr|GUID|0xHH>".into()),
     };
+    let d = Disk::open(disk, false)?;
+    match d.full_layout()?.style as i32 {
+        PARTITION_STYLE_MBR => cmd_set_type_mbr(&d, disk, pnum, &tstr, &o),
+        PARTITION_STYLE_GPT => cmd_set_type_gpt(&d, disk, pnum, &tstr, &o),
+        _ => Err(format!("disk {disk} has no partition table")),
+    }
+}
+
+/// `set-type` on a GPT disk.
+fn cmd_set_type_gpt(d: &Disk, disk: u32, pnum: u32, tstr: &str, o: &Opts) -> Result<(), String> {
+    let new_t = attr::parse_type(tstr).ok_or_else(|| format!("bad --type {tstr:?}"))?;
     if new_t == guid::MOVING {
         return Err(format!("{} is reserved for partitions mid-move", guid::MOVING));
     }
-    let d = Disk::open(disk, false)?;
     let l = d.layout()?;
     let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?;
     let cur = p.ptype;
-    check_attr_guard(disk, pnum, p.start, cur, &o, "type")?;
+    check_attr_guard(disk, pnum, p.start, cur, o, "type")?;
     let changed = new_t != cur;
     let plan = format!("set-type: disk {disk} partition #{pnum} {} ({cur}) -> {} ({new_t})", cur.type_name(), new_t.type_name());
     let id = d.identity();
@@ -3035,18 +3046,147 @@ fn cmd_set_type(args: &[String]) -> Result<(), String> {
         print!("{}", id.render("target"));
     }
     let (start, pid) = (p.start, p.id);
-    attr_tail(&o, "set_type", &id, &plan, changed, move || {
+    attr_tail(o, "set_type", &id, &plan, changed, move || {
         let dw = Disk::open(disk, true)?;
         Dev::set_part(&dw, &pid, start, new_t)
     })
 }
 
-/// `set-attr`: set or clear the GPT attribute bits a basic data partition knows
-/// (hidden / read-only / no-automount — bits 62/60/63). Every other bit is kept
-/// as it is, so a recovery partition's 0x8000000000000001 stays intact.
+/// `set-type` on an MBR disk: patch the entry's type byte in its table sector —
+/// LBA 0 for a primary, its EBR for a logical — as a single write, verified by
+/// re-reading the sector and re-parsing the table (`apply_mbr_write`).
+fn cmd_set_type_mbr(d: &Disk, disk: u32, pnum: u32, tstr: &str, o: &Opts) -> Result<(), String> {
+    let new_t = attr::parse_mbr_type(tstr)
+        .ok_or_else(|| format!("bad --type {tstr:?} for an MBR disk (a hex byte like 0x07, or data|esp|recovery)"))?;
+    let convert::Table::Mbr(m) = convert::inspect(d)? else {
+        return Err(format!("disk {disk} does not read as a basic MBR disk"));
+    };
+    let (fl, part) = find_mbr_part(
+        d,
+        &m,
+        pnum,
+        format!("partition #{pnum} is the extended container: changing its type would orphan the logical partitions"),
+    )?;
+    let rp = fl.parts.iter().find(|q| q.number == pnum).unwrap();
+    check_mbr_type_guard(disk, pnum, rp.start, part.mbr_type, o)?;
+    let plan = convert::mbr_type_write(&m, part, new_t)?;
+    let cur = part.mbr_type;
+    let changed = plan.changed();
+    // BitLocker is a warning, not a refusal — the byte changes how Windows
+    // lists the volume, not the data
+    let mut boot = [0u8; 512];
+    let warn = if Dev::read_at(d, rp.start, &mut boot).is_ok() && bitlocker::is_encrypted(&boot) {
+        "the volume is BitLocker-encrypted: the type byte changes how Windows lists it, not the data"
+    } else {
+        ""
+    };
+    let plan_txt = format!(
+        "set-type: disk {disk} partition #{pnum} 0x{cur:02x} ({}) -> 0x{new_t:02x} ({})",
+        attr::mbr_type_name(cur),
+        attr::mbr_type_name(new_t)
+    );
+    let id = d.identity();
+    if json::enabled() {
+        json::emit(&json::attr_plan("set_type", disk, pnum, &rp.id, &id, o.apply, changed, |f| {
+            f.str("table", "mbr")
+                .str("from_type", &format!("0x{cur:02x}"))
+                .str("to_type", &format!("0x{new_t:02x}"))
+                .str("from_name", attr::mbr_type_name(cur))
+                .str("to_name", attr::mbr_type_name(new_t));
+            if !warn.is_empty() {
+                f.str("warning", warn);
+            }
+        }));
+    } else {
+        println!("{plan_txt}");
+        if !warn.is_empty() {
+            println!("warning: {warn}");
+        }
+        print!("{}", id.render("target"));
+    }
+    attr_tail(o, "set_type", &id, &plan_txt, changed, move || {
+        let dw = Disk::open(disk, true)?;
+        apply_mbr_write(&dw, &m, &plan)
+    })
+}
+
+/// The MBR counterpart of `check_attr_guard`: the running Windows' own
+/// partition is never retyped; an ESP-type (0xEF) partition or a recovery
+/// partition (0x27) on the system disk needs --force-system.
+fn check_mbr_type_guard(disk: u32, pnum: u32, start: u64, cur: u8, o: &Opts) -> Result<(), String> {
+    if win::system_partition() == Some((disk, start)) {
+        return Err(format!("partition #{pnum} holds the running Windows: its type is never changed"));
+    }
+    let sys_recovery = win::system_disk().ok() == Some(disk) && cur == 0x27;
+    if (cur == 0xEF || sys_recovery) && !o.force_system {
+        return Err(format!(
+            "partition #{pnum} is {}: changing the type of boot machinery or the system's recovery partition needs --force-system",
+            attr::mbr_type_name(cur)
+        ));
+    }
+    Ok(())
+}
+
+/// Map a Windows partition number on an MBR disk to its drive-layout row and
+/// its parsed table part. The extended container — Windows numbers it like a
+/// partition — is not in `m.parts`; naming it refuses with `container_err`,
+/// since touching its entry would orphan the logical chain.
+fn find_mbr_part<'m>(
+    d: &Disk,
+    m: &'m convert::MbrTable,
+    pnum: u32,
+    container_err: String,
+) -> Result<(win::RawLayout, &'m convert::Part), String> {
+    let fl = d.full_layout()?;
+    let ss = d.sector_size as u64;
+    let rp = fl.parts.iter().find(|p| p.number == pnum).ok_or(format!("partition {pnum} not found"))?;
+    if let Some((es, el)) = m.extended
+        && es * ss == rp.start
+        && el * ss == rp.length
+    {
+        return Err(container_err);
+    }
+    let p = m
+        .parts
+        .iter()
+        .find(|p| p.start_lba == rp.start / ss && p.len_lba == rp.length / ss)
+        .ok_or("the MBR table and the Windows partition list disagree; re-run")?;
+    Ok((fl, p))
+}
+
+/// Patch `plan.edits` into sector `plan.lba` of an MBR disk, with the
+/// before/after invariants the MBR attribute commands promise: the table must
+/// still equal the plan's parse (fail closed on a concurrent change), the
+/// read-back sector must match the patched image byte-for-byte — signature,
+/// positions, lengths and EBR links are preserved by construction — and the
+/// re-parsed table must keep the same geometry.
+fn apply_mbr_write(d: &Disk, before: &convert::MbrTable, plan: &convert::MbrAttr) -> Result<(), String> {
+    let convert::Table::Mbr(now) = convert::inspect(d)? else {
+        return Err("the disk no longer reads as MBR".into());
+    };
+    if !convert::same_table(&now, before) {
+        return Err("the partition table changed since the plan was made; re-run".into());
+    }
+    let cur = convert::Sectors::sector(d, plan.lba)?;
+    let want = convert::patch(&cur, &plan.edits);
+    convert::Sectors::write_at(d, plan.lba, &want)?;
+    d.refresh();
+    if convert::Sectors::sector(d, plan.lba)? != want {
+        return Err("the sector read back differs from what was written".into());
+    }
+    match convert::inspect(d)? {
+        convert::Table::Mbr(after) if convert::same_geometry(before, &after) => Ok(()),
+        _ => Err("the write moved the table (signature/positions/lengths): the disk needs checking".into()),
+    }
+}
+
+/// `set-attr`: set or clear attribute flags — the GPT bits a basic data
+/// partition knows (hidden / read-only / no-automount — bits 62/60/63; every
+/// other bit is kept, so a recovery partition's 0x8000000000000001 stays
+/// intact) or, on an MBR disk, the active boot flag (`--active on|off`).
 fn cmd_set_attr(args: &[String]) -> Result<(), String> {
     let (o, kv, disk, pnum) =
-        attr_head(args, 2, "need <disk#> <partition#> [--hidden on|off] [--read-only on|off] [--no-automount on|off]")?;
+        attr_head(args, 2, "need <disk#> <partition#> [--hidden on|off] [--read-only on|off] [--no-automount on|off] [--active on|off]")?;
     let mut changes: Vec<(&'static str, u64, bool)> = Vec::new();
     for (k, flag, bit) in [
         ("--hidden", "hidden", guid::ATTR_HIDDEN),
@@ -3058,14 +3198,38 @@ fn cmd_set_attr(args: &[String]) -> Result<(), String> {
             changes.push((flag, bit, on));
         }
     }
-    if changes.is_empty() {
-        return Err("nothing to change: give at least one of --hidden/--read-only/--no-automount".into());
+    let active = kv
+        .iter()
+        .find(|(k, _)| k == "--active")
+        .map(|(_, v)| attr::parse_on_off(v).ok_or_else(|| format!("bad --active value {v:?} (want on|off)")))
+        .transpose()?;
+    if changes.is_empty() && active.is_none() {
+        return Err("nothing to change: give at least one of --hidden/--read-only/--no-automount/--active".into());
     }
     let d = Disk::open(disk, false)?;
+    match d.full_layout()?.style as i32 {
+        PARTITION_STYLE_MBR => {
+            if !changes.is_empty() {
+                return Err("hidden/read-only/no-automount are GPT attribute bits; an MBR disk takes only --active".into());
+            }
+            cmd_set_attr_mbr(&d, disk, pnum, active.unwrap(), &o)
+        }
+        PARTITION_STYLE_GPT => {
+            if active.is_some() {
+                return Err("--active is an MBR boot flag; GPT partitions have no active flag".into());
+            }
+            cmd_set_attr_gpt(&d, disk, pnum, changes, &o)
+        }
+        _ => Err(format!("disk {disk} has no partition table")),
+    }
+}
+
+/// `set-attr` on a GPT disk.
+fn cmd_set_attr_gpt(d: &Disk, disk: u32, pnum: u32, changes: Vec<(&'static str, u64, bool)>, o: &Opts) -> Result<(), String> {
     let l = d.layout()?;
     let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?;
     let cur_attrs = d.full_layout()?.parts.iter().find(|q| q.number == pnum).map(|q| q.attrs).unwrap_or(0);
-    check_attr_guard(disk, pnum, p.start, p.ptype, &o, "attributes")?;
+    check_attr_guard(disk, pnum, p.start, p.ptype, o, "attributes")?;
     let new_attrs = changes.iter().fold(cur_attrs, |a, (_, bit, on)| attr::set_bit(a, *bit, *on));
     let changed = new_attrs != cur_attrs;
     let desc = changes.iter().map(|(n, _, on)| format!("{n} {}", if *on { "on" } else { "off" })).collect::<Vec<_>>().join(", ");
@@ -3086,9 +3250,72 @@ fn cmd_set_attr(args: &[String]) -> Result<(), String> {
         print!("{}", id.render("target"));
     }
     let pid = p.id;
-    attr_tail(&o, "set_attr", &id, &plan, changed, move || {
+    attr_tail(o, "set_attr", &id, &plan, changed, move || {
         let dw = Disk::open(disk, true)?;
         dw.set_attrs(&pid, new_attrs)
+    })
+}
+
+/// `set-attr --active` on an MBR disk: the four slots' boot flags in a single
+/// LBA-0 write (the target on, every other primary off — BIOS boots at most
+/// one). The disk that runs Windows is refused outright, --allow-system-disk
+/// or not: a wrong flag makes the machine unbootable.
+fn cmd_set_attr_mbr(d: &Disk, disk: u32, pnum: u32, on: bool, o: &Opts) -> Result<(), String> {
+    if win::system_disk()? == disk {
+        return Err(format!("disk {disk} holds the running Windows: its active flags are never changed"));
+    }
+    let convert::Table::Mbr(m) = convert::inspect(d)? else {
+        return Err(format!("disk {disk} does not read as a basic MBR disk"));
+    };
+    let (fl, part) = find_mbr_part(
+        d,
+        &m,
+        pnum,
+        format!("partition #{pnum} is the extended container: it has no active flag to change"),
+    )?;
+    let plan = convert::mbr_active_write(&m, part, on)?;
+    let changed = plan.changed();
+    // name the primaries the write also clears, by their Windows numbers
+    let ss = d.sector_size as u64;
+    let clears: Vec<u32> = plan
+        .cleared
+        .iter()
+        .filter_map(|&slot| {
+            let p = m.parts.iter().find(|p| p.slot == Some(slot))?;
+            fl.parts.iter().find(|q| q.start == p.start_lba * ss).map(|q| q.number)
+        })
+        .collect();
+    let cur = part.boot;
+    let mut plan_txt = format!(
+        "set-attr: disk {disk} partition #{pnum} active {} -> {}",
+        if cur { "on" } else { "off" },
+        if on { "on" } else { "off" }
+    );
+    if !clears.is_empty() {
+        let _ = write!(
+            plan_txt,
+            "; also turns off the active flag of #{}",
+            clears.iter().map(u32::to_string).collect::<Vec<_>>().join(", #")
+        );
+    }
+    let rp = fl.parts.iter().find(|q| q.number == pnum).unwrap();
+    let id = d.identity();
+    if json::enabled() {
+        json::emit(&json::attr_plan("set_attr", disk, pnum, &rp.id, &id, o.apply, changed, |f| {
+            f.str("table", "mbr").obj("changes", |c| {
+                c.bool("active", on);
+            });
+            if !clears.is_empty() {
+                f.arr("clears_active", clears.iter().map(|&n| json::Val::Num(n as u64)).collect());
+            }
+        }));
+    } else {
+        println!("{plan_txt}");
+        print!("{}", id.render("target"));
+    }
+    attr_tail(o, "set_attr", &id, &plan_txt, changed, move || {
+        let dw = Disk::open(disk, true)?;
+        apply_mbr_write(&dw, &m, &plan)
     })
 }
 

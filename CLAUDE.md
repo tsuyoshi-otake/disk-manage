@@ -31,7 +31,14 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     the copy-then-publish order: the GPT entry is written only after the data verifies.
   - `convert.rs`: `partmove convert` (data-disk MBR <-> GPT) — MBR/EBR parsing, GPT
     building, type maps, refusal rules, and the crash-safe write order (backup GPT,
-    primary GPT, protective MBR last / real MBR first then wipe GPT remnants).
+    primary GPT, protective MBR last / real MBR first then wipe GPT remnants). The
+    MBR parse keeps every primary's slot and each logical's EBR LBA, which also
+    drives the MBR attribute commands: `mbr_type_write`/`mbr_active_write` plan a
+    `MbrAttr` (one sector, byte edits, the primary slots an `active on` clears),
+    `patch`/`same_table`/`same_geometry` are the write and its invariants.
+  - `attr.rs`: `partmove letter|label|set-type|set-attr|align-check` planning —
+    on/off parsing, GPT type names and attribute bits, `parse_mbr_type`
+    (hex byte or data/recovery/esp alias), `mbr_type_name`, the alignment math.
   - `pagefile.rs`: PagingFiles entries: which moved drives hold a pagefile (configured vs
     reboot pending) and what `partmove pagefile --off` writes. Allocate's pagefile check
     carries an `action` (pagefile_off / reboot) that the GUI offers as a button. Never run
@@ -190,6 +197,13 @@ partmove:
   unconditionally — no flag, not even --force-system/--allow-system-disk, downgrades it;
 - `recover` only ever inspects unallocated space — existing partitions' bytes are never
   read — and writes nothing without `--apply --pick`;
+- an MBR attribute write (`set-type`/`set-attr --active`) is one sector — LBA 0 for a
+  primary's type or any active-flag change, the partition's own EBR for a logical's
+  type. The table must re-parse identical before the write, the sector must read back
+  byte-exact, and the signature, every partition's position/length and the EBR chain
+  must be unchanged after. `--active on` clears the other primaries' boot flags in the
+  same write (BIOS boots at most one); the disk running Windows refuses `--active`
+  unconditionally — --allow-system-disk never downgrades it;
 - `backup` never writes to the source (it opens the disk read-only; a mounted NTFS is
   read through a VSS snapshot taken only after the gate) and writes the image to
   `<file>.tmp`, re-reads + verifies it, then renames durably;
@@ -241,6 +255,7 @@ pwsh -File tests\clone-vhdx-test.ps1          # ssdclone test.vhdx -> clone.vhdx
 pwsh -File tests\refuse-vhdx-test.ps1         # MBR / 512<->4Kn / dynamic disks refused with --apply, disks unchanged
 pwsh -File tests\partops-vhdx-test.ps1        # create -> format -> files+hashes -> delete + ESP/MSR/recovery refusals on a 4 GB VHDX
 pwsh -File tests\convert-vhdx-test.ps1        # MBR (primary + 2 logicals) -> GPT -> MBR round trip, hashes+chkdsk, --crash-after mid-write, re-run finishes
+pwsh -File tests\mbr-attr-vhdx-test.ps1       # MBR set-type (type bytes) + set-attr --active (primary exclusivity) + the refusal matrix
 pwsh -File tests\splitmerge-vhdx-test.ps1     # split 2 folders off (open-file refusal, --crash-after 4, resume) -> merge back (--crash-after 2, resume); hashes, ADS, junction, chkdsk
 pwsh -File tests\wipe-recover-vhdx-test.ps1   # 2 NTFS parts + files -> delete one -> recover --apply --pick -> hashes+chkdsk; wipe --verify the other + whole-disk wipe
 pwsh -File tests\backup-vhdx-test.ps1         # backup --compress/raw -> image-info --verify -> restore --new/--part + NTFS extend, corrupt-image refusal; disk-0 dry run only
