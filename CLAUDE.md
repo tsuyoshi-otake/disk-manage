@@ -90,7 +90,7 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     GPT entry, label, letters), and moving them back. The `kind=recluster` journal records
     the stage tally; the format step re-verifies it and refuses a damaged stage, and each
     step accepts its own result on redo (format is skipped once the cluster size took).
-  - `image.rs`: `partmove backup` / `restore` / `image-info` (#85, full images only) —
+  - `image.rs`: `partmove backup` / `restore` / `image-info` (#85) —
     the `.pmimg` format: a 128-byte header (magic `PMIMG`, version, sector size, NTFS
     geometry, source disk/partition/type GUIDs, attributes, partition length, data bytes,
     extent count), a 24-byte-per-slot extent table, the body (raw extents, or fixed
@@ -106,6 +106,23 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     and extends the remounted NTFS via `FSCTL_EXTEND_VOLUME` (the fs wants the new
     size in sectors as the input buffer — NULL comes back ERROR_INVALID_PARAMETER);
     `--new` publishes at the image's length then `Resize-Partition`s for the grow.
+    Version 2 adds a 128-byte `head2` (image id, base id + base trailer SHA-256,
+    block size/count, recorded base file name, created) and, after the body, a
+    used-block bitmap + per-block SHA-256 map over `block_size(cluster)`-sized
+    blocks (1 MiB, rounded up to the cluster size). `backup --base` verifies the
+    base, then stores only map blocks whose contents or usage changed — the base
+    is never written. `FLAG_INCR` marks an incremental; its extents are whole
+    changed blocks (uncovered ranges zeroed to match the hashed domain), while a
+    full's extents stay used-byte runs. A version-1 image stays readable and can
+    anchor a chain: `map_from_extents` re-derives its map by reading its stored
+    extents (`BlockHasher` hashes each block's whole logical content — gaps and
+    tails zero-filled — so an intra-block move is still a change). Restore walks
+    the recorded base names back to the full root (`--base` overrides the tip's
+    link only), verifies every member's trailer + `link_ok` (child's base_sha and
+    base_id vs the parent's — a v1 parent has no id, so the hash alone carries it)
+    + `same_source` (disk/partition GUIDs, length, sector size, NTFS geometry)
+    before writing, and `resolve` picks the newest member storing each block the
+    tip's map marks used.
   - `guid.rs`: GUIDs, including the `MOVING` type GUID.
   - `gpt.rs`: parse and build GPT.
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
@@ -280,6 +297,7 @@ pwsh -File tests\mbr-attr-vhdx-test.ps1       # MBR set-type (type bytes) + set-
 pwsh -File tests\splitmerge-vhdx-test.ps1     # split 2 folders off (open-file refusal, --crash-after 4, resume) -> merge back (--crash-after 2, resume); hashes, ADS, junction, chkdsk
 pwsh -File tests\wipe-recover-vhdx-test.ps1   # 2 NTFS parts + files -> delete one -> recover --apply --pick -> hashes+chkdsk; wipe --verify the other + whole-disk wipe
 pwsh -File tests\backup-vhdx-test.ps1         # backup --compress/raw -> image-info --verify -> restore --new/--part + NTFS extend, corrupt-image refusal; disk-0 dry run only
+pwsh -File tests\backup-incr-vhdx-test.ps1    # full -> incr1 -> incr2 chain restores, mid-chain corrupt/missing refusals, wrong-partition --base refusal
 pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
 ```
 The VMware test needs the Windows 11 eval ISO at `X:\Download\win11eval\` and VMware Workstation

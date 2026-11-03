@@ -380,10 +380,12 @@ sources copy raw). JSON Lines. A dry run:
 
 ## `partmove backup <disk#> <part#> --to <image-file> … --json`
 
-`partmove backup <disk#> <part#> --to <image-file> [--compress]`: one NTFS
-partition's used clusters into a `.pmimg` image file (a mounted NTFS is read
-through a VSS snapshot — the running C: included — an unmounted one through its
-raw $Bitmap). JSON Lines. A dry run:
+`partmove backup <disk#> <part#> --to <image-file> [--compress] [--base <earlier-image>]`:
+one NTFS partition's used clusters into a `.pmimg` image file (a mounted NTFS is
+read through a VSS snapshot — the running C: included — an unmounted one through
+its raw $Bitmap). With `--base` the image is a version-2 incremental: only the
+fixed-size map blocks whose contents or usage changed against the base's block
+map are stored. JSON Lines. A dry run:
 
 ```json
 {"event":"plan","op":"backup","disk":3,"partition":2,"part_id":"a1b2…",
@@ -392,19 +394,23 @@ raw $Bitmap). JSON Lines. A dry run:
  "used_bytes":20971520,"method":"NTFS via VSS, allocated clusters",
  "left_out":["pagefile.sys 1.00 GiB"],
  "checks":[{"id":"fs","status":"ok","name":"…","detail":"…","fix":"","action":null},…],
- "apply":false,"source":{"number":3,"model":"Msft Virtual Disk","…":"…"}}
+ "apply":false,"base":"X:\\full.pmimg","source":{"number":3,"model":"Msft Virtual Disk","…":"…"}}
 {"event":"dry_run"}
 ```
 
 - `file` is the image path; the run writes `<file>.tmp`, re-reads and verifies
   it, then renames it durably. `est_bytes` is the space-check estimate (header +
-  extent table + stored body + SHA-256 trailer); `used_bytes` the imaged data
-  total when the bitmap was readable.
+  extent table + stored body + the version-2 block maps + SHA-256 trailer);
+  `used_bytes` the imaged data total when the bitmap was readable. `base` is
+  the `--base` image path, present only for an incremental.
 - `method`: `NTFS via VSS, allocated clusters` | `NTFS raw bitmap, allocated
   clusters` | `raw`. `left_out` lists the files a snapshot does not freeze
   (pagefile / swapfile / hiberfil / VSS store) with a ` (zeroed)` marker.
 - `checks[]` ids: `fs` (NTFS, not MOVING), `bitlocker`, `out_on_source` (the
-  image may not live on the partition it images), `dest_space`.
+  image may not live on the partition it images), `dest_space`, `base`
+  (`--base` parses, is an image of this same partition — disk/partition GUIDs,
+  length, sector size, NTFS geometry — and is not the output file itself; the
+  apply pass re-verifies the base in full before the new link is written).
 - With `--apply`: `plan`, `vss` (mounted source only), `progress` (ssdclone
   shape — `done`/`total` are imaged bytes), then `done`
   (`{"event":"done","op":"backup","seconds":…,"bytes":…,"file":…}` — `bytes` is
@@ -412,13 +418,18 @@ raw $Bitmap). JSON Lines. A dry run:
 
 ## `partmove restore <image-file> <disk#> … --json`
 
-`partmove restore <image-file> <disk#> [--part <n> | --new] [--size <bytes>]`.
-The image's SHA-256 trailer and extent table are verified in full before any
-target byte is written — a corrupt image refuses with the target untouched. A
-dry run:
+`partmove restore <image-file> <disk#> [--part <n> | --new] [--size <bytes>]
+[--base <image>]`. The image's SHA-256 trailer and extent table are verified in
+full before any target byte is written — a corrupt image refuses with the
+target untouched. For an incremental image the recorded base names are followed
+back to the full root (`--base` overrides only the tip's own link); the whole
+chain is verified — every trailer, the id/hash link between members, and the
+source geometry match — before the first write, and each used block comes from
+the newest member storing it. A dry run:
 
 ```json
 {"event":"plan","op":"restore","file":"X:\\src.pmimg","compressed":true,
+ "incremental":true,
  "image_length":1572864000,"image_bytes":20971520,
  "src_disk_guid":"…","src_part_id":"…","type_name":"data",
  "disk":4,"mode":"new","partition":3,"part_id":"e5f6…","start":1694498816,
@@ -429,7 +440,8 @@ dry run:
 ```
 
 - `image_length` is the source partition's length recorded in the image;
-  `image_bytes` the data it carries. `mode` is `new` (a fresh GPT entry in free
+  `image_bytes` the data it carries. `incremental` is true for a version-2
+  incremental tip. `mode` is `new` (a fresh GPT entry in free
   space — `partition` is the slot it gets, `part_id` freshly minted) or `part`
   (`--part`, overwriting the existing partition `partition`; its GPT entry —
   and GUID — stays).
@@ -441,28 +453,45 @@ dry run:
 - `checks[]` ids include `size` (`--size` smaller than the image, or `--part`
   onto a smaller partition), `fit`/`slot`/`position` (new-partition placement,
   copy's rules), `guid`, `fs` (`--part` onto a non-NTFS when the image carries
-  NTFS), `volume`, `commit`, plus the delete/format protection rows for
+  NTFS), `volume`, `commit`, `chain` (an incremental tip's base chain resolves,
+  links and matches the source — the count and the oldest member's name are in
+  `detail`), plus the delete/format protection rows for
   `--part` (system/ESP/MSR/recovery/pagefile/BitLocker).
 - With `--apply`: `plan`, `progress` (restored bytes), then `done`
   (`{"event":"done","op":"restore","seconds":…}`). Same crash story as `copy`:
   a crash before the entry write leaves free-space garbage, never a
   half-published partition.
 
-## `partmove image-info <image-file> [--verify] --json`
+## `partmove image-info <image-file> [--verify] [--base <image>] --json`
 
 A single document (not events) — read-only, never touches a disk:
 
 ```json
-{"version":1,"file":"X:\\src.pmimg","image_version":1,"compressed":true,
+{"version":1,"file":"X:\\src.pmimg","image_version":2,"kind":"full",
+ "compressed":true,
  "sector_size":512,"bps":512,"cluster":4096,"total_sectors":3072000,
  "disk_guid":"…","part_guid":"…","type_guid":"ebd0a0a2-…","type_name":"data",
  "part_length":1572864000,"data_bytes":20971520,"extents":42,
- "file_len":6503132,"sha256":"…","verified":true,"verify_seconds":1}
+ "file_len":6503132,
+ "chain":[{"file":"X:\\src.pmimg","kind":"full","image_version":2,
+   "id":"…","created":1730000000,"block_size":1048576,"num_blocks":1500,
+   "used_blocks":20,"…":"…"}],
+ "sha256":"…","verified":true,"verify_seconds":1}
 ```
 
 `sha256`/`verified`/`verify_seconds` appear only with `--verify`, which walks
 the whole file — header, extent table, every compressed block chain, and the
 trailing SHA-256 — and refuses truncated, overlapping, or tampered images.
+
+`kind` is `full` or `incremental`. `chain[]` lists the members oldest first,
+tip last — for a full image it is the single member itself; an incremental
+lists every image it restores through, resolved by the recorded base names in
+the image's own folder (`--base` overrides the tip's link). Each member carries
+the head facts plus, for version 2, `id`/`created`/`block_size`/`num_blocks`/
+`used_blocks`, and for an incremental `base_name`/`base_id`/`base_sha256` — the
+link `image-info` and `restore` check. `--verify` proves every member and adds
+each one's `sha256`; `--base` on a full image, or an unresolvable or mislinked
+chain, is an error.
 
 ## `partmove split …` / `partmove merge … --json`
 
