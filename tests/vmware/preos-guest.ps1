@@ -165,6 +165,10 @@ $mode = (Get-Content "$dir\mode" -ErrorAction SilentlyContinue | Select-Object -
 if (-not $mode) { $mode = 'queue-run-1' }
 Say "preos-guest: mode=$mode"
 Set-Location $dir
+# schedule-test's guest lives in its own script; hand COM1 over first - while
+# the parent holds it the child's SerialPort open is denied and its output
+# would never reach serial-*.log
+if ($mode -like 'sched-*') { if ($com) { $com.Close(); $com = $null }; & "$dir\schedule-guest.ps1" -Mode $mode; exit }
 Show (Get-Partition | Sort-Object DiskNumber, Offset | Format-Table DiskNumber, PartitionNumber, DriveLetter, Offset, Size, GptType -AutoSize | Out-String)
 
 switch ($mode) {
@@ -234,7 +238,7 @@ switch ($mode) {
         Set-Content -Encoding ascii "$dir\mode" 'crash-3'
         Restart
     }
-    # by hand (not part of a stage): a failed test left a move half done — --rearm,
+    # by hand (not part of a stage): a failed test left a move half done - --rearm,
     # let PreOS finish it, report, power off
     'fix-1' {
         $null = Status
@@ -319,8 +323,8 @@ switch ($mode) {
     }
     'calloc-1' {
         # allocate --preos (#86): the donor shrinks online while the queue is
-        # reserved (the staged image has no NTFS shrink), then the queue —
-        # written with the shrink already done — slides the in-between
+        # reserved (the staged image has no NTFS shrink), then the queue -
+        # written with the shrink already done - slides the in-between
         # partition right and extends the target. Two new partitions in the
         # free tail make the donor so every write range sits behind Data and
         # the staged image can live on C:. A failed previous attempt can leave
@@ -358,7 +362,7 @@ switch ($mode) {
             $dp = DataPart
         }
         # a C: ask slides the live WinRE's recovery partition: the queue cannot
-        # carry the disable/enable bracket (no reagentc in PreOS) — refused
+        # carry the disable/enable bracket (no reagentc in PreOS) - refused
         $cnum = (Get-Partition -DriveLetter C).PartitionNumber
         Refused 'allocate --preos that must move the live WinRE' 'reagentc' allocate $d --from $dp.Part.PartitionNumber --to $cnum --size 512M --preos --apply --yes --allow-system-disk
         if ((Status) -notmatch 'no PreOS queue') { Fail 'the refused allocate left a queue' }

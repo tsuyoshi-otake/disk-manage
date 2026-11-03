@@ -23,6 +23,20 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 /// The log of the run in progress, set by `begin`.
 static ACTIVE: Mutex<Option<(PathBuf, Instant)>> = Mutex::new(None);
 
+/// How a *fresh* log file is created, when the binary sets one. On Windows it
+/// is `win::create_append`: the file is born with the SYSTEM/Administrators
+/// descriptor and owner BA — a plain create would leave an admin's log owned
+/// by their user SID where the host's default-owner policy says "object
+/// creator" (EnableLUA=0), and schedule run's trust check would then refuse.
+type FileMaker = fn(&Path) -> std::io::Result<std::fs::File>;
+static CREATOR: Mutex<Option<FileMaker>> = Mutex::new(None);
+
+/// Install the fresh-file creator (the partmove binary installs the secure
+/// Windows one; tests and other callers keep plain OpenOptions).
+pub fn set_creator(f: FileMaker) {
+    *CREATOR.lock().unwrap_or_else(|e| e.into_inner()) = Some(f);
+}
+
 /// `%ProgramData%\disk-manage\logs\<tool>.log`
 pub fn default_path(tool: &str) -> PathBuf {
     let base = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
@@ -33,7 +47,11 @@ fn append(path: &Path, text: &str) -> std::io::Result<()> {
     if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
         std::fs::create_dir_all(dir)?;
     }
-    let mut f = std::fs::OpenOptions::new().create(true).append(true).open(path)?;
+    let creator = *CREATOR.lock().unwrap_or_else(|e| e.into_inner());
+    let mut f = match creator {
+        Some(make) => make(path)?,
+        None => std::fs::OpenOptions::new().create(true).append(true).open(path)?,
+    };
     f.write_all(text.as_bytes())?;
     // the start record must survive a crash of the run it describes
     f.sync_all()
