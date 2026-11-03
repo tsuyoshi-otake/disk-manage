@@ -1443,6 +1443,115 @@ pub fn rc_journal_doc(j: &crate::recluster::Journal, num: &dyn Fn(&Guid) -> Opti
     o
 }
 
+/// One `kind=fsconvert` journal step (stage -> format(fat32) -> restore).
+pub fn fc_step_json(n: u64, s: &crate::fsconvert::FcStep, num: &dyn Fn(&Guid) -> Option<u32>) -> Val {
+    use crate::fsconvert::FcStep;
+    let mut o = Obj::new();
+    o.num("n", n);
+    let (part, kind) = match s {
+        FcStep::Stage { part } => (part, "stage"),
+        FcStep::Format { part, .. } => (part, "format"),
+        FcStep::Restore { part } => (part, "restore"),
+    };
+    o.str("kind", kind)
+        .set("partition", num(part).map(|v| Val::Num(v as u64)).unwrap_or(Val::Null))
+        .str("part_id", &part.to_string());
+    if let FcStep::Format { label, .. } = s {
+        o.str("fs", "FAT32").str("label", label);
+    }
+    Val::Obj(o.0)
+}
+
+/// The `plan` event of `partmove fsconvert --to fat32`: the steps, checks,
+/// the file tally the stage holds, the accepted losses the scan found
+/// (`losses`), the refused entries (`problems`), and the drop set.
+#[allow(clippy::too_many_arguments)]
+pub fn fc_plan(
+    disk: u32,
+    pnum: u32,
+    p: &crate::fsconvert::FatPlan,
+    num: &dyn Fn(&Guid) -> Option<u32>,
+    stage: &str,
+    losses: &[crate::fsconvert::FatProblem],
+    problems: &[(String, String)],
+    accept_loss: bool,
+    target: &DiskIdentity,
+    apply: bool,
+    resume: Option<usize>,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "fsconvert")
+        .str("to", "fat32")
+        .num("disk", disk as u64)
+        .num("partition", pnum as u64)
+        .str("stage", stage)
+        .arr("steps", p.steps.iter().enumerate().map(|(i, s)| fc_step_json(i as u64 + 1, s, num)).collect())
+        .arr("checks", p.checks.iter().map(check_json).collect())
+        .num("files", p.total.files)
+        .num("bytes", p.total.bytes)
+        .arr(
+            "losses",
+            losses
+                .iter()
+                .map(|p| {
+                    let mut e = Obj::new();
+                    e.str("path", &p.rel).str("kind", p.kind.name());
+                    Val::Obj(e.0)
+                })
+                .collect(),
+        )
+        .arr(
+            "problems",
+            problems
+                .iter()
+                .map(|(path, why)| {
+                    let mut e = Obj::new();
+                    e.str("path", path).str("why", why);
+                    Val::Obj(e.0)
+                })
+                .collect(),
+        )
+        .bool("accept_loss", accept_loss)
+        .set("target", identity(target))
+        .bool("apply", apply);
+    if let Some(done) = resume {
+        o.bool("resume", true).num("done_steps", done as u64);
+    }
+    o
+}
+
+pub fn fc_step(n: u64, total: u64, s: &crate::fsconvert::FcStep, done: bool) -> Obj {
+    use crate::fsconvert::FcStep;
+    let mut o = event("step");
+    o.num("n", n).num("of", total).str(
+        "kind",
+        match s {
+            FcStep::Stage { .. } => "stage",
+            FcStep::Format { .. } => "format",
+            FcStep::Restore { .. } => "restore",
+        },
+    );
+    o.str("state", if done { "done" } else { "start" });
+    o
+}
+
+/// The `journal` document when the file holds an interrupted fsconvert.
+pub fn fc_journal_doc(j: &crate::fsconvert::FcJournal, num: &dyn Fn(&Guid) -> Option<u32>) -> Obj {
+    let mut o = doc();
+    o.bool("exists", true)
+        .str("kind", "fsconvert")
+        .num("disk", j.disk as u64)
+        .str("disk_guid", &j.disk_guid.to_string())
+        .str("stage", &j.stage)
+        .num("moved_files", j.moved.files)
+        .num("moved_bytes", j.moved.bytes)
+        .num("done_steps", j.done as u64)
+        .num("total_steps", j.steps.len() as u64)
+        .arr("drops", j.drops.iter().map(|d| Val::Str(d.clone())).collect())
+        .arr("steps", j.steps.iter().enumerate().map(|(i, s)| fc_step_json(i as u64 + 1, s, num)).collect());
+    o
+}
+
 /// One partition of the `ssdclone clone` plan event.
 pub struct ClonePart {
     /// 1-based GPT entry number, the "#N" the plan prints

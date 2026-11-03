@@ -55,15 +55,21 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     `ReadAt` (1 MiB blocks, contiguous unreadable blocks merged into
     offset/length ranges, throttled progress, never writes). main.rs runs
     chkdsk itself, or `/f /x` under `--repair --apply --yes`.
-  - `fsconvert.rs`: `partmove fsconvert` (issue #82 stage 1) — FAT/FAT32 -> NTFS
-    in place via Windows' `convert <X>: /fs:ntfs /x`. The volume checks (source
-    must be FAT/FAT32 — NTFS is "nothing to do", exFAT/ReFS unsupported; a
-    drive letter convert can open; ~1%-of-used + 50 MiB headroom for the NTFS
-    metadata; a dirty volume warns -> check --repair first) are pure here; the
-    partition protections come from `partops::protect_checks(Op::FsConvert)`.
-    main.rs answers convert's label prompt on stdin (OEM bytes) and reads the
-    filesystem name back after a code-0 run. One-way only — NTFS -> FAT32 is a
-    later stage (verified copy onto another partition).
+  - `fsconvert.rs`: `partmove fsconvert` (issue #82) — FAT/FAT32 -> NTFS
+    in place via Windows' `convert <X>: /fs:ntfs /x` (volume checks are pure:
+    source FAT/FAT32, a letter, ~1%-of-used + 50 MiB headroom, dirty warns ->
+    check --repair). Stage 2 adds NTFS -> FAT32 (`--to fat32 --stage`): the
+    `recluster` pattern — verified stage on another NTFS volume, FormatEx
+    FAT32, move back — with the `kind=fsconvert` journal (steps, moved tally,
+    `drops`: the accepted-loss rels a resumed run still drops). The pure side
+    holds the FAT name/path legality, the loss classification (ADS/ACL/hard
+    link/link/EFS/compressed/sparse/bad name/long path — refused without
+    --accept-loss, warned with it; files over 4 GiB refuse always), the
+    FormatEx size band (32 GiB ceiling, ~32 MiB floor for 65525 clusters), and
+    the format-step stage re-tally. `Fs::carries` (fmove) drops what cannot
+    reach FAT32; `winfs::scan_fat` classifies the pre-scan and `copy`/`hash`/
+    `dir_meta` take plain paths when the destination volume is FAT. Partition
+    protections come from `partops::protect_checks(Op::FsConvert)` either way.
   - `fmove.rs`: the cross-volume file move behind split/merge (#17) over an `Fs` trait: each
     file is copied to `<name>.dm-partial`, SHA-256 compared, renamed, and only then is the source
     deleted, so a crash leaves every file whole on at least one side; on a rerun a name present on
@@ -111,7 +117,11 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   SeBackupPrivilege). It is covered only by the VHDX/VMware tests.
 - `src/winfs.rs` (partmove binary): `fmove::Fs` on Win32 — BackupRead/BackupWrite (streams,
   security, reparse data), the scan that refuses open files, EFS, hard links and unsupported
-  reparse tags, and the volume's free space + cluster size.
+  reparse tags, and the volume's free space + cluster size. For `fsconvert --to fat32`:
+  `scan_fat` classifies FAT losses (ADS via FindFirstStreamW, non-default ACLs via
+  GetNamedSecurityInfoW, links, EFS, compression, sparse, names, >4 GiB); when the
+  destination volume is FAT, `copy`/`dir_meta`/`hash` take plain paths (default stream +
+  basic attributes only) and `carries` drops links and the journal's drop set.
 - `src/fmt.rs` (partmove binary): the fmifs.dll `FormatEx` raw-dylib binding — the format
   engine itself (format.com/diskpart/PowerShell are never shelled out to).
 - `src/vss.rs`: the VSS requester (IVssBackupComponents through raw vtables, vssapi.dll via

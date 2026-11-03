@@ -668,6 +668,53 @@ copy-onto-another-partition route). JSON Lines. A dry run:
   "seconds":…,"summary":[…]}` — `fs` read back after the run — then `done`.
   A nonzero `code` or a read-back that is not NTFS is an `error` event, exit 1.
 
+## `partmove fsconvert <disk#> <part#> --to fat32 --stage <X:\dir> [--accept-loss] [--apply --yes] --json`
+
+NTFS -> FAT32 has no in-place converter: every file moves to a verified stage
+folder on another NTFS volume (`.dm-partial` copy → SHA-256 → rename → the
+source goes), the volume is quick-formatted FAT32 by FormatEx — the GPT
+entry, label and drive letters stay — and the contents move back. FAT32
+cannot hold what NTFS can: the pre-scan lists every loss and the journal's
+drop set records what the run drops. JSON Lines. A dry run:
+
+```json
+{"event":"plan","op":"fsconvert","to":"fat32","disk":4,"partition":3,
+ "stage":"Q:\\stg",
+ "steps":[{"n":1,"kind":"stage","partition":3,"part_id":"a1b2…"},
+          {"n":2,"kind":"format","partition":3,"part_id":"a1b2…","fs":"FAT32","label":"DATA"},
+          {"n":3,"kind":"restore","partition":3,"part_id":"a1b2…"}],
+ "checks":[{"id":"fs","status":"ok","name":"File system","detail":"#3: NTFS","fix":"","action":null}],
+ "files":12,"bytes":4194304,
+ "losses":[{"path":"junc","kind":"junction/symlink"},{"path":"data\\f0.bin","kind":"alternate streams"}],
+ "problems":[],
+ "accept_loss":true,
+ "apply":false,"target":{…}}
+{"event":"dry_run"}
+```
+
+- `op` is `fsconvert`, `to` is `fat32`. The three steps mirror `recluster`'s:
+  `stage` → `format` (`fs:"FAT32"`, `label`) → `restore`.
+- `losses[]`: `{path, kind}` for every entry the FAT32 target cannot carry —
+  `alternate streams`, `non-default ACL`, `hard link`, `junction/symlink`,
+  `EFS-encrypted`, `compressed`, `sparse`, `name FAT cannot hold`,
+  `path too long`, `over 4 GiB`.
+- `problems[]`: `{path, why}` — the fatal move problems (open files,
+  unsupported reparse points).
+- `accept_loss` echoes the flag: without it, any `losses` entry fails the
+  `losses` check (`fail`); with it, the check is `warn`. `over 4 GiB` entries
+  fail the separate `big` check even with `--accept-loss`.
+- `checks[]`: the `recluster` matrix plus `size` (`fail` over 32 GiB —
+  FormatEx cannot build a bigger FAT32 — or under the ~32 MiB / 65525-cluster
+  floor) and `big`. Partition protections come from `partops` `FsConvert`.
+- With `--apply`: `step`/`progress` events like `recluster`'s, then `done`.
+- The journal is `kind=fsconvert`; `partmove journal --json` adds `stage`,
+  `moved_files`/`moved_bytes`, `drops` (lowercase rels the stage skips), and
+  the step array. `resume` on it emits the same `plan` with `resume:true` and
+  `done_steps`.
+- A crash between any two steps resumes correctly — the format re-tallies the
+  stage against the journal's `moved` count and refuses to format if they
+  disagree.
+
 ## `partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) --json`
 
 Shrinks or extends one NTFS partition in place — a single `Resize-Partition`,
