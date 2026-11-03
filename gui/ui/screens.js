@@ -10,6 +10,7 @@ import { stepLabel } from './alloc.js';
 import { propsDialog, copyTargets } from './ops.js';
 import { preosBanner } from './preos.js';
 import { smStepLabel, splitWhy, mergeWhyA, mergeNext } from './splitmerge.js';
+import { backupWhy } from './backup.js';
 
 const MiB = 1 << 20;
 
@@ -253,6 +254,11 @@ function actionBar(ctx) {
         ic: 'merge', test: 'act-merge',
         disabled: !!mergeNo, title: mergeNo ?? '',
         onclick: () => { ctx.state.merge = { disk: d.number, a: p.number, b: mergeNext(d, p)?.number ?? null, plan: null }; ctx.go('merge/b'); },
+      }),
+      btn(S.home.actBackup, {
+        ic: 'backup', test: 'act-backup',
+        disabled: !!backupWhy(d, p), title: backupWhy(d, p) ?? '',
+        onclick: () => { ctx.state.backup = { disk: d.number, partition: p.number, to: '', incremental: false, base: '', compress: false, plan: null }; ctx.go('backup/options'); },
       }),
       btn(S.home.actCopyP, {
         ic: 'copy', test: 'act-copy',

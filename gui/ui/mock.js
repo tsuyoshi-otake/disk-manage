@@ -814,6 +814,167 @@ function smRun(kind, plan) {
   return P(null);
 }
 
+// ---------- backup / restore / image-info (#85) ----------
+// Flags for the refusal paths: __MOCK_BKREFUSE__ (backup plan refuses),
+// __MOCK_IMGBAD__ (image-info finds a broken chain), __MOCK_RSTCHAIN__
+// (restore's chain check fails inside an otherwise-good plan).
+
+const IMG_DIR = 'D:\\images';
+
+// free extents between usable_start/usable_end for the --new restore target
+function freeSegs(d) {
+  const parts = [...(d?.partitions ?? [])].sort((x, y) => x.start - y.start);
+  const out = [];
+  let cur = d?.usable_start ?? 0;
+  for (const p of parts) {
+    if (p.start > cur) out.push({ start: cur, length: p.start - cur });
+    cur = Math.max(cur, p.start + p.length);
+  }
+  const end = d?.usable_end ?? 0;
+  if (end > cur) out.push({ start: cur, length: end - cur });
+  return out;
+}
+
+function imgMember(name, kind, n, file_len, used, num, verify) {
+  const m = {
+    file: `${IMG_DIR}\\${name}`, kind, image_version: 2, compressed: kind !== 'full',
+    sector_size: 512, bps: 512, cluster: 4096, total_sectors: 10485760,
+    disk_guid: 'C0DE5A11-0005-4005-8005-000000000005', part_guid: 'C0DE5A11-0055-4005-8005-000000000005',
+    type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7',
+    type_name: 'data', part_length: 5 * GiB, data_bytes: file_len - 4096,
+    extents: 40 + n, file_len,
+    // every v2 member carries its identity and block map; only incrementals link a base
+    id: `C0DE5A11-000${n}-4005-8005-000000000005`, created: 1763000000 + n * 3600,
+    block_size: 1048576, num_blocks: num, used_blocks: used,
+    ...(kind === 'incremental' ? {
+      base_name: n === 1 ? 'sys-full.pmimg' : `sys-i${n - 1}.pmimg`,
+      base_id: `C0DE5A11-000${n - 1}-4005-8005-000000000005`,
+      base_sha256: `${'ab12cd34'.repeat(7)}ab12cd${n}`,
+    } : {}),
+    ...(verify ? { sha256: `${'ef56'.repeat(15)}${n}`, verified: true } : {}),
+  };
+  return m;
+}
+
+// the source/target doc embedded in backup/restore plans: a compact disk shape —
+// `parts` (not `partitions`) with number/start/length/kind/mount
+function planDisk(d) {
+  return {
+    number: d?.number ?? 0, model: d?.model ?? 'MOCK', serial: d?.serial ?? 'MOCK',
+    bus: d?.bus ?? 'SATA', size: d?.usable_end ?? 0, system: d?.system === true,
+    removable: d?.removable === true, style: (d?.style ?? 'gpt').toUpperCase(),
+    parts: (d?.partitions ?? []).map((p) => ({
+      number: p.number, start: p.start, length: p.length, kind: p.kind === 'basic' ? 'data' : p.kind,
+      mount: p.volume?.letters?.[0] ? `${p.volume.letters[0]}\\` : '',
+    })),
+  };
+}
+
+function imageDocMock(a) {
+  if (window.__MOCK_IMGBAD__) return err(T('チェーンが壊れています: sys-i1.pmimg の SHA-256 が一致しません', 'the chain is broken: sys-i1.pmimg SHA-256 mismatch'));
+  const incr = /i2|incr/i.test(a.image ?? '');
+  const v = !!a.verify;
+  const chain = incr
+    ? [imgMember('sys-full.pmimg', 'full', 0, 255853572, 2816, 5120, v), imgMember('sys-i1.pmimg', 'incremental', 1, 80790692, 77, 5120, v), imgMember('sys-i2.pmimg', 'incremental', 2, 44302141, 43, 5120, v)]
+    : [imgMember(a.image?.split(/[\\/]/).pop() ?? 'sys-full.pmimg', 'full', 0, 255853572, 2816, 5120, v)];
+  const tip = chain[chain.length - 1];
+  return P({
+    version: 1, file: tip.file, kind: tip.kind, image_version: tip.image_version, compressed: tip.compressed,
+    sector_size: tip.sector_size, bps: tip.bps, cluster: tip.cluster, total_sectors: tip.total_sectors,
+    disk_guid: tip.disk_guid, part_guid: tip.part_guid, type_guid: 'EBD0A0A2-B9E5-4433-87C0-68B6B72699C7',
+    type_name: tip.type_name, part_length: tip.part_length, data_bytes: tip.data_bytes,
+    extents: tip.extents, file_len: tip.file_len, chain,
+    ...(v ? { sha256: tip.sha256, verified: true, verify_seconds: 3 } : {}),
+  });
+}
+
+function backupPlanMock({ disk: dnum, partition, opts = {} }) {
+  const d = disk(dnum);
+  const p = (d?.partitions ?? []).find((x) => x.number === partition);
+  if (!d || !p) return err('no such partition');
+  const used = Math.round(p.length * 0.55);
+  const refuse = window.__MOCK_BKREFUSE__ && opts.base;
+  const checks = [
+    chk('fs', 'ok', T('ファイルシステム', 'File system'), `#${partition}: NTFS`),
+    chk('dest', 'ok', T('出力先', 'Destination'), T('別のボリューム上のファイルです', 'a file on another volume')),
+    chk('space', 'ok', T('出力先の空き', 'Destination free space'), T(`空き ${fmtMiBLocal(300 * GiB)} (見積 ${fmtMiBLocal(used)})`, `free ${fmtMiBLocal(300 * GiB)} (est ${fmtMiBLocal(used)})`)),
+    ...(opts.base
+      ? [chk('base', refuse ? 'fail' : 'ok', T('ベースイメージ', 'Base image'),
+          refuse ? T('別のパーティションかジオメトリが違います', 'a different partition or geometry')
+                 : T('全量 — 5120 ブロック', 'full — 5120 blocks'),
+          refuse ? T('同じパーティションの既存イメージを --base に指定してください', 'use an existing image of the same partition for --base') : '')]
+      : []),
+  ];
+  const plan = {
+    event: 'plan', op: 'backup', disk: dnum, partition, part_id: p.id ?? 'C0DE5A11-0000-4000-8000-000000000000', type_name: 'data',
+    start: p.start, length: p.length, file: opts.to ?? '', compress: !!opts.compress,
+    est_bytes: Math.round(used * (opts.compress ? 0.55 : 1)), used_bytes: used, method: 'NTFS via VSS, allocated clusters',
+    left_out: [], checks, apply: false, base: opts.base ?? null,
+    source: planDisk(d),
+  };
+  // a refused plan still reaches the GUI: the failed check is in `checks` and the
+  // trailing error lands in `blocked`
+  if (refuse) plan.blocked = `pre-check failed: ${T('ベースイメージ — 別のパーティションかジオメトリが違います', 'Base image — a different partition or geometry')}`;
+  return P(plan);
+}
+
+function restorePlanMock({ image, disk: dnum, opts = {} }) {
+  const d = disk(dnum);
+  if (!d) return err('no such disk');
+  const incr = /i2|incr/i.test(image ?? '');
+  const len = 5 * GiB;
+  const partMode = opts.partition != null;
+  const tp = partMode ? (d.partitions ?? []).find((x) => x.number === opts.partition) : null;
+  const seg = freeSegs(d).sort((x, y) => y.length - x.length)[0];
+  const chainBad = incr && window.__MOCK_RSTCHAIN__;
+  const checks = [
+    chk('target', 'ok', T('復元先', 'Destination'), partMode ? `#${opts.partition} (${fmtMiBLocal(tp?.length ?? len)})` : `${fmtMiBLocal(len)} in free space`),
+    chk('guids', 'ok', 'GUID', opts.keepGuids ? 'kept from the image' : 'fresh'),
+    ...(incr ? [chk('chain', chainBad ? 'fail' : 'ok', T('イメージチェーン', 'Image chain'),
+      chainBad ? T('sys-i1.pmimg の SHA-256 が一致しません', 'sys-i1.pmimg SHA-256 mismatch') : T('3 イメージ (最古 D:\\images\\sys-full.pmimg)', '3 images (oldest D:\\images\\sys-full.pmimg)'),
+      chainBad ? T('壊れたファイルを修復するか、検証の通る新しい増分からやり直してください', 'Repair the file or restart from a verifiable incremental') : '')] : []),
+  ];
+  const plan = {
+    event: 'plan', op: 'restore', file: image ?? '', compressed: true, incremental: incr,
+    image_length: len, image_bytes: len / 2, src_disk_guid: 'C0DE5A11-0005-4005-8005-000000000005', src_part_id: 'C0DE5A11-0055-4005-8005-000000000005',
+    type_name: 'data', disk: dnum, mode: partMode ? 'part' : 'new',
+    partition: partMode ? opts.partition : 4, part_id: 'C0DE5A11-9000-4005-8005-000000000005',
+    start: partMode ? tp?.start : seg?.start, length: opts.size ?? len, keep_guids: !!opts.keepGuids,
+    ntfs: true, grow_fs: (opts.size ?? len) > len, checks, apply: false,
+    target: planDisk(d),
+  };
+  if (chainBad) plan.blocked = `pre-check failed: ${T('イメージチェーン — sys-i1.pmimg の SHA-256 が一致しません', 'Image chain — sys-i1.pmimg SHA-256 mismatch')}`;
+  return P(plan);
+}
+
+function backupRunMock({ disk: dnum, partition, opts = {} }) {
+  return backupPlanMock({ disk: dnum, partition, opts }).then((plan) => {
+    const total = Math.round(plan.used_bytes);
+    const evs = [{ event: 'plan', ...plan, apply: true },
+      { event: 'vss', set_id: '{C0DE5A11-0000-4000-8000-0000000000AA}', volumes: 1, writers: 8, failed: 0, failed_writers: [] }];
+    for (let i = 0; i <= 6; i++) {
+      const done = Math.round((total * i) / 6);
+      evs.push({ event: 'progress', partition, done, total, overall_done: done, overall_total: total, rate: 700 * MiB });
+    }
+    evs.push({ event: 'done', op: 'backup', seconds: 12, bytes: plan.est_bytes, file: plan.file });
+    simulate('backup', evs, 9000);
+  });
+}
+
+function restoreRunMock({ image, disk: dnum, opts = {} }) {
+  return restorePlanMock({ image, disk: dnum, opts }).then((plan) => {
+    if (plan.blocked) { emit('run-exit', { code: 2, stderr: plan.blocked }); return; }
+    const total = plan.length;
+    const evs = [{ event: 'plan', ...plan, apply: true }];
+    for (let i = 0; i <= 6; i++) {
+      const done = Math.round((total * i) / 6);
+      evs.push({ event: 'progress', partition: 0, done, total, overall_done: done, overall_total: total, rate: 800 * MiB });
+    }
+    evs.push({ event: 'done', op: 'restore', seconds: 18 });
+    simulate('restore', evs, 9000);
+  });
+}
+
 export function invoke(cmd, a = {}) {
   switch (cmd) {
     case 'app_info':
@@ -941,6 +1102,11 @@ export function invoke(cmd, a = {}) {
       const plan = mergePlanSync(a);
       return typeof plan === 'string' ? err(plan) : smRun('merge', plan);
     }
+    case 'image_info': return imageDocMock(a);
+    case 'plan_backup': return backupPlanMock(a);
+    case 'run_backup': return backupRunMock(a);
+    case 'plan_restore': return restorePlanMock(a);
+    case 'run_restore': return restoreRunMock(a);
     case 'run_prop': {
       // one-shot apply: plan again then done
       return propPlanMock({ ...a, }).then((plan) => ({ ...plan, apply: true, done: true }));

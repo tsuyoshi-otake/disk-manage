@@ -697,6 +697,94 @@ pub fn merge_args(disk: u32, a: u32, b: u32, journal: &Path, apply: bool, allow_
     )
 }
 
+/// `partmove backup` options (from the backup wizard).
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct BackupOpts {
+    /// the image file to write
+    pub to: String,
+    /// earlier image this is an incremental of; None = a full image
+    pub base: Option<String>,
+    pub compress: bool,
+}
+
+fn no_flag_opt(p: &str, what: &str) -> Result<(), String> {
+    if p.trim().is_empty() || p.starts_with("--") {
+        return Err(format!("bad {what}"));
+    }
+    Ok(())
+}
+
+/// `partmove backup <disk> <part> --to <image> [--compress] [--base <img>]`
+pub fn backup_args(disk: u32, partition: u32, o: &BackupOpts, apply: bool, allow_system: bool) -> Result<Vec<String>, String> {
+    no_flag_opt(&o.to, "image path")?;
+    let mut a = vec!["backup".into(), disk.to_string(), partition.to_string(), "--to".into(), o.to.clone()];
+    if let Some(b) = &o.base {
+        no_flag_opt(b, "base image")?;
+        a.extend(["--base".into(), b.clone()]);
+    }
+    if o.compress {
+        a.push("--compress".into());
+    }
+    Ok(tail(a, apply, allow_system))
+}
+
+/// `partmove restore` options (from the restore wizard).
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct RestoreOpts {
+    /// the image file to restore (the chain tip for an incremental)
+    pub image: String,
+    /// target partition number for --part; None means --new
+    pub partition: Option<u32>,
+    /// free-extent grow for --new: None = the image's own length
+    pub size: Option<u64>,
+    /// partition-relative start for --new; None = first fit
+    pub offset: Option<u64>,
+    /// override the chain tip's recorded base
+    pub base: Option<String>,
+    pub keep_guids: bool,
+}
+
+/// `partmove restore <image> <disk> (--part <n> | --new) [--size N] [--offset O] [--base <img>] [--keep-guids]`
+pub fn restore_args(image: &str, disk: u32, o: &RestoreOpts, apply: bool, allow_system: bool) -> Result<Vec<String>, String> {
+    no_flag_opt(image, "image path")?;
+    let mut a = vec!["restore".into(), image.into(), disk.to_string()];
+    match o.partition {
+        Some(n) => a.extend(["--part".into(), n.to_string()]),
+        None => a.push("--new".into()),
+    }
+    if let Some(s) = o.size {
+        a.extend(["--size".into(), s.to_string()]);
+    }
+    if let Some(off) = o.offset {
+        a.extend(["--offset".into(), off.to_string()]);
+    }
+    if let Some(b) = &o.base {
+        no_flag_opt(b, "base image")?;
+        a.extend(["--base".into(), b.clone()]);
+    }
+    if o.keep_guids {
+        a.push("--keep-guids".into());
+    }
+    Ok(tail(a, apply, allow_system))
+}
+
+/// `partmove image-info <image> [--verify] [--base <img>]` (read-only document).
+pub fn image_info_args(image: &str, verify: bool, base: Option<&str>) -> Result<Vec<String>, String> {
+    no_flag_opt(image, "image path")?;
+    let mut a = vec!["image-info".into(), image.into()];
+    if verify {
+        a.push("--verify".into());
+    }
+    if let Some(b) = base {
+        no_flag_opt(b, "base image")?;
+        a.extend(["--base".into(), b.into()]);
+    }
+    a.push("--json".into());
+    Ok(a)
+}
+
 /// "X:\" for a volume letter given as "X" or "X:".
 pub fn drive_root(letter: &str) -> Result<String, String> {
     Ok(format!("{}:\\", one_letter(letter)?))
@@ -1245,5 +1333,68 @@ mod tests {
         assert!(!offer_root_dir("Protected", 0x16));
         assert!(!offer_root_dir("system volume information", 0x10));
         assert!(!offer_root_dir("$Recycle.Bin", 0x10));
+    }
+
+    #[test]
+    fn backup_argv() {
+        let full = BackupOpts { to: r"E:\img\full.pmimg".into(), ..Default::default() };
+        assert_eq!(
+            backup_args(2, 3, &full, false, false).unwrap(),
+            ["backup", "2", "3", "--to", r"E:\img\full.pmimg", "--json"]
+        );
+        let inc = BackupOpts {
+            to: r"E:\img\incr.pmimg".into(),
+            base: Some(r"E:\img\full.pmimg".into()),
+            compress: true,
+        };
+        assert_eq!(
+            backup_args(2, 3, &inc, true, true).unwrap(),
+            [
+                "backup", "2", "3", "--to", r"E:\img\incr.pmimg", "--base", r"E:\img\full.pmimg",
+                "--compress", "--allow-system-disk", "--apply", "--yes", "--json"
+            ]
+        );
+        assert!(backup_args(2, 3, &BackupOpts { to: " ".into(), ..Default::default() }, false, false).is_err());
+        assert!(backup_args(2, 3, &BackupOpts { to: "--apply".into(), ..Default::default() }, false, false).is_err());
+    }
+
+    #[test]
+    fn restore_argv() {
+        let o = RestoreOpts { image: r"E:\img\full.pmimg".into(), partition: Some(4), ..Default::default() };
+        assert_eq!(
+            restore_args(&o.image, 1, &o, false, false).unwrap(),
+            ["restore", r"E:\img\full.pmimg", "1", "--part", "4", "--json"]
+        );
+        let n = RestoreOpts {
+            image: r"E:\img\incr.pmimg".into(),
+            partition: None,
+            size: Some(1 << 30),
+            base: Some(r"E:\img\full.pmimg".into()),
+            keep_guids: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            restore_args(&n.image, 1, &n, true, false).unwrap(),
+            [
+                "restore", r"E:\img\incr.pmimg", "1", "--new", "--size", "1073741824",
+                "--base", r"E:\img\full.pmimg", "--keep-guids", "--apply", "--yes", "--json"
+            ]
+        );
+        assert!(restore_args("--new", 1, &n, false, false).is_err());
+        let bad = RestoreOpts { image: n.image.clone(), base: Some("--part".into()), ..Default::default() };
+        assert!(restore_args(&bad.image, 1, &bad, false, false).is_err());
+    }
+
+    #[test]
+    fn image_info_argv() {
+        assert_eq!(
+            image_info_args(r"E:\img\full.pmimg", false, None).unwrap(),
+            ["image-info", r"E:\img\full.pmimg", "--json"]
+        );
+        assert_eq!(
+            image_info_args(r"E:\img\incr.pmimg", true, Some(r"E:\img\full.pmimg")).unwrap(),
+            ["image-info", r"E:\img\incr.pmimg", "--verify", "--base", r"E:\img\full.pmimg", "--json"]
+        );
+        assert!(image_info_args("--verify", false, None).is_err());
     }
 }

@@ -10,6 +10,7 @@ import { allocScreen, stepLabel } from './alloc.js';
 import { createScreen, deleteScreen, formatScreen, resizeScreen, copyScreen, convertScreen, wipeScreen, recoverScreen } from './ops.js';
 import { mediaScreen } from './media.js';
 import { splitScreen, mergeScreen, smStepLabel, isSmOp, splitWhy, mergeWhyA, mergeNext } from './splitmerge.js';
+import { backupScreen, restoreScreen } from './backup.js';
 import { DISKS as _mockDisks, frozenEvents, frozenDone, setJournal, setPreos } from './mock.js';
 
 // index.html's splash is static Japanese, and the CSP (default-src 'self') rules out
@@ -114,7 +115,7 @@ function render() {
     if (sub === 'run') el = runScreen(ensureRun('resume'));
     else if (sub === 'done') el = doneScreen(ensureDone('resume'));
     else el = resumeScreen(ctx);
-  } else if (['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'split', 'merge'].includes(root)) {
+  } else if (['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'split', 'merge', 'backup', 'restore'].includes(root)) {
     ensureOpState(root);
     // preview of the whole-disk wipe (and its stronger confirm)
     if (root === 'wipe' && mods.has('whole') && state.wipe.partition != null) { state.wipe.partition = null; state.wipe.plan = null; }
@@ -154,7 +155,7 @@ function render() {
 const OP_SCREENS = {
   create: createScreen, delete: deleteScreen, format: formatScreen, resize: resizeScreen,
   copy: copyScreen, convert: convertScreen, wipe: wipeScreen, recover: recoverScreen,
-  split: splitScreen, merge: mergeScreen,
+  split: splitScreen, merge: mergeScreen, backup: backupScreen, restore: restoreScreen,
 };
 
 // direct navigation (screenshots, reload): fabricate a sane default selection
@@ -200,6 +201,13 @@ function ensureOpState(root) {
     state[root] = root === 'split'
       ? { disk: d?.number ?? null, partition: p?.number ?? null, dirs: [], label: '', letter: 'auto', plan: null }
       : { disk: d?.number ?? null, a: p?.number ?? null, b: (d && p ? mergeNext(d, p)?.number : null) ?? null, plan: null };
+  } else if (root === 'backup') {
+    const d = disks.find((x) => !x.system && !x.error && (x.partitions ?? []).some((p) => p.kind === 'basic' && p.volume?.fs === 'NTFS')) ?? dataDisk;
+    const p = (d?.partitions ?? []).find((x) => x.kind === 'basic' && x.volume?.fs === 'NTFS');
+    state.backup = { disk: d?.number ?? null, partition: p?.number ?? null, to: '', incremental: false, base: '', compress: false, plan: null };
+  } else if (root === 'restore') {
+    const d = disks.find((x) => !x.system && !x.error) ?? dataDisk;
+    state.restore = { image: '', base: '', verify: true, info: null, mode: 'new', disk: d?.number ?? null, partition: null, size: null, keepGuids: false, plan: null };
   }
 }
 
@@ -438,6 +446,7 @@ const NAV = [
   // a fresh start each time: the plan is cached in the flow's state
   { key: 'split', route: 'split/disk', ic: 'split', label: () => S.nav.split, g: T('NTFS パーティションのフォルダを、そのパーティションを縮小して作った新しいパーティションへ切り出します。', 'Moves folders of an NTFS partition to a new partition made by shrinking it.'), reset: () => { state.split = null; } },
   { key: 'merge', route: 'merge/disk', ic: 'merge', label: () => S.nav.merge, g: T('隣り合う 2 つの NTFS パーティションを、ファイルを移して 1 つにします。', 'Merges two adjacent NTFS partitions into one, moving the files over.'), reset: () => { state.merge = null; } },
+  { key: 'restore', route: 'restore/image', ic: 'restore', label: () => S.nav.restore, g: T('バックアップしたイメージ (.pmimg) を復元します。増分チェーンの確認・検証もできます。', 'Restores a saved image (.pmimg). Shows and verifies incremental chains too.'), reset: () => { state.restore = null; } },
   { key: 'media', route: 'media/dest', ic: 'boot', label: () => S.nav.media, g: T('partmove / ssdclone が使える起動用 WinPE メディアを作ります (Windows が起動しないときの rescue 環境)。', 'Creates bootable WinPE media with partmove / ssdclone (a rescue environment for when Windows does not start).') },
   { key: 'resume', route: 'resume', ic: 'resume', label: () => S.nav.resume, g: T('途中で止まった移動を続けます。ジャーナルがあるときだけバッジが付きます。', 'Continues a move that stopped halfway. A badge appears only when a journal exists.'), badge: () => (state.journal?.exists ? 1 : 0) },
   { key: 'logs', route: 'logs', ic: 'logs', label: () => S.nav.logs, g: T('実行ログのフォルダを開きます。', 'Opens the run log folder.') },
