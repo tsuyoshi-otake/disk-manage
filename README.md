@@ -40,7 +40,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 | **起動時実行 (実験的)** | 稼働中の Windows では動かせない移動 (C: を含む) を予約し、次の 1 回の再起動で WinRE を元にしたイメージから実行して Windows に戻る | PreOS モード |
 | **WinPE ブートメディア (実験的)** | ローカルの WinRE から、partmove/ssdclone 入りの起動可能な WinPE を作る。Windows が起動しないときの rescue 環境。UEFI・x64 専用 | — |
 | **中断した作業を再開** | すべての手順を 1 本のジャーナルに記録し、電源断やエラーで止まっても続きから再開する | — |
-| **ドライブ文字・ラベル・属性** | ドライブ文字の割り当て/削除、ボリュームラベル、GPT パーティションタイプ・属性ビット (隠し/読み取り専用/自動マウントなし) の変更 | ドライブ文字の変更・ラベルの変更・パーティション属性 |
+| **ドライブ文字・ラベル・属性** | ドライブ文字の割り当て/削除、ボリュームラベル、GPT パーティションタイプ・属性ビット (隠し/読み取り専用/自動マウントなし)、MBR タイプバイト・アクティブフラグの変更 | ドライブ文字の変更・ラベルの変更・パーティション属性 |
 | **アライメント確認** | 各パーティションが 1 MiB / 4 KiB 境界上にあるか調べ、ずれていれば修正する `move` コマンドを提示する | アライメントの確認 |
 | **ファイルシステムの検査・修復** | パーティションのボリュームに chkdsk を読み取り専用で実行し結果を返す (`check`)。`--surface` はパーティション全域を読み取って読めない範囲を一覧、`--repair --apply --yes` で chkdsk /f | エラーチェック / 修復、サーフェステスト |
 | **ファイルシステム変換** | FAT/FAT32 → NTFS は convert でインプレース (`fsconvert --to ntfs`、不可逆)。NTFS → FAT32 は検証つき退避 → 再フォーマット → 戻し (`--to fat32 --stage`、journal + resume つき) | ファイルシステムの変換 |
@@ -59,9 +59,10 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 - 正しさは TLA+ のモデル検査、プロパティベーステスト、VHDX と VMware の仮想マシンでの通し試験で確かめている
   (下記「検証」)。
 
-まだできないこと (GUI の「今後追加予定」): 移動以外の操作の起動時実行 (移動は起動時実行で可能、実験的)、MBR パーティションの属性変更 (タイプ ID・アクティブフラグ)、システムディスクの MBR ⇔ GPT 変換
+まだできないこと (GUI の「今後追加予定」): 移動以外の操作の起動時実行 (移動は起動時実行で可能、実験的)、システムディスクの MBR ⇔ GPT 変換
 (データディスクは [`partmove convert`](#convert-mbr--gpt-変換) で可能)、GUI からのパーティションの分割・結合
-(CLI の [`partmove split` / `merge`](#split--merge-パーティションの分割結合) で可能)。これらは今のところ Windows 標準の
+(CLI の [`partmove split` / `merge`](#split--merge-パーティションの分割結合) で可能)、GUI からの MBR パーティションの
+属性変更 (CLI の [`set-type` / `set-attr --active`](#ドライブ文字ラベルタイプ属性-letter--label--set-type--set-attr--align-check) で可能)。これらは今のところ Windows 標準の
 「ディスクの管理」や市販ソフトを使ってください。
 
 製品名は各社の商標です。本ソフトウェアはそれらの製品とは無関係です。
@@ -229,13 +230,14 @@ partmove move <disk#> <partition#> (--to <offset> | --by <+/-size>) [--journal <
 partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--yes] [--log <file>]
 partmove letter <disk#> <partition#> (--set <X> | --remove) [--apply] [--allow-system-disk] [--yes] [--log <file>]
 partmove label <disk#> <partition#> <label> [--apply] [--allow-system-disk] [--yes] [--log <file>]
-partmove set-type <disk#> <partition#> --type <data|recovery|esp|msr|GUID> [--force-system] [--apply] [--allow-system-disk] [--yes] [--log <file>]
-partmove set-attr <disk#> <partition#> [--hidden on|off] [--read-only on|off] [--no-automount on|off] [--force-system] [--apply] [--allow-system-disk] [--yes] [--log <file>]
+partmove set-type <disk#> <partition#> --type <data|recovery|esp|msr|GUID|0xHH> [--force-system] [--apply] [--allow-system-disk] [--yes] [--log <file>]
+partmove set-attr <disk#> <partition#> [--hidden on|off] [--read-only on|off] [--no-automount on|off] [--active on|off] [--force-system] [--apply] [--allow-system-disk] [--yes] [--log <file>]
 ```
 
 - サイズはバイト数か K/M/G/T 付き (2 進)。`--by 600M` など
 - ベーシック GPT ディスクのみ。MBR・ダイナミックディスク・Storage Spaces は拒否
-  ([対応環境](#対応環境))
+  ([対応環境](#対応環境))。`set-type` と `set-attr --active` だけは MBR ディスクにも
+  対応する (「ドライブ文字・ラベル・タイプ・属性」節)
 - Windows の入ったディスクは `--allow-system-disk` なしでは拒否
 - ジャーナルは**移動対象と別のディスク**に置くこと (例 `--journal X:\partmove.journal`)
 - 途中で止まったら同じ `--journal` で `resume --apply`
@@ -488,15 +490,16 @@ partmove recluster <disk#> <part#> --cluster <bytes> --stage <X:\dir> [--apply] 
 
 ## ドライブ文字・ラベル・タイプ・属性 (letter / label / set-type / set-attr / align-check)
 
-パーティションの「中身」ではなく「まわりの情報」を変える小さな書き込みコマンド群。すべて GPT
-ディスク限定 (MBR は move と同じく拒否)、dry run → `--apply` (確認 + 実行ログ) の流れは
-move と同じ。
+パーティションの「中身」ではなく「まわりの情報」を変える小さな書き込みコマンド群。letter /
+label / align-check は GPT ディスク限定 (MBR は move と同じく拒否)、`set-type` と
+`set-attr --active` は MBR ディスクにも対応する。dry run → `--apply` (確認 + 実行ログ)
+の流れは move と同じ。
 
 ```
 partmove letter <disk#> <partition#> (--set X | --remove)
 partmove label <disk#> <partition#> <label>
-partmove set-type <disk#> <partition#> --type <data|recovery|esp|msr|GUID>
-partmove set-attr <disk#> <partition#> [--hidden on|off] [--read-only on|off] [--no-automount on|off]
+partmove set-type <disk#> <partition#> --type <data|recovery|esp|msr|GUID|0xHH>
+partmove set-attr <disk#> <partition#> [--hidden on|off] [--read-only on|off] [--no-automount on|off] [--active on|off]
 partmove align-check <disk#>
 ```
 
@@ -506,14 +509,27 @@ partmove align-check <disk#>
   (C: など) と、ページファイルがあるドライブの文字は `--set` の付け替えでも `--remove` でも外せない**
 - `label`: `SetVolumeLabelW` でボリュームラベルを変更 (空文字で消去)。NTFS は 32 文字、
   FAT 系は 11 文字まで (DOS 予約文字・非 ASCII 不可)。その FS のルールを超えるラベルは拒否
-- `set-type`: GPT パーティションタイプ GUID を 1 回のレイアウト書き込みで変更 (move が使うのと
-  同じ書き込み経路で、書き戻し確認つき)。名前 `data`/`recovery`/`esp`/`msr` か任意の GUID。
-  移動中パーティションの専用 GUID (`MOVING`) には変更できない。**ESP / MSR / システムディスクの
-  回復パーティションは `--force-system` が要り、起動中の Windows 自身のパーティションは `--force-system` でも変更しない**
+- `set-type`: GPT ディスクではパーティションタイプ GUID を 1 回のレイアウト書き込みで変更
+  (move が使うのと同じ書き込み経路で、書き戻し確認つき)。名前 `data`/`recovery`/`esp`/`msr`
+  か任意の GUID。移動中パーティションの専用 GUID (`MOVING`) には変更できない。**ESP / MSR /
+  システムディスクの回復パーティションは `--force-system` が要り、起動中の Windows 自身の
+  パーティションは `--force-system` でも変更しない**。
+  MBR ディスクではタイプバイトを書き換える (プライマリは LBA 0、論理はその EBR の 1 セクタ
+  書き込み): `0x07` (NTFS/exFAT)、`0x0B`/`0x0C` (FAT32)、`0x06`/`0x0E` (FAT16)、`0x83`
+  (Linux) などの 16 進 1 バイトか、別名 `data` (0x07) / `recovery` (0x27) / `esp` (0xEF)。
+  空き (0x00)・拡張 (0x05/0x0F/0x85)・ダイナミック (0x42) のタイプ、拡張コンテナ自身の
+  タイプ変更 (EBR チェーンが壊れる)、保護 MBR や壊れたシグネチャは拒否
 - `set-attr`: GPT 属性ビットの変更 — `--hidden` (bit 62, エクスプローラーに出さない)、
   `--read-only` (bit 60, ボリュームを読み取り専用にする)、`--no-automount` (bit 63, ドライブ文字を
   自動で付けない)。複数フラグ可。関係ないビットはそのまま残るので、回復パーティションの
-  `0x8000000000000001` は壊れない。保護ルールは set-type と同じ
+  `0x8000000000000001` は壊れない。保護ルールは set-type と同じ。
+  MBR ディスクでは `--active on|off` だけが使える (GPT ビットは MBR では拒否、GPT での
+  `--active` も拒否)。`--active on` は BIOS の決まりどおり同じディスクの他のプライマリの
+  アクティブフラグを外すことを計画に明示し、LBA 0 を 1 回だけ書き込む。論理パーティションと
+  拡張コンテナには付けられず、**Windows の入っているディスクでは `--allow-system-disk`
+  でも拒否** (アクティブの付け間違いは起動不能にする)。MBR のどちらのコマンドも、書く前後で
+  ディスクシグネチャ・全パーティションの位置と長さ・EBR チェーンが変わっていないことを照合し、
+  書き込み後にセクタを読み戻して一致を確認する
 - `align-check`: 各パーティションの開始位置が 1 MiB (と 4 KiB) 境界からどれだけずれているかを
   表示する読み取り専用コマンド。ずれていれば、ずれのぶんだけスライドして直す `partmove move`
   コマンドを隣の空きが許す範囲で提示する (自動では動かさない)
@@ -1125,6 +1141,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (allocate、空きあり) | `tests/alloc-gap-vhdx-test.ps1`: C、回復、空き 512 MiB、D の順に並べ、空きで足りる 256 MiB (回復だけ移動、D は無傷) と足りない 512 MiB (D を 256 MiB 縮小) の 2 回。計画の手順、配置、ハッシュ、chkdsk を確認 | 管理者 pwsh で `pwsh -File tests\alloc-gap-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (作成/削除/フォーマット) | `tests/partops-vhdx-test.ps1`: ESP/MSR/回復のある 4 GB VHDX で、作成 → NTFS フォーマット → ファイルのハッシュ照合 → exFAT へ再フォーマット → マウント中の削除、作成の `--json` 計画、`--fs none --no-letter`、`--type recovery --offset`、保護パーティションの拒否と `--force-system` での解除まで確認 | 管理者 pwsh で `pwsh -File tests\partops-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (属性) | `tests/attr-vhdx-test.ps1`: データ/MSR/回復/FAT32/アライメントずれの各パーティションを持つ VHDX で、`letter`/`label`/`set-type`/`set-attr`/`align-check` の dry run・適用・Windows 側からの読み戻し (Get-Partition / Get-Volume) と、保護パーティション・MOVING・不正ラベル・使用中文字・MBR・システムディスク・ジャーナル中の拒否を確認 | 管理者 pwsh で `pwsh -File tests\attr-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
+| VHDX (MBR 属性) | `tests/mbr-attr-vhdx-test.ps1`: プライマリ ×2 + 拡張 + 論理の MBR VHDX で、`set-type` のタイプバイト書き換え (0x07 → 0x0B など) と `set-attr --active` の切り替え・プライマリ間の排他を Get-Partition (MbrType/IsActive) と diskpart detail で読み戻し。拡張コンテナ/論理への active、0x00/0x42/拡張タイプ、GPT ディスクでの `--active`、値が同じ場合の拒否を、ディスクが無傷のまま確認 | 管理者 pwsh で `pwsh -File tests\mbr-attr-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (resize) | `tests/resize-vhdx-test.ps1`: `[TC (R:)] [TREC 回復] [TD (S:)] [TFAT fat32]` の 4 GB VHDX で、TD・TC を縮小 → ハッシュ照合 + chkdsk → 拡張 → ハッシュ照合 + chkdsk。回復パーティション (TREC) は Windows が縮められない (SizeMin = SizeMax) ため拒否されることを確認。非 NTFS・MSR・直後に空きのない拡張・下限以下の縮小・MiB 揃いでないサイズ・フラグ不備の拒否を、ディスクが無傷のまま確認 | 管理者 pwsh で `pwsh -File tests\resize-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (縮小の妨げ) | `tests/shadows-vhdx-test.ps1`: NTFS VHDX のボリュームにシャドウ コピーを作り (Win32_ShadowCopy.Create)、`partmove shadows` が一覧に出すこと、下限より小さい `resize` が `blocker_shadow` 行 (`shadows_delete` アクション付き) で拒否されること、`--delete` の dry run では残り `--apply` で消えること、消した後は行が出ないことを確認。ページファイル・休止状態の行はホスト自体を変えるため VMware で確認する | 管理者 pwsh で `pwsh -File tests\shadows-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | ステートフル PBT (convert) | `tests/convert_pbt.rs`: ランダムな MBR ディスク (プライマリ + EBR チェーンの論理パーティション) と GPT ディスクで、各書き込み呼び出しの直後にクラッシュを注入 (セクタ単位の破れた書き込み)。どの時点で落ちても「MBR または GPT として読め、すべてのパーティションが範囲・内容ともに届く」ことを毎ステップ検査し、最後に 1 回の完走で変換が終わること (liveness) を確かめる | `cargo test --release` |

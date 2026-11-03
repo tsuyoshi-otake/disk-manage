@@ -292,15 +292,18 @@ Set-Content -Encoding ascii $jnl "disk=1`npart_id=01234567-89ab-cdef-fedc-ba9876
 try {
     Fail-PM 'journal' letter $disk $d1 --set $LC --journal $jnl
 } finally { Remove-Item -ErrorAction SilentlyContinue $jnl }
-# MBR disk: refused everywhere (GPT only)
+# MBR disk: list/align-check/letter stay GPT-only; since #87 set-type rewrites
+# the MBR type byte and set-attr knows --active (the GPT bits stay refused)
 Invoke-DP "create vdisk file=`"$mbrv`" maximum=256 type=expandable`nattach vdisk`nconvert mbr`ncreate partition primary"
 try {
     $mdisk = Attach-Vhd $mbrv
     Fail-PM 'MBR' list $mdisk
     Fail-PM 'MBR' align-check $mdisk
     Fail-PM 'MBR' letter $mdisk 1 --set Z --journal $jnl
-    Fail-PM 'MBR' set-type $mdisk 1 --type data --journal $jnl
-    Fail-PM 'MBR' set-attr $mdisk 1 --hidden on --journal $jnl
+    $jev = & $exe set-type $mdisk 1 --type 0x0B --journal $jnl --json | Parse-JsonLines
+    Assert-Seq $jev @('plan', 'dry_run')
+    if ($jev[0].table -ne 'mbr') { throw "MBR set-type plan wrong: $($jev[0] | ConvertTo-Json -Compress)" }
+    Fail-PM 'GPT attribute bits' set-attr $mdisk 1 --hidden on --journal $jnl
 } finally {
     Invoke-DP "select vdisk file=`"$mbrv`"`ndetach vdisk noerr" -NoThrow
     $attached.Remove($mbrv) | Out-Null

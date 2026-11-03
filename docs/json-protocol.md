@@ -958,14 +958,22 @@ written, no confirmation is asked, and `done` (with `seconds:0`) ends the run ev
   letterless mid-op); a drive letter of the running Windows or of a drive holding a
   pagefile cannot be dropped by either form.
 - `label <disk#> <part#> <label>` adds `{"old_label":…,"label":…,"fs":…,"volume":…}`.
-- `set-type <disk#> <part#> --type <t>` adds `from_type`/`to_type` (GUIDs) and
-  `from_name`/`to_name` (the `type_name` strings).
+- `set-type <disk#> <part#> --type <t>` adds `from_type`/`to_type` and
+  `from_name`/`to_name` (the `type_name` strings). On a GPT disk the types are
+  GUIDs; on an MBR disk (`--type 0xHH` or an alias like `data`/`recovery`/`esp`)
+  the plan adds `"table":"mbr"` and the types are `"0xHH"` bytes, plus `warning`
+  when the volume looks BitLocker-encrypted.
 - `set-attr <disk#> <part#> [--hidden on|off] …` adds `from_attrs`/`to_attrs` (hex
-  strings) and `changes` (`{"hidden":true,…}` — only the flags given).
+  strings) and `changes` (`{"hidden":true,…}` — only the flags given). On an MBR
+  disk only `--active on|off` is accepted: the plan adds `"table":"mbr"`,
+  `changes` is `{"active":bool}`, and when `on` clears the boot flag of other
+  primaries they are listed in `clears_active` (Windows partition numbers).
 - `done`: `{"event":"done","op":"<op>","seconds":…}`.
 
 A refused change (protected letter, guarded partition without `--force-system`, a `MOVING`
-partition, a bad label) is an `error` event — no `plan` is emitted.
+partition, a bad label, a logical/extended partition for `--active`, `--active` on a GPT
+disk, MBR type `0x00`/`0x42`/an extended type, or the running Windows' disk for `--active`
+even with `--allow-system-disk`) is an `error` event — no `plan` is emitted.
 ## `partmove convert <disk#> --to gpt|mbr --json`
 
 `partmove convert` switches a **data disk** between MBR and GPT without touching
