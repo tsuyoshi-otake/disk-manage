@@ -493,6 +493,130 @@ link `image-info` and `restore` check. `--verify` proves every member and adds
 each one's `sha256`; `--base` on a full image, or an unresolvable or mislinked
 chain, is an error.
 
+## `partmove schedule … --json`
+
+Scheduled backups (#85). A definition lives in
+`%ProgramData%\disk-manage\schedules\<name>.txt` (a `kind=schedule` machine
+file); `schedule add` also registers the Task Scheduler task
+`\disk-manage\backup-<name>`, which runs `schedule run <name> --apply --yes`
+as SYSTEM. `add`/`remove`/`run` emit events like every other applied command;
+`list` emits a single document.
+
+`schedule add <disk#> <part#> --dir <folder> --every daily|weekly:<mon,…>
+--at HH:MM [--full-every N] [--keep-chains K] [--compress] [--name <id>]`:
+
+```json
+{"event":"schedule_plan","op":"schedule","action":"add","name":"d3p2",
+ "task":"\\disk-manage\\backup-d3p2","disk_guid":"…","part_guid":"…",
+ "dir":"D:\\backups","dest_volume":"\\\\?\\Volume{…}","every":"weekly:mon,fri","at":"03:30",
+ "full_every":7,"keep_chains":2,"compress":false,
+ "next_run":"2026-11-09 03:30","definition":"C:\\ProgramData\\disk-manage\\schedules\\d3p2.txt",
+ "checks":[{"id":"exe","status":"ok",…}],"apply":false}
+```
+
+The `exe` check fails when the running `partmove.exe` is not the installed one
+under `%ProgramW6432%` — a task must never run a user-writable binary as
+SYSTEM. `name` and `task` checks fail on a conflict. `dir-acl` warns when the
+destination volume cannot persist ACLs (FAT/exFAT): the scheduled images then
+get no SYSTEM/Administrators-only DACL and anyone who can open the drive can
+read, replace or delete them. It fails when the volume cannot be identified
+(a share, a subst drive), since `run` could not use it either. `dest_volume`
+is the `\\?\Volume{GUID}` of the destination's drive root, which the
+definition records ("" in a plan whose `dir-acl` failed). A drive letter can
+come to name another volume; a volume GUID cannot. `dir` is the
+destination chain. SYSTEM writes images there and deletes retired chains, so
+the folder and every folder above it, up to the drive root, must be plain
+folders (no junction, no mounted folder) that only SYSTEM/Administrators can
+change; otherwise a user could rename one and swap a junction in. A folder
+that does not exist yet passes when its parent chain does, and `--apply`
+creates it. An existing folder passes only when it already meets the rule
+itself, because `add` never re-DACLs an existing folder. `dir` fails when
+neither the folder nor its parent exists. `fs`/`moving`/`bitlocker`/`dest` are
+`backup`'s own source checks (same ids, see `backup`), so a schedule every
+run would refuse — non-NTFS, mid-move, BitLocker, `--dir` on the source
+itself — fails at `add`; destination space is judged per run, not here.
+`--apply` secures `%ProgramData%\disk-manage`, `schedules` and `logs` with
+the protected DACL (a missing directory is created with it; an existing one
+is re-owned through a handle that never follows a reparse point), brings an
+existing `logs\partmove.log` to the same owner/DACL, creates a new
+destination folder born with the protected DACL (failing if one appeared in
+the meantime) and re-proves the destination chain, writes the definition
+via CREATE_NEW `.tmp` + durable rename — every file is born with an explicit
+owner-Administrators, SYSTEM/Administrators-only descriptor, whatever the
+host's default-owner policy — verifies the definition's and the task XML's
+ACL before registering, and registers the task; a `done` event follows.
+Before the definition it writes the destination key `<dir>\<name>.dest-key`:
+32 bytes from the system CSPRNG, CREATE_NEW under the same descriptor (a
+leftover from an earlier add is replaced). The definition records its
+SHA-256 as `dest_key`, which no JSON document carries.
+
+`schedule list`:
+
+```json
+{"version":1,"schedules":[
+  {"name":"d3p2","disk_guid":"…","part_guid":"…","dir":"D:\\backups",
+   "dest_volume":"\\\\?\\Volume{…}","every":"daily","at":"03:30","full_every":7,"keep_chains":2,
+   "compress":false,"created":1730000000,"task":true,
+   "next_run":"2026-11-05 03:30","valid":true,
+   "last":{"state":"ok","ended":1730000000,"backup":"full",
+           "file":"d3p2-20261104-003056-full.pmimg","error":""}},
+  {"name":"old","valid":false,"error":"bad schedule definition: …"}]}
+```
+
+`task` is the `/Query /XML` existence check (the locale-dependent CSV listing
+is never parsed); `next_run` is computed from the definition, not read from
+the scheduler. `last` is the parsed `<name>.last.txt` record (`kind=sched-last`)
+— absent when the schedule never ran or the record is unreadable; `error` is
+non-empty when `state` is `error`.
+
+`schedule run <name>`:
+
+```json
+{"event":"schedule_decision","op":"schedule","action":"full","name":"d3p2",
+ "base":null,"output":"D:\\backups\\d3p2-20261104-003056-full.pmimg",
+ "chains":1,"keep_chains":2,"delete":["d3p2-20261001-030000-full.pmimg"],"apply":false}
+```
+
+`action` is `full` or `incr` (or `remove` for `schedule remove`). `base` is
+the incremental's base — the tip of the newest structurally complete chain;
+`delete` lists the files retention would remove (only ever non-empty for a
+full, since retention fires only after a new full verifies and publishes).
+`run` checks the whole trust chain — `%ProgramData%\disk-manage`, `schedules`,
+the run-log directory, the run log itself and the definition file: none may be
+a reparse point, and for each the owner must be SYSTEM or Administrators and
+no ACE may grant write-capable rights to any other SID (any ACE type other
+than allow/deny is refused outright); the run log must also have exactly one
+link — all before the definition is opened. Before anything in the
+destination is read or deleted, it requires the drive to still hold
+`dest_volume`. A user who can plug in a stick could otherwise give it the
+letter while the real volume is away: on FAT there is no ACL to check, and
+on NTFS they can build a folder just like `add`'s. On a mismatch the run
+fails, writing nothing there, and the schedule must be removed and added
+again. Then it re-proves `add`'s destination chain, on handles opened
+without following a reparse point, and requires the destination key to be a
+plain 32-byte file that passes the trust rule (on an ACL volume) and hashes to
+`dest_key`. The volume GUID is no secret: `mountvol` lists it, and a byte
+copy of the volume, or a stick made with its partition GUID, comes up under
+the same one. The key cannot be read off the host without admin rights.
+Without it, or with another key, the run fails the same way. The snapshot
+and an incremental's hash pass can take minutes after these checks, so on
+`--apply` the image's `.tmp` is checked again as soon as it is created,
+before its first byte: the volume its handle is on, the volume the drive
+letter names and the key must all still match. Otherwise the `.tmp` is
+deleted and the run fails. In the destination only
+files whose owner and DACL pass the same rule count as candidates, so an
+image someone else could write is never a base and never deleted. It
+resolves the source by its disk/partition GUIDs (exactly one must match), and
+on `--apply` writes
+`schedules\<name>.last.txt` (`kind=sched-last`) with `state`/`started`/
+`ended`/`backup`/`file` (the image's file name, no directory)/`bytes`/
+`deleted`/`error` — unless `%ProgramData%\disk-manage` or `schedules` has
+become a reparse point, in which case nothing is written there.
+
+`schedule remove <name>` emits the same `schedule_decision` shape with
+`"action":"remove"`; `--apply` deletes the task and the definition — never an
+image file.
+
 ## `partmove split …` / `partmove merge … --json`
 
 `partmove split <disk#> <part#> --dir <folder> [--dir …] [--label L] [--letter X | --no-letter]`

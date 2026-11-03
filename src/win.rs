@@ -6,7 +6,7 @@ use partmove::guid::Guid;
 use partmove::support::{self, PartType, Style};
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
@@ -1839,6 +1839,16 @@ pub fn partition_flags(disk: u32, part: u32) -> Result<(bool, bool), String> {
     }
 }
 
+/// `buf` filled from the system CSPRNG (BCryptGenRandom, system-preferred RNG).
+pub fn random_bytes(buf: &mut [u8]) -> Result<(), String> {
+    use windows_sys::Win32::Security::Cryptography::{BCryptGenRandom, BCRYPT_USE_SYSTEM_PREFERRED_RNG};
+    let st = unsafe { BCryptGenRandom(null_mut(), buf.as_mut_ptr(), buf.len() as u32, BCRYPT_USE_SYSTEM_PREFERRED_RNG) };
+    if st != 0 {
+        return Err(format!("BCryptGenRandom failed (NTSTATUS {st:#x})"));
+    }
+    Ok(())
+}
+
 /// A fresh GUID (CoCreateGuid), for a new partition's unique id.
 pub fn new_guid() -> Result<Guid, String> {
     use windows_sys::Win32::System::Com::CoCreateGuid;
@@ -2136,6 +2146,27 @@ pub fn is_elevated() -> bool {
     }
 }
 
+/// `\\?\Volume{guid}` (no trailing slash) of the volume an open file is on,
+/// read off the handle (GetFinalPathNameByHandleW, VOLUME_NAME_GUID): where
+/// the file really is, whatever its path names by now.
+pub fn volume_of_handle(f: &std::fs::File) -> Result<String, String> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{GetFinalPathNameByHandleW, VOLUME_NAME_GUID};
+    let mut buf = vec![0u16; 2048];
+    let n = unsafe { GetFinalPathNameByHandleW(f.as_raw_handle() as HANDLE, buf.as_mut_ptr(), buf.len() as u32, VOLUME_NAME_GUID) };
+    if n == 0 {
+        return Err(last_err("final path of an open file"));
+    }
+    if n as usize >= buf.len() {
+        return Err("final path of an open file: longer than 2047 characters".into());
+    }
+    let s = String::from_utf16_lossy(&buf[..n as usize]);
+    match s.find('}') {
+        Some(i) if s.starts_with(r"\\?\Volume{") => Ok(s[..=i].to_string()),
+        _ => Err(format!("{s}: not on a volume GUID path")),
+    }
+}
+
 /// `\\?\Volume{guid}` (no trailing slash) of the volume `path` lives on, for
 /// the media --dir/--iso free-space and gate lookups. `path` itself may not
 /// exist yet; its volume root always does.
@@ -2403,6 +2434,518 @@ pub fn oem_bytes(s: &str) -> Vec<u8> {
     }
     b.truncate(m as usize);
     b
+}
+
+// ---- scheduled backups (#85): the protected definitions folder, its ACL check,
+// the run lock, schtasks and the installed-executable path ----
+
+/// Owner BA + `D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)`: SYSTEM and Administrators
+/// get full control, nothing inherits from %ProgramData%. A definition a normal
+/// user could write would let them aim a SYSTEM image anywhere (e.g. SAM on C:).
+const SCHED_SD: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// The descriptor schedule-state *files* are born with: owner Administrators,
+/// protected DACL of SYSTEM + Administrators full — no OICI bits (files take
+/// none). Applied at CREATE time so there is no window where an inherited
+/// DACL exposes the content, and so the owner is BA even where the host's
+/// default-owner policy would make an admin's file owned by their user SID
+/// (EnableLUA=0, or "object creator" instead of "Administrators group").
+const SECURE_FILE_SD: &str = "O:BAD:P(A;;FA;;;SY)(A;;FA;;;BA)";
+
+/// FILE_FLAG_OPEN_REPARSE_POINT: never follow a planted link. On CREATE_NEW a
+/// dangling symlink at our name would otherwise have *its target* created by
+/// SYSTEM — with the flag the create just fails. On OPEN_ALWAYS a planted
+/// link is opened as the reparse point itself, not through to the target.
+const REPARSE_FLAG: u32 = 0x0020_0000;
+
+/// `sddl` as a SECURITY_ATTRIBUTES (+ the raw SD to LocalFree after the
+/// CreateFileW/CreateDirectoryW call — it must outlive the call).
+fn attrs_for(sddl: &str) -> Result<(windows_sys::Win32::Security::SECURITY_ATTRIBUTES, *mut c_void), String> {
+    use windows_sys::Win32::Security::Authorization::ConvertStringSecurityDescriptorToSecurityDescriptorW;
+    use windows_sys::Win32::Security::SECURITY_ATTRIBUTES;
+    let mut sd = null_mut();
+    let mut sz = 0u32;
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl).as_ptr(), 1, &mut sd, &mut sz) } == 0 {
+        return Err(last_err("secure SDDL"));
+    }
+    Ok((
+        SECURITY_ATTRIBUTES {
+            nLength: std::mem::size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: sd,
+            bInheritHandle: 0,
+        },
+        sd,
+    ))
+}
+
+/// Create `path` with CREATE_NEW under `SECURE_FILE_SD` — never opens a
+/// pre-existing file, and the protected descriptor lands at birth: no window
+/// where a permissive inherited DACL lets a watcher read the content.
+pub fn create_secure(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::LocalFree;
+    const CREATE_NEW: u32 = 1;
+    let (sa, sd) = attrs_for(SECURE_FILE_SD)?;
+    let w = wide(&path.to_string_lossy());
+    let h = unsafe { CreateFileW(w.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, &sa, CREATE_NEW, 0x80 | REPARSE_FLAG, null_mut()) };
+    unsafe { LocalFree(sd as _) };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(last_err(&format!("create {}", path.display())));
+    }
+    Ok(unsafe { std::fs::File::from_raw_handle(h as *mut _) })
+}
+
+/// Open `path` for appending (OPEN_ALWAYS — the descriptor applies only when
+/// the call creates the file). The run log's creator: a fresh log is owned by
+/// BA with the protected DACL whatever the caller's default-owner policy says.
+pub fn create_append(path: &Path) -> Result<std::fs::File, String> {
+    use std::os::windows::io::FromRawHandle;
+    use windows_sys::Win32::Foundation::LocalFree;
+    const OPEN_ALWAYS: u32 = 4;
+    const FILE_APPEND_DATA: u32 = 0x0004;
+    let (sa, sd) = attrs_for(SECURE_FILE_SD)?;
+    let w = wide(&path.to_string_lossy());
+    let h = unsafe {
+        CreateFileW(w.as_ptr(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE, &sa, OPEN_ALWAYS, 0x80 | REPARSE_FLAG, null_mut())
+    };
+    unsafe { LocalFree(sd as _) };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(last_err(&format!("open {}", path.display())));
+    }
+    Ok(unsafe { std::fs::File::from_raw_handle(h as *mut _) })
+}
+const SID_SYSTEM: &str = "S-1-5-18";
+const SID_ADMINS: &str = "S-1-5-32-544";
+
+/// MAXIMUM_ALLOWED: re-owning needs READ_CONTROL | WRITE_DAC | WRITE_OWNER,
+/// which an administrator gets here — and SetSecurityInfo on a handle opened
+/// with MAXIMUM_ALLOWED does not propagate inheritable ACEs into existing
+/// children (documented). A child someone planted before `add` (a junction
+/// included) is then never walked and never re-DACLed.
+const SEC_RIGHTS: u32 = 0x0200_0000;
+/// FILE_FLAG_BACKUP_SEMANTICS — opens directories; harmless on files.
+const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+const DIR_ATTR: u32 = 0x10; // FILE_ATTRIBUTE_DIRECTORY
+const REPARSE_ATTR: u32 = 0x400; // FILE_ATTRIBUTE_REPARSE_POINT
+
+/// Open `path` for re-owning — never through a reparse point — then prove by
+/// handle it is the expected kind of object (a directory iff `want_dir`, never
+/// a reparse point). The guarantee lives on the handle: racing the name into
+/// a junction cannot redirect the SetSecurityInfo to the link's target.
+fn secured_handle(path: &Path, want_dir: bool) -> Result<HANDLE, String> {
+    use windows_sys::Win32::Storage::FileSystem::{FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO};
+    const OPEN_EXISTING: u32 = 3;
+    let w = wide(&path.to_string_lossy());
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            SEC_RIGHTS,
+            FILE_SHARE_READ | FILE_SHARE_WRITE,
+            null(),
+            OPEN_EXISTING,
+            BACKUP_SEMANTICS | REPARSE_FLAG,
+            null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(last_err(&format!("open {}", path.display())));
+    }
+    let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+    let ok = unsafe {
+        GetFileInformationByHandleEx(h, FileAttributeTagInfo, &mut tag as *mut _ as *mut _, std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32)
+    };
+    let bad = ok == 0 || (tag.FileAttributes & DIR_ATTR == 0) == want_dir || tag.FileAttributes & REPARSE_ATTR != 0;
+    if bad {
+        unsafe { CloseHandle(h) };
+        return Err(format!("{}: not a plain {}", path.display(), if want_dir { "directory" } else { "file" }));
+    }
+    Ok(h)
+}
+
+/// The `sddl`'s owner + protected DACL set on an open *handle* — never by
+/// name, so a reparse point swapped in after a caller's checks cannot
+/// redirect the write to its target.
+fn apply_sd(h: HANDLE, sddl: &str, what: &str) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{
+        ConvertStringSecurityDescriptorToSecurityDescriptorW, SetSecurityInfo, SE_FILE_OBJECT,
+    };
+    use windows_sys::Win32::Security::{
+        GetSecurityDescriptorDacl, GetSecurityDescriptorOwner, DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION,
+        PROTECTED_DACL_SECURITY_INFORMATION,
+    };
+    let mut sd = null_mut();
+    let mut sz = 0u32;
+    if unsafe { ConvertStringSecurityDescriptorToSecurityDescriptorW(wide(sddl).as_ptr(), 1, &mut sd, &mut sz) } == 0 {
+        return Err(last_err("secure SDDL"));
+    }
+    let (mut owner, mut odef, mut dacl, mut present, mut ddef) = (null_mut(), 0i32, null_mut(), 0i32, 0i32);
+    let ok = unsafe {
+        GetSecurityDescriptorOwner(sd, &mut owner, &mut odef) != 0 && GetSecurityDescriptorDacl(sd, &mut present, &mut dacl, &mut ddef) != 0
+    };
+    let rc = if ok && present != 0 {
+        unsafe {
+            SetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+                owner,
+                null_mut(),
+                dacl,
+                null_mut(),
+            )
+        }
+    } else {
+        u32::MAX
+    };
+    unsafe { LocalFree(sd as _) };
+    if !(ok && present != 0) {
+        return Err("secure SDDL produced no owner/DACL".into());
+    }
+    if rc != 0 {
+        return Err(format!("{what}: Win32 error {rc}"));
+    }
+    Ok(())
+}
+
+/// `dir` protected with `SCHED_SD`. A fresh one is *born* protected —
+/// CreateDirectoryW under the descriptor leaves no window where an inherited
+/// DACL lets a user plant a junction inside. One that already exists is
+/// opened by handle (never through a link), proven a real directory, then
+/// re-owned — a junction swapped in after the caller's is_reparse check
+/// cannot redirect the DACL write to its target. Call in parent-first order
+/// so a created parent already protects its children.
+pub fn secure_dir(dir: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let (sa, raw) = attrs_for(SCHED_SD)?;
+    let w = wide(&dir.to_string_lossy());
+    if unsafe { CreateDirectoryW(w.as_ptr(), &sa) } != 0 {
+        unsafe { LocalFree(raw as _) };
+        return Ok(());
+    }
+    unsafe { LocalFree(raw as _) };
+    if unsafe { GetLastError() } != ERROR_ALREADY_EXISTS {
+        return Err(last_err(&format!("create {}", dir.display())));
+    }
+    let h = secured_handle(dir, true)?;
+    let r = apply_sd(h, SCHED_SD, &format!("protecting {}", dir.display()));
+    unsafe { CloseHandle(h) };
+    r
+}
+
+fn sid_string(sid: *const c_void) -> Option<String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
+    let mut s: *mut u16 = null_mut();
+    if unsafe { ConvertSidToStringSidW(sid as *mut c_void, &mut s) } == 0 {
+        return None;
+    }
+    let mut n = 0;
+    while unsafe { *s.add(n) } != 0 {
+        n += 1;
+    }
+    let out = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(s, n) });
+    unsafe { LocalFree(s as _) };
+    Some(out)
+}
+
+/// FILE_WRITE_DATA | FILE_APPEND_DATA | FILE_DELETE_CHILD | DELETE | WRITE_DAC
+/// | WRITE_OWNER | GENERIC_WRITE | GENERIC_ALL — the rights a scheduled
+/// definition must never grant beyond SYSTEM/Administrators.
+const WRITE_MASK: u32 = 0x0002 | 0x0004 | 0x0040 | 0x0001_0000 | 0x0004_0000 | 0x0008_0000 | 0x4000_0000 | 0x1000_0000;
+
+/// `path` itself is a reparse point (symlink, junction, cloud/dedup stub) —
+/// checked on the path, not its target. A planted junction under ProgramData
+/// must never redirect a SYSTEM write.
+pub fn is_reparse(path: &Path) -> Result<bool, String> {
+    use std::os::windows::fs::MetadataExt;
+    Ok(std::fs::symlink_metadata(path).map_err(|e| format!("{}: {e}", path.display()))?.file_attributes() & 0x400 != 0)
+}
+
+/// Whether `vol` (a `\\?\Volume{guid}` mount — `volume_of_path` strips the
+/// trailing slash) persists ACLs — FILE_PERSISTENT_ACLS: NTFS yes, FAT/exFAT
+/// no. GetVolumeInformationW wants the root path, slash included.
+pub fn volume_acls(vol: &str) -> Result<bool, String> {
+    let root = format!("{}\\", vol.trim_end_matches('\\'));
+    let w = wide(&root);
+    let mut flags = 0u32;
+    let ok = unsafe {
+        GetVolumeInformationW(w.as_ptr(), null_mut(), 0, null_mut(), null_mut(), &mut flags, null_mut(), 0)
+    };
+    if ok == 0 {
+        return Err(last_err(&format!("volume {root}")));
+    }
+    const FILE_PERSISTENT_ACLS: u32 = 0x0000_0008;
+    Ok(flags & FILE_PERSISTENT_ACLS != 0)
+}
+
+/// `secure_dir` for a single file: owner Administrators, DACL protected from
+/// inheritance, SYSTEM + Administrators full control only. Scheduled images can
+/// hold admin-only content (a C: SAM), so the file itself is locked down even
+/// in a world-readable folder. The descriptor is applied to an open handle —
+/// never by name, never through a reparse point.
+pub fn secure_file(path: &Path) -> Result<(), String> {
+    let h = secured_handle(path, false)?;
+    let r = apply_sd(h, SECURE_FILE_SD, &format!("protecting {}", path.display()));
+    unsafe { CloseHandle(h) };
+    r
+}
+
+/// `path` (the schedules dir or a definition file) is trusted only when its
+/// owner is SYSTEM or Administrators and no allow-ACE hands write-capable
+/// rights to any other SID. Fail closed: anything we cannot read — or an ACE
+/// type we do not model (object/callback) — is refused.
+pub fn acl_check(path: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetNamedSecurityInfoW, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+    let w = wide(&path.to_string_lossy());
+    let (mut owner, mut dacl, mut sd) = (null_mut(), null_mut(), null_mut());
+    let rc = unsafe {
+        GetNamedSecurityInfoW(
+            w.as_ptr(),
+            SE_FILE_OBJECT,
+            OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+            &mut owner,
+            null_mut(),
+            &mut dacl,
+            null_mut(),
+            &mut sd,
+        )
+    };
+    if rc != 0 || sd.is_null() {
+        return Err(format!("{}: cannot read its security (Win32 error {rc})", path.display()));
+    }
+    let out = trusted_sd(&path.display().to_string(), owner, dacl);
+    unsafe { LocalFree(sd as _) };
+    out
+}
+
+/// `acl_check`'s rules on an owner + DACL already read: owner SYSTEM or
+/// Administrators, allow-ACEs with write-capable rights only for those two,
+/// deny-ACEs ignored (they only remove rights), any other ACE type refused.
+fn trusted_sd(who: &str, owner: *mut c_void, dacl: *mut windows_sys::Win32::Security::ACL) -> Result<(), String> {
+    use windows_sys::Win32::Security::{GetAce, ACE_HEADER};
+    let os = sid_string(owner).ok_or_else(|| format!("{who}: unreadable owner SID"))?;
+    if os != SID_SYSTEM && os != SID_ADMINS {
+        return Err(format!("{who}: owned by {os}, not SYSTEM or Administrators; refusing to trust it"));
+    }
+    if dacl.is_null() {
+        return Err(format!("{who}: no DACL; refusing to trust it"));
+    }
+    let acl = unsafe { &*(dacl as *const windows_sys::Win32::Security::ACL) };
+    for i in 0..acl.AceCount as u32 {
+        let mut ace = null_mut();
+        if unsafe { GetAce(dacl, i, &mut ace) } == 0 {
+            return Err(format!("{who}: cannot read ACE {i}; refusing to trust it"));
+        }
+        let header = unsafe { &*(ace as *const ACE_HEADER) };
+        match header.AceType {
+            0 => {}       // ACCESS_ALLOWED — inspected below
+            1 => continue, // ACCESS_DENIED can only remove rights
+            t => return Err(format!("{who}: ACE type {t} (object/callback) — refusing to trust it")),
+        }
+        #[repr(C)]
+        struct AllowAce {
+            header: ACE_HEADER,
+            mask: u32,
+            sid_start: u32,
+        }
+        let a = unsafe { &*(ace as *const AllowAce) };
+        if a.mask & WRITE_MASK == 0 {
+            continue;
+        }
+        let sid = sid_string(&a.sid_start as *const u32 as *const c_void).ok_or_else(|| format!("{who}: unreadable ACE SID"))?;
+        if sid != SID_SYSTEM && sid != SID_ADMINS {
+            return Err(format!("{who}: {sid} holds write rights (mask {:#x}); refusing to trust it", a.mask & WRITE_MASK));
+        }
+    }
+    Ok(())
+}
+
+/// `path` is a plain directory, proven on a handle opened without following
+/// a reparse point, and, when `acls`, one only SYSTEM/Administrators can
+/// change (`acl_check`'s rules, read off the same handle, so a name swapped
+/// between two lookups cannot pass one check as one object and the other as
+/// another). This is the scheduled run's destination chain. Anyone who can
+/// rename a folder on the way can put a junction in its place, and SYSTEM's
+/// next image (a C: image holds the SAM hive) would follow it to a volume they
+/// control.
+pub fn trusted_dir(path: &Path, acls: bool) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Security::Authorization::{GetSecurityInfo, SE_FILE_OBJECT};
+    use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION};
+    use windows_sys::Win32::Storage::FileSystem::{FileAttributeTagInfo, GetFileInformationByHandleEx, FILE_ATTRIBUTE_TAG_INFO};
+    const READ_CONTROL: u32 = 0x0002_0000;
+    const FILE_READ_ATTRIBUTES: u32 = 0x0080;
+    let w = wide(&path.to_string_lossy());
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            READ_CONTROL | FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            BACKUP_SEMANTICS | REPARSE_FLAG,
+            null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(last_err(&format!("open {}", path.display())));
+    }
+    let out = (|| -> Result<(), String> {
+        let mut tag: FILE_ATTRIBUTE_TAG_INFO = unsafe { std::mem::zeroed() };
+        let ok = unsafe {
+            GetFileInformationByHandleEx(h, FileAttributeTagInfo, &mut tag as *mut _ as *mut _, std::mem::size_of::<FILE_ATTRIBUTE_TAG_INFO>() as u32)
+        };
+        if ok == 0 || tag.FileAttributes & DIR_ATTR == 0 || tag.FileAttributes & REPARSE_ATTR != 0 {
+            return Err(format!(
+                "{}: not a plain folder (a junction, link or mounted folder); a scheduled backup never writes through one",
+                path.display()
+            ));
+        }
+        if !acls {
+            return Ok(());
+        }
+        let (mut owner, mut dacl, mut sd) = (null_mut(), null_mut(), null_mut());
+        let rc = unsafe {
+            GetSecurityInfo(
+                h,
+                SE_FILE_OBJECT,
+                OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
+                &mut owner,
+                null_mut(),
+                &mut dacl,
+                null_mut(),
+                &mut sd,
+            )
+        };
+        if rc != 0 || sd.is_null() {
+            return Err(format!("{}: cannot read its security (Win32 error {rc})", path.display()));
+        }
+        let r = trusted_sd(&path.display().to_string(), owner, dacl);
+        unsafe { LocalFree(sd as _) };
+        r
+    })();
+    unsafe { CloseHandle(h) };
+    out
+}
+
+/// `dir` created fresh under `SCHED_SD`: SYSTEM/Administrators only from birth,
+/// with no children and nothing inherited. It never adopts an existing folder.
+/// One that appeared first (ERROR_ALREADY_EXISTS) fails the call, because
+/// re-DACLing a folder someone else could fill is exactly what this avoids.
+pub fn create_dir_secure(dir: &Path) -> Result<(), String> {
+    use windows_sys::Win32::Foundation::LocalFree;
+    use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
+    let (sa, raw) = attrs_for(SCHED_SD)?;
+    let w = wide(&dir.to_string_lossy());
+    // the error is read before LocalFree can touch the thread's last error
+    let r = if unsafe { CreateDirectoryW(w.as_ptr(), &sa) } != 0 { Ok(()) } else { Err(last_err(&format!("create {}", dir.display()))) };
+    unsafe { LocalFree(raw as _) };
+    r
+}
+
+/// How many directory entries name this file (hard links). The scheduled
+/// run's log is trusted only at 1: a planted second link would let SYSTEM
+/// append to a file it never chose.
+pub fn link_count(path: &Path) -> Result<u32, String> {
+    use windows_sys::Win32::Storage::FileSystem::GetFileInformationByHandle;
+    let w = wide(&path.to_string_lossy());
+    let h = unsafe {
+        CreateFileW(
+            w.as_ptr(),
+            GENERIC_READ,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            null(),
+            OPEN_EXISTING,
+            0,
+            null_mut(),
+        )
+    };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(last_err(&format!("open {}", path.display())));
+    }
+    let mut info: windows_sys::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+    let ok = unsafe { GetFileInformationByHandle(h, &mut info) };
+    unsafe { CloseHandle(h) };
+    if ok == 0 {
+        return Err(last_err(&format!("stat {}", path.display())));
+    }
+    Ok(info.nNumberOfLinks)
+}
+
+/// `<name>.lock` held open with no sharing for the run's whole duration — a
+/// second `schedule run` (or a fired task) fails immediately instead of two
+/// runs fighting over the same directory.
+pub struct SchedLock(Handle);
+pub fn sched_lock(path: &Path) -> Result<SchedLock, String> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Foundation::LocalFree;
+    let w: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    const CREATE_ALWAYS: u32 = 2;
+    let (sa, sd) = attrs_for(SECURE_FILE_SD)?;
+    let h = unsafe { CreateFileW(w.as_ptr(), GENERIC_READ | GENERIC_WRITE, 0, &sa, CREATE_ALWAYS, 0x80 | REPARSE_FLAG, null_mut()) };
+    unsafe { LocalFree(sd as _) };
+    if h == INVALID_HANDLE_VALUE {
+        return Err(last_err(&format!("lock {}", path.display())));
+    }
+    Ok(SchedLock(Handle(h)))
+}
+
+/// The local broken-down time for schedule maths (`wd`: 0 = Sunday).
+pub fn local_now() -> partmove::schedule::DTime {
+    use windows_sys::Win32::Foundation::SYSTEMTIME;
+    use windows_sys::Win32::System::SystemInformation::GetLocalTime;
+    let mut t: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    unsafe { GetLocalTime(&mut t) };
+    partmove::schedule::DTime {
+        y: t.wYear as i32,
+        mo: t.wMonth as u8,
+        d: t.wDay as u8,
+        h: t.wHour as u8,
+        mi: t.wMinute as u8,
+        s: t.wSecond as u8,
+        wd: t.wDayOfWeek as u8,
+    }
+}
+
+/// `schtasks.exe <args>` -> (exit code, combined output). A nonzero exit code is
+/// NOT an error here — the caller reads it (a missing task is just code 1).
+pub fn schtasks(args: &[&str]) -> Result<(i32, String), String> {
+    use std::process::Command;
+    match partmove::deadline::output(Command::new("schtasks").args(args), Some(QUICK_TOOL)) {
+        Ok(o) => Ok((o.status.code().unwrap_or(-1), format!("{}{}", oem_text(&o.stdout), oem_text(&o.stderr)))),
+        Err(e) => Err(format!("schtasks: {e}")),
+    }
+}
+
+/// Whether the named task is registered (`/Query /XML` — never the
+/// locale-dependent CSV listing).
+pub fn task_exists(name: &str) -> Result<bool, String> {
+    let (rc, _) = schtasks(&["/Query", "/TN", name, "/XML"])?;
+    Ok(rc == 0)
+}
+
+/// The real Program Files directory — `%ProgramW6432%`, not the x86 one a
+/// 32-bit process would see. `schedule add` refuses an exe outside it: the task
+/// runs that path as SYSTEM, so it must not be user-writable.
+pub fn program_files() -> Result<PathBuf, String> {
+    std::env::var("ProgramW6432")
+        .or_else(|_| std::env::var("ProgramFiles"))
+        .map(PathBuf::from)
+        .map_err(|_| "no %ProgramW6432%".to_string())
+}
+
+/// This process's exe, reparse points resolved: the path the task will run.
+pub fn normalized_exe() -> Result<PathBuf, String> {
+    let p = std::env::current_exe().map_err(|e| format!("current exe: {e}"))?;
+    let p = std::fs::canonicalize(&p).map_err(|e| format!("canonicalize {}: {e}", p.display()))?;
+    // canonicalize leaves a \\?\ prefix on Windows — strip it for the task XML
+    let s = p.to_string_lossy();
+    Ok(PathBuf::from(s.strip_prefix(r"\\?\").unwrap_or(&s)))
 }
 
 #[cfg(test)]

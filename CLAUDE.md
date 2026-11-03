@@ -131,6 +131,59 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     + `same_source` (disk/partition GUIDs, length, sector size, NTFS geometry)
     before writing, and `resolve` picks the newest member storing each block the
     tip's map marks used.
+  - `schedule.rs`: `partmove schedule` (#85) — scheduled backups driven by Task
+    Scheduler. The pure half: the `kind=schedule` definition file
+    (`%ProgramData%\disk-manage\schedules\<name>.txt`, `.tmp` + durable rename),
+    strict name/`HH:MM`/weekly/absolute-dir validation, the schtasks `/XML`
+    document (SYSTEM principal, CalendarTrigger at the computed next run),
+    next-run civil-time maths, the strict `<name>-YYYYMMDD-HHMMSS-full|incr.pmimg`
+    name match (a prefix twin like `data-x` is never owned), the recorded-name +
+    `link_ok` chain build over head-parsed candidates, the full/incremental
+    decision (no whole chain, `full_every` reached, broken link, or geometry
+    moved => full), and chain-granular retention (`keep_chains` newest survive
+    whole; older chains delete tip-to-root so a mid-delete crash leaves a
+    restorable prefix — and only ever after a new full verifies + publishes, so
+    the destination transiently needs keep+1 chains of room). main.rs adds the
+    Win32 half: `add` requires the running exe to be the normalized installed
+    path under %ProgramW6432% (a task runs it as SYSTEM — a user-writable binary
+    is a privilege escalation), warns when the destination volume cannot persist
+    ACLs (FAT/exFAT: the image DACL cannot be applied), secures
+    %ProgramData%\disk-manage + schedules + logs with the protected DACL
+    (SY/BA only, no inheritance) and creates the definition and the task XML
+    with CREATE_NEW (never a pre-existing file's DACL) then acl_check's them.
+    The destination chain (`sched_dest_chain`): --dir and each folder above it
+    up to the drive root is checked by `win::trusted_dir`, which opens a
+    handle without following a reparse point and requires a plain directory
+    plus acl_check's rules on an ACL volume. `add` creates a missing --dir
+    with `create_dir_secure` (CreateDirectoryW under the SY/BA descriptor,
+    never adopting one that appeared) and refuses an existing folder that
+    fails. The definition records `dest_volume`, the `\\?\Volume{GUID}` of
+    --dir's drive root (`sched_dest_volume`, probed at the root), and
+    `dest_key`, the SHA-256 of `<dir>\<name>.dest-key`: 32 CSPRNG bytes
+    (`win::random_bytes`) that add writes CREATE_NEW, SY/BA-only. Existing
+    directories under %ProgramData% are re-owned through a
+    MAXIMUM_ALLOWED handle, because SetSecurityInfo on one never propagates
+    into children someone planted.
+    `run` re-checks the whole trust chain (root, schedules, logs, definition:
+    not a reparse point, owner SY or BA, no write-capable ACE to any other SID,
+    any non-allow/deny ACE type refused — a user-editable path could aim a
+    SYSTEM image anywhere) before opening the definition, refuses when the
+    drive no longer holds `dest_volume` (a user's stick can take a free letter),
+    re-proves the destination chain, then refuses unless the key file is plain,
+    passes acl_check and hashes to `dest_key` (`sched_dest_key`: the volume GUID
+    is public and a byte copy keeps it), and counts only acl_check-passing
+    files as candidates. `backup_apply`'s `sched` callback repeats the volume
+    (of the new `.tmp`'s handle, `win::volume_of_handle`, and of the letter),
+    chain and key checks right after the `.tmp` is created, before its first
+    byte: the snapshot and an incremental's hash pass can take minutes,
+    holds `<name>.lock`
+    shared-nothing, resolves the source by disk+partition GUIDs (exactly one
+    must match), shares `backup`'s used-space estimate, runs `backup_apply`
+    with `protect` (the `.tmp` image gets the same SY/BA DACL on ACL-capable
+    volumes — it can hold admin-only content), and writes `<name>.last.txt`;
+    `list` surfaces that record. `remove` deletes task + definition, never an
+    image. `tests/schedule_pbt.rs` proves the invariants on random candidate
+    sets including prefix twins.
   - `guid.rs`: GUIDs, including the `MOVING` type GUID.
   - `gpt.rs`: parse and build GPT.
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
@@ -256,6 +309,30 @@ partmove:
 - `restore` verifies the image's full SHA-256 trailer + extent table before any
   target byte is written (a corrupt image refuses with the target untouched), and a
   `--new` restore publishes the GPT entry only after the data verifies (copy's order);
+- `schedule` (the task runs as SYSTEM): `add` registers only the installed exe under
+  %ProgramW6432%, and refuses a definition `backup` would refuse at run time.
+  Everything under `%ProgramData%\disk-manage` that add/run create is born with an
+  explicit O:BA, SY/BA-only descriptor. Files are created CREATE_NEW +
+  FILE_FLAG_OPEN_REPARSE_POINT. Directories come from CreateDirectoryW with the
+  descriptor, or are re-owned through a handle that never follows a reparse point.
+  The token's default owner is never relied on: with UAC off an admin's files are
+  owned by the user SID. `run` proves the trust chain (root, schedules, logs, run
+  log, definition) before it opens the definition. The destination chain (--dir
+  and every folder above it, up to the drive root) must be plain folders, no
+  junction or mounted folder, that only SY/BA can change. Otherwise a user can
+  rename one, swap a junction in, and the SYSTEM image (a C: image holds SAM)
+  lands on their volume. `add` creates a new --dir born protected and never
+  re-DACLs an existing one. The definition binds --dir to its volume GUID and to
+  the hash of a random SY/BA-only key file add leaves there. `run` refuses,
+  writing nothing, when the drive letter names another volume or the key is
+  missing or different: a user can give their own stick the letter while the
+  real one is away, and a volume GUID is public (a byte copy keeps it). The
+  volume and key are proved again on the new image `.tmp`'s handle before its
+  first byte. `run` re-proves the chain on handles opened without following
+  reparse points. Only files that pass `acl_check` are candidates.
+  Retention deletes only chain members that match the strict name pattern and
+  whose header names the definition's GUIDs, and only after a new full has
+  verified and published;
 
 both tools:
 - `--apply` shows the target's identity and needs its token typed (last 4 serial characters, or
@@ -307,6 +384,7 @@ pwsh -File tests\splitmerge-vhdx-test.ps1     # split 2 folders off (open-file r
 pwsh -File tests\wipe-recover-vhdx-test.ps1   # 2 NTFS parts + files -> delete one -> recover --apply --pick -> hashes+chkdsk; wipe --verify the other + whole-disk wipe
 pwsh -File tests\backup-vhdx-test.ps1         # backup --compress/raw -> image-info --verify -> restore --new/--part + NTFS extend, corrupt-image refusal; disk-0 dry run only
 pwsh -File tests\backup-incr-vhdx-test.ps1    # full -> incr1 -> incr2 chain restores, mid-chain corrupt/missing refusals, wrong-partition --base refusal
+pwsh -Command "& tests\vmware\schedule-test.ps1"   # VMware (~60 min, X:\Virtual Machines\preos-test): scheduled backups — Program Files exe gate, SYSTEM task, ACL refusals, full/incr/retention, restore, remove
 pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
 ```
 The VMware test needs the Windows 11 eval ISO at `X:\Download\win11eval\` and VMware Workstation
@@ -318,6 +396,10 @@ Tee stdout into `testenv/` (gitignored).
 
 - `python` on PATH is the WindowsApps stub. Script with `pwsh` (PS 7). `tests/vmware/guest.ps1`
   runs inside the VM under Windows PowerShell 5.1 and must stay 5.1-compatible.
+- A guest .ps1 must be pure ASCII: PS 5.1 reads a BOM-less script as ANSI, so a UTF-8 em
+  dash decodes to a smart quote that can silently close a string — the whole file then
+  fails to parse and not one line runs (COM1 goes quiet after the delegating parent's
+  last line). `schedule-test.ps1`'s payload throws on non-ASCII bytes for this reason.
 - `diskpart /s` needs an absolute script path. Write it to `$env:TEMP` and run it via pwsh.
 - PowerShell names are case-insensitive and some collide with aliases (`R` = Invoke-History,
   `rd` = Remove-Item). Don't name helpers like that.

@@ -58,6 +58,13 @@ pub mod fsconvert;
 /// table, deflate blocks, SHA-256 trailer), verification and the plan/refusal
 /// rules — the publish order reuses copy's (data verifies, then the GPT entry)
 pub mod image;
+
+/// `partmove schedule` — the pure half of scheduled backups (#85): the
+/// `kind=schedule` definition format and validation, the task XML, next-run
+/// times, the image-chain build, the full/incremental decision and the
+/// retention selection. The task runs as SYSTEM, so the schedule definitions'
+/// directory and file ACLs are verified before anything is trusted.
+pub mod schedule;
 /// the online-shrink blocker diagnosis (issue #13 stage A): which immovable
 /// things — pagefile, hiberfil, shadow storage — hold the Windows shrink floor
 pub mod blockers;

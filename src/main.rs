@@ -24,7 +24,7 @@ use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::lang::t as tl;
 use partmove::support::{self, PartType, Style};
 use partmove::tr;
-use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, image, json, media, ntfs, pagefile, partops, preos, recluster, recover, resize, runlog, splitmerge, sysconvert, wipe};
+use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, image, json, media, ntfs, pagefile, partops, preos, recluster, recover, resize, runlog, schedule, splitmerge, sysconvert, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -94,6 +94,15 @@ struct Opts {
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     partmove::lang::init(win::ui_language());
+    // a fresh run log *under the schedule state root* gets the
+    // SYSTEM/Administrators descriptor + BA owner at create — a plain create
+    // could leave it owned by a user SID, which the scheduled run's trust
+    // check must refuse. A user's own --log file keeps normal inheritance;
+    // locking it to SY/BA would make it unreadable to its own owner
+    runlog::set_creator(|p| match runlog::default_path("x").parent().and_then(|l| l.parent()) {
+        Some(root) if p.starts_with(root) => win::create_append(p).map_err(std::io::Error::other),
+        _ => std::fs::OpenOptions::new().create(true).append(true).open(p),
+    });
     let args = confirm::init(args).unwrap_or_else(|e| {
         eprintln!("error: {e}");
         exit(2)
@@ -101,7 +110,7 @@ fn main() {
     let doc = matches!(
         args.first().map(String::as_str),
         Some("disks" | "list" | "journal" | "pagefile" | "align-check" | "hibernate" | "shadows" | "preos")
-    );
+    ) || (args.first().map(String::as_str) == Some("schedule") && args.get(1).map(String::as_str) == Some("list"));
     let r = match args.first().map(String::as_str) {
         Some("disks") if args.len() == 1 => cmd_disks(),
         Some("list") if args.len() == 2 => args[1].parse().map_err(|_| "bad disk number".into()).and_then(cmd_list),
@@ -125,6 +134,7 @@ fn main() {
         Some("backup") => cmd_backup(&args[1..]),
         Some("restore") => cmd_restore(&args[1..]),
         Some("image-info") => cmd_image_info(&args[1..]),
+        Some("schedule") => cmd_schedule(&args[1..]),
         Some("resume") => cmd_resume(&args[1..]),
         Some("preos") => cmd_preos(&args[1..]),
         Some("preos-run") => cmd_preos_run(),
@@ -182,6 +192,12 @@ fn main() {
                  partmove restore <image-file> <disk#> (--part <n> | --new) [--size <n>] [--offset <o>] \
                  [--base <image>] [--keep-guids] [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove image-info <image-file> [--verify] [--base <image>] [--json]\n  \
+                 partmove schedule add <disk#> <part#> --dir <folder> \
+                 --every daily|weekly:<mon,tue,...> --at HH:MM [--full-every N] [--keep-chains K] \
+                 [--compress] [--name <id>] [--apply] [--json] [--yes] [--log <file>]\n  \
+                 partmove schedule list [--json]\n  \
+                 partmove schedule remove <name> [--apply] [--json] [--yes]\n  \
+                 partmove schedule run <name> [--apply] [--json] [--yes] [--log <file>]\n  \
                  partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove letter <disk#> <partition#> (--set <X> | --remove) \
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
@@ -329,7 +345,8 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             }
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
             | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount" | "--pick"
-            | "--dir" | "--iso" | "--out" | "--cluster" | "--stage" | "--part" | "--active" | "--base") =>
+            | "--dir" | "--iso" | "--out" | "--cluster" | "--stage" | "--part" | "--active" | "--base"
+            | "--every" | "--at" | "--full-every" | "--keep-chains" | "--name") =>
             {
                 let v = args.get(i + 1).ok_or(format!("{k} needs a value"))?.clone();
                 match k {
@@ -5313,6 +5330,50 @@ fn resolve_chain(tip_path: &std::path::Path, base_override: Option<&str>) -> Res
     Ok(out)
 }
 
+/// `backup_used_estimate`'s result: (method label, used bytes, run count,
+/// unstable files left out).
+type UsedEst = (&'static str, Option<u64>, Option<u64>, Vec<String>);
+
+/// The plan-time used-bytes estimate for a backup: a mounted NTFS is estimated
+/// from its live volume bitmap minus unstable files (the real extent list is
+/// computed after the gate, from the snapshot itself); an unmounted NTFS from
+/// its raw $Bitmap; anything else counts as the whole partition (the checks
+/// refuse it anyway). `schedule run` shares this so its space check matches.
+fn backup_used_estimate(
+    src: &Disk,
+    sp: &copy::SrcPart,
+    ss: u64,
+    geom: &Option<NtfsGeom>,
+    mounted: &Option<String>,
+) -> Result<UsedEst, String> {
+    let mut left_out = Vec::new();
+    let (mut used_est, mut n_est) = (None, None);
+    let mut method = "raw";
+    if let (Some(g), Some(m)) = (geom, mounted) {
+        method = "NTFS via VSS, allocated clusters";
+        if let Ok(snapvol) = win::RawVol::open(m)
+            && let Ok((mut bitmap, bclusters)) = snapvol.bitmap()
+            && bclusters <= g.clusters()
+            && bclusters * g.cluster_size <= sp.length
+        {
+            for (name, runs, zero) in win::unstable_files(m).unwrap_or_default() {
+                clone::mark_runs(&mut bitmap, bclusters, &runs, false);
+                let bytes = runs.iter().map(|r| r.1).sum::<u64>() * g.cluster_size;
+                left_out.push(format!("{name} {}{}", gib(bytes), if zero { " (zeroed)" } else { "" }));
+            }
+            let runs = clone::runs_from_bitmap(&bitmap, bclusters, g.cluster_size, RUN);
+            used_est = Some(runs.iter().map(|r| r.1).sum());
+            n_est = Some((runs.len() + clone::whole(sp.length - bclusters * g.cluster_size, RUN).len()) as u64);
+        }
+    } else if let Some(g) = geom {
+        method = "NTFS raw bitmap, allocated clusters";
+        let exts = backup_extents(src, sp, ss, g, None, true, &mut left_out)?;
+        used_est = Some(exts.iter().map(|e| e.len).sum());
+        n_est = Some(exts.len() as u64);
+    }
+    Ok((method, used_est, n_est, left_out))
+}
+
 /// `partmove backup`: the checks/plan, then a VSS (or raw-bitmap) read of the
 /// used clusters into the image file. The source is opened read-only and is
 /// never written.
@@ -5354,36 +5415,8 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
     let dest_free = win::volume_space(&dest_vol).map(|(_, f)| f);
     let out_on_source = mounted.as_deref() == Some(dest_vol.as_str());
 
-    // the method string + estimate: mounted NTFS → VSS used clusters; unmounted
-    // NTFS → raw $Bitmap; else a whole-partition image (refused by checks anyway)
-    let mut method = "raw";
-    let mut left_out = Vec::new();
-    let mut used_est: Option<u64> = None;
-    let mut n_est: Option<u64> = None;
-    if let (Some(g), Some(m)) = (&geom, &mounted) {
-        method = "NTFS via VSS, allocated clusters";
-        // estimate from the live bitmap — the real extent list is computed only
-        // after the gate, from the snapshot itself
-        if let Ok(snapvol) = win::RawVol::open(m)
-            && let Ok((mut bitmap, bclusters)) = snapvol.bitmap()
-            && bclusters <= g.clusters()
-            && bclusters * g.cluster_size <= sp.length
-        {
-            for (name, runs, zero) in win::unstable_files(m).unwrap_or_default() {
-                clone::mark_runs(&mut bitmap, bclusters, &runs, false);
-                let bytes = runs.iter().map(|r| r.1).sum::<u64>() * g.cluster_size;
-                left_out.push(format!("{name} {}{}", gib(bytes), if zero { " (zeroed)" } else { "" }));
-            }
-            let runs = clone::runs_from_bitmap(&bitmap, bclusters, g.cluster_size, RUN);
-            used_est = Some(runs.iter().map(|r| r.1).sum());
-            n_est = Some((runs.len() + clone::whole(sp.length - bclusters * g.cluster_size, RUN).len()) as u64);
-        }
-    } else if let Some(g) = &geom {
-        method = "NTFS raw bitmap, allocated clusters";
-        let exts = backup_extents(&src, &sp, ss, g, None, true, &mut left_out)?;
-        used_est = Some(exts.iter().map(|e| e.len).sum());
-        n_est = Some(exts.len() as u64);
-    }
+    // the method string + estimate come from the shared estimator
+    let (method, used_est, n_est, mut left_out) = backup_used_estimate(&src, &sp, ss, &geom, &mounted)?;
     let bs = image::block_size(geom.map(|g| g.cluster_size).unwrap_or(ss));
     let est = image::estimate(used_est.unwrap_or(sp.length), n_est.unwrap_or(sp.length.div_ceil(RUN)), compress, bs, sp.length);
     let facts = image::SrcFacts {
@@ -5456,6 +5489,46 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
     }
     confirm::gate("partmove", &[("source", &src_id)], std::slice::from_ref(&plan_line))?;
     let t0 = std::time::Instant::now();
+    let (flen, total) = backup_apply(&src, &sp, geom, mounted, compress, strict, file, base_file, raw.disk_guid, pnum, &mut left_out, None)?;
+    runlog::note(&[plan_line, format!("wrote {flen} bytes image to {file}")]);
+    if json::enabled() {
+        json::emit(&json::backup_done(t0.elapsed().as_secs(), flen, file));
+    } else {
+        println!("\r  {} -> {file} done in {}s                              ", gib(total), t0.elapsed().as_secs());
+    }
+    Ok(())
+}
+
+/// A scheduled run's re-check of its destination, on the new image file's handle.
+type Recheck<'a> = &'a dyn Fn(&std::fs::File) -> Result<(), String>;
+
+/// The apply half of `backup` and `schedule run`: snapshot (or raw-bitmap) the
+/// source's extents, diff them against a proven `--base` when the new image is
+/// an incremental, write the whole image to `<file>.tmp`, re-read and verify it,
+/// and only then durably rename it over `file`. Returns (image file bytes,
+/// stored data bytes). Checks and the confirmation gate are the caller's.
+/// `sched` is a scheduled run's: the `.tmp` is born SYSTEM/Administrators-only,
+/// and the callback re-proves the destination on the new file's handle before
+/// its first byte (the snapshot and an incremental's hash pass can take minutes
+/// after the caller's checks).
+#[allow(clippy::too_many_arguments)]
+fn backup_apply(
+    src: &Disk,
+    sp: &copy::SrcPart,
+    geom: Option<NtfsGeom>,
+    mounted: Option<String>,
+    compress: bool,
+    strict: bool,
+    file: &str,
+    base_file: Option<&str>,
+    disk_guid: guid::Guid,
+    pnum: u32,
+    left_out: &mut Vec<String>,
+    sched: Option<Recheck<'_>>,
+) -> Result<(u64, u64), String> {
+    let protect = sched.is_some();
+    let ss = src.sector_size as u64;
+    let bs = image::block_size(geom.map(|g| g.cluster_size).unwrap_or(ss));
     win::enable_backup_privilege(); // to list the snapshots' System Volume Information
 
     // snapshot the mounted NTFS source (after the gate, like ssdclone: a refused
@@ -5470,9 +5543,9 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
             .to_string();
         snap = Some((win::RawVol::open(&dev)?, dev));
     }
-    let mut exts = backup_extents(&src, &sp, ss, geom.as_ref().unwrap_or(&NtfsGeom {
+    let mut exts = backup_extents(src, sp, ss, geom.as_ref().unwrap_or(&NtfsGeom {
         bytes_per_sector: ss, cluster_size: ss, total_sectors: sp.length / ss,
-    }), snap.as_ref().map(|(v, d)| (v, d.as_str())), mounted.is_none() && geom.is_some(), &mut left_out)?;
+    }), snap.as_ref().map(|(v, d)| (v, d.as_str())), mounted.is_none() && geom.is_some(), left_out)?;
 
     // the map geometry: fixed-size blocks of stored semantics, one SHA-256
     // each, so the next incremental can diff without reading the base's bytes
@@ -5518,7 +5591,7 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
                     let b = &mut buf.as_mut()[..e.len as usize];
                     match e.src {
                         ImgSrc::Snap => clone::ReadAt::read_at(&snap.as_ref().unwrap().0, e.off, b)?,
-                        _ => clone::ReadAt::read_at(&src, sp.start + e.off, b)?,
+                        _ => clone::ReadAt::read_at(src, sp.start + e.off, b)?,
                     }
                     hasher.feed(e.off, b);
                 }
@@ -5550,7 +5623,7 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
         bps: geom.map(|g| g.bytes_per_sector).unwrap_or(0),
         cluster: geom.map(|g| g.cluster_size).unwrap_or(0),
         total_sectors: geom.map(|g| g.total_sectors).unwrap_or(0),
-        disk_guid: raw.disk_guid,
+        disk_guid,
         part_guid: sp.id,
         ptype: sp.ptype,
         attrs: sp.attrs,
@@ -5572,9 +5645,35 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
     // block maps and the SHA-256 trailer
     let table_off = image::HEAD as u64 + image::preamble_len(&h2);
     let tmppath = PathBuf::from(format!("{file}.tmp"));
-    let mut f = std::fs::OpenOptions::new()
-        .read(true).write(true).create(true).truncate(true).open(&tmppath)
-        .map_err(|e| format!("{}: {e}", tmppath.display()))?;
+    let mut f = if protect {
+        // a scheduled image can hold admin-only content (C:'s SAM): the file
+        // must be ours from birth — never a pre-existing file's DACL, and the
+        // descriptor lands at CREATE, so a watcher grabbing a read handle
+        // before a later re-DACL cannot keep reading. Where the volume cannot
+        // persist ACLs (FAT/exFAT — `add` warns) it is created without one.
+        if std::fs::symlink_metadata(&tmppath).is_ok() {
+            std::fs::remove_file(&tmppath).map_err(|e| format!("{}: {e}", tmppath.display()))?;
+        }
+        let vol = win::volume_of_path(&tmppath).map_err(|e| format!("{}: {e}", tmppath.display()))?;
+        if win::volume_acls(&vol).map_err(|e| format!("{vol}: {e}"))? {
+            win::create_secure(&tmppath)?
+        } else {
+            std::fs::OpenOptions::new()
+                .read(true).write(true).create_new(true).open(&tmppath)
+                .map_err(|e| format!("{}: {e}", tmppath.display()))?
+        }
+    } else {
+        std::fs::OpenOptions::new()
+            .read(true).write(true).create(true).truncate(true).open(&tmppath)
+            .map_err(|e| format!("{}: {e}", tmppath.display()))?
+    };
+    if let Some(recheck) = sched
+        && let Err(e) = recheck(&f)
+    {
+        drop(f);
+        let _ = std::fs::remove_file(&tmppath);
+        return Err(e);
+    }
     f.write_all(&image::head_bytes(&head, n)).map_err(|e| format!("image write: {e}"))?;
     f.write_all(&image::head2_bytes(&h2)).map_err(|e| format!("image write: {e}"))?;
     f.write_all(&h2.name).map_err(|e| format!("image write: {e}"))?;
@@ -5597,7 +5696,7 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
             let b = &mut buf.as_mut()[..e.len as usize];
             match e.src {
                 ImgSrc::Snap => clone::ReadAt::read_at(&snap.as_ref().unwrap().0, e.off, b)?,
-                _ => clone::ReadAt::read_at(&src, sp.start + e.off, b)?,
+                _ => clone::ReadAt::read_at(src, sp.start + e.off, b)?,
             }
             while pi < exts.len() && exts[pi].off + exts[pi].len <= e.off {
                 pi += 1;
@@ -5629,7 +5728,7 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
             let b = &mut buf.as_mut()[..e.len as usize];
             match e.src {
                 ImgSrc::Snap => clone::ReadAt::read_at(&snap.as_ref().unwrap().0, e.off, b)?,
-                _ => clone::ReadAt::read_at(&src, sp.start + e.off, b)?,
+                _ => clone::ReadAt::read_at(src, sp.start + e.off, b)?,
             }
             hasher.feed(e.off, b);
             image::encode_extent(b, compress)
@@ -5673,6 +5772,7 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
     drop(f);
 
     // re-read + verify the .tmp: only a whole, hash-clean image earns the final name
+    let fpath = PathBuf::from(file);
     let vres = (|| -> Result<u64, String> {
         let mut vf = std::fs::File::open(&tmppath).map_err(|e| format!("{}: {e}", tmppath.display()))?;
         let len = vf.metadata().map_err(|e| format!("image stat: {e}"))?.len();
@@ -5681,7 +5781,6 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
     let flen = match vres {
         Ok(flen) => {
             win::rename_durable(&tmppath, &fpath)?;
-            runlog::note(&[plan_line, format!("wrote {flen} bytes image to {file}")]);
             flen
         }
         Err(e) => {
@@ -5698,12 +5797,7 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
             Err(e) => json::warn(&e),
         }
     }
-    if json::enabled() {
-        json::emit(&json::backup_done(t0.elapsed().as_secs(), flen, file));
-    } else {
-        println!("\r  {} -> {file} done in {}s                              ", gib(total), t0.elapsed().as_secs());
-    }
-    Ok(())
+    Ok((flen, total))
 }
 
 /// `partmove restore`: verify the image, then write its extents into the target
@@ -6113,7 +6207,953 @@ fn cmd_image_info(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
-// ---- wipe ----
+// ---- schedule: SYSTEM-run backups on the Windows Task Scheduler (#85) ----
+//
+// `schedule add` writes a `kind=schedule` definition into
+// %ProgramData%\disk-manage\schedules\<name>.txt (protected DACL: only SYSTEM
+// and Administrators) and registers `\disk-manage\backup-<name>` to run
+// `schedule run <name> --apply --yes` as SYSTEM. A definition a normal user
+// could edit would let them aim a SYSTEM image anywhere, so `run` re-checks
+// the directory's and file's owner and DACL before trusting a byte of it.
+
+fn schedules_dir() -> PathBuf {
+    programdata_dir().join("schedules")
+}
+
+fn cmd_schedule(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("add") => cmd_sched_add(&args[1..]),
+        Some("list") => cmd_sched_list(&args[1..]),
+        Some("remove") => cmd_sched_remove(&args[1..]),
+        Some("run") => cmd_sched_run(&args[1..]),
+        _ => Err(
+            "need add <disk#> <part#> --dir <folder> --every daily|weekly:<mon,..> --at HH:MM | list | remove <name> | run <name>"
+                .into(),
+        ),
+    }
+}
+
+fn now_epoch() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+}
+
+/// `path` created with CREATE_NEW (fails if it exists) + contents + fsync —
+/// never opens a file someone else made, and `win::create_secure` puts the
+/// SYSTEM/Administrators descriptor + BA owner on it at birth: no inherited
+/// DACL window, no user-SID owner where the host's default-owner policy would
+/// give one. Callers remove same-named leftovers first; a leftover that won't
+/// delete fails the operation.
+fn write_new(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    use std::io::Write;
+    let mut f = win::create_secure(path)?;
+    f.write_all(bytes).map_err(|e| format!("{}: {e}", path.display()))?;
+    f.sync_all().map_err(|e| format!("{}: {e}", path.display()))
+}
+
+/// The destination folders SYSTEM's writes go through: `dir` and every folder
+/// above it up to the volume root (excluded: a root cannot be renamed or
+/// replaced). Each must be a plain folder, never a junction or a mounted
+/// folder. On a volume that keeps ACLs, each must also be changeable only by
+/// SYSTEM/Administrators. Whoever can rename one of them can swap a junction
+/// in, and the next run would carry the image (a C: image holds the SAM hive)
+/// to a volume they control.
+fn sched_dest_chain(dir: &Path, acls: bool) -> Result<(), String> {
+    for p in schedule::dest_chain(dir) {
+        win::trusted_dir(p, acls)?;
+    }
+    Ok(())
+}
+
+/// The volume (`\\?\Volume{..}`) `dir`'s drive root is on, and whether it keeps
+/// ACLs. Probed at the root, never through `dir` itself: once
+/// `sched_dest_chain` has proven there is no junction or mounted folder on the
+/// way, the root's volume is the folder's volume, and a junction at `dir` is
+/// then reported as one instead of as an unknown volume.
+fn sched_dest_volume(dir: &Path) -> Result<(String, bool), String> {
+    let vol = win::volume_of_path(schedule::dest_root(dir))?;
+    let acls = win::volume_acls(&vol).map_err(|e| format!("{vol}: {e}"))?;
+    Ok((vol, acls))
+}
+
+/// The destination carries the key `add` left there (`def.dest_key` is its
+/// SHA-256). A volume GUID is public, and a byte copy of the volume, or a
+/// stick crafted with its partition GUID, comes up under the same one. The
+/// key cannot be copied without admin rights here. Called after
+/// `sched_dest_chain`: on an ACL volume nobody but SYSTEM/Administrators can
+/// swap the file between these checks and the read.
+fn sched_dest_key(dir: &Path, def: &schedule::Def, acls: bool) -> Result<(), String> {
+    let p = dir.join(schedule::key_file(&def.name));
+    let refuse = |why: &str| {
+        format!(
+            "--dir {}: {why}; this is not the destination the schedule was added with, refusing to write there (remove the schedule and add it again if the destination was replaced)",
+            def.dir
+        )
+    };
+    match std::fs::symlink_metadata(&p) {
+        Ok(m) if m.is_file() && !win::is_reparse(&p)? => {}
+        Ok(_) => return Err(refuse(&format!("{} is not a plain file", p.display()))),
+        Err(_) => return Err(refuse(&format!("the schedule's key {} is missing", p.display()))),
+    }
+    if acls {
+        win::acl_check(&p)?;
+    }
+    // bounded: on FAT anyone can make the file any size
+    let mut key = Vec::with_capacity(schedule::KEY_LEN + 1);
+    std::fs::File::open(&p)
+        .and_then(|f| std::io::Read::read_to_end(&mut std::io::Read::take(f, schedule::KEY_LEN as u64 + 1), &mut key))
+        .map_err(|e| format!("{}: {e}", p.display()))?;
+    if key.len() != schedule::KEY_LEN || schedule::key_hash(&key) != def.dest_key {
+        return Err(refuse(&format!("the schedule's key {} does not match", p.display())));
+    }
+    Ok(())
+}
+
+/// The schedule's image candidates: direct children of `def.dir` named
+/// `<name>-*.pmimg`, regular files (no reparse points), whose heads parse and
+/// name this schedule's disk + partition GUIDs — and, on a volume that keeps
+/// ACLs (`acls`), whose owner/DACL pass `acl_check`. Everything else is
+/// ignored, and therefore never deletable. Own `<name>-*.pmimg.tmp` debris is
+/// removed.
+fn sched_candidates(def: &schedule::Def, acls: bool) -> Result<Vec<(PathBuf, image::Image)>, String> {
+    let dir = PathBuf::from(&def.dir);
+    let entries = std::fs::read_dir(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let mut out = Vec::new();
+    for e in entries {
+        let e = e.map_err(|e| format!("{}: {e}", dir.display()))?;
+        let name = e.file_name().to_string_lossy().into_owned();
+        let ft = e.file_type().map_err(|e| format!("{name}: {e}"))?;
+        if !ft.is_file() || ft.is_symlink() {
+            continue;
+        }
+        // reparse points beyond symlinks (junctions can't be files, but dedup
+        // stubs/cloud placeholders can): never treat one as an image — or as
+        // deletable debris
+        use std::os::windows::fs::MetadataExt;
+        let md = e.metadata().map_err(|e| format!("{name}: {e}"))?;
+        if md.file_attributes() & 0x400 != 0 {
+            // FILE_ATTRIBUTE_REPARSE_POINT
+            continue;
+        }
+        // scheduled images are born O:BA with the SYSTEM/Administrators-only
+        // DACL; a file anyone else could write (planted, or copied in) is never
+        // a base and never deleted, not even as debris
+        if acls && win::acl_check(&e.path()).is_err() {
+            continue;
+        }
+        if schedule::owns_tmp(&def.name, &name) {
+            let _ = std::fs::remove_file(e.path()); // our own partial image debris
+            continue;
+        }
+        if !schedule::owns_file(&def.name, &name) {
+            continue;
+        }
+        let img = match parse_image_file(&e.path()) {
+            Ok(i) => i,
+            Err(_) => continue, // not an image — never a retention candidate
+        };
+        if img.head.disk_guid != def.disk_guid || img.head.part_guid != def.part_guid {
+            continue; // another source's image
+        }
+        out.push((e.path(), img));
+    }
+    Ok(out)
+}
+
+/// The (disk number, partition) the definition's GUIDs currently resolve to —
+/// numbers change, GUIDs do not. Exactly one must match.
+fn sched_find_source(def: &schedule::Def) -> Result<(u32, copy::SrcPart), String> {
+    let mut hits = Vec::new();
+    for n in 0..=63 {
+        let Some(d) = Disk::open_if_exists(n)? else { continue };
+        let Ok(raw) = d.full_layout() else { continue };
+        if raw.disk_guid != def.disk_guid {
+            continue;
+        }
+        if let Some(p) = raw.parts.iter().find(|p| p.id == def.part_guid) {
+            hits.push((n, copy::SrcPart { number: p.number, start: p.start, length: p.length, ptype: p.ptype, id: p.id, attrs: p.attrs }));
+        }
+    }
+    match hits.len() {
+        1 => Ok(hits.remove(0)),
+        0 => Err(format!(
+            "no partition matches the schedule's disk/partition GUIDs ({} / {}) — the drive may be detached",
+            def.disk_guid, def.part_guid
+        )),
+        n => Err(format!("{n} partitions match the schedule's GUIDs — ambiguous source")),
+    }
+}
+
+fn cmd_sched_add(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    let has = |k: &str| kv.iter().any(|(key, _)| key == k);
+    if pos.len() != 2 {
+        return Err("need <disk#> <part#> --dir <folder> --every daily|weekly:<mon,..> --at HH:MM [--full-every N] [--keep-chains K] [--compress] [--name <id>]".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    let dir = get("--dir").ok_or("need --dir <folder>")?;
+    let every = schedule::parse_every(get("--every").ok_or("need --every daily|weekly:<mon,..>")?)?;
+    let at = schedule::parse_at(get("--at").ok_or("need --at HH:MM")?)?;
+    let full_every = match get("--full-every") {
+        Some(s) => s.parse::<u64>().map_err(|_| "bad --full-every")?,
+        None => schedule::DEF_FULL_EVERY,
+    };
+    let keep = match get("--keep-chains") {
+        Some(s) => s.parse::<u64>().map_err(|_| "bad --keep-chains")?,
+        None => schedule::DEF_KEEP,
+    };
+    let name = get("--name").map(str::to_string).unwrap_or_else(|| format!("d{disk}p{pnum}"));
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+
+    // the source's GUIDs are what the task trusts later — resolve them now
+    let src = Disk::open(disk, false)?;
+    src.check_source()?;
+    let raw = src.full_layout()?;
+    let rp = raw.parts.iter().find(|p| p.number == pnum).ok_or(format!("partition {pnum} not found"))?;
+    let mut def = schedule::Def {
+        name: name.clone(),
+        disk_guid: raw.disk_guid,
+        part_guid: rp.id,
+        dir: dir.to_string(),
+        dest_volume: String::new(), // set by the destination check below
+        dest_key: String::new(),    // set at --apply, once the key is written
+        every,
+        at,
+        full_every,
+        keep_chains: keep,
+        compress: has("--compress"),
+        created: now_epoch(),
+    };
+    def.validate()?;
+
+    let sdir = schedules_dir();
+    let defpath = sdir.join(format!("{name}.txt"));
+    let tname = schedule::task_name(&name);
+    let mut checks = Vec::new();
+    match win::normalized_exe().and_then(|e| {
+        let pf = win::program_files()?;
+        if schedule::under_dir(&e.to_string_lossy(), &pf.to_string_lossy()) {
+            Ok(e.to_string_lossy().into_owned())
+        } else {
+            Err(format!("{} is not under {}", e.display(), pf.display()))
+        }
+    }) {
+        Ok(e) => checks.push(alloc::Check::new("exe", alloc::Status::Ok, tl("実行ファイル", "Executable"), e)),
+        Err(e) => checks.push(
+            alloc::Check::new("exe", alloc::Status::Fail, tl("実行ファイル", "Executable"), e)
+                .fix(tl("インストール済みの partmove.exe (%ProgramFiles% 配下) から実行してください", "run the installed partmove.exe (under %ProgramFiles%)")),
+        ),
+    }
+    if defpath.exists() {
+        checks.push(alloc::Check::new("name", alloc::Status::Fail, tl("名前", "Name"), format!("definition {} already exists", defpath.display())));
+    } else {
+        checks.push(alloc::Check::new("name", alloc::Status::Ok, tl("名前", "Name"), name.clone()));
+    }
+    match win::task_exists(&tname) {
+        Ok(true) => checks.push(alloc::Check::new("task", alloc::Status::Fail, tl("タスク", "Task"), format!("{tname} already exists"))),
+        Ok(false) => checks.push(alloc::Check::new("task", alloc::Status::Ok, tl("タスク", "Task"), tname.clone())),
+        Err(e) => checks.push(alloc::Check::new("task", alloc::Status::Fail, tl("タスク", "Task"), e)),
+    }
+    // The destination. SYSTEM writes images there and deletes retired chains,
+    // so the folder and every folder above it must be changeable only by
+    // SYSTEM/Administrators: otherwise a user can swap a junction in (see
+    // sched_dest_chain). A new folder is created by add, born that way, inside
+    // a parent chain that already is. An existing folder must already be
+    // that way, because add never re-DACLs it: its contents may be anyone's.
+    let dirp = PathBuf::from(&def.dir);
+    let dir_exists = std::fs::symlink_metadata(&dirp).is_ok();
+    let probe = if dir_exists { Some(dirp.clone()) } else { dirp.parent().filter(|p| p.is_dir()).map(Path::to_path_buf) };
+    let mut dest_acls = None; // Some(volume keeps ACLs) once the chain checks out
+    match probe {
+        None => checks.push(
+            alloc::Check::new("dir", alloc::Status::Fail, tl("保存先", "Folder"), format!("{}: neither it nor its parent folder exists", def.dir))
+                .fix(tl("親フォルダを先に作ってください", "create the parent folder first")),
+        ),
+        Some(probe) => {
+            // a volume without persisted ACLs (FAT/exFAT) cannot carry the
+            // SYSTEM/Administrators DACL the scheduled images get: warn, not
+            // fail. A volume we cannot even identify (a share, a subst drive)
+            // is one the run could not use either. The volume GUID is what the
+            // definition records: the run writes only to that volume.
+            let acls = sched_dest_volume(&probe).and_then(|(v, a)| {
+                if !schedule::valid_volume(&v) {
+                    return Err(format!("{v}: not a volume GUID path"));
+                }
+                def.dest_volume = v;
+                Ok(a)
+            });
+            let acl_item = match &acls {
+                Ok(true) => alloc::Check::new("dir-acl", alloc::Status::Ok, tl("保存先の ACL", "Folder ACLs"), tl("対応 (イメージは SYSTEM/Administrators 限定で保護)", "supported (scheduled images get a SYSTEM/Administrators-only DACL)").to_string()),
+                Ok(false) => alloc::Check::new("dir-acl", alloc::Status::Warn, tl("保存先の ACL", "Folder ACLs"), tl("このボリュームは ACL を持てません", "the volume cannot hold ACLs").to_string())
+                    .fix(tl("そのドライブにアクセスできる人は誰でもイメージを読み書き・削除できます", "anyone who can open the drive can read, replace or delete the images")),
+                Err(e) => alloc::Check::new("dir-acl", alloc::Status::Fail, tl("保存先の ACL", "Folder ACLs"), e.clone())
+                    .fix(tl("ローカルのボリューム上のフォルダを指定してください", "use a folder on a local volume")),
+            };
+            if let Ok(acls) = acls {
+                match sched_dest_chain(&probe, acls) {
+                    Ok(()) => {
+                        dest_acls = Some(acls);
+                        let note = match (dir_exists, acls) {
+                            (false, true) => tl("add が作成、SYSTEM/Administrators だけが変更可", "created by add, changeable only by SYSTEM/Administrators"),
+                            (false, false) => tl("add が作成", "created by add"),
+                            (true, true) => tl("SYSTEM/Administrators だけが変更可", "changeable only by SYSTEM/Administrators"),
+                            (true, false) => tl("既存のフォルダ", "existing folder"),
+                        };
+                        checks.push(alloc::Check::new("dir", alloc::Status::Ok, tl("保存先", "Folder"), format!("{} ({note})", def.dir)));
+                    }
+                    Err(e) => checks.push(alloc::Check::new("dir", alloc::Status::Fail, tl("保存先", "Folder"), e).fix(if dir_exists {
+                        tl(
+                            "まだ無いフォルダを指定してください (add が SYSTEM/Administrators 限定で作ります)。既存のフォルダを使うなら、それと親フォルダを SYSTEM/Administrators だけが変更できるようにしてください",
+                            "name a folder that does not exist yet (add creates it SYSTEM/Administrators-only), or restrict this one and its parents to SYSTEM/Administrators",
+                        )
+                    } else {
+                        tl(
+                            "SYSTEM/Administrators だけが変更できるフォルダの下にしてください (ドライブ直下なら作れます)",
+                            "put it under folders only SYSTEM/Administrators can change (directly under a drive root works)",
+                        )
+                    })),
+                }
+            }
+            checks.push(acl_item);
+        }
+    }
+
+    // backup's own source pre-checks: a definition the run would refuse every
+    // night (non-NTFS, BitLocker, mid-move, --dir on the source itself) fails
+    // at add. Destination space is a run-time fact and is not judged here.
+    {
+        let ss = src.sector_size as u64;
+        let boot = win::read_sector(&src, rp.start, ss.max(512))?;
+        let mounted = win::volume_at(disk, rp.start)?;
+        let facts = image::SrcFacts {
+            ntfs: NtfsGeom::parse(&boot).is_some(),
+            moving: rp.ptype == guid::MOVING,
+            bitlocker: bitlocker::is_encrypted(&boot),
+            out_on_source: mounted.is_some()
+                && win::volume_of_path(&PathBuf::from(&def.dir)).ok().as_deref() == mounted.as_deref(),
+            ..Default::default()
+        };
+        // "space" is a run-time check (its free-space measurement isn't made
+        // here) — a warn on every add would be noise
+        checks.extend(image::backup_checks(pnum, &facts).into_iter().filter(|c| c.id != "space"));
+    }
+
+    let next = schedule::next_run(&def.every, def.at, &win::local_now());
+    let next_s = format!("{:04}-{:02}-{:02} {:02}:{:02}", next.y, next.mo, next.d, next.h, next.mi);
+    let src_id = src.identity();
+    let plan_line = format!(
+        "schedule {name}: {} at {:02}:{:02} -> {} (task {}; a full backup every {} run{}; keep {} chain{})",
+        def.every.text(),
+        at.0,
+        at.1,
+        def.dir,
+        tname,
+        def.full_every,
+        if def.full_every == 1 { "" } else { "s" },
+        def.keep_chains,
+        if def.keep_chains == 1 { "" } else { "s" }
+    );
+    if json::enabled() {
+        json::emit(&json::schedule_plan(&def, &tname, &next_s, &defpath.to_string_lossy(), &checks, o.apply));
+    } else {
+        println!("{plan_line}");
+        if !def.dest_volume.is_empty() {
+            println!("        on volume {}", def.dest_volume);
+        }
+        println!("        next run {next_s}");
+        print_checks(&checks);
+        println!("{}", src_id.summary("source"));
+    }
+    if let Some(e) = first_fail(&checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("source", &src_id)], std::slice::from_ref(&plan_line))?;
+
+    // before secure_dir touches anything: a junction planted at any of these
+    // (a regular user can create %ProgramData%\disk-manage as one) would aim
+    // SYSTEM's later writes at its *target* — refuse reparse points up front
+    // (secure_dir re-checks on its own handle), and prove the root really
+    // sits directly under %ProgramData%
+    let root = programdata_dir();
+    let logs = runlog::default_path("partmove").parent().map(Path::to_path_buf).unwrap_or_else(|| root.join("logs"));
+    let pd = std::env::var_os("ProgramData").map(PathBuf::from).unwrap_or_else(|| PathBuf::from(r"C:\ProgramData"));
+    if root.parent() != Some(pd.as_path()) {
+        return Err(format!("{}: not directly under %ProgramData%", root.display()));
+    }
+    for p in [&root, &sdir, &logs] {
+        // symlink_metadata, not exists(): a dangling junction still shows
+        if std::fs::symlink_metadata(p).is_ok() && win::is_reparse(p)? {
+            return Err(format!("{}: a reparse point cannot hold schedule state", p.display()));
+        }
+    }
+    // everything SYSTEM later reads or writes through gets the protected DACL:
+    // %ProgramData%\disk-manage, schedules, logs — children inherit at create
+    win::secure_dir(&root)?;
+    win::secure_dir(&sdir)?;
+    win::secure_dir(&logs)?;
+    // a partmove.log written by an earlier admin run predates the protected
+    // DACL (and a creator-owner policy leaves it owned by a user SID): check
+    // it is trustworthy, then normalize owner/DACL to the file's SD — or
+    // refuse, since `run` refuses to append to anything else
+    let log = logs.join("partmove.log");
+    if std::fs::symlink_metadata(&log).is_ok() {
+        if win::is_reparse(&log)? {
+            return Err(format!("{}: a reparse point cannot hold schedule state", log.display()));
+        }
+        if win::link_count(&log)? != 1 {
+            return Err(format!("{}: shared by another name; refusing to trust it", log.display()));
+        }
+        win::secure_file(&log)?;
+    }
+    // the destination: a new folder is created now, born SYSTEM/Administrators-
+    // only (failing if someone made it first), then the whole chain is proven
+    // again on handles. The check pass above set dest_acls, or it failed.
+    let dest_acls = dest_acls.ok_or_else(|| format!("{}: destination not checked", def.dir))?;
+    if !dir_exists {
+        win::create_dir_secure(&dirp)?;
+    }
+    sched_dest_chain(&dirp, dest_acls)?;
+    // the destination key: 32 random bytes, born SYSTEM/Administrators-only
+    // (CREATE_NEW; a leftover from an earlier add is replaced), whose SHA-256
+    // the definition records. The run checks the volume and then this key. A
+    // stick crafted with the volume's GUID cannot carry the key, because it
+    // cannot be read off this host without admin rights.
+    let keyp = dirp.join(schedule::key_file(&name));
+    if std::fs::symlink_metadata(&keyp).is_ok() {
+        std::fs::remove_file(&keyp).map_err(|e| format!("{}: {e}", keyp.display()))?;
+    }
+    let mut key = [0u8; schedule::KEY_LEN];
+    win::random_bytes(&mut key)?;
+    write_new(&keyp, &key)?;
+    if dest_acls {
+        win::acl_check(&keyp)?;
+    }
+    def.dest_key = schedule::key_hash(&key);
+
+    // never open a file that already exists: same-named leftovers (a planted
+    // DACL would carry over to our content) are deleted first — a leftover
+    // that refuses to delete fails the add. symlink_metadata, not exists(): a
+    // dangling link would pass exists() and then be created through
+    let deftmp = PathBuf::from(format!("{}.tmp", defpath.display()));
+    let xmlpath = sdir.join(format!("{name}.task.xml"));
+    for p in [&defpath, &deftmp, &xmlpath] {
+        if std::fs::symlink_metadata(p).is_ok() {
+            std::fs::remove_file(p).map_err(|e| format!("{}: {e}", p.display()))?;
+        }
+    }
+    // the definition: CREATE_NEW .tmp + durable rename, then prove its ACL —
+    // an ACL that does not verify deletes the file and fails the add
+    write_new(&deftmp, def.text().as_bytes())?;
+    win::rename_durable(&deftmp, &defpath)?;
+    if let Err(e) = win::acl_check(&defpath) {
+        let _ = std::fs::remove_file(&defpath);
+        return Err(e);
+    }
+    // the task XML schtasks reads: CREATE_NEW at the final path, ACL-checked
+    // before it is handed over — never renamed into place, never pre-existing
+    let exe = win::normalized_exe().map_err(|e| format!("exe: {e}"))?.to_string_lossy().into_owned();
+    let xml = schedule::task_xml(&exe, &def, &next);
+    // schtasks' /XML input is UTF-16: BOM + little-endian
+    let mut xbytes = vec![0xFF, 0xFE];
+    for u in xml.encode_utf16() {
+        xbytes.extend(u.to_le_bytes());
+    }
+    write_new(&xmlpath, &xbytes)?;
+    if let Err(e) = win::acl_check(&xmlpath) {
+        let _ = std::fs::remove_file(&xmlpath);
+        return Err(e);
+    }
+    let (rc, out) = win::schtasks(&["/Create", "/TN", &tname, "/XML", &xmlpath.to_string_lossy()])?;
+    let _ = std::fs::remove_file(&xmlpath);
+    if rc != 0 {
+        return Err(format!("schtasks /Create failed (exit {rc}): {}", out.trim()));
+    }
+    runlog::note(&[plan_line, format!("wrote {} and registered {tname}", defpath.display())]);
+    done(std::time::Instant::now());
+    Ok(())
+}
+
+/// One `schedule list` entry: the parsed definition (+ task existence + the
+/// last-run record) or the reason it is invalid.
+fn sched_list_entries() -> Result<Vec<json::SchedEntry>, String> {
+    let sdir = schedules_dir();
+    let mut out = Vec::new();
+    if sdir.is_dir() {
+        let mut names: Vec<String> = Vec::new();
+        for e in std::fs::read_dir(&sdir).map_err(|e| format!("{}: {e}", sdir.display()))? {
+            let e = e.map_err(|e| format!("{}: {e}", sdir.display()))?;
+            let name = e.file_name().to_string_lossy().into_owned();
+            if let Some(stem) = name.strip_suffix(".txt")
+                && schedule::valid_name(stem)
+            {
+                names.push(stem.to_string());
+            }
+        }
+        names.sort();
+        for stem in names {
+            let p = sdir.join(format!("{stem}.txt"));
+            let r = (|| -> Result<schedule::Def, String> {
+                let t = std::fs::read_to_string(&p).map_err(|e| format!("{}: {e}", p.display()))?;
+                schedule::Def::parse(&t)
+            })();
+            let task = win::task_exists(&schedule::task_name(&stem)).unwrap_or(false);
+            // the last-run record: absent or unreadable parses as None — the
+            // definition's own validity decides the row, not the log
+            let last = std::fs::read_to_string(sdir.join(format!("{stem}.last.txt")))
+                .ok()
+                .and_then(|t| schedule::Last::parse(&t).ok());
+            out.push((stem, r.map(|d| (d, task, last))));
+        }
+    }
+    Ok(out)
+}
+
+fn cmd_sched_list(_args: &[String]) -> Result<(), String> {
+    let entries = sched_list_entries()?;
+    if json::enabled() {
+        json::emit(&json::schedule_list(&entries, &win::local_now()));
+        return Ok(());
+    }
+    if entries.is_empty() {
+        println!("no schedules");
+        return Ok(());
+    }
+    for (stem, r) in &entries {
+        match r {
+            Ok((d, task, last)) => {
+                let next = schedule::next_run(&d.every, d.at, &win::local_now());
+                println!(
+                    "{stem}: {} {}:{:02} -> {} (full every {}, keep {}){}",
+                    d.every.text(),
+                    d.at.0,
+                    d.at.1,
+                    d.dir,
+                    d.full_every,
+                    d.keep_chains,
+                    if *task { "" } else { "  [no task]" }
+                );
+                println!("        on volume {}", d.dest_volume);
+                println!("        next run {:04}-{:02}-{:02} {:02}:{:02}", next.y, next.mo, next.d, next.h, next.mi);
+                if let Some(l) = last {
+                    println!("        last: {} {} at {}{}{}", l.state, l.kind, runlog::utc(l.ended), if l.file.is_empty() { String::new() } else { format!(" -> {}", l.file) }, if l.error.is_empty() { String::new() } else { format!(" — {}", l.error) });
+                }
+            }
+            Err(e) => println!("{stem}: invalid definition — {e}"),
+        }
+    }
+    Ok(())
+}
+
+fn cmd_sched_remove(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    if pos.len() != 1 {
+        return Err("need <name>".into());
+    }
+    let name = pos[0].as_str();
+    if !schedule::valid_name(name) {
+        return Err(format!("bad schedule name {name:?}"));
+    }
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    let sdir = schedules_dir();
+    let defpath = sdir.join(format!("{name}.txt"));
+    let tname = schedule::task_name(name);
+    let has_def = defpath.exists();
+    let has_task = win::task_exists(&tname)?;
+    if !has_def && !has_task {
+        return Err(format!("no schedule {name:?} (no definition, no task)"));
+    }
+    let mut plan = vec![format!("remove schedule {name}")];
+    if has_task {
+        plan.push(format!("  delete task {tname}"));
+    }
+    if has_def {
+        plan.push(format!("  delete {}", defpath.display()));
+    }
+    plan.push(tl("  イメージファイルは一切削除しません", "  image files are never deleted").to_string());
+    if json::enabled() {
+        json::emit(&json::schedule_decision(name, "remove", None, &defpath.to_string_lossy(), 0, 0, &[], o.apply));
+    } else {
+        for l in &plan {
+            println!("{l}");
+        }
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    // the source disk may be gone by now: gate on its identity when it can be
+    // resolved, else on the generic setting prompt
+    let src_id = std::fs::read_to_string(&defpath)
+        .ok()
+        .and_then(|t| schedule::Def::parse(&t).ok())
+        .and_then(|d| sched_find_source(&d).ok())
+        .and_then(|(n, _)| Disk::open_if_exists(n).ok().flatten())
+        .map(|d| d.identity());
+    match &src_id {
+        Some(id) => confirm::gate("partmove", &[("schedule", id)], &plan)?,
+        None => confirm::gate_setting("partmove", &plan)?,
+    }
+    if has_task {
+        let (rc, out) = win::schtasks(&["/Delete", "/TN", &tname, "/F"])?;
+        if rc != 0 {
+            return Err(format!("schtasks /Delete failed (exit {rc}): {}", out.trim()));
+        }
+    }
+    if has_def {
+        std::fs::remove_file(&defpath).map_err(|e| format!("{}: {e}", defpath.display()))?;
+        let _ = std::fs::remove_file(sdir.join(format!("{name}.last.txt")));
+        let _ = std::fs::remove_file(sdir.join(format!("{name}.lock")));
+    }
+    runlog::note(&[format!("removed schedule {name} (task and definition; images untouched)")]);
+    done(std::time::Instant::now());
+    Ok(())
+}
+
+fn cmd_sched_run(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    if pos.len() != 1 {
+        return Err("need <name>".into());
+    }
+    let name = pos[0].as_str();
+    if !schedule::valid_name(name) {
+        return Err(format!("bad schedule name {name:?}"));
+    }
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    let started = now_epoch();
+    let sdir = schedules_dir();
+    let defpath = sdir.join(format!("{name}.txt"));
+    let lastpath = sdir.join(format!("{name}.last.txt"));
+
+    // every --apply run records its outcome in last.txt; a dry run writes nothing
+    let r = sched_run_body(name, &sdir, &defpath, o.apply);
+    if o.apply {
+        let (state, kind, file, bytes, deleted, error) = match &r {
+            Ok((kind, file, bytes, deleted)) => ("ok", *kind, file.clone(), *bytes, deleted.clone(), String::new()),
+            Err(e) => ("error", "none", String::new(), 0, Vec::new(), e.clone()),
+        };
+        let last = schedule::Last { state, started, ended: now_epoch(), kind, file, bytes, deleted, error };
+        // last.txt lands only when the path is still ours at write time: a
+        // reparse point substituted for root/schedules since the trust check
+        // must not get a SYSTEM rename through it. ACL-caused failures still
+        // record — only a swapped directory suppresses the write.
+        let root = sdir.parent().unwrap_or(sdir.as_path());
+        let trust = [root, sdir.as_path()].iter().all(|p| {
+            std::fs::symlink_metadata(p).is_ok() && !win::is_reparse(p).unwrap_or(true)
+        });
+        if !trust {
+            eprintln!("warning: {}: parent became a reparse point; last record not written", lastpath.display());
+            return r.map(|_| ());
+        }
+        // a fresh .tmp under CREATE_NEW — a planted one must never be opened
+        let ltmp = PathBuf::from(format!("{}.tmp", lastpath.display()));
+        if std::fs::symlink_metadata(&ltmp).is_ok() {
+            let _ = std::fs::remove_file(&ltmp);
+        }
+        if let Err(e) = write_new(&ltmp, last.text().as_bytes()).and_then(|()| win::rename_durable(&ltmp, &lastpath)) {
+            eprintln!("warning: {}: {e}", lastpath.display());
+        }
+    }
+    r.map(|_| ())
+}
+
+/// The locked, ACL-checked body of `schedule run`. Returns the backup kind, the
+/// written file, its bytes and the retention-deleted names on success.
+fn sched_run_body(
+    name: &str,
+    sdir: &Path,
+    defpath: &Path,
+    apply: bool,
+) -> Result<(&'static str, String, u64, Vec<String>), String> {
+    // the task runs as SYSTEM, so every path SYSTEM reads or writes through is
+    // checked before the definition is even opened: %ProgramData%\disk-manage,
+    // schedules, logs (the run log's home), the definition — none may be a
+    // reparse point (a planted junction would redirect SYSTEM's I/O) and none
+    // may be writable by anyone but SYSTEM/Administrators. `logs` may not exist
+    // yet; a checked root makes a fresh one safe.
+    let root = programdata_dir();
+    let logs = runlog::default_path("partmove").parent().map(Path::to_path_buf).unwrap_or_else(|| root.join("logs"));
+    // the run log itself, when it exists: SYSTEM appends to it, so it must not
+    // be a reparse point, must carry the trusted DACL — and must have exactly
+    // one directory entry: a planted hard link would make SYSTEM append to a
+    // file it never chose
+    let log = logs.join("partmove.log");
+    // symlink_metadata, not exists(): a dangling junction/link still shows
+    // and is then refused below — exists() follows and would hide it
+    let mut chain = vec![root.as_path(), sdir, defpath];
+    if std::fs::symlink_metadata(&logs).is_ok() {
+        chain.push(&logs);
+    }
+    if std::fs::symlink_metadata(&log).is_ok() {
+        chain.push(log.as_path());
+    }
+    for p in &chain {
+        if win::is_reparse(p)? {
+            return Err(format!("{}: a reparse point cannot hold schedule state", p.display()));
+        }
+        win::acl_check(p)?;
+    }
+    if std::fs::symlink_metadata(&log).is_ok() && win::link_count(&log)? != 1 {
+        return Err(format!("{}: shared by another name; refusing to append", log.display()));
+    }
+    let _lock = win::sched_lock(&sdir.join(format!("{name}.lock")))?;
+    let text = std::fs::read_to_string(defpath).map_err(|e| format!("{}: {e}", defpath.display()))?;
+    let def = schedule::Def::parse(&text)?;
+    if def.name != name {
+        return Err(format!("{}: definition names itself {:?}, not {name:?}", defpath.display(), def.name));
+    }
+    // the destination, before anything there is read or deleted. Its drive
+    // letter must still name the volume add vetted: a user who can plug in a
+    // stick can give it the letter while the real one is away. Then the
+    // chain: add created or vetted it, but a folder someone else can change
+    // today could have a junction swapped in, and the image would follow it
+    // to their volume
+    let dest_dir = PathBuf::from(&def.dir);
+    let (dest_vol, dest_acls) = sched_dest_volume(&dest_dir).map_err(|e| format!("--dir {}: {e}", def.dir))?;
+    if !dest_vol.eq_ignore_ascii_case(&def.dest_volume) {
+        return Err(format!(
+            "--dir {}: the drive now holds volume {dest_vol}, not {} that the schedule was added with; refusing to write there (remove the schedule and add it again to use this volume)",
+            def.dir, def.dest_volume
+        ));
+    }
+    sched_dest_chain(&dest_dir, dest_acls)?;
+    sched_dest_key(&dest_dir, &def, dest_acls)?;
+
+    let (dnum, sp) = sched_find_source(&def)?;
+    let src = Disk::open(dnum, false)?;
+    src.check_source()?;
+    let ss = src.sector_size as u64;
+    let boot = win::read_sector(&src, sp.start, ss.max(512))?;
+    let geom = NtfsGeom::parse(&boot);
+    let mounted = win::volume_at(dnum, sp.start)?;
+
+    // the live source head, for the "geometry changed -> full" test
+    let live_head = image::Head {
+        version: image::VERSION,
+        compressed: false,
+        incremental: false,
+        sector_size: ss,
+        bps: geom.map(|g| g.bytes_per_sector).unwrap_or(0),
+        cluster: geom.map(|g| g.cluster_size).unwrap_or(0),
+        total_sectors: geom.map(|g| g.total_sectors).unwrap_or(0),
+        disk_guid: def.disk_guid,
+        part_guid: def.part_guid,
+        ptype: sp.ptype,
+        attrs: sp.attrs,
+        part_length: sp.length,
+        data_bytes: 0,
+    };
+
+    let files = sched_candidates(&def, dest_acls)?;
+    let mut cands: Vec<schedule::Cand> = files
+        .iter()
+        .enumerate()
+        .map(|(i, (p, img))| schedule::Cand {
+            name: p.file_name().and_then(|s| s.to_str()).unwrap_or(""),
+            idx: i,
+            img,
+        })
+        .collect();
+    let mut chs = schedule::chains(&cands);
+    let cur = schedule::current(&cands, &chs);
+    // geometry moved since the chain tip? then a new full, not an incremental
+    let geom_ok = match cur {
+        Some(ci) => image::same_source(&cands[schedule::base_of(&chs, ci)].img.head, &live_head),
+        None => true,
+    };
+    let kind = schedule::next_kind(&chs, cur, def.full_every, geom_ok);
+    let full = kind == schedule::Next::Full;
+
+    let (base_path, out_file) = if full {
+        (None, schedule::out_name(&def.name, &schedule::stamp(&win::local_now()), true))
+    } else {
+        let tip = schedule::base_of(&chs, cur.unwrap());
+        (Some(files[cands[tip].idx].0.clone()), schedule::out_name(&def.name, &schedule::stamp(&win::local_now()), false))
+    };
+
+    // the hypothetical post-run chains: a full starts a fresh chain, an
+    // incremental extends the current one — so a dry run previews retention too.
+    // The synthetic member marks "the file this run writes", always the newest.
+    let mut simg = cur
+        .map(|ci| cands[schedule::base_of(&chs, ci)].img.clone())
+        .unwrap_or_else(|| image::Image { head: live_head.clone(), h2: None, map: None, exts: Vec::new(), trailer: [0; 32] });
+    if simg.h2.is_none() {
+        simg.h2 = Some(image::Head2 {
+            id: guid::Guid([0; 16]),
+            base_id: guid::Guid([0; 16]),
+            base_sha: [0; 32],
+            block_size: 0,
+            num_blocks: 0,
+            name: Vec::new(),
+            created: 0,
+        });
+    }
+    simg.h2.as_mut().unwrap().created = now_epoch() + 1;
+    let synth_idx = cands.len();
+    cands.push(schedule::Cand { name: &out_file, idx: usize::MAX, img: &simg });
+    if full {
+        chs.push(schedule::Chain { members: vec![synth_idx], whole: true });
+    } else {
+        chs[cur.unwrap()].members.push(synth_idx);
+    }
+    // retention only ever fires on a new full (verified+published below), so an
+    // incremental run previews and performs no deletion
+    let dels: Vec<(PathBuf, String)> = if full {
+        schedule::retain(&cands, &chs, def.keep_chains as usize)
+            .into_iter()
+            .filter(|&m| m != synth_idx)
+            .filter_map(|m| files.get(cands[m].idx).map(|p| (p.0.clone(), cands[m].name.to_string())))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let out_path = PathBuf::from(&def.dir).join(&out_file);
+    if std::fs::symlink_metadata(&out_path).is_ok() {
+        return Err(format!("{} already exists — refusing to overwrite a scheduled image", out_path.display()));
+    }
+
+    // safety checks like `backup`'s (destination room, source writable state);
+    // the space estimate is the shared one — live bitmap / raw $Bitmap, not
+    // the whole partition length
+    let dest_free = win::volume_space(&dest_vol).map(|(_, f)| f);
+    let out_on_source = mounted.as_deref() == Some(dest_vol.as_str());
+    let (_method, used_est, n_est, mut left_out) = backup_used_estimate(&src, &sp, ss, &geom, &mounted)?;
+    let bs = image::block_size(geom.map(|g| g.cluster_size).unwrap_or(ss));
+    let est = image::estimate(used_est.unwrap_or(sp.length), n_est.unwrap_or(sp.length.div_ceil(RUN)), def.compress, bs, sp.length);
+    let facts = image::SrcFacts {
+        ntfs: geom.is_some(),
+        moving: sp.ptype == guid::MOVING,
+        bitlocker: bitlocker::is_encrypted(&boot),
+        out_on_source,
+        dest_free,
+        est,
+    };
+    let mut checks = image::backup_checks(sp.number, &facts);
+    if let Some(bp) = &base_path {
+        checks.push(alloc::Check::new(
+            "base",
+            alloc::Status::Ok,
+            tl("ベースイメージ", "Base image"),
+            bp.file_name().and_then(|s| s.to_str()).unwrap_or("?").to_string(),
+        ));
+    }
+
+    let kind_s = if full { "full" } else { "incr" };
+    let src_id = src.identity();
+    let plan_line = format!(
+        "schedule {name}: {} backup disk {dnum} #{} {} -> {} ({} chains kept of {}, base {})",
+        kind_s,
+        sp.number,
+        gib(sp.length),
+        out_path.display(),
+        def.keep_chains,
+        chs.len(),
+        base_path.as_ref().and_then(|p| p.file_name().and_then(|s| s.to_str())).unwrap_or("-")
+    );
+    let del_names: Vec<String> = dels.iter().map(|(_, n)| n.clone()).collect();
+    if json::enabled() {
+        json::emit(&json::schedule_decision(
+            name,
+            kind_s,
+            base_path.as_ref().and_then(|p| p.file_name().and_then(|s| s.to_str())),
+            &out_path.to_string_lossy(),
+            chs.len() as u64,
+            def.keep_chains,
+            &del_names,
+            apply,
+        ));
+    } else {
+        println!("{plan_line}");
+        for (i, ch) in chs.iter().enumerate() {
+            println!(
+                "        chain {}: {} image{}{}",
+                i + 1,
+                ch.members.len(),
+                if ch.members.len() == 1 { "" } else { "s" },
+                if ch.whole { "" } else { "  (broken)" }
+            );
+        }
+        if !del_names.is_empty() {
+            println!("        retention deletes: {}", del_names.join(", "));
+        }
+        print_checks(&checks);
+        println!("{}", src_id.summary("source"));
+    }
+    if let Some(e) = first_fail(&checks) {
+        return Err(e);
+    }
+    if !apply {
+        dry_run();
+        return Ok((if full { "full" } else { "incr" }, out_file.clone(), 0, del_names));
+    }
+    confirm::gate("partmove", &[("source", &src_id)], std::slice::from_ref(&plan_line))?;
+
+    // the snapshot and an incremental's hash pass come between the checks
+    // above and the image's first byte: a stick swapped in meanwhile must get
+    // none of it. The new file's own handle names the volume it is really on,
+    // the letter must still name that volume, and the key proves it is this
+    // destination (a byte copy has the GUID, never the key). A swap after
+    // this leaves the handle on a volume that is gone: writes fail, never move
+    let recheck = |f: &std::fs::File| -> Result<(), String> {
+        let on = win::volume_of_handle(f)?;
+        let (now, acls) = sched_dest_volume(&dest_dir).map_err(|e| format!("--dir {}: {e}", def.dir))?;
+        if !on.eq_ignore_ascii_case(&def.dest_volume) || !now.eq_ignore_ascii_case(&def.dest_volume) {
+            return Err(format!(
+                "--dir {}: the destination changed during the run (the image file is on {on}, the drive holds {now}, the schedule was added with {}); nothing was written",
+                def.dir, def.dest_volume
+            ));
+        }
+        sched_dest_chain(&dest_dir, acls)?;
+        sched_dest_key(&dest_dir, &def, acls)
+    };
+    let t0 = std::time::Instant::now();
+    let (flen, _total) = backup_apply(
+        &src,
+        &sp,
+        geom,
+        mounted,
+        def.compress,
+        false,
+        &out_path.to_string_lossy(),
+        base_path.as_ref().and_then(|p| p.to_str()),
+        def.disk_guid,
+        sp.number,
+        &mut left_out,
+        Some(&recheck),
+    )?;
+
+    // retention only after a new FULL is verified and published: it retires the
+    // older chains. An incremental run never deletes.
+    let mut deleted = Vec::new();
+    if full {
+        for (p, n) in &dels {
+            std::fs::remove_file(p).map_err(|e| format!("retention delete {n}: {e}"))?;
+            deleted.push(n.clone());
+        }
+    }
+    runlog::note(&[plan_line, format!("wrote {flen} bytes to {}", out_path.display()), format!("deleted: {}", deleted.join(", "))]);
+    if json::enabled() {
+        json::emit(&json::backup_done(t0.elapsed().as_secs(), flen, &out_path.to_string_lossy()));
+    } else {
+        println!("  {} -> {} done", gib(flen), out_path.display());
+    }
+    Ok((kind_s, out_file, flen, deleted))
+}
+
 // `wipe <disk#> [<part#>] [--trim] [--verify]`: zero-fill one partition's byte
 // range — its GPT entry stays, the table is never written, so a crash mid-wipe
 // cannot damage it — or, without <part#>, the whole disk, table included (the

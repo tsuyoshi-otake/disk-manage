@@ -12,6 +12,7 @@ use crate::confirm::DiskIdentity;
 use crate::engine::{Journal, Phase};
 use crate::guid::{self, Guid};
 use crate::preos;
+use crate::schedule;
 use std::fmt::Write as _;
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -1002,6 +1003,104 @@ pub fn backup_plan(
 pub fn backup_done(seconds: u64, bytes: u64, file: &str) -> Obj {
     let mut o = event("done");
     o.str("op", "backup").num("seconds", seconds).num("bytes", bytes).str("file", file);
+    o
+}
+
+/// `{"event":"schedule_plan","op":"schedule",…}` — `schedule add`'s plan: the
+/// definition that would be written, the task name, its next run and the checks.
+pub fn schedule_plan(def: &schedule::Def, task: &str, next: &str, def_file: &str, checks: &[alloc::Check], apply: bool) -> Obj {
+    let mut o = event("schedule_plan");
+    o.str("op", "schedule")
+        .str("action", "add")
+        .str("name", &def.name)
+        .str("task", task)
+        .str("disk_guid", &def.disk_guid.to_string())
+        .str("part_guid", &def.part_guid.to_string())
+        .str("dir", &def.dir)
+        .str("dest_volume", &def.dest_volume)
+        .str("every", &def.every.text())
+        .str("at", &format!("{:02}:{:02}", def.at.0, def.at.1))
+        .num("full_every", def.full_every)
+        .num("keep_chains", def.keep_chains)
+        .bool("compress", def.compress)
+        .str("next_run", next)
+        .str("definition", def_file)
+        .arr("checks", checks.iter().map(check_json).collect())
+        .bool("apply", apply);
+    o
+}
+
+/// One `schedule list` row: the file's stem, then its parsed definition + task
+/// existence + last-run record (if any parses) — or the parse error.
+pub type SchedEntry = (String, Result<(schedule::Def, bool, Option<schedule::Last>), String>);
+
+/// `{"version":1,"schedules":[…]}` — `schedule list`'s document: each entry is
+/// the parsed definition (with `task`, `next_run`, `last`) or its parse error.
+pub fn schedule_list(entries: &[SchedEntry], now: &schedule::DTime) -> Obj {
+    let mut o = doc();
+    o.arr(
+        "schedules",
+        entries
+            .iter()
+            .map(|(stem, r)| match r {
+                Ok((d, task, last)) => {
+                    let n = schedule::next_run(&d.every, d.at, now);
+                    let mut row = vec![
+                        ("name".into(), Val::Str(d.name.clone())),
+                        ("disk_guid".into(), Val::Str(d.disk_guid.to_string())),
+                        ("part_guid".into(), Val::Str(d.part_guid.to_string())),
+                        ("dir".into(), Val::Str(d.dir.clone())),
+                        ("dest_volume".into(), Val::Str(d.dest_volume.clone())),
+                        ("every".into(), Val::Str(d.every.text())),
+                        ("at".into(), Val::Str(format!("{:02}:{:02}", d.at.0, d.at.1))),
+                        ("full_every".into(), Val::Num(d.full_every)),
+                        ("keep_chains".into(), Val::Num(d.keep_chains)),
+                        ("compress".into(), Val::Bool(d.compress)),
+                        ("created".into(), Val::Num(d.created)),
+                        ("task".into(), Val::Bool(*task)),
+                        ("next_run".into(), Val::Str(format!("{:04}-{:02}-{:02} {:02}:{:02}", n.y, n.mo, n.d, n.h, n.mi))),
+                        ("valid".into(), Val::Bool(true)),
+                    ];
+                    if let Some(l) = last {
+                        row.push((
+                            "last".into(),
+                            Val::Obj(vec![
+                                ("state".into(), Val::Str(l.state.to_string())),
+                                ("ended".into(), Val::Num(l.ended)),
+                                ("backup".into(), Val::Str(l.kind.to_string())),
+                                ("file".into(), Val::Str(l.file.clone())),
+                                ("error".into(), Val::Str(l.error.clone())),
+                            ]),
+                        ));
+                    }
+                    Val::Obj(row)
+                }
+                Err(e) => Val::Obj(vec![
+                    ("name".into(), Val::Str(stem.clone())),
+                    ("valid".into(), Val::Bool(false)),
+                    ("error".into(), Val::Str(e.clone())),
+                ]),
+            })
+            .collect(),
+    );
+    o
+}
+
+/// `{"event":"schedule_decision","op":"schedule",…}` — `schedule run`'s decision
+/// (`action` "full"/"incr": the new file, its base, the chains kept and the
+/// files retention deletes) and `schedule remove`'s plan (`action` "remove").
+#[allow(clippy::too_many_arguments)]
+pub fn schedule_decision(name: &str, action: &str, base: Option<&str>, output: &str, chains: u64, keep: u64, delete: &[String], apply: bool) -> Obj {
+    let mut o = event("schedule_decision");
+    o.str("op", "schedule")
+        .str("action", action)
+        .str("name", name)
+        .opt_str("base", base)
+        .str("output", output)
+        .num("chains", chains)
+        .num("keep_chains", keep)
+        .arr("delete", delete.iter().map(|s| Val::Str(s.clone())).collect())
+        .bool("apply", apply);
     o
 }
 
