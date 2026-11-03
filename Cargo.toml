@@ -6,6 +6,9 @@ license = "MIT OR Apache-2.0"
 
 [dependencies]
 windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_IO", "Win32_System_Ioctl", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Com", "Win32_System_Power", "Win32_System_Registry", "Win32_Globalization"] }
+# image backup's --compress (src/image.rs): the smallest maintained pure-Rust
+# deflate — it must round-trip inside the lib so tests cover it off-Win32
+miniz_oxide = "0.8"
 
 [build-dependencies]
 winresource = { version = "0.1.34", default-features = false }

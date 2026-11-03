@@ -378,6 +378,92 @@ sources copy raw). JSON Lines. A dry run:
   leaves a complete partition (only the NTFS extend may be missing — extend it
   with `Resize-Partition`).
 
+## `partmove backup <disk#> <part#> --to <image-file> … --json`
+
+`partmove backup <disk#> <part#> --to <image-file> [--compress]`: one NTFS
+partition's used clusters into a `.pmimg` image file (a mounted NTFS is read
+through a VSS snapshot — the running C: included — an unmounted one through its
+raw $Bitmap). JSON Lines. A dry run:
+
+```json
+{"event":"plan","op":"backup","disk":3,"partition":2,"part_id":"a1b2…",
+ "type_name":"data","start":16777216,"length":1572864000,
+ "file":"X:\\src.pmimg","compress":false,"est_bytes":20971520,
+ "used_bytes":20971520,"method":"NTFS via VSS, allocated clusters",
+ "left_out":["pagefile.sys 1.00 GiB"],
+ "checks":[{"id":"fs","status":"ok","name":"…","detail":"…","fix":"","action":null},…],
+ "apply":false,"source":{"number":3,"model":"Msft Virtual Disk","…":"…"}}
+{"event":"dry_run"}
+```
+
+- `file` is the image path; the run writes `<file>.tmp`, re-reads and verifies
+  it, then renames it durably. `est_bytes` is the space-check estimate (header +
+  extent table + stored body + SHA-256 trailer); `used_bytes` the imaged data
+  total when the bitmap was readable.
+- `method`: `NTFS via VSS, allocated clusters` | `NTFS raw bitmap, allocated
+  clusters` | `raw`. `left_out` lists the files a snapshot does not freeze
+  (pagefile / swapfile / hiberfil / VSS store) with a ` (zeroed)` marker.
+- `checks[]` ids: `fs` (NTFS, not MOVING), `bitlocker`, `out_on_source` (the
+  image may not live on the partition it images), `dest_space`.
+- With `--apply`: `plan`, `vss` (mounted source only), `progress` (ssdclone
+  shape — `done`/`total` are imaged bytes), then `done`
+  (`{"event":"done","op":"backup","seconds":…,"bytes":…,"file":…}` — `bytes` is
+  the final image file size).
+
+## `partmove restore <image-file> <disk#> … --json`
+
+`partmove restore <image-file> <disk#> [--part <n> | --new] [--size <bytes>]`.
+The image's SHA-256 trailer and extent table are verified in full before any
+target byte is written — a corrupt image refuses with the target untouched. A
+dry run:
+
+```json
+{"event":"plan","op":"restore","file":"X:\\src.pmimg","compressed":true,
+ "image_length":1572864000,"image_bytes":20971520,
+ "src_disk_guid":"…","src_part_id":"…","type_name":"data",
+ "disk":4,"mode":"new","partition":3,"part_id":"e5f6…","start":1694498816,
+ "length":1572864000,"keep_guids":false,"ntfs":true,"grow_fs":false,
+ "checks":[{"id":"size","status":"ok","name":"…","detail":"…","fix":"","action":null},…],
+ "apply":false,"target":{"number":4,"model":"Msft Virtual Disk","…":"…"}}
+{"event":"dry_run"}
+```
+
+- `image_length` is the source partition's length recorded in the image;
+  `image_bytes` the data it carries. `mode` is `new` (a fresh GPT entry in free
+  space — `partition` is the slot it gets, `part_id` freshly minted) or `part`
+  (`--part`, overwriting the existing partition `partition`; its GPT entry —
+  and GUID — stays).
+- `keep_guids` mirrors `--keep-guids`; with it the `guid` check refuses when the
+  image's disk or partition GUID already exists on an attached disk.
+- `grow_fs` is true when an NTFS restore lands in a bigger partition: `--new`
+  publishes at `image_length` then `Resize-Partition`s to `length`; `--part`
+  writes, then extends the remounted NTFS via `FSCTL_EXTEND_VOLUME`.
+- `checks[]` ids include `size` (`--size` smaller than the image, or `--part`
+  onto a smaller partition), `fit`/`slot`/`position` (new-partition placement,
+  copy's rules), `guid`, `fs` (`--part` onto a non-NTFS when the image carries
+  NTFS), `volume`, `commit`, plus the delete/format protection rows for
+  `--part` (system/ESP/MSR/recovery/pagefile/BitLocker).
+- With `--apply`: `plan`, `progress` (restored bytes), then `done`
+  (`{"event":"done","op":"restore","seconds":…}`). Same crash story as `copy`:
+  a crash before the entry write leaves free-space garbage, never a
+  half-published partition.
+
+## `partmove image-info <image-file> [--verify] --json`
+
+A single document (not events) — read-only, never touches a disk:
+
+```json
+{"version":1,"file":"X:\\src.pmimg","image_version":1,"compressed":true,
+ "sector_size":512,"bps":512,"cluster":4096,"total_sectors":3072000,
+ "disk_guid":"…","part_guid":"…","type_guid":"ebd0a0a2-…","type_name":"data",
+ "part_length":1572864000,"data_bytes":20971520,"extents":42,
+ "file_len":6503132,"sha256":"…","verified":true,"verify_seconds":1}
+```
+
+`sha256`/`verified`/`verify_seconds` appear only with `--verify`, which walks
+the whole file — header, extent table, every compressed block chain, and the
+trailing SHA-256 — and refuses truncated, overlapping, or tampered images.
+
 ## `partmove split …` / `partmove merge … --json`
 
 `partmove split <disk#> <part#> --dir <folder> [--dir …] [--label L] [--letter X | --no-letter]`

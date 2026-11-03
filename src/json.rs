@@ -957,6 +957,138 @@ pub fn copy_done(seconds: u64) -> Obj {
     o
 }
 
+// ---- backup / restore / image-info (#85) ----
+
+/// The `plan` event of `partmove backup`: the source partition, the image file
+/// it will write (`.tmp` first, durable rename after the SHA-256 check), the
+/// estimated image size and the check list.
+#[allow(clippy::too_many_arguments)]
+pub fn backup_plan(
+    src: &DiskIdentity,
+    disk: u32,
+    p: &crate::engine::Part,
+    file: &str,
+    compress: bool,
+    est: u64,
+    used: Option<u64>,
+    method: &str,
+    left_out: &[String],
+    checks: &[alloc::Check],
+    apply: bool,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "backup")
+        .num("disk", disk as u64)
+        .num("partition", p.number as u64)
+        .str("part_id", &p.id.to_string())
+        .str("type_name", p.ptype.type_name())
+        .num("start", p.start)
+        .num("length", p.length)
+        .str("file", file)
+        .bool("compress", compress)
+        .num("est_bytes", est)
+        .opt_num("used_bytes", used)
+        .str("method", method)
+        .arr("left_out", left_out.iter().map(|s| Val::Str(s.clone())).collect())
+        .arr("checks", checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("source", identity(src));
+    o
+}
+
+/// `{"event":"done","op":"backup","seconds":…,"bytes":…,"file":…}`.
+pub fn backup_done(seconds: u64, bytes: u64, file: &str) -> Obj {
+    let mut o = event("done");
+    o.str("op", "backup").num("seconds", seconds).num("bytes", bytes).str("file", file);
+    o
+}
+
+/// The `plan` event of `partmove restore`: the image's facts, the mode
+/// (`--new`: the free extent and slot the entry gets, with `part_id` minted;
+/// `--part`: the existing partition overwritten), and the check list.
+#[allow(clippy::too_many_arguments)]
+pub fn restore_plan(
+    target: &DiskIdentity,
+    image: &crate::image::Head,
+    p: &crate::image::RestorePlan,
+    file: &str,
+    new_id: Option<Guid>,
+    ntfs: bool,
+    apply: bool,
+) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "restore")
+        .str("file", file)
+        .bool("compressed", image.compressed)
+        .num("image_length", image.part_length)
+        .num("image_bytes", image.data_bytes)
+        .str("src_disk_guid", &image.disk_guid.to_string())
+        .str("src_part_id", &image.part_guid.to_string())
+        .str("type_name", image.ptype.type_name())
+        .num("disk", p.disk as u64)
+        .str("mode", match p.mode {
+            crate::image::Mode::New => "new",
+            crate::image::Mode::Part(_) => "part",
+        })
+        .opt_num("partition", match p.mode {
+            crate::image::Mode::New => p.slot.map(u64::from),
+            crate::image::Mode::Part(n) => Some(n as u64),
+        })
+        .opt_str("part_id", new_id.map(|g| g.to_string()).as_deref())
+        .opt_num("start", p.target_start())
+        .num("length", p.length)
+        .bool("keep_guids", p.keep_guids)
+        .bool("ntfs", ntfs)
+        .bool("grow_fs", p.grow_fs(ntfs))
+        .arr("checks", p.checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("target", identity(target));
+    o
+}
+
+/// `{"event":"done","op":"restore","seconds":…}` for restore runs.
+pub fn restore_done(seconds: u64) -> Obj {
+    let mut o = event("done");
+    o.str("op", "restore").num("seconds", seconds);
+    o
+}
+
+/// The `image` document of `partmove image-info`: head facts and the extent
+/// table summary. `sha256` is null without --verify.
+#[allow(clippy::too_many_arguments)]
+pub fn image_doc(
+    file: &str,
+    h: &crate::image::Head,
+    num_extents: u64,
+    file_len: u64,
+    sha256: Option<String>,
+    verify_seconds: Option<u64>,
+) -> Obj {
+    let mut o = doc();
+    o.str("file", file)
+        .num("image_version", crate::image::VERSION as u64)
+        .bool("compressed", h.compressed)
+        .num("sector_size", h.sector_size)
+        .num("bps", h.bps)
+        .num("cluster", h.cluster)
+        .num("total_sectors", h.total_sectors)
+        .str("disk_guid", &h.disk_guid.to_string())
+        .str("part_guid", &h.part_guid.to_string())
+        .str("type_guid", &h.ptype.to_string())
+        .str("type_name", h.ptype.type_name())
+        .num("part_length", h.part_length)
+        .num("data_bytes", h.data_bytes)
+        .num("extents", num_extents)
+        .num("file_len", file_len);
+    if let Some(s) = sha256 {
+        o.str("sha256", &s).bool("verified", true);
+        if let Some(sec) = verify_seconds {
+            o.num("verify_seconds", sec);
+        }
+    }
+    o
+}
+
 /// The `plan` event of `partmove delete`: the entry that will be removed and the check
 /// list whose failures refuse the write.
 pub fn delete_plan(disk: u32, p: &crate::engine::Part, checks: &[alloc::Check], apply: bool, target: &DiskIdentity) -> Obj {

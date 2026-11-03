@@ -24,7 +24,7 @@ use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::lang::t as tl;
 use partmove::support::{self, PartType, Style};
 use partmove::tr;
-use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, json, media, pagefile, partops, preos, recluster, recover, resize, runlog, splitmerge, wipe};
+use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, image, json, media, ntfs, pagefile, partops, preos, recluster, recover, resize, runlog, splitmerge, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -122,6 +122,9 @@ fn main() {
         Some("check") => cmd_check(&args[1..]),
         Some("fsconvert") => cmd_fsconvert(&args[1..]),
         Some("recluster") => cmd_recluster(&args[1..]),
+        Some("backup") => cmd_backup(&args[1..]),
+        Some("restore") => cmd_restore(&args[1..]),
+        Some("image-info") => cmd_image_info(&args[1..]),
         Some("resume") => cmd_resume(&args[1..]),
         Some("preos") => cmd_preos(&args[1..]),
         Some("preos-run") => cmd_preos_run(),
@@ -174,6 +177,11 @@ fn main() {
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove recluster <disk#> <part#> --cluster <bytes> --stage <X:\\dir> [--force-system] \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove backup <disk#> <part#> --to <image-file> [--compress] \
+                 [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove restore <image-file> <disk#> (--part <n> | --new) [--size <n>] [--offset <o>] \
+                 [--keep-guids] [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
+                 partmove image-info <image-file> [--verify] [--json]\n  \
                  partmove resume [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove letter <disk#> <partition#> (--set <X> | --remove) \
                  [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
@@ -313,12 +321,12 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             "--force-system" => o.force_system = true,
             "--remove" => o.remove = true,
             // valueless per-command flags ride along in kv as (flag, "")
-            k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers" | "--trim" | "--verify" | "--deep" | "--preos" | "--status" | "--cancel" | "--rearm" | "--overwrite" | "--surface" | "--repair" | "--accept-loss") => {
+            k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers" | "--trim" | "--verify" | "--deep" | "--preos" | "--status" | "--cancel" | "--rearm" | "--overwrite" | "--surface" | "--repair" | "--accept-loss" | "--compress" | "--new" | "--keep-guids") => {
                 kv.push((k.to_string(), String::new()))
             }
             k @ ("--journal" | "--to" | "--by" | "--from" | "--size" | "--offset" | "--type" | "--fs" | "--label" | "--letter"
             | "--crash-after" | "--crash-chunks" | "--set" | "--hidden" | "--read-only" | "--no-automount" | "--pick"
-            | "--dir" | "--iso" | "--out" | "--cluster" | "--stage") =>
+            | "--dir" | "--iso" | "--out" | "--cluster" | "--stage" | "--part") =>
             {
                 let v = args.get(i + 1).ok_or(format!("{k} needs a value"))?.clone();
                 match k {
@@ -4482,6 +4490,699 @@ fn cmd_copy(args: &[String]) -> Result<(), String> {
         json::emit(&json::copy_done(t0.elapsed().as_secs()));
     } else {
         println!("done in {}s", t0.elapsed().as_secs());
+    }
+    Ok(())
+}
+
+// ---- backup / restore / image-info (#85) ----
+// `backup <disk#> <part#> --to <image> [--compress]`: one NTFS partition's used
+// clusters (a mounted source through a VSS snapshot — the running C: included —
+// else a raw $Bitmap walk) into a .pmimg file: head + extent table + body +
+// SHA-256 trailer. Written to <image>.tmp, re-read + verified, then a durable
+// rename — the same .tmp/verify/rename commit as a journal or the media payloads.
+// `restore <image> <disk#> (--part <n> | --new)`: the image's extents land in a
+// new partition (copy's publish order: data first, GPT entry last) or overwrite
+// an existing partition under delete/format's protection rules; the image's
+// SHA-256 is verified before any byte is written.
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+
+/// One extent of a backup image: partition-relative range plus which reader
+/// its bytes come from (the VSS snapshot of a mounted NTFS, the source disk
+/// itself for the static tail, or zeros for an unfrozen unstable file).
+struct ImgExt {
+    off: u64,
+    len: u64,
+    stored: u64,
+    src: ImgSrc,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum ImgSrc {
+    /// read from the VSS snapshot device (partition-relative)
+    Snap,
+    /// read from the source disk at part_start + off
+    Disk,
+    /// no bytes stored — a zero-fill extent on restore
+    Zero,
+}
+
+/// The image extents for a source partition. `snap` is the VSS snapshot device
+/// of the mounted volume (None pre-snapshot — then only the estimate is
+/// meaningful) or the marker to use the raw-disk bitmap. `left_out` names the
+/// unstable files excluded, for the plan text.
+fn backup_extents(
+    src: &Disk,
+    sp: &copy::SrcPart,
+    ss: u64,
+    geom: &NtfsGeom,
+    snap: Option<(&win::RawVol, &str)>,
+    raw_bitmap: bool,
+    left_out: &mut Vec<String>,
+) -> Result<Vec<ImgExt>, String> {
+    let clusters = geom.clusters();
+    let cs = geom.cluster_size;
+    let mk = |map: &[u8], tag: ImgSrc| -> Vec<ImgExt> {
+        clone::runs_from_bitmap(map, clusters, cs, RUN)
+            .into_iter()
+            .map(|(o, l)| ImgExt { off: o, len: l, stored: 0, src: tag })
+            .collect()
+    };
+    // past the last cluster: the backup boot sector — static, read off the disk
+    let tail = clusters * cs;
+    let mut raw_tail: Vec<ImgExt> = clone::whole(sp.length - tail, RUN)
+        .into_iter()
+        .map(|(o, l)| ImgExt { off: tail + o, len: l, stored: 0, src: ImgSrc::Disk })
+        .collect();
+    if let Some((snap, dev)) = snap {
+        // mounted NTFS via its VSS snapshot: allocated clusters only, minus the
+        // files the snapshot does not freeze (paging files, the VSS store…)
+        let (mut bitmap, bclusters) = snap.bitmap()?;
+        if bclusters > clusters || bclusters * cs > sp.length {
+            return Err(format!("snapshot bitmap covers {bclusters} clusters, boot sector says {clusters}"));
+        }
+        let mut zero_map = vec![0u8; bitmap.len()];
+        for (name, runs, zero) in win::unstable_files(dev)? {
+            clone::mark_runs(&mut bitmap, bclusters, &runs, false);
+            if zero {
+                clone::mark_runs(&mut zero_map, bclusters, &runs, true);
+            }
+            let bytes = runs.iter().map(|r| r.1).sum::<u64>() * cs;
+            left_out.push(format!("{name} {}{}", gib(bytes), if zero { " (zeroed)" } else { "" }));
+        }
+        let mut out = mk(&bitmap, ImgSrc::Snap);
+        out.extend(mk(&zero_map, ImgSrc::Zero));
+        out.append(&mut raw_tail);
+        out.sort_by_key(|e| e.off);
+        return Ok(out);
+    }
+    if raw_bitmap {
+        // unmounted NTFS: rebuild the allocation map from $Bitmap off the raw
+        // sectors (a locked volume's FSCTL_GET_VOLUME_BITMAP is refused)
+        let mut rd = |off: u64, buf: &mut [u8]| clone::ReadAt::read_at(src, sp.start + off, buf);
+        if let Some((bitmap, bclusters)) = ntfs::raw_bitmap(&mut rd, ss)?
+            && bclusters <= clusters
+        {
+            let mut out = mk(&bitmap, ImgSrc::Disk);
+            out.append(&mut raw_tail);
+            out.sort_by_key(|e| e.off);
+            return Ok(out);
+        }
+    }
+    // fall back to a whole-partition image (non-NTFS sources never reach apply;
+    // an NTFS whose bitmap cannot be read is still safely imaged whole)
+    let mut out: Vec<ImgExt> = clone::whole(sp.length, RUN)
+        .into_iter()
+        .map(|(o, l)| ImgExt { off: o, len: l, stored: 0, src: ImgSrc::Disk })
+        .collect();
+    out.append(&mut raw_tail);
+    out.sort_by_key(|e| e.off);
+    Ok(out)
+}
+
+/// Streamed `image::verify_file` over an open image file.
+fn img_read(f: &mut std::fs::File) -> impl FnMut(u64, &mut [u8]) -> Result<(), String> + '_ {
+    move |off: u64, buf: &mut [u8]| -> Result<(), String> {
+        f.seek(SeekFrom::Start(off))
+            .and_then(|_| f.read_exact(buf))
+            .map_err(|e| format!("image read: {e}"))
+    }
+}
+
+/// `partmove backup`: the checks/plan, then a VSS (or raw-bitmap) read of the
+/// used clusters into the image file. The source is opened read-only and is
+/// never written.
+fn cmd_backup(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    let has = |k: &str| kv.iter().any(|(key, _)| key == k);
+    if pos.len() != 2 {
+        return Err("need <disk#> <part#> --to <image-file> [--compress]".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    let file = get("--to").ok_or("need --to <image-file>")?;
+    let compress = has("--compress");
+    let strict = has("--strict-writers");
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+
+    let src = Disk::open(disk, false)?; // read-only: the source is never written
+    src.check_source()?;
+    let ss = src.sector_size as u64;
+    let raw = src.full_layout()?;
+    let rp = raw.parts.iter().find(|p| p.number == pnum).ok_or(format!("partition {pnum} not found"))?;
+    let sp = copy::SrcPart {
+        number: rp.number, start: rp.start, length: rp.length,
+        ptype: rp.ptype, id: rp.id, attrs: rp.attrs,
+    };
+    let l = src.layout()?;
+    let ep = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?.clone();
+    let boot = win::read_sector(&src, sp.start, ss.max(512))?;
+    let geom = NtfsGeom::parse(&boot);
+    let mounted = win::volume_at(disk, sp.start)?;
+    // the image file: resolve its volume for the on-source + free-space checks
+    let fpath = PathBuf::from(file);
+    let dest_vol = win::volume_of_path(&fpath).map_err(|e| format!("output {file}: {e}"))?;
+    let dest_free = win::volume_space(&dest_vol).map(|(_, f)| f);
+    let out_on_source = mounted.as_deref() == Some(dest_vol.as_str());
+
+    // the method string + estimate: mounted NTFS → VSS used clusters; unmounted
+    // NTFS → raw $Bitmap; else a whole-partition image (refused by checks anyway)
+    let mut method = "raw";
+    let mut left_out = Vec::new();
+    let mut used_est: Option<u64> = None;
+    let mut n_est: Option<u64> = None;
+    if let (Some(g), Some(m)) = (&geom, &mounted) {
+        method = "NTFS via VSS, allocated clusters";
+        // estimate from the live bitmap — the real extent list is computed only
+        // after the gate, from the snapshot itself
+        if let Ok(snapvol) = win::RawVol::open(m)
+            && let Ok((mut bitmap, bclusters)) = snapvol.bitmap()
+            && bclusters <= g.clusters()
+            && bclusters * g.cluster_size <= sp.length
+        {
+            for (name, runs, zero) in win::unstable_files(m).unwrap_or_default() {
+                clone::mark_runs(&mut bitmap, bclusters, &runs, false);
+                let bytes = runs.iter().map(|r| r.1).sum::<u64>() * g.cluster_size;
+                left_out.push(format!("{name} {}{}", gib(bytes), if zero { " (zeroed)" } else { "" }));
+            }
+            let runs = clone::runs_from_bitmap(&bitmap, bclusters, g.cluster_size, RUN);
+            used_est = Some(runs.iter().map(|r| r.1).sum());
+            n_est = Some((runs.len() + clone::whole(sp.length - bclusters * g.cluster_size, RUN).len()) as u64);
+        }
+    } else if let Some(g) = &geom {
+        method = "NTFS raw bitmap, allocated clusters";
+        let exts = backup_extents(&src, &sp, ss, g, None, true, &mut left_out)?;
+        used_est = Some(exts.iter().map(|e| e.len).sum());
+        n_est = Some(exts.len() as u64);
+    }
+    let est = image::estimate(used_est.unwrap_or(sp.length), n_est.unwrap_or(sp.length.div_ceil(RUN)), compress);
+    let facts = image::SrcFacts {
+        ntfs: geom.is_some(),
+        moving: sp.ptype == guid::MOVING,
+        bitlocker: bitlocker::is_encrypted(&boot),
+        out_on_source,
+        dest_free,
+        est,
+    };
+    let checks = image::backup_checks(pnum, &facts);
+    let src_id = src.identity();
+    let plan_line = format!(
+        "backup disk {disk} #{}: {} {} -> {file} ({}, ~{})",
+        sp.number, sp.ptype.type_name(), gib(sp.length), method, partops::mib(est)
+    );
+    if json::enabled() {
+        json::emit(&json::backup_plan(&src_id, disk, &ep, file, compress, est, used_est, method, &left_out, &checks, o.apply));
+    } else {
+        println!("{plan_line}");
+        if !left_out.is_empty() {
+            println!("        not imaged (not frozen by VSS): {}", left_out.join(", "));
+        }
+        print_checks(&checks);
+        println!("{}", src_id.summary("source"));
+    }
+    if let Some(e) = first_fail(&checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("source", &src_id)], std::slice::from_ref(&plan_line))?;
+    let t0 = std::time::Instant::now();
+    win::enable_backup_privilege(); // to list the snapshots' System Volume Information
+
+    // snapshot the mounted NTFS source (after the gate, like ssdclone: a refused
+    // prompt leaves nothing behind), then plan the real extents from it
+    let mut set = None;
+    let mut snap: Option<(win::RawVol, String)> = None;
+    if geom.is_some() && mounted.is_some() {
+        let volume = mounted.clone().unwrap();
+        set = Some(vss::snapshot_set(std::slice::from_ref(&volume), strict)?);
+        let dev = set.as_ref().unwrap().device(&volume)
+            .ok_or(format!("{volume}: not in the VSS snapshot set"))?
+            .to_string();
+        snap = Some((win::RawVol::open(&dev)?, dev));
+    }
+    let mut exts = backup_extents(&src, &sp, ss, geom.as_ref().unwrap_or(&NtfsGeom {
+        bytes_per_sector: ss, cluster_size: ss, total_sectors: sp.length / ss,
+    }), snap.as_ref().map(|(v, d)| (v, d.as_str())), mounted.is_none() && geom.is_some(), &mut left_out)?;
+
+    // head + table are known (num_extents, data_bytes) before the body lands
+    let n = exts.len() as u64;
+    let data_bytes: u64 = exts.iter().map(|e| e.len).sum();
+    let head = image::Head {
+        compressed: compress,
+        sector_size: ss,
+        bps: geom.map(|g| g.bytes_per_sector).unwrap_or(0),
+        cluster: geom.map(|g| g.cluster_size).unwrap_or(0),
+        total_sectors: geom.map(|g| g.total_sectors).unwrap_or(0),
+        disk_guid: raw.disk_guid,
+        part_guid: sp.id,
+        ptype: sp.ptype,
+        attrs: sp.attrs,
+        part_length: sp.length,
+        data_bytes,
+    };
+
+    // write <file>.tmp: head at 0, body at HEAD + n*SLOT (each extent's stored
+    // bytes recorded as it lands), then the table, then the SHA-256 trailer
+    let tmppath = PathBuf::from(format!("{file}.tmp"));
+    let mut f = std::fs::OpenOptions::new()
+        .read(true).write(true).create(true).truncate(true).open(&tmppath)
+        .map_err(|e| format!("{}: {e}", tmppath.display()))?;
+    f.write_all(&image::head_bytes(&head, n)).map_err(|e| format!("image write: {e}"))?;
+    f.seek(SeekFrom::Start(image::HEAD as u64 + n * image::SLOT as u64))
+        .map_err(|e| format!("image write: {e}"))?;
+    let mut buf = win::AlignedBuf::new(RUN as usize);
+    let mut table = Vec::with_capacity(n as usize);
+    let mut done: u64 = 0;
+    let total = data_bytes;
+    let t = std::time::Instant::now();
+    let mut last_emit: Option<std::time::Instant> = None;
+    for e in &mut exts {
+        let stored = if e.src == ImgSrc::Zero {
+            Vec::new()
+        } else {
+            let b = &mut buf.as_mut()[..e.len as usize];
+            match e.src {
+                ImgSrc::Snap => clone::ReadAt::read_at(&snap.as_ref().unwrap().0, e.off, b)?,
+                _ => clone::ReadAt::read_at(&src, sp.start + e.off, b)?,
+            }
+            image::encode_extent(b, compress)
+        };
+        e.stored = stored.len() as u64;
+        f.write_all(&stored).map_err(|e| format!("image write: {e}"))?;
+        table.push(image::ExtentEnt { off: e.off, len: e.len, stored: e.stored });
+        done += e.len;
+        if json::enabled() {
+            if done == total || last_emit.is_none_or(|x| x.elapsed().as_millis() >= 250) {
+                last_emit = Some(std::time::Instant::now());
+                let rate = (done as f64 / t.elapsed().as_secs_f64().max(0.001)) as u64;
+                json::emit(&json::clone_progress(pnum, done, total, done, total, rate));
+            }
+        } else {
+            let rate = done as f64 / MIB as f64 / t.elapsed().as_secs_f64().max(0.001);
+            eprint!("\r  {} imaged, {rate:.0} MiB/s   ", gib(done));
+        }
+    }
+    f.seek(SeekFrom::Start(image::HEAD as u64)).map_err(|e| format!("image write: {e}"))?;
+    f.write_all(&image::table_bytes(&table)).map_err(|e| format!("image write: {e}"))?;
+    // the trailer hashes every byte before it
+    f.seek(SeekFrom::Start(0)).map_err(|e| format!("image write: {e}"))?;
+    let mut hash = partmove::preos::Sha256::default();
+    let mut hb = vec![0u8; 4 << 20];
+    loop {
+        let rd = f.read(&mut hb).map_err(|e| format!("image write: {e}"))?;
+        if rd == 0 { break; }
+        hash.update(&hb[..rd]);
+    }
+    let digest = hash.finish();
+    f.seek(SeekFrom::End(0)).map_err(|e| format!("image write: {e}"))?;
+    f.write_all(&digest).map_err(|e| format!("image write: {e}"))?;
+    f.sync_all().map_err(|e| format!("image write: {e}"))?;
+    drop(f);
+
+    // re-read + verify the .tmp: only a whole, hash-clean image earns the final name
+    let vres = (|| -> Result<(), String> {
+        let mut vf = std::fs::File::open(&tmppath).map_err(|e| format!("{}: {e}", tmppath.display()))?;
+        let len = vf.metadata().map_err(|e| format!("image stat: {e}"))?.len();
+        image::verify_file(&mut img_read(&mut vf), len).map(|_| ())
+    })();
+    match vres {
+        Ok(()) => {
+            win::rename_durable(&tmppath, &fpath)?;
+            runlog::note(&[plan_line, format!("wrote {} bytes image to {}", image::file_len(&table), file)]);
+        }
+        Err(e) => {
+            let _ = std::fs::remove_file(&tmppath); // leave no final image on failed verification
+            drop(snap);
+            if let Some(s) = set { drop(s); }
+            return Err(format!("image verification failed; nothing was written to {file}: {e}"));
+        }
+    }
+    drop(snap);
+    if let Some(s) = set {
+        match s.complete() {
+            Ok(writers) => writers.iter().filter(|w| !w.ok()).for_each(|w| json::warn(&format!("VSS writer {w}"))),
+            Err(e) => json::warn(&e),
+        }
+    }
+    if json::enabled() {
+        json::emit(&json::backup_done(t0.elapsed().as_secs(), image::file_len(&table), file));
+    } else {
+        println!("\r  {} -> {file} done in {}s                              ", gib(total), t0.elapsed().as_secs());
+    }
+    Ok(())
+}
+
+/// `partmove restore`: verify the image, then write its extents into the target
+/// and read every one back; the GPT entry (for --new) is the commit point.
+fn cmd_restore(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    let has = |k: &str| kv.iter().any(|(key, _)| key == k);
+    if pos.len() != 2 {
+        return Err("need <image-file> <disk#> (--part <n> | --new) [--size <n>] [--offset <o>] [--keep-guids]".into());
+    }
+    let file = pos[0].as_str();
+    let disk: u32 = pos[1].parse().map_err(|_| "bad disk number")?;
+    let mode = match (get("--part"), has("--new")) {
+        (Some(v), false) => image::Mode::Part(v.parse().map_err(|_| "bad --part")?),
+        (None, true) => image::Mode::New,
+        (None, false) => return Err("need --part <n> or --new".into()),
+        (Some(_), true) => return Err("give only one of --part / --new".into()),
+    };
+    let size = match get("--size") {
+        Some(v) => Some(parse_size(v).filter(|v| *v >= 0).ok_or("bad --size")? as u64),
+        None => None,
+    };
+    let offset = match get("--offset") {
+        Some(v) => Some(parse_size(v).filter(|v| *v >= 0).ok_or("bad --offset")? as u64),
+        None => None,
+    };
+    let keep_guids = has("--keep-guids");
+    if json::enabled() && o.apply && !confirm::yes() {
+        return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
+    }
+    check_system_disk(disk, &o)?;
+
+    // structural check of the image before any plan: head, table, file length
+    let mut f0 = std::fs::File::open(file).map_err(|e| format!("{file}: {e}"))?;
+    let flen = f0.metadata().map_err(|e| format!("image stat: {e}"))?.len();
+    if flen < (image::HEAD + image::TRAILER) as u64 {
+        return Err(format!("{file}: not a partmove image (too small)"));
+    }
+    let (head, num_extents) = {
+        let mut hb = vec![0u8; image::HEAD];
+        f0.read_exact(&mut hb).map_err(|e| format!("{file}: {e}"))?;
+        image::parse_head(&hb).map_err(|e| format!("{file}: {e}"))?
+    };
+    let exts = {
+        let mut tb = vec![0u8; (num_extents as usize) * image::SLOT];
+        f0.read_exact(&mut tb).map_err(|e| format!("{file}: {e}"))?;
+        let t = image::parse_table(&tb, num_extents).map_err(|e| format!("{file}: {e}"))?;
+        image::validate_table(&head, &t).map_err(|e| format!("{file}: {e}"))?;
+        if image::file_len(&t) != flen {
+            return Err(format!("{file}: image is {flen} bytes, its table accounts for {}", image::file_len(&t)));
+        }
+        t
+    };
+
+    let d = Disk::open(disk, false)?;
+    d.check_source()?;
+    let ss = d.sector_size as u64;
+    if head.sector_size != ss {
+        return Err(format!("image is from a {}-byte-sector disk, target has {ss}", head.sector_size));
+    }
+    let l = d.layout()?;
+    // --keep-guids collision scan: every attached disk's part ids + disk guids
+    let (mut att_parts, mut att_disks) = (Vec::new(), Vec::new());
+    if keep_guids {
+        for n in 0..64 {
+            if let Ok(Some(dd)) = Disk::open_if_exists(n)
+                && let Ok(dl) = dd.layout()
+            {
+                att_disks.push(dl.disk_guid);
+                att_parts.extend(dl.parts.iter().map(|p| p.id));
+            }
+        }
+    }
+    let plan = image::restore_plan(&head, disk, &l, mode, size, offset, keep_guids, &att_parts, &att_disks);
+    // the image's own partition GUID is reused only under --keep-guids
+    let new_id = if keep_guids { head.part_guid } else { win::new_guid()? };
+    let ntfs = head.bps != 0;
+    let mut all_checks = plan.checks.clone();
+    // --part adds the overwrite protections of delete/format
+    if let image::Mode::Part(pn) = mode
+        && let Some(p) = l.find_num(pn)
+    {
+        let vols = win::volumes()?;
+        let (st, extra) = part_status(&d, p, &vols);
+        all_checks.extend(extra);
+        all_checks.extend(partops::protect_checks(partops::Op::Restore, &p.ptype, &st, o.force_system));
+    }
+    let dst_id = d.identity();
+    let tgt_start = plan.target_start();
+    let plan_line = format!(
+        "restore {file} -> disk {disk} {} ({} at {}, image {})",
+        match mode { image::Mode::New => format!("new #{}", plan.slot.map(|s| s.to_string()).unwrap_or_else(|| "?".into())),
+                       image::Mode::Part(n) => format!("#{n}") },
+        mib(plan.length), tgt_start.map(mib).unwrap_or_else(|| "?".into()), mib(head.part_length)
+    );
+    if json::enabled() {
+        json::emit(&json::restore_plan(&dst_id, &head, &plan, file, Some(new_id), ntfs, o.apply));
+    } else {
+        println!("{plan_line}");
+        if matches!(mode, image::Mode::New) {
+            println!("      new id {new_id} (the image's {} is {}reused)", head.part_guid, if keep_guids { "" } else { "not " });
+        }
+        print_checks(&all_checks);
+        print!("{}", dst_id.render("target"));
+    }
+    if let Some(e) = first_fail(&all_checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &dst_id)], std::slice::from_ref(&plan_line))?;
+    let t0 = std::time::Instant::now();
+
+    // verify the whole image — SHA-256 trailer + every block chain — before a
+    // byte is written; a corrupt or truncated image refuses here, untouched
+    {
+        let len = f0.metadata().map_err(|e| format!("image stat: {e}"))?.len();
+        image::verify_file(&mut img_read(&mut f0), len)
+            .map_err(|e| format!("refusing to restore a corrupt image: {e}"))?;
+    }
+
+    // the layout is re-read to prove the plan's assumptions still hold: for
+    // --new the extent must still be free and the slot open; for --part the
+    // partition's bounds must not have moved
+    let dst_w = Disk::open(disk, true)?;
+    {
+        let now = dst_w.layout()?;
+        let again = image::restore_plan(&head, disk, &now, mode, size, offset, keep_guids, &att_parts, &att_disks);
+        if !again.ok() || again.extent != plan.extent || again.slot != plan.slot || again.target_start() != plan.target_start() {
+            return Err("the target's layout changed since the plan; re-run".into());
+        }
+    }
+    let tgt_start = tgt_start.ok_or("plan has no target extent")?;
+
+    // --part: take the partition's mounted volume down before the raw overwrite
+    if matches!(mode, image::Mode::Part(_)) {
+        dst_w.lock_volume(tgt_start, plan.length)?;
+    }
+
+    // WriteData: each extent lands at its partition-relative offset, decoded
+    // (or zero-filled) and read back for comparison
+    let total = head.data_bytes;
+    let t = std::time::Instant::now();
+    let mut last_emit: Option<std::time::Instant> = None;
+    let mut done: u64 = 0;
+    for (i, e) in exts.iter().enumerate() {
+        let pos = image::extent_pos(&exts, i);
+        let mut stored = vec![0u8; e.stored as usize];
+        f0.seek(SeekFrom::Start(pos)).and_then(|_| f0.read_exact(&mut stored))
+            .map_err(|e| format!("image read: {e}"))?;
+        let raw = image::decode_extent(&stored, e.len, head.compressed)
+            .map_err(|err| format!("extent at {}: {err}", e.off))?;
+        win::write_aligned(&dst_w, tgt_start + e.off, &raw)?;
+        // read back and compare — the write is verified extent by extent
+        let back = win::read_sector(&dst_w, tgt_start + e.off, e.len)?;
+        if back != raw {
+            return Err(format!("verify failed: extent at partition offset {}", e.off));
+        }
+        done += e.len;
+        if json::enabled() {
+            if done == total || last_emit.is_none_or(|x| x.elapsed().as_millis() >= 250) {
+                last_emit = Some(std::time::Instant::now());
+                let rate = (done as f64 / t.elapsed().as_secs_f64().max(0.001)) as u64;
+                json::emit(&json::clone_progress(0, done, total, done, total, rate));
+            }
+        } else {
+            let rate = done as f64 / MIB as f64 / t.elapsed().as_secs_f64().max(0.001);
+            eprint!("\r  {} restored, {rate:.0} MiB/s   ", gib(done));
+        }
+    }
+    if !json::enabled() {
+        eprintln!("\r  {} written, verified                              ", gib(total));
+    }
+
+    // FixHidden: the NTFS boot sectors point "hidden sectors" at the new start
+    let e = partmove::gpt::Entry {
+        index: plan.slot.map(|s| s - 1).unwrap_or(0),
+        ptype: head.ptype,
+        id: new_id,
+        first_lba: tgt_start / ss,
+        last_lba: (tgt_start + plan.length) / ss - 1,
+        attrs: head.attrs,
+    };
+    if ntfs {
+        win::fix_hidden_sectors(&dst_w, &e, ss)?;
+    }
+
+    // Publish (--new): the GPT entry lands only now — the commit point. A grown
+    // restore publishes at the image's partition length first: Resize-Partition
+    // then grows partition and NTFS together.
+    if matches!(mode, image::Mode::New) {
+        let np = win::NewPart {
+            number: plan.slot.unwrap(),
+            start: tgt_start,
+            length: if plan.grow_fs(ntfs) { head.part_length } else { plan.length },
+            ptype: head.ptype,
+            id: new_id,
+            attrs: head.attrs,
+        };
+        dst_w.create_partition(&np)?;
+        runlog::note(&[plan_line, format!("created partition #{}: {} {} bytes at {}", np.number, np.ptype, np.length, np.start)]);
+        if plan.grow_fs(ntfs) {
+            win::resize_partition(disk, np.number, plan.length)?;
+            let b = win::read_sector(&dst_w, np.start, ss.max(512))?;
+            let g = NtfsGeom::parse(&b).ok_or("partition written, but the restored NTFS does not read back")?;
+            if g.total_sectors * g.bytes_per_sector + g.bytes_per_sector < plan.length {
+                return Err(format!(
+                    "partition written, but the NTFS did not extend (extend it later: Resize-Partition -DiskNumber {disk} -PartitionNumber {})",
+                    np.number
+                ));
+            }
+            runlog::note(&[format!("extended NTFS to {} bytes", plan.length)]);
+        }
+    } else {
+        // --part: the existing GPT entry stays; a bigger partition wants the
+        // restored NTFS extended once the volume is back up
+        drop(dst_w);
+        if plan.grow_fs(ntfs) {
+            // The volume was locked + dismounted for the raw writes, but the
+            // fs mount that surfaces afterwards can still be the pre-write
+            // filesystem (a lazy dismount that never completed): extending
+            // then sees an fs already at the partition size and refuses with
+            // ERROR_INVALID_PARAMETER. Lock + dismount once more so the next
+            // mount re-reads the restored boot sector.
+            {
+                let dl = Disk::open(disk, false)?;
+                dl.lock_volume(tgt_start, plan.length)?;
+            }
+            let d2 = Disk::open(disk, false)?;
+            d2.refresh();
+            if let Some(dev) = win::wait_volume(disk, tgt_start)? {
+                // the volume object surfaces before the filesystem mounts —
+                // wait for the NTFS to be recognized before extending through it
+                let mut fs_up = false;
+                for _ in 0..40 {
+                    if let Some((_, fs)) = win::volume_info(&dev)
+                        && fs.eq_ignore_ascii_case("ntfs")
+                    {
+                        fs_up = true;
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(250));
+                }
+                if !fs_up {
+                    return Err("data written, but the restored NTFS never remounted (extend it later)".into());
+                }
+                // FSCTL_EXTEND_VOLUME goes to the filesystem driver — the
+                // letter path (\\.\X:) reaches it; assign one if automount
+                // has not surfaced one yet
+                let mut letters = win::volume_letters(&dev);
+                if letters.is_empty()
+                    && let Some(c) = win::free_letters().into_iter().next()
+                {
+                    win::assign_letter(&dev, c)?;
+                    letters = win::volume_letters(&dev);
+                }
+                let c = letters.first().cloned()
+                    .ok_or("the volume never got a letter to extend through")?;
+                win::extend_volume(&format!("\\\\.\\{c}"), plan.length / ss)?;
+            } else {
+                return Err("data written, but Windows never surfaced the volume (extend the NTFS later)".into());
+            }
+            runlog::note(&[format!("extended NTFS to {} bytes", plan.length)]);
+        }
+        runlog::note(&[plan_line]);
+    }
+    if json::enabled() {
+        json::emit(&json::restore_done(t0.elapsed().as_secs()));
+    } else {
+        println!("done in {}s", t0.elapsed().as_secs());
+    }
+    Ok(())
+}
+
+/// `partmove image-info`: head facts (and, with --verify, the full SHA-256 +
+/// block-chain walk) — read-only, never touches a disk.
+fn cmd_image_info(args: &[String]) -> Result<(), String> {
+    let (_o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let has = |k: &str| kv.iter().any(|(key, _)| key == k);
+    if pos.len() != 1 {
+        return Err("need <image-file> [--verify]".into());
+    }
+    let file = pos[0].as_str();
+    let verify = has("--verify");
+    let mut f = std::fs::File::open(file).map_err(|e| format!("{file}: {e}"))?;
+    let flen = f.metadata().map_err(|e| format!("image stat: {e}"))?.len();
+    if flen < (image::HEAD + image::TRAILER) as u64 {
+        return Err(format!("{file}: not a partmove image (too small)"));
+    }
+    let (head, num_extents) = {
+        let mut hb = vec![0u8; image::HEAD];
+        f.read_exact(&mut hb).map_err(|e| format!("{file}: {e}"))?;
+        image::parse_head(&hb).map_err(|e| format!("{file}: {e}"))?
+    };
+    let n_exts = {
+        let mut tb = vec![0u8; (num_extents as usize) * image::SLOT];
+        f.read_exact(&mut tb).map_err(|e| format!("{file}: {e}"))?;
+        let t = image::parse_table(&tb, num_extents).map_err(|e| format!("{file}: {e}"))?;
+        image::validate_table(&head, &t).map_err(|e| format!("{file}: {e}"))?;
+        if image::file_len(&t) != flen {
+            return Err(format!("{file}: image is {flen} bytes, its table accounts for {}", image::file_len(&t)));
+        }
+        t.len() as u64
+    };
+    let mut sha: Option<String> = None;
+    let mut vsec: Option<u64> = None;
+    if verify {
+        let tv = std::time::Instant::now();
+        image::verify_file(&mut img_read(&mut f), flen)
+            .map_err(|e| format!("{file}: verification failed: {e}"))?;
+        sha = Some({
+            // re-hash to print it — verify_file already proved it matches
+            let mut h = partmove::preos::Sha256::default();
+            f.seek(SeekFrom::Start(0)).map_err(|e| format!("{file}: {e}"))?;
+            let mut hb = vec![0u8; 4 << 20];
+            let body = flen - image::TRAILER as u64;
+            let mut left = body;
+            while left > 0 {
+                let take = left.min(hb.len() as u64) as usize;
+                f.read_exact(&mut hb[..take]).map_err(|e| format!("{file}: {e}"))?;
+                h.update(&hb[..take]);
+                left -= take as u64;
+            }
+            h.finish().iter().map(|b| format!("{b:02x}")).collect::<String>()
+        });
+        vsec = Some(tv.elapsed().as_secs());
+    }
+    if json::enabled() {
+        println!("{}", json::image_doc(file, &head, n_exts, flen, sha, vsec).render());
+    } else {
+        println!("image {file}:");
+        println!("  version {}  {}  sector {}", image::VERSION, if head.compressed { "deflate" } else { "raw" }, head.sector_size);
+        println!("  source disk {}  partition {}", head.disk_guid, head.part_guid);
+        println!("  type {} ({})  attrs {:#x}", head.ptype, head.ptype.type_name(), head.attrs);
+        println!("  partition length {}  data {}", mib(head.part_length), mib(head.data_bytes));
+        if head.bps != 0 {
+            println!("  NTFS {} bps  {} cluster  {} total sectors", head.bps, head.cluster, head.total_sectors);
+        }
+        println!("  {} extents  {} bytes on disk", n_exts, flen);
+        if let Some(s) = &sha {
+            println!("  sha256 {s}  (verified in {}s)", vsec.unwrap_or(0));
+        }
     }
     Ok(())
 }

@@ -30,6 +30,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 | **パーティションを移動** | パーティションをデータごと同じディスク上の別の位置へスライドする (GUID はそのままなので BCD も無修正) | パーティションの移動 |
 | **作成・削除・フォーマット** | 空き領域に GPT パーティションを作ってフォーマット・ドライブ文字の割り当てまで行う、パーティションを消す、ファイルシステムを上書きする | パーティションの作成 / 削除 / フォーマット |
 | **パーティションのコピー** | 1 つのパーティションを、別のディスクの空き領域へ複製する。NTFS なら VSS スナップショットから使用中クラスタだけを読み、複製後に読み戻し照合する | パーティションのコピー |
+| **バックアップ・復元** | パーティションの使用中クラスタだけを独自形式のイメージファイルへ保存 (NTFS。稼働中の C: も VSS 経由)。別ディスクの空き領域へ新しいパーティションとして、または既存パーティションへの上書きで復元する | バックアップ / イメージの復元 |
 | **分割・結合** | フォルダを指定してパーティションを 2 つに分ける (後ろを縮めて新しいパーティションを作り、フォルダを移す)。隣り合う 2 つを 1 つにまとめる (後ろの中身をフォルダに移して消し、前を広げる)。ファイルは 1 つずつコピー・SHA-256 照合してから元を消す | パーティションの分割 / 結合 |
 | **パーティションの縮小・拡張** | NTFS パーティションをその場で縮小・拡張する。ファイルシステムと GPT エントリをいっしょに変え、拡張は直後の空き領域に限る | パーティションのサイズ変更 |
 | **MBR ⇔ GPT 変換** | データディスクのパーティション形式を、中身を消さずに切り替える。MBR の論理パーティションも位置を変えずに GPT 化できる。途中で落ちてもディスクは読め、再実行で完了する | MBR/GPT 変換 (データ損失なし) |
@@ -385,6 +386,43 @@ partmove copy <src-disk#> <part#> <dst-disk#> [--offset <o>] [--size <n>] [--let
 - `--no-vss` / `--no-verify` / `--strict-writers` は `ssdclone` と同じ意味
   (ライブの NTFS をスナップショットなしで読む / 読み戻し照合をしない / 失敗した
   VSS ライターで中止する)
+
+## backup / restore / image-info (イメージへのバックアップと復元)
+
+1 つの NTFS パーティションの**使用中クラスタだけ**を独自形式のイメージファイルへ
+保存し、あとで別の場所へ復元するコマンド (CLI のみ、第 1 段階は全量バックアップのみ):
+
+```
+partmove backup <disk#> <part#> --to <image-file> [--compress] [--apply] [--yes] ...
+partmove restore <image-file> <disk#> [--part <n> | --new] [--size <bytes>] [--apply] [--yes] ...
+partmove image-info <image-file> [--verify] [--json]
+```
+
+- **backup**: マウント中の NTFS は VSS スナップショットから (稼働中の C: も対象にできる)、
+  マウントされていない NTFS は $Bitmap を直接読んで、使用中クラスタだけをイメージに
+  入れる。ページファイル・休止ファイル・VSS 差分領域などスナップショットが止めない
+  ものは ssdclone と同じく除外し、計画で件名を表示する
+- イメージ形式: 128 バイトのヘッダ (マジック・バージョン・元のディスク/パーティション
+  GUID・タイプ GUID・属性・パーティション長・セクタサイズ・NTFS ジオメトリ) +
+  エクステント表 (使用中区間ごとのオフセット・長さ・格納長) + データ本体
+  (`--compress` は 1 MiB 単位の deflate) + 末尾に全体の SHA-256。`<file>.tmp` に
+  書いてから再読込して照合し、通ってから正式名に置き換える
+- 拒否する条件: NTFS 以外・BitLocker・MOVING・出力先が対象パーティション自身の上・
+  出力先ボリュームの空きが見積もり不足
+- **restore**: イメージの SHA-256 とエクステント表を先に全部検証し、壊れていれば対象に
+  1 バイトも書かずに拒否。`--new` は空き領域に新しいパーティションとして復元する
+  (copy と同じく「書いたデータを読み戻して照合してから GPT エントリを公開」の順で、
+  途中で止まっても中途半端なパーティションは見えない)。`--part <n>` は同じかそれより
+  大きい既存パーティションへの上書きで、delete/format と同じ保護規則と確認がかかり、
+  GPT エントリはそのまま (ボリュームをロック・マウント解除してから書く)
+- 復元されるパーティション GUID は既定で新規。`--keep-guids` はイメージの GUID を
+  そのまま使うが、同じ GUID が接続中のディスクにあれば拒否
+- `--size` で復元先をイメージより大きくできる (小さいのは拒否)。大きい復元先では NTFS を
+  拡張する: `--new` はイメージの長さで公開してから `Resize-Partition`、`--part` は書き
+  終えてボリュームが再マウントされてから `FSCTL_EXTEND_VOLUME` (diskpart の
+  `extend filesystem` と同じもの) で拡張する
+- `image-info`: ヘッダを表示する (`--json` で機械可読)。`--verify` はテーブル・データ
+  本体・SHA-256 トレーラを全部読み戻して照合する (読み取りのみ、ディスクは触らない)
 
 ## split / merge (パーティションの分割・結合)
 
@@ -1047,6 +1085,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | MBR・ダイナミックディスク・512 ↔ 4Kn の拒否 | ✅ | — | ✅ MBR | ディスクが無傷のことも確認。実機は MBR の SD カード (`move`、`ssdclone` の宛先) と HDD (`allocate`) |
 | パーティションの作成・削除・フォーマット | ✅ | — | — | NTFS・exFAT のフォーマット、マウント中の削除、ESP/MSR/回復の拒否と `--force-system` |
 | パーティションのコピー (`copy`) | ✅ | — | — | マウント中の NTFS を VSS 経由で別 VHDX へ同サイズ・+1 GiB (NTFS 拡張) でコピー、ハッシュ + chkdsk、拒否。配置・サイズ規則・クラッシュ順序は PBT |
+| バックアップ・復元 (`backup` / `restore` / `image-info`) | ✅ | — | — ドライランのみ | VSS 経由のバックアップ (圧縮あり/なし) → image-info --verify → 別 VHDX へ `--new` 復元・大きい既存パーティションへの `--part` 上書き + NTFS 拡張、ハッシュ + chkdsk、破損イメージ・出力先 = 対象上の拒否。形式の往復・1 バイト破損・切り詰めの検出はユニットテスト |
 | ドライブ文字・ラベル・タイプ・属性・アライメント確認 | ✅ | — | — | `letter`/`label`/`set-type`/`set-attr`/`align-check` と拒否 (起動中の Windows・MSR・MBR など)。FAT32 ラベルは大文字で保存される |
 | パーティションの縮小・拡張 (`resize`) | ✅ | — | — | データパーティションの縮小・拡張、回復パーティション (Windows が縮められない)・非 NTFS などの拒否 |
 | 縮小の妨げの診断 (ページファイル・休止状態・復元ポイント) | ✅ 復元ポイント | — | — | 縮小下限を超える要求で、妨げになっているものと対処 (`shadows --delete` / `hibernate --off`) を表示。ページファイル・hiberfil の実行は VMware で未確認 |
@@ -1092,6 +1131,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (convert) | `tests/convert-vhdx-test.ps1`: プライマリ + 論理 ×2 の MBR VHDX にファイルとハッシュを記録 → `convert gpt` → ハッシュ照合 + chkdsk → `convert mbr` (並列 3 個 → 3 プライマリ) → ハッシュ照合 + chkdsk。さらに両方向の途中クラッシュ → 取り外し/再接続で読めることを確認 → 再実行で完了、システムディスクの拒否 | 管理者 pwsh で `pwsh -File tests\convert-vhdx-test.ps1 [-SectorSize 4096] [-Dir <作業フォルダ>]` |
 | PBT (`copy`) | `tests/copy_pbt.rs`: first-fit 配置・`--offset`・サイズ規則 (小さい `--size` の拒否、大きい `--size` の grow フラグ)・拒否 (元=先、BitLocker、MOVING、MSR+`--letter`、空きなし)・新エントリが新 GUID + 元のタイプ/属性を持ち文字なしなら no_automount が立つ・ステップ列が「コピー → 検証 → GPT 書き込み」の順で、クラッシュが半途のパーティションを残さないこと (コミット点は GPT 書き込み 1 回) | `cargo test --release` |
 | VHDX (`copy`) | `tests/copy-vhdx-test.ps1`: ファイル + ハッシュを持つ NTFS VHDX のパーティションを、2 台目の VHDX へ同サイズでコピー → マウントしてハッシュ照合 + chkdsk。次に `+1 GiB` の `--size` 付きでコピー → 新 GUID・拡張されたボリューム・ハッシュ照合 + chkdsk。拒否 (元=先・BitLocker なし確認) も確認 | 管理者 pwsh で `pwsh -File tests\copy-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
+| VHDX (backup/restore) | `tests/backup-vhdx-test.ps1`: ファイル・ハッシュ・ADS・ジャンクションを持つ NTFS VHDX → 無圧縮と `--compress` のバックアップ → `image-info --verify` → 別 VHDX の空き領域へ `restore --new` (新 GUID・公開順・ハッシュ + chkdsk) → 大きい既存パーティションへの `restore --part` 上書き (GPT エントリ不変・NTFS が拡張・ハッシュ + chkdsk)。1 バイト破損したイメージと出力先 = 対象上が何も書かずに拒否されること、稼働中の C: は VSS 経由のドライランのみ (--apply はディスク 0 では絶対に実行しない) も確認 | 管理者 pwsh で `pwsh -File tests\backup-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | PBT (wipe/recover) | `tests/wipe_pbt.rs`: ゼロ埋めが指定範囲をちょうど覆い範囲外は一切書かない (書き込み記録で検査)、`--verify` が任意位置の非ゼロを検出、crash-after で途中停止、システムディスクはフラグの有無に関わらず拒否。`tests/recover_pbt.rs`: スキャン位置が速いパスでは MiB 境界のみ・deep では全セクタのみ空き範囲内、合成 NTFS/FAT32/exFAT (ブートセクタ・バックアップ・$MFT・ラベル) の検出と信頼度、ジオメトリ破損では high にならないこと、重なり・位置外れ・スロット満杯の拒否 | `cargo test --release` |
 | VHDX (wipe/recover) | `tests/wipe-recover-vhdx-test.ps1`: NTFS ×2 とファイル/ハッシュの VHDX で、片方を delete → recover が検出 (速い/deep 両方、生きているパーティションの内側には候補なし) → `--apply --pick` で GPT エントリを新 GUID で再作成 → マウント → ハッシュ + chkdsk → もう片方を `wipe --verify --trim` → 範囲はゼロで復旧側は無傷 → 最後にディスク全体を wipe してテーブルも消滅 | 管理者 pwsh で `pwsh -File tests\wipe-recover-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VHDX (check) | `tests/check-vhdx-test.ps1`: NTFS の VHDX で、健全なボリュームの `check` が verdict `clean` (終了コード 0) を返すこと、`--surface` がパーティション全域を読んで bad 0 件で終わること、FAT32・文字なし NTFS・引数の組み合わせ (`--surface`+`--repair`、`--apply` 単独、`--repair --apply` で `--yes` なし) の拒否を確認 | 管理者 pwsh で `pwsh -File tests\check-vhdx-test.ps1 [-Dir <作業フォルダ>]` |

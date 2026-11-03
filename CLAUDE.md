@@ -83,6 +83,22 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     GPT entry, label, letters), and moving them back. The `kind=recluster` journal records
     the stage tally; the format step re-verifies it and refuses a damaged stage, and each
     step accepts its own result on redo (format is skipped once the cluster size took).
+  - `image.rs`: `partmove backup` / `restore` / `image-info` (#85, full images only) —
+    the `.pmimg` format: a 128-byte header (magic `PMIMG`, version, sector size, NTFS
+    geometry, source disk/partition/type GUIDs, attributes, partition length, data bytes,
+    extent count), a 24-byte-per-slot extent table, the body (raw extents, or fixed
+    1 MiB deflate blocks per extent when `--compress`; `stored==0` marks zero-fill for
+    files a snapshot does not freeze), and a whole-image SHA-256 trailer. `verify_file`
+    walks the lot — malformed lengths/overflows/overlaps/truncation, bad block chains,
+    a hash mismatch — before a restore writes anything. `backup_checks` (NTFS, not
+    MOVING/BitLocker, output not on the imaged partition, destination free space) and
+    `restore_plan` (new-partition placement via `partops::place`, `--part` overwrite of
+    a same-or-bigger partition, `--size` grow, `--keep-guids` collision refusals,
+    `grow_fs`) are pure. main.rs writes `<file>.tmp`, re-reads + verifies, then
+    renames durably; a `--part` restore locks/dismounts the mounted volume, writes,
+    and extends the remounted NTFS via `FSCTL_EXTEND_VOLUME` (the fs wants the new
+    size in sectors as the input buffer — NULL comes back ERROR_INVALID_PARAMETER);
+    `--new` publishes at the image's length then `Resize-Partition`s for the grow.
   - `guid.rs`: GUIDs, including the `MOVING` type GUID.
   - `gpt.rs`: parse and build GPT.
   - `clone.rs`: NTFS bitmap to extents, `copy_extents` with verify, `mark_runs`, `Zeros`.
@@ -174,6 +190,12 @@ partmove:
   unconditionally — no flag, not even --force-system/--allow-system-disk, downgrades it;
 - `recover` only ever inspects unallocated space — existing partitions' bytes are never
   read — and writes nothing without `--apply --pick`;
+- `backup` never writes to the source (it opens the disk read-only; a mounted NTFS is
+  read through a VSS snapshot taken only after the gate) and writes the image to
+  `<file>.tmp`, re-reads + verifies it, then renames durably;
+- `restore` verifies the image's full SHA-256 trailer + extent table before any
+  target byte is written (a corrupt image refuses with the target untouched), and a
+  `--new` restore publishes the GPT entry only after the data verifies (copy's order);
 
 both tools:
 - `--apply` shows the target's identity and needs its token typed (last 4 serial characters, or
@@ -221,6 +243,7 @@ pwsh -File tests\partops-vhdx-test.ps1        # create -> format -> files+hashes
 pwsh -File tests\convert-vhdx-test.ps1        # MBR (primary + 2 logicals) -> GPT -> MBR round trip, hashes+chkdsk, --crash-after mid-write, re-run finishes
 pwsh -File tests\splitmerge-vhdx-test.ps1     # split 2 folders off (open-file refusal, --crash-after 4, resume) -> merge back (--crash-after 2, resume); hashes, ADS, junction, chkdsk
 pwsh -File tests\wipe-recover-vhdx-test.ps1   # 2 NTFS parts + files -> delete one -> recover --apply --pick -> hashes+chkdsk; wipe --verify the other + whole-disk wipe
+pwsh -File tests\backup-vhdx-test.ps1         # backup --compress/raw -> image-info --verify -> restore --new/--part + NTFS extend, corrupt-image refusal; disk-0 dry run only
 pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
 ```
 The VMware test needs the Windows 11 eval ISO at `X:\Download\win11eval\` and VMware Workstation
