@@ -36,6 +36,14 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     drives the MBR attribute commands: `mbr_type_write`/`mbr_active_write` plan a
     `MbrAttr` (one sector, byte edits, the primary slots an `active on` clears),
     `patch`/`same_table`/`same_geometry` are the write and its invariants.
+  - `sysconvert.rs`: the system-disk MBR -> GPT path (`convert <disk> --to gpt
+    --allow-system-disk`). The conversion itself is delegated to Windows'
+    `%windir%\System32\mbr2gpt.exe` — this module only plans, checks, and verifies:
+    firmware/BitLocker/PreOS/fast-startup facts, Microsoft's /allowFullOS
+    prerequisites expressed as `alloc::Check`s (<=3 primaries, no extended/logical,
+    exactly one active, GPT areas free, ESP shrink room, BCD osdevice, mbr2gpt
+    presence), exit-code meanings (ja/en), and `verify_after` comparing the before
+    MBR layout with the after GPT layout. Fail closed when a host fact is unknown.
   - `attr.rs`: `partmove letter|label|set-type|set-attr|align-check` planning —
     on/off parsing, GPT type names and attribute bits, `parse_mbr_type`
     (hex byte or data/recovery/esp alias), `mbr_type_name`, the alignment math.
@@ -293,6 +301,7 @@ pwsh -File tests\clone-vhdx-test.ps1          # ssdclone test.vhdx -> clone.vhdx
 pwsh -File tests\refuse-vhdx-test.ps1         # MBR / 512<->4Kn / dynamic disks refused with --apply, disks unchanged
 pwsh -File tests\partops-vhdx-test.ps1        # create -> format -> files+hashes -> delete + ESP/MSR/recovery refusals on a 4 GB VHDX
 pwsh -File tests\convert-vhdx-test.ps1        # MBR (primary + 2 logicals) -> GPT -> MBR round trip, hashes+chkdsk, --crash-after mid-write, re-run finishes
+pwsh -Command "& tests\vmware\mbr2gpt-test.ps1"   # VMware (~90 min, X:\Virtual Machines\mbr2gpt-test): BIOS/MBR Windows 11 -> convert --allow-system-disk (mbr2gpt) -> VMX firmware efi -> UEFI boot verified; after a change: -Stage payload,convert,uefi on a fresh MBR disk (the build keeps no snapshot)
 pwsh -File tests\mbr-attr-vhdx-test.ps1       # MBR set-type (type bytes) + set-attr --active (primary exclusivity) + the refusal matrix
 pwsh -File tests\splitmerge-vhdx-test.ps1     # split 2 folders off (open-file refusal, --crash-after 4, resume) -> merge back (--crash-after 2, resume); hashes, ADS, junction, chkdsk
 pwsh -File tests\wipe-recover-vhdx-test.ps1   # 2 NTFS parts + files -> delete one -> recover --apply --pick -> hashes+chkdsk; wipe --verify the other + whole-disk wipe

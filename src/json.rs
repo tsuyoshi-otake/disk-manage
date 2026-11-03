@@ -1441,6 +1441,53 @@ pub fn convert_progress(done: u64, total: u64) -> Obj {
     o
 }
 
+/// The `plan` event of `partmove convert <sysdisk> --to gpt --allow-system-disk`
+/// (issue #87): `mode:"mbr2gpt"` marks the delegated system conversion — the
+/// byte writes are mbr2gpt.exe's, there is no `writes` list or `progress`
+/// stream. `os_partition` is the running Windows' partition (mbr2gpt carves
+/// `esp_bytes` off it), `sys_partition` the active one it retires.
+pub fn sysconvert_plan(disk: u32, p: &crate::sysconvert::Plan, ss: u64, apply: bool, target: &DiskIdentity) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "convert")
+        .str("mode", "mbr2gpt")
+        .num("disk", disk as u64)
+        .str("from", "mbr")
+        .str("to", "gpt")
+        .bool("already", p.already)
+        .num("esp_bytes", p.esp_bytes)
+        .num("os_partition", p.os_num as u64)
+        .num("sys_partition", p.sys_num as u64)
+        .arr("parts", p.parts.iter().map(|pt| convert_part_json(pt, ss)).collect())
+        .arr("checks", p.checks.iter().map(check_json).collect())
+        .bool("apply", apply)
+        .set("target", identity(target));
+    o
+}
+
+/// `{"event":"mbr2gpt","phase":"validate|convert","rc":…,"seconds":…,"logs":…,"tail":…}` —
+/// a run of %windir%\System32\mbr2gpt.exe. `rc` is its documented exit code
+/// (0 success … 10 apply failure, 100 converted but BCD partially unrestored);
+/// `tail` is the last lines of its combined output, `logs` the /logs: directory
+/// (setuperr.log/setupact.log live there).
+pub fn mbr2gpt_event(phase: &str, rc: i32, seconds: u64, logs: &str, tail: &str) -> Obj {
+    let mut o = event("mbr2gpt");
+    o.str("phase", phase)
+        .num("rc", rc.max(0) as u64)
+        .num("seconds", seconds)
+        .str("logs", logs)
+        .str("tail", tail);
+    o
+}
+
+/// `{"event":"verify","op":"convert","ok":…,"detail":…}` — the post-conversion
+/// layout verification (GPT style, preserved starts, ESP placement, recovery
+/// attributes); `ok:false` means the run ended with an error event instead.
+pub fn sysconvert_verify(ok: bool, detail: &str) -> Obj {
+    let mut o = event("verify");
+    o.str("op", "convert").bool("ok", ok).str("detail", detail);
+    o
+}
+
 /// The `plan` event of `partmove check` (#83): the byte range a surface pass
 /// would cover, the volume chkdsk would run on (`volume`/`fs` are null without
 /// a volume), the mode flags and the refusal checklist.

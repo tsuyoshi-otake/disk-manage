@@ -24,7 +24,7 @@ use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::lang::t as tl;
 use partmove::support::{self, PartType, Style};
 use partmove::tr;
-use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, image, json, media, ntfs, pagefile, partops, preos, recluster, recover, resize, runlog, splitmerge, wipe};
+use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, image, json, media, ntfs, pagefile, partops, preos, recluster, recover, resize, runlog, splitmerge, sysconvert, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -166,7 +166,7 @@ fn main() {
                  [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove resize <disk#> <part#> (--size <n> | --by <+n|-n>) \
                  [--force-system] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
-                 partmove convert <disk#> --to gpt|mbr [--apply] [--json] [--yes] [--log <file>]\n  \
+                 partmove convert <disk#> --to gpt|mbr [--allow-system-disk] [--apply] [--json] [--yes] [--log <file>]\n  \
                  partmove check <disk#> <part#> [--surface] [--repair] \
                  [--allow-system-disk] [--apply] [--json] [--yes] [--log <file>]\n  \
                  partmove fsconvert <disk#> <part#> --to ntfs|fat32 [--stage <X:\\dir>] [--accept-loss] [--force-system] \
@@ -241,7 +241,10 @@ fn main() {
                  are listed as losses and need --accept-loss. A crash resumes via `resume`.\n\
                  convert switches a data disk between MBR and GPT without touching partition data \
                  (every partition keeps its byte range); re-running it finishes a crashed \
-                 conversion. The disk that runs Windows is refused, always.\n\
+                 conversion. On the disk that runs Windows, `convert <disk> --to gpt \
+                 --allow-system-disk` hands the MBR -> GPT conversion to Windows' own \
+                 mbr2gpt.exe, with our checks before and verification after — the disk then \
+                 boots UEFI only (the firmware switch is yours; GPT -> MBR on it is refused).\n\
                  pagefile lists the pagefiles; --off takes them off a drive (a system-managed one goes on the \
                  system drive if none is left), effective after a restart.\n\
                  hibernate --off deletes the running Windows' hiberfil.sys through \
@@ -3718,13 +3721,31 @@ fn cmd_convert(args: &[String]) -> Result<(), String> {
     if json::enabled() && o.apply && !confirm::yes() {
         return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
     }
-    // data disks only: the system disk is refused outright — converting the
-    // disk that runs Windows (mbr2gpt / bcdboot) is a later step
-    if o.allow_system_disk {
-        return Err("convert never touches the system disk; --allow-system-disk is not accepted".into());
+    // the disk holding the running Windows converts only through
+    // `convert <disk> --to gpt --allow-system-disk`, where mbr2gpt.exe does the
+    // actual conversion; every other system-disk direction and the flag on a
+    // data disk are refused
+    let sys = win::system_disk()?;
+    if disk == sys {
+        if to == convert::Target::Mbr {
+            return Err(tl(
+                "実行中の Windows のディスクを GPT -> MBR には変換できません: Windows 11 は UEFI/GPT 前提で、BIOS 用ブートコードを書く標準ツールがありません",
+                "the running Windows' disk cannot be converted GPT -> MBR: Windows 11 is UEFI/GPT-only and no supported tool writes BIOS boot code",
+            ).into());
+        }
+        if !o.allow_system_disk {
+            return Err(tr!(
+                "disk {disk} は実行中の Windows のディスクです — GPT 化には --allow-system-disk が必要です (変換自体は Windows 標準の mbr2gpt.exe が実行します)",
+                "disk {disk} holds the running Windows — converting it to GPT needs --allow-system-disk (Windows' own mbr2gpt.exe does the conversion)"
+            ));
+        }
+        return cmd_sysconvert(disk, &o, &kv);
     }
-    if win::system_disk()? == disk {
-        return Err(format!("disk {disk} holds the running Windows; convert is for data disks only"));
+    if o.allow_system_disk {
+        return Err(tl(
+            "--allow-system-disk は実行中の Windows のディスク専用です",
+            "--allow-system-disk is for the disk that holds the running Windows only",
+        ).into());
     }
 
     let d = Disk::open(disk, false)?;
@@ -3936,6 +3957,299 @@ fn verify_convert(d: &Disk, plan: &convert::Plan) -> Result<(), String> {
         ));
     }
     Ok(())
+}
+
+// ---- system-disk MBR -> GPT via mbr2gpt.exe (issue #87) ----
+
+/// `convert <sysdisk> --to gpt --allow-system-disk`: the pre-flight plan, the
+/// gate, then `mbr2gpt /convert /disk:N /allowFullOS /logs:<dir>` — the table
+/// bytes are written only by Microsoft's tool; partmove checks, logs and
+/// verifies around it. Everything we cannot learn lands as a Fail check.
+fn cmd_sysconvert(disk: u32, o: &Opts, kv: &[(String, String)]) -> Result<(), String> {
+    if kv.iter().any(|(k, _)| k == "--preos") {
+        return Err(tl(
+            "システムディスクの変換に --preos はありません (実行中の OS から mbr2gpt.exe が処理します)",
+            "--preos does not apply to a system-disk conversion (mbr2gpt.exe runs from the live OS)",
+        )
+        .into());
+    }
+    if o.crash_after.is_some() || o.crash_chunks.is_some() {
+        return Err("--crash-after/--crash-chunks cannot inject a crash into mbr2gpt.exe".into());
+    }
+    let d = Disk::open(disk, false)?;
+    let ss = d.sector_size as u64;
+    let total = d.size / ss;
+    let id = d.identity();
+    match convert::inspect(&d)? {
+        convert::Table::Foreign(w) => Err(format!("disk {disk}: {w}")),
+        convert::Table::Gpt(_) => {
+            // already GPT: same nothing-to-do shape as the data path
+            let plan = sysconvert::Plan {
+                already: true,
+                parts: Vec::new(),
+                os_num: 0,
+                sys_num: 0,
+                esp_bytes: 0,
+                checks: vec![alloc::Check::new(
+                    "style",
+                    alloc::Status::Ok,
+                    tl("パーティション形式", "Partition style"),
+                    tr!("disk {disk} はすでに GPT です", "disk {disk} is already GPT"),
+                )],
+            };
+            let line = sysconvert::describe(disk, &plan);
+            if json::enabled() {
+                json::emit(&json::sysconvert_plan(disk, &plan, ss, o.apply, &id));
+                json::emit(&json::alloc_done(0));
+            } else {
+                println!("{line}");
+                println!("nothing to do");
+            }
+            Ok(())
+        }
+        convert::Table::Mbr(mut m) => {
+            // give the partitions their Windows numbers and the GPT types they
+            // would carry (shown in the plan, checked by verify_after)
+            let l = d.full_layout()?;
+            for p in m.parts.iter_mut() {
+                p.number = l
+                    .parts
+                    .iter()
+                    .find(|r| r.start == p.start_lba * ss && r.length == p.len_lba * ss)
+                    .map(|r| r.number)
+                    .ok_or_else(|| format!("partition at sector {} is not in Windows' partition list", p.start_lba))?;
+                if let Some(g) = convert::mbr_to_gpt_type(p.mbr_type) {
+                    p.gpt_type = g;
+                }
+            }
+            let f = sysconvert_host_facts(&d, &m, ss)?;
+            let suspended: Vec<String> = f
+                .bde
+                .as_ref()
+                .map(|v| v.iter().filter(|(_, b)| *b == sysconvert::Bde::Suspended).map(|(n, _)| n.clone()).collect())
+                .unwrap_or_default();
+            let mut checks = sysconvert::checks(&f, &m, ss, total, disk);
+            // /validate never writes — run it whenever nothing already failed
+            if !checks.iter().any(|c| c.status == alloc::Status::Fail) {
+                let vdir = std::env::temp_dir().join(format!("partmove-mbr2gpt-validate-{}", std::process::id()));
+                std::fs::create_dir_all(&vdir).map_err(|e| format!("{}: {e}", vdir.display()))?;
+                match win::mbr2gpt(&sysconvert::args(sysconvert::Op::Validate, disk, &vdir)) {
+                    Ok((rc, out)) => {
+                        let tail = out_tail(&out);
+                        if json::enabled() {
+                            json::emit(&json::mbr2gpt_event("validate", rc, 0, &vdir.display().to_string(), &tail));
+                        }
+                        checks.push(sysconvert::validate_check(rc, &tail, &vdir));
+                    }
+                    Err(e) => checks.push(alloc::Check::new(
+                        "validate",
+                        alloc::Status::Fail,
+                        "mbr2gpt /validate",
+                        format!("cannot run mbr2gpt.exe: {e}"),
+                    )),
+                }
+            }
+            let plan = sysconvert::Plan {
+                already: false,
+                os_num: f.os_part.unwrap_or(0),
+                sys_num: m.parts.iter().find(|p| p.boot).map(|p| p.number).unwrap_or(0),
+                esp_bytes: sysconvert::esp_bytes(ss),
+                parts: m.parts,
+                checks,
+            };
+            let line = sysconvert::describe(disk, &plan);
+            if json::enabled() {
+                json::emit(&json::sysconvert_plan(disk, &plan, ss, o.apply, &id));
+            } else {
+                println!("{line}");
+                print!("{}", sysconvert::plan_lines(&plan, ss));
+                print_checks(&plan.checks);
+                print!("{}", id.render("target"));
+            }
+            if let Some(e) = first_fail(&plan.checks) {
+                return Err(e);
+            }
+            if !o.apply {
+                dry_run();
+                return Ok(());
+            }
+            confirm::gate("partmove", &[("target", &id)], std::slice::from_ref(&line))?;
+            drop(d);
+            run_sysconvert(disk, &plan, &suspended, ss)
+        }
+    }
+}
+
+/// The host facts src/sysconvert.rs's checklist decides from. Everything is
+/// best-effort: a fact Windows will not tell us lands as None, which the
+/// checks turn into a Fail (fail closed).
+fn sysconvert_host_facts(d: &Disk, m: &convert::MbrTable, ss: u64) -> Result<sysconvert::HostFacts, String> {
+    let disk = d.number;
+    let mut f = sysconvert::HostFacts {
+        firmware: win::firmware_type().ok().map(|s| sysconvert::Firmware::parse(&s)),
+        ..Default::default()
+    };
+    // the running Windows' partition, and the active/system one
+    let (sd, soff) = win::system_partition().ok_or("cannot tell the partition Windows runs from")?;
+    if sd != disk {
+        return Err(format!("the running Windows' partition is on disk {sd}, not disk {disk}"));
+    }
+    let os = m.parts.iter().find(|p| p.start_lba * ss == soff);
+    f.os_part = os.map(|p| p.number);
+    let sys_num = m.parts.iter().find(|p| p.boot).map(|p| p.number);
+    if let Some(n) = f.os_part {
+        f.os_flags = win::partition_flags(disk, n).ok();
+    }
+    if let Some(n) = sys_num {
+        f.sys_flags = win::partition_flags(disk, n).ok();
+    }
+    // the BCD default entry must point back at the running Windows
+    f.bcd_os = match win::bcd_default_osdevice() {
+        Ok(dev) => Some(win::bcd_partition_ref(&dev).is_some_and(|(dd, oo)| dd == disk && oo == soff)),
+        Err(_) => None,
+    };
+    if let Some(n) = f.os_part {
+        f.os_shrinkable = win::partition_supported_size(disk, n)
+            .ok()
+            .map(|(min, _)| (os.unwrap().len_lba * ss).saturating_sub(min));
+    }
+    // BitLocker on this disk's volumes: only partitions carrying the FVE
+    // header are queried; one that cannot be resolved to a volume fails closed
+    if let Ok(vols) = win::volumes() {
+        let mut list = Vec::new();
+        for p in &m.parts {
+            let mut b = [0u8; 512];
+            let enc = Dev::read_at(d, p.start_lba * ss, &mut b).map(|_| bitlocker::is_encrypted(&b)).unwrap_or(false);
+            if !enc {
+                continue;
+            }
+            let Some(v) = win::find_volume(&vols, disk, p.start_lba * ss) else {
+                list.push((format!("#{}", p.number), sysconvert::Bde::Unknown));
+                continue;
+            };
+            let name = win::volume_letters(&v.dev).first().cloned().unwrap_or_else(|| v.dev.trim_end_matches('\\').to_string());
+            let cls = match (win::bde_state(&v.dev), win::bde_protected(&v.dev)) {
+                (Ok(st), Ok(pr)) => sysconvert::bde_classify(&st, pr),
+                _ => sysconvert::Bde::Unknown,
+            };
+            list.push((name, cls));
+        }
+        f.bde = Some(list);
+    }
+    f.preos = match load_state() {
+        Ok(Some(_)) => Some(true),
+        Ok(None) => Some(false),
+        Err(_) => None,
+    };
+    f.tool = win::mbr2gpt_path().map(|p| p.display().to_string());
+    f.build = win::windows_build().ok();
+    // fast startup is a hazard: a hybrid "shutdown" hibernates the kernel, and
+    // the resumed kernel would see the old MBR disk
+    let fs = win::fast_startup().ok().flatten();
+    let drv = win::system_drive().ok();
+    let hb_file = drv.as_deref().map(|s| win::root_file_exists(s, "hiberfil.sys")).unwrap_or(false);
+    let hb_img = drv.as_deref().and_then(|s| win::hibernation_active(s).ok().flatten());
+    f.fast_start = if fs.is_none() && hb_img.is_none() && !hb_file {
+        None
+    } else {
+        Some(fs.unwrap_or(false) || hb_file || hb_img.unwrap_or(false))
+    };
+    Ok(f)
+}
+
+/// The apply half: run `mbr2gpt /convert`, then prove what the disk became.
+/// A failed rc still gets the layout re-read — the honest answer is "still
+/// MBR (boots BIOS as before)" or "already GPT (UEFI only from now)", never a
+/// guessed state.
+fn run_sysconvert(disk: u32, plan: &sysconvert::Plan, suspended: &[String], ss: u64) -> Result<(), String> {
+    let dir = programdata_dir().join("mbr2gpt").join(format!(
+        "{}",
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
+    ));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let args = sysconvert::args(sysconvert::Op::Convert, disk, &dir);
+    let exe = win::mbr2gpt_path().map(|p| p.display().to_string()).unwrap_or_else(|| "mbr2gpt.exe".into());
+    runlog::note(&[format!("running: {} {}", exe, args.join(" "))]);
+    let t0 = std::time::Instant::now();
+    let (rc, out) = win::mbr2gpt(&args)?;
+    let secs = t0.elapsed().as_secs();
+    let tail = out_tail(&out);
+    if json::enabled() {
+        json::emit(&json::mbr2gpt_event("convert", rc, secs, &dir.display().to_string(), &tail));
+    } else {
+        eprint!("{out}");
+        eprintln!("mbr2gpt: exit {rc} ({})", sysconvert::rc_text(rc));
+    }
+    runlog::note(&[
+        format!("{exe} -> exit {rc} ({}), {secs}s; logs {}", sysconvert::rc_text(rc), dir.display()),
+        format!("output tail: {tail}"),
+    ]);
+    // whatever the code says, ask Windows what the disk is now
+    let d = Disk::open(disk, false)?;
+    d.refresh();
+    let after = convert::inspect(&d)?;
+    if rc != 0 && rc != 100 {
+        let state = match &after {
+            convert::Table::Mbr(_) => tl("まだ MBR です (これまでどおり BIOS で起動できます)", "still MBR — it still boots BIOS as before"),
+            convert::Table::Gpt(_) => tl("すでに GPT です — このディスクは UEFI でしか起動しません", "already GPT — it boots UEFI only now"),
+            convert::Table::Foreign(_) => tl("読み取れない状態です", "an unreadable state"),
+        };
+        return Err(tr!(
+            "mbr2gpt は終了コード {rc} ({}) で失敗しました。ディスクの実状態: {state}。詳しいログ: {}",
+            "mbr2gpt failed with exit {rc} ({}). The disk now reads as: {state}. Logs: {}",
+            sysconvert::rc_text(rc),
+            dir.display()
+        ));
+    }
+    // rc 0/100: the disk must now read GPT and the partitions verify
+    let convert::Table::Gpt(g) = &after else {
+        return Err("mbr2gpt reported success but Windows does not read the disk as GPT".into());
+    };
+    match sysconvert::verify_after(&plan.parts, &g.parts, plan.os_num, ss) {
+        Ok(()) => {
+            if json::enabled() {
+                json::emit(&json::sysconvert_verify(true, "layout verified"));
+            } else {
+                eprintln!("verified: GPT layout, partitions preserved, ESP in place");
+            }
+        }
+        Err(e) => {
+            if json::enabled() {
+                json::emit(&json::sysconvert_verify(false, &e));
+            }
+            return Err(tr!("変換後の検証に失敗しました: {e}", "post-conversion verification failed: {e}"));
+        }
+    }
+    runlog::note(&[tl("検証済み: GPT、パーティション位置・ESP 確認", "verified: GPT, partition starts preserved, ESP in place").to_string()]);
+    // the old system partition's number on the new GPT (Windows renumbers it)
+    let sys_start = plan.parts.iter().find(|p| p.number == plan.sys_num).map(|p| p.start_lba * ss);
+    let new_sys = match (sys_start, d.full_layout()) {
+        (Some(s), Ok(l)) => l.parts.iter().find(|r| r.start == s).map_or(plan.sys_num, |r| r.number),
+        _ => plan.sys_num,
+    };
+    let steps = sysconvert::next_steps(disk, new_sys, suspended, rc == 100);
+    if !json::enabled() {
+        for s in &steps {
+            println!("{s}");
+        }
+    }
+    runlog::note(&steps);
+    done(t0);
+    Ok(())
+}
+
+/// The last non-empty lines of a subprocess' combined output, one line, for a
+/// check detail / the run log.
+fn out_tail(out: &str) -> String {
+    out.lines()
+        .filter(|l| !l.trim().is_empty())
+        .rev()
+        .take(8)
+        .collect::<Vec<_>>()
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(" / ")
 }
 
 fn cmd_create(args: &[String]) -> Result<(), String> {

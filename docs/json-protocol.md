@@ -1007,9 +1007,9 @@ even with `--allow-system-disk`) is an `error` event — no `plan` is emitted.
 
 `partmove convert` switches a **data disk** between MBR and GPT without touching
 partition data: every partition keeps its exact byte range, only the partition-table
-structures are written. The disk that runs Windows is refused outright, and so is
-any disk carrying an active/boot MBR partition or the ESP this Windows booted from
-(system-disk conversion — mbr2gpt / bcdboot — is not implemented). There is no
+structures are written. Any disk carrying an active/boot MBR partition or the ESP
+this Windows booted from is refused — for the disk that runs Windows itself, the
+`--allow-system-disk` route below applies. There is no
 journal and no `resume`: re-running `partmove convert` re-derives the plan from the
 bytes on disk and finishes a crashed conversion — the disk itself is the record.
 
@@ -1069,6 +1069,69 @@ JSON Lines. A dry run:
   after the layout re-read through Windows verified the new style.
 - A simulated crash (`--crash-after N`, exit 99) leaves the disk valid in one
   of the two styles by construction; re-running `convert` finishes it.
+
+### `partmove convert <disk#> --to gpt --allow-system-disk --json`
+
+The system-disk route. The conversion itself runs `%windir%\System32\mbr2gpt.exe`;
+partmove only plans, checks, gates, logs, verifies and advises. Only `-> gpt` on
+the disk that runs the current Windows is allowed: `-> mbr` is refused (Windows 11
+is UEFI-only and no standard tool writes BIOS boot code), and `--allow-system-disk`
+on any other disk is refused. An already-GPT system disk is a no-op plan.
+
+A dry run:
+
+```json
+{"event":"plan","op":"convert","mode":"mbr2gpt","disk":0,"from":"mbr","to":"gpt",
+ "already":false,"esp_bytes":104857600,"os_partition":2,"sys_partition":1,
+ "parts":[{"number":1,"start":1048576,"length":524288000,"mbr_type":7,
+           "kind":"basic","type_guid":"ebd0a0a2-…","logical":false,"boot":true}],
+ "checks":[{"id":"style","status":"ok","name":"…","detail":"…","fix":"","action":null},
+           {"id":"firmware","status":"ok","name":"…","detail":"…","fix":"","action":null}],
+ "apply":false,
+ "target":{"number":0,"model":"…","…":"…"}}
+{"event":"mbr2gpt","phase":"validate","rc":0,"seconds":0,"logs":"C:\\…\\Temp\\…","tail":"…"}
+{"event":"dry_run"}
+```
+
+- `plan` event: `op` stays `convert`; `mode:"mbr2gpt"` marks the delegated system
+  conversion (there is no `writes` list and no `progress` stream — the byte writes
+  are mbr2gpt.exe's). `esp_bytes` is the ESP size the OS partition shrinks by
+  (100 MiB on 512e, 260 MiB on 4Kn). `os_partition` is the running Windows'
+  partition (mbr2gpt carves the ESP off it), `sys_partition` the active one it
+  retires. `parts[]` and `checks[]` keep the usual convert shapes.
+- Check `id` values: `style` (ok summary), `contents` (LDM/Storage Spaces — fail),
+  `count` (>3 primaries — fail), `extended` (extended container or logicals —
+  fail), `active` (not exactly one 0x80 — fail), `type` (an MBR type Windows does
+  not map — fail), `gpt-area` (a partition overlapping the GPT metadata areas —
+  fail; for the tail, `fix` says how far to shrink the last partition with Disk Management / diskpart, as partmove does not resize or move MBR partitions), `sysdisk` (ok: this disk runs
+  Windows), `ospart` (the running Windows' partition resolved + IsBoot — fail
+  otherwise), `sysvol` (the active partition is the IsSystem one — fail),
+  `bcd` (the BCD default entry resolves to the OS partition on this disk —
+  fail), `firmware` (running firmware is BIOS — UEFI or unreadable fail),
+  `esp` (`Get-PartitionSupportedSize` leaves room for the ESP + headroom —
+  fail), `bitlocker` (protected/locked/converting/unknown fail; suspended warn,
+  `fix` is the Suspend-BitLocker command), `preos` (a reserved queue — fail,
+  `fix` is `partmove preos --cancel`), `tool` (`mbr2gpt.exe` present — fail),
+  `faststart` (fast startup/hibernation on — warn, `fix` is the full-shutdown
+  command), `uefi-switch` (always warn: the converted disk boots UEFI only),
+  `mode` (ok note that mbr2gpt.exe does the conversion), `validate` (the dry-run
+  `mbr2gpt /validate` result — fail on non-zero, detail carries the output tail).
+  Unknown host facts fail closed.
+- `mbr2gpt` event: one per invocation — `phase:"validate"` runs even on a dry run
+  (it writes nothing) and `phase:"convert"` under `--apply`. `rc` is the mbr2gpt
+  exit code (0 success / 1 cancelled / 2 internal / 3 init / 4 arguments / 5
+  geometry / 6 encrypted volume / 7 layout / 8 ESP creation / 9 boot files / 10
+  apply / 100 GPT done but BCD partially unrestored). `seconds` how long it ran,
+  `logs` the `/logs:` directory (diagerr.xml, diagwrn.xml, setupact.log,
+  setuperr.log), `tail` the last lines of its combined output.
+- With `--apply --yes`: `plan`, `mbr2gpt`(validate), `mbr2gpt`(convert), then
+  `{"event":"verify","op":"convert","ok":…,"detail":"…"}` from re-reading the
+  layout after `IOCTL_DISK_UPDATE_PROPERTIES` (GPT style, every partition's start
+  preserved, the OS partition shrunk by the ESP, exactly one new c12a7328 ESP
+  inside the old OS extent, 0x27 parts are the recovery type with attributes, the
+  old active partition is basic data), then `{"event":"done","seconds":…}`.
+  On a non-zero `rc` the layout is still re-read — the `error` event's message
+  names the actual style (`mbr` when the disk was left untouched) and the logs.
 
 ## `ssdclone clone … --json`
 

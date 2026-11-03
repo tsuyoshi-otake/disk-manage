@@ -23,6 +23,10 @@ pub mod layout;
 /// `convert`: data-disk MBR <-> GPT conversion — parsing, type maps, refusal
 /// rules and the crash-safe write order
 pub mod convert;
+/// `convert --allow-system-disk`: the running system disk's MBR -> GPT via
+/// Windows' own mbr2gpt.exe — pre-flight checks, exit codes, post-verification
+/// and next-steps guidance (the conversion itself is never written by us)
+pub mod sysconvert;
 /// `copy`: one partition onto free space of another GPT disk — placement, size
 /// rules, refusals, and the copy-then-publish order (the GPT entry is the commit)
 pub mod copy;

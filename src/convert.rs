@@ -2,8 +2,8 @@
 //! style without touching partition contents (issue #16). Data disks only — the
 //! disk holding the running Windows is refused in main.rs before this module is
 //! even planned, and MBR disks carrying an active/boot partition are refused by
-//! a plan check. Converting the running system disk (mbr2gpt / bcdboot) is a
-//! later step and intentionally not implemented here.
+//! a plan check. Converting the running system disk (mbr2gpt.exe, delegated) is
+//! the separate `sysconvert` module + the `--allow-system-disk` route.
 //!
 //! ## Crash safety (the core requirement; do not regress)
 //!
@@ -91,7 +91,7 @@ fn u32_at(b: &[u8], off: usize) -> u32 {
 /// the protective MBR + primary header + entries (2 + entry_sectors sectors),
 /// the last 1 + entry_sectors sectors hold the backup GPT. 512 B -> [34, t-34],
 /// 4Kn -> [6, t-6]. None when the disk cannot even hold the two tables.
-fn usable(ss: u64, total: u64) -> Option<(u64, u64)> {
+pub fn usable(ss: u64, total: u64) -> Option<(u64, u64)> {
     let es = (128 * 128) / ss; // the entries array is always 16 KiB
     if total < 2 * (2 + es) {
         return None;
@@ -487,7 +487,7 @@ pub fn mbr_active_write(m: &MbrTable, p: &Part, on: bool) -> Result<MbrAttr, Str
 }
 
 /// MBR type byte -> GPT type GUID. None when no safe mapping exists.
-fn mbr_to_gpt_type(t: u8) -> Option<Guid> {
+pub fn mbr_to_gpt_type(t: u8) -> Option<Guid> {
     match t {
         0x07 => Some(guid::BASIC_DATA),  // NTFS / exFAT / ReFS
         0x0B | 0x0C => Some(guid::BASIC_DATA), // FAT32
@@ -710,12 +710,19 @@ fn plan_to_gpt(
             ));
         }
         if p.boot {
-            checks.push(Check::new(
-                "boot",
-                Status::Fail,
-                crate::lang::t("起動パーティション", "Boot partition"),
-                format!("partition #{} has the active/boot flag — the disk is a boot disk", p.number),
-            ));
+            checks.push(
+                Check::new(
+                    "boot",
+                    Status::Fail,
+                    crate::lang::t("起動パーティション", "Boot partition"),
+                    format!("partition #{} has the active/boot flag — the disk is a boot disk", p.number),
+                )
+                .fix(crate::tr!(
+                    "その Windows を起動して `partmove convert <disk> --to gpt --allow-system-disk` で変換するか、起動ディスクでなければ `partmove set-attr <disk> {} --active off` でフラグを外してください",
+                    "boot that Windows and convert it with `partmove convert <disk> --to gpt --allow-system-disk`, or — if it is not a boot disk — clear the flag with `partmove set-attr <disk> {} --active off`",
+                    p.number
+                )),
+            );
         }
         match mbr_to_gpt_type(p.mbr_type) {
             Some(_) => {}
