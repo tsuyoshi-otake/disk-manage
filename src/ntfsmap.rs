@@ -52,6 +52,8 @@ pub const VOLUME_PENDING: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020 | 0x4
 pub const LOG_CLEAN: u16 = 0x0002;
 /// The restart area's empty client list.
 pub const LOG_NO_CLIENT: u16 = 0xFFFF;
+/// How many problems the walk and `check` list before they stop adding more.
+pub const PROBLEM_LIMIT: usize = 50;
 
 /// The record number in an MFT reference (the low 48 bits; the high 16 are the
 /// sequence number).
@@ -453,6 +455,11 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
     let Some(Body::NonResident { lowest_vcn: 0, end_vcn, sizes, runs }) = a0.iter().find(|a| unnamed(a, AT_DATA)).map(|a| &a.body) else {
         return Err("$MFT has no non-resident $DATA starting at VCN 0".into());
     };
+    // the boot sector names the live MFT: a stale record 0 there whose $DATA
+    // starts elsewhere would have the walk read some other MFT
+    if runs.first().and_then(|r| r.lcn) != Some(geom.mft_lcn) {
+        return Err(format!("the boot sector puts the MFT at cluster {}, record 0's $DATA does not start there", geom.mft_lcn));
+    }
     let (mut mft_runs, mut mft_end, mft_sizes) = (runs.clone(), *end_vcn, *sizes);
     let list0 = match a0.iter().find(|a| unnamed(a, AT_ATTRIBUTE_LIST)) {
         Some(a) => list_entries(&attr_value(read, &geom, a, 1 << 24)?, MFT)?,
@@ -550,7 +557,8 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
             } else {
                 false
             };
-            if in_use != marked && !(marked && RESERVED.contains(&num)) {
+            // capped like check()'s list: a corrupt bitmap must not grow it per record
+            if in_use != marked && !(marked && RESERVED.contains(&num)) && problems.len() < PROBLEM_LIMIT {
                 problems.push(if marked {
                     format!("record {num} is marked in use in $MFT:$BITMAP but is not an in-use record")
                 } else {
@@ -567,6 +575,10 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
                 return Err(format!("record {num} carries number {}", le(rec, 0x2C, 4).unwrap()));
             }
             let base_ref = le(rec, 0x20, 8).unwrap();
+            // a base record's field is zero; an extension names another record
+            if base_ref != 0 && ref_num(base_ref) == num {
+                return Err(format!("record {num} names itself as its base record"));
+            }
             let base = if base_ref == 0 { num } else { ref_num(base_ref) };
             let mut r = Record {
                 num,
@@ -762,9 +774,8 @@ pub fn health_problems(h: &Health, hiber_image: impl Fn(&[u8; 4]) -> bool) -> Ve
 
 /// Every inconsistency between the walk's records and `bitmap` ($Bitmap).
 /// Empty means the map accounts for every allocated cluster exactly once.
-/// Stops listing after `LIMIT` problems.
+/// Stops listing after `PROBLEM_LIMIT` problems.
 pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
-    const LIMIT: usize = 50;
     let mut p = map.problems.clone();
     let clusters = map.geom.clusters;
     if (bitmap.len() as u64) * 8 < clusters {
@@ -782,7 +793,7 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
     let mut end = 0u64; // one past the furthest cluster owned so far
     let mut last = usize::MAX;
     for &(lcn, len, i) in &owned {
-        if lcn < end && p.len() < LIMIT {
+        if lcn < end && p.len() < PROBLEM_LIMIT {
             let (a, b) = (&map.segments[last], &map.segments[i]);
             p.push(format!("clusters {lcn}..{} belong to record {} (0x{:x}) and record {} (0x{:x})", end.min(lcn + len), a.rec, a.ty, b.rec, b.ty));
         }
@@ -799,7 +810,7 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
         }
     }
     let mut c = 0u64;
-    while c < clusters && p.len() < LIMIT {
+    while c < clusters && p.len() < PROBLEM_LIMIT {
         if bit(bitmap, c) == bit(&want, c) {
             c += 1;
             continue;
@@ -821,7 +832,7 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
     keys.dedup();
     let cs = map.geom.cluster;
     for (base, ty, name) in keys {
-        if p.len() >= LIMIT {
+        if p.len() >= PROBLEM_LIMIT {
             break;
         }
         let segs = attr_segments(map, base, ty, name);
@@ -834,7 +845,7 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
             at = s.end_vcn;
         }
         let (alloc, data, init) = segs[0].sizes;
-        if segs[0].lowest_vcn == 0 && (alloc != at * cs || data > alloc || init > data) {
+        if segs[0].lowest_vcn == 0 && (at.checked_mul(cs) != Some(alloc) || data > alloc || init > data) {
             p.push(format!("{what}: sizes (allocated {alloc}, data {data}, initialized {init}) do not fit its {at} clusters"));
         }
     }
@@ -846,7 +857,7 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
     // attribute lists and extension records point at each other
     let by_num = |n: u64| map.records.binary_search_by_key(&n, |r| r.num).ok().map(|i| &map.records[i]);
     for r in &map.records {
-        if p.len() >= LIMIT {
+        if p.len() >= PROBLEM_LIMIT {
             break;
         }
         // the sequence numbers must match too: a reused slot or a stale
@@ -856,7 +867,7 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
         // record does not vouch for its other segments
         if r.base == r.num && !r.list.is_empty() {
             for s in map.segments.iter().filter(|s| s.base == r.num && s.ty != AT_ATTRIBUTE_LIST) {
-                if p.len() >= LIMIT {
+                if p.len() >= PROBLEM_LIMIT {
                     break;
                 }
                 if !r.list.iter().any(|e| e.rec == s.rec && e.ty == s.ty && e.name == s.name && e.lowest_vcn == s.lowest_vcn) {
@@ -886,7 +897,7 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
             }
         }
     }
-    p.truncate(LIMIT.max(map.problems.len()));
+    p.truncate(PROBLEM_LIMIT.max(map.problems.len()));
     p
 }
 
@@ -1511,6 +1522,19 @@ mod tests {
         let mut reused = m.clone();
         reused.records[ext].seq = 2;
         assert!(check(&reused, &bm).iter().any(|s| s.contains("record 25")), "{:?}", check(&reused, &bm));
+        // the boot sector pointing at the mirror's stale record 0 (its $DATA
+        // starts at the real MFT) is refused, not followed
+        let (img, _) = v.build();
+        let mut stale = img.clone();
+        let mirr_lcn = le(&img, 0x38, 8).unwrap();
+        stale[0x30..0x38].copy_from_slice(&mirr_lcn.to_le_bytes());
+        assert!(read_map(&mut reader(&stale, 512), 512).is_err_and(|e| e.contains("puts the MFT at cluster")));
+        // a nonzero base reference to the record itself (record 24, the file;
+        // the field sits clear of the fixup words)
+        let mut selfref = img.clone();
+        let at = (900 * 512 + (24 - 20) * 1024) as usize + 0x20; // the MFT's second run holds records 20..
+        selfref[at..at + 8].copy_from_slice(&(24u64 | 1 << 48).to_le_bytes());
+        assert!(read_map(&mut reader(&selfref, 512), 512).is_err_and(|e| e.contains("names itself")));
         // a boot sector whose $MFTMirr pointer names other clusters
         let mut mirr = m.clone();
         mirr.geom.mft_mirr_lcn += 1;
