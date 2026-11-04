@@ -488,8 +488,38 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
     let mft_records = data_size / rs;
     // records past the initialized size were never written: they read as free
     let readable = init / rs;
+    // $MFT:$BITMAP may be split too: its later segments sit in the extension
+    // records the list names, readable now that $DATA is whole
     let mft_bitmap = match a0.iter().find(|a| unnamed(a, AT_BITMAP)) {
-        Some(a) => attr_value(read, &geom, a, mft_records.div_ceil(8))?,
+        Some(Attr { body: Body::NonResident { lowest_vcn: 0, end_vcn, sizes, runs }, .. }) => {
+            let (mut bruns, mut bend) = (runs.clone(), *end_vcn);
+            let mut bext: Vec<&ListEntry> = list0.iter().filter(|e| e.ty == AT_BITMAP && e.name.is_empty() && e.rec != MFT).collect();
+            bext.sort_by_key(|e| e.lowest_vcn);
+            for e in bext {
+                let mut r = vec![0u8; rs as usize];
+                read_runs(read, &geom, &mft_runs, e.rec * rs, &mut r).map_err(|err| format!("$MFT extension record {}: {err}", e.rec))?;
+                if !fixup(&mut r, b"FILE").map_err(|err| format!("$MFT extension record {}: {err}", e.rec))? {
+                    return Err(format!("$MFT extension record {} is not a FILE record", e.rec));
+                }
+                let seg = parse_attrs(&r, e.rec, clusters)?.into_iter().find_map(|a| match a.body {
+                    Body::NonResident { lowest_vcn, end_vcn, runs, .. } if a.ty == AT_BITMAP && a.name.is_empty() && lowest_vcn == e.lowest_vcn => Some((lowest_vcn, end_vcn, runs)),
+                    _ => None,
+                });
+                let Some((lo, end, runs)) = seg else {
+                    return Err(format!("$MFT extension record {} lacks the $BITMAP segment at VCN {}", e.rec, e.lowest_vcn));
+                };
+                if lo != bend {
+                    return Err(format!("$MFT's $BITMAP segments leave a gap at VCN {bend}"));
+                }
+                bruns.extend(runs);
+                bend = end;
+            }
+            let mut b = vec![0u8; sizes.1.min(mft_records.div_ceil(8)) as usize];
+            read_runs(read, &geom, &bruns, 0, &mut b).map_err(|e| format!("$MFT:$BITMAP: {e}"))?;
+            b
+        }
+        Some(a @ Attr { body: Body::Resident(_), .. }) => attr_value(read, &geom, a, mft_records.div_ceil(8))?,
+        Some(_) => return Err("$MFT's $BITMAP does not start in its first record".into()),
         None => return Err("$MFT has no $BITMAP in its first record".into()),
     };
     if (mft_bitmap.len() as u64) < mft_records.div_ceil(8) {
@@ -711,6 +741,9 @@ pub fn health_problems(h: &Health, hiber_image: impl Fn(&[u8; 4]) -> bool) -> Ve
     match &h.log {
         Err(e) => p.push(format!("$LogFile cannot be read: {e}")),
         Ok(l) if &l.magic != b"RSTR" => p.push(format!("$LogFile's restart page is {:?}, not RSTR", String::from_utf8_lossy(&l.magic))),
+        // LFS 1.1 (up to Windows 7) and 2.0 (Windows 8 on): another layout
+        // would put the flags and clients elsewhere
+        Ok(l) if !matches!((l.major, l.minor), (1, 1) | (2, 0)) => p.push(format!("$LogFile version {}.{} (only 1.1 and 2.0 are understood)", l.major, l.minor)),
         // a clean dismount sets LOG_CLEAN but leaves NTFS's client (0) on the
         // in-use list (seen on a VHDX); only a client in use without the flag
         // has records to replay — ntfs-3g's ntfs_is_logfile_clean rule
@@ -804,6 +837,11 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
         if segs[0].lowest_vcn == 0 && (alloc != at * cs || data > alloc || init > data) {
             p.push(format!("{what}: sizes (allocated {alloc}, data {data}, initialized {init}) do not fit its {at} clusters"));
         }
+    }
+    // the boot sector's recovery pointer names $MFTMirr's data
+    let mirr = attr_segments(map, MFT_MIRR, AT_DATA, &[]).first().and_then(|s| (s.lowest_vcn == 0).then(|| s.runs.first().and_then(|r| r.lcn)).flatten());
+    if mirr != Some(map.geom.mft_mirr_lcn) {
+        p.push(format!("the boot sector puts $MFTMirr at cluster {}, record 1's $DATA starts at {mirr:?}", map.geom.mft_mirr_lcn));
     }
     // attribute lists and extension records point at each other
     let by_num = |n: u64| map.records.binary_search_by_key(&n, |r| r.num).ok().map(|i| &map.records[i]);
@@ -1473,6 +1511,10 @@ mod tests {
         let mut reused = m.clone();
         reused.records[ext].seq = 2;
         assert!(check(&reused, &bm).iter().any(|s| s.contains("record 25")), "{:?}", check(&reused, &bm));
+        // a boot sector whose $MFTMirr pointer names other clusters
+        let mut mirr = m.clone();
+        mirr.geom.mft_mirr_lcn += 1;
+        assert!(check(&mirr, &bm).iter().any(|s| s.contains("$MFTMirr")), "{:?}", check(&mirr, &bm));
         // a second attribute in a listed extension record still needs its own entry
         let mut extra = m.clone();
         let mut s = attr_segments(&m, 24, AT_DATA, &[])[1].clone();
@@ -1537,6 +1579,12 @@ mod tests {
         moved.records.push(ext);
         assert_eq!(root_file(&moved, "HIBERFIL.SYS"), Some(hib));
         assert_eq!(h.log.as_ref().map(|l| (l.flags, l.clients, l.lsn)), Ok((LOG_CLEAN, LOG_NO_CLIENT, 2)));
+        // a restart page of an LFS version this does not know fails closed
+        let mut hl = h.clone();
+        if let Ok(l) = hl.log.as_mut() {
+            (l.major, l.minor) = (3, 0);
+        }
+        assert_eq!(health_problems(&hl, |_| false).len(), 1);
         // the modified-by-chkdsk flag is pending work too
         let mut hv = h.clone();
         hv.volume = Some((3, 1, 0x8000));
