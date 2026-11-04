@@ -476,6 +476,12 @@ pub fn move_plan(
     o
 }
 
+/// `move --preos`: the PreOS pre-checks (#99) on the plan, shaped like
+/// allocate's, so a refusal reaches the GUI with its remedy.
+pub fn plan_checks(o: &mut Obj, checks: &[alloc::Check]) {
+    o.arr("checks", checks.iter().map(check_json).collect());
+}
+
 pub fn phase_name(p: Phase) -> &'static str {
     match p {
         Phase::Hide => "hide",

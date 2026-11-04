@@ -101,10 +101,12 @@ export function preosBanner(ctx) {
           btn(S.preos.rebootNow, { kind: 'danger', ic: 'power', test: 'preos-reboot', onclick: () => askReboot(ctx) }),
         ];
       } else {
+        // the armed boot was spent without a run — after a shut down with
+        // fast startup PreOS writes nothing (#99): re-arm, then restart
         kind = 'warn'; ic = 'boot'; title = S.preos.bannerQueuedTitle; body = S.preos.bannerNotArmed;
         actions = [
           btn(S.preos.cancelBtn, { kind: 'danger-ghost', ic: 'cancel', test: 'preos-cancel', onclick: () => askCancel(ctx) }),
-          btn(S.preos.rearmBtn, { kind: 'primary', ic: 'resume', test: 'preos-rearm', onclick: () => askRearm(ctx, false) }),
+          btn(S.preos.rearmBtn, { kind: 'primary', ic: 'resume', test: 'preos-rearm', onclick: () => askRearm(ctx, true) }),
         ];
       }
       break;

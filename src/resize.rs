@@ -259,7 +259,7 @@ pub fn host_checks(p: &Plan, h: &Host, force: bool) -> Vec<Check> {
         Ok(true) => {
             // Windows resizes an unlocked BitLocker volume in place, encrypted as it is
             let r = match &h.bde {
-                Some((vol, Ok(s))) => bitlocker::check_resizable(vol, s),
+                Some((vol, Ok(s))) => bitlocker::check_unlocked_stable(vol, s),
                 Some((_, Err(e))) => Err(crate::tr!("BitLocker の状態を確認できませんでした ({e})", "could not check the BitLocker state ({e})")),
                 None => Err(crate::lang::t(
                     "BitLocker の状態を確認できませんでした (ボリュームがありません)",

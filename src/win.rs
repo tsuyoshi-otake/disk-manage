@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GE
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DeleteVolumeMountPointW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers,
     GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    GetVolumePathNamesForVolumeNameW, MoveFileExW, ReadFile,
+    GetVolumePathNamesForVolumeNameW, MoveFileExW, QueryDosDeviceW, ReadFile,
     SetFilePointerEx, SetVolumeLabelW, SetVolumeMountPointW, WriteFile,
     FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
@@ -56,6 +56,37 @@ const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
 /// callers compare numbers: matching "error 234" as text would also match 2340-2349.
 fn err_code(e: &str) -> Option<u32> {
     e.strip_suffix(')')?.rsplit_once("Win32 error ")?.1.parse().ok()
+}
+
+/// Every disk number Windows has a `PhysicalDriveN` name for, in order — the
+/// whole set, not a probe up to a guessed ceiling (a safety inventory that
+/// stopped at 64 would miss disk 64 and up).
+pub fn disk_numbers() -> Result<Vec<u32>, String> {
+    let mut buf = vec![0u16; 1 << 16];
+    loop {
+        let n = unsafe { QueryDosDeviceW(null(), buf.as_mut_ptr(), buf.len() as u32) };
+        if n != 0 {
+            let mut out: Vec<u32> = buf[..n as usize]
+                .split(|c| *c == 0)
+                .filter_map(|s| String::from_utf16_lossy(s).strip_prefix("PhysicalDrive").and_then(|d| d.parse().ok()))
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            return Ok(out);
+        }
+        let e = last_err("QueryDosDeviceW");
+        // ERROR_INSUFFICIENT_BUFFER: the list grew past the buffer
+        if err_code(&e) != Some(122) || buf.len() >= 1 << 24 {
+            return Err(e);
+        }
+        buf.resize(buf.len() * 4, 0);
+    }
+}
+
+/// A drive with no medium in it (an empty card-reader slot): the device opens,
+/// but its layout query fails ERROR_NOT_READY or ERROR_NO_MEDIA_IN_DRIVE.
+pub fn no_media(e: &str) -> bool {
+    matches!(err_code(e), Some(21 | 1112))
 }
 
 pub struct Handle(HANDLE);
@@ -1550,11 +1581,16 @@ pub fn root_file_len(letter: &str, name: &str) -> Option<u64> {
     std::fs::metadata(format!("{letter}\\{name}")).ok().map(|m| m.len())
 }
 
-/// Is `<letter>:\hiberfil.sys` a real hibernation image? The first 4 bytes carry
-/// the PO_MEMORY_IMAGE signature ('hibr' hibernated, 'wake' resuming). Ok(None)
-/// when the file is absent; Err when it exists but cannot be read — a moved
-/// partition with an unreadable hiberfil cannot be called safe.
+/// Is `<letter>:\hiberfil.sys` a real hibernation image (preos::hiber_image)?
+/// Ok(None) when the file is absent; Err when it exists but cannot be read — a
+/// moved partition with an unreadable hiberfil cannot be called safe.
 pub fn hibernation_active(letter: &str) -> Result<Option<bool>, String> {
+    Ok(hiberfil_header(letter)?.map(|sig| partmove::preos::hiber_image(&sig)))
+}
+
+/// The first 4 bytes of `<letter>:\hiberfil.sys` (the PO_MEMORY_IMAGE
+/// signature); Ok(None) when there is no such file.
+pub fn hiberfil_header(letter: &str) -> Result<Option<[u8; 4]>, String> {
     let path = format!("{letter}\\hiberfil.sys");
     if !Path::new(&path).exists() {
         return Ok(None);
@@ -1579,7 +1615,8 @@ pub fn hibernation_active(letter: &str) -> Result<Option<bool>, String> {
     if unsafe { ReadFile(h.0, b.as_mut_ptr(), 4, &mut n, null_mut()) } == 0 {
         return Err(last_err(&format!("read {path}")));
     }
-    Ok(Some(matches!(&b, b"hibr" | b"wake" | b"watr" | b"WAKE")))
+    // a file shorter than the signature holds no image: the zeros stay
+    Ok(Some(b))
 }
 
 /// CallNtPowerInformation(SystemReserveHiberFile, reserve) — the documented

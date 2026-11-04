@@ -101,7 +101,7 @@ fn english_mode_has_no_japanese() {
         for locked in [false, true] {
             let s = VolumeState { conversion, percent: 40, locked };
             for r in [
-                bitlocker::check_resizable("D:", &s),
+                bitlocker::check_unlocked_stable("D:", &s),
                 bitlocker::check_stable("D:", &s),
                 bitlocker::check_decryptable(&parts[0], &s),
             ] {

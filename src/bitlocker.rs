@@ -104,9 +104,11 @@ pub fn protection_refusal(v: &str) -> String {
     )
 }
 
-/// Whether Windows may shrink / extend this BitLocker volume in place (Resize-Partition works on
-/// an unlocked BitLocker volume like on plain NTFS): unlocked, and not mid-conversion.
-pub fn check_resizable(v: &str, s: &VolumeState) -> Result<(), String> {
+/// Unlocked, and not mid-conversion: what Windows needs to shrink / extend a BitLocker volume
+/// in place (Resize-Partition works on an unlocked one like on plain NTFS), and what a PreOS
+/// move needs before it is reserved. The lock comes first: a locked volume reports conversion
+/// status 0xFFFFFFFF, which check_stable alone calls unknown.
+pub fn check_unlocked_stable(v: &str, s: &VolumeState) -> Result<(), String> {
     if s.locked {
         return Err(crate::tr!(
             "{v} の BitLocker がロックされています。ロックを解除してください (manage-bde -unlock {v} -RecoveryPassword <回復キー>)",

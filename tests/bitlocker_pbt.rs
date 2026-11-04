@@ -120,8 +120,9 @@ proptest! {
         let settled = conversion <= 1;
         // ssdclone copies ciphertext as it is: the lock state never matters
         prop_assert_eq!(bitlocker::check_stable(&vol, &s).is_ok(), settled);
-        // Windows resizes the file system inside: it must be unlocked
-        let r = bitlocker::check_resizable(&vol, &s);
+        // Windows resizes the file system inside, and PreOS moves only what windows.txt
+        // vouches for: it must be unlocked (a locked one reports conversion 0xFFFFFFFF)
+        let r = bitlocker::check_unlocked_stable(&vol, &s);
         prop_assert_eq!(r.is_ok(), settled && !locked);
         if let Err(m) = r {
             prop_assert!(m.contains(&vol), "{}", m);

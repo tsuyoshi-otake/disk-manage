@@ -34,6 +34,7 @@ $expect = [ordered]@{
     SysMoveFallback      = 'PreOS', $null               # ... and closes the boot window: losses while WinPE boots resume
     SysMoveFallbackDeep  = 'PreOS', $null               # ... and the boot limit: more losses than MaxBoots still finish
     BugUnstageEarly      = 'PreOS', 'ImageWhileNeeded'  # the image deleted before the ok result: a cut-off run re-arms onto nothing (#75)
+    BugNoHiberCheck      = 'PreOS', 'NoWriteUnderHiber' # no hibernation check: PreOS writes under a Windows a shut down hibernated (#99)
     AllocSafe         = 'Alloc', $null
     AllocLive         = 'Alloc', $null
     AllocMoveFirst    = 'Alloc', $null

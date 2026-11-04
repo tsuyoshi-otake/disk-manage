@@ -77,6 +77,261 @@ pub fn parse_image_ref(text: &str) -> Option<(Guid, Guid, &'static str)> {
     let path = IMAGE_PATHS.iter().find(|p| p.eq_ignore_ascii_case(path))?;
     Some((disk, part, path))
 }
+/// Written by the host at every reservation and rearm (#99): see [`WindowsRef`].
+pub const WINDOWS_FILE: &str = "windows.txt";
+
+/// windows.txt: the reserving Windows' own system partition, `<disk guid>
+/// <partition guid> hiberfil|nohiberfil` (whether its hiberfil.sys existed then),
+/// then a `checked <disk guid> <partition guid>` line for each other BitLocker
+/// partition the host found unlocked and holding no hibernation image. PreOS has
+/// no BitLocker driver, so for an encrypted volume the host's word is all it has:
+/// an encrypted system volume passes only on `nohiberfil`, and any other
+/// encrypted partition it finds that is not `checked` refuses the run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowsRef {
+    pub disk: Guid,
+    pub part: Guid,
+    pub hiberfil: bool,
+    pub checked: Vec<(Guid, Guid)>,
+}
+
+impl WindowsRef {
+    pub fn to_text(&self) -> String {
+        let mut s = format!("{} {} {}\n", self.disk, self.part, if self.hiberfil { "hiberfil" } else { "nohiberfil" });
+        for (d, p) in &self.checked {
+            s += &format!("checked {d} {p}\n");
+        }
+        s
+    }
+
+    /// None unless every line parses: a damaged file must not shorten the list.
+    pub fn parse(text: &str) -> Option<WindowsRef> {
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        let mut it = lines.next()?.split_whitespace();
+        let disk = Guid::parse(it.next()?)?;
+        let part = Guid::parse(it.next()?)?;
+        let hiberfil = match it.next()? {
+            "hiberfil" => true,
+            "nohiberfil" => false,
+            _ => return None,
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        let mut checked = Vec::new();
+        for l in lines {
+            let mut it = l.split_whitespace();
+            if it.next()? != "checked" {
+                return None;
+            }
+            let (d, p) = (Guid::parse(it.next()?)?, Guid::parse(it.next()?)?);
+            if it.next().is_some() {
+                return None;
+            }
+            checked.push((d, p));
+        }
+        Some(WindowsRef { disk, part, hiberfil, checked })
+    }
+}
+
+/// Whether hiberfil.sys's first 4 bytes (the PO_MEMORY_IMAGE signature) mean a
+/// hibernation image a Windows may still resume: `HIBR` (`hibr` before Windows
+/// 8; fast startup writes it too), `HORM` (hibernate once, resume many: resumed
+/// on every boot), `RSTR`/`rstr` (a resume that started and did not finish —
+/// the boot manager can offer it again), and the older `wake`/`WAKE`/`watr`.
+/// A successful resume zeroes the header page, so a resumed or cleanly booted
+/// Windows reads as no image; anything unknown does too (fail-closed on these
+/// would refuse every run after an ordinary resume).
+pub fn hiber_image(sig: &[u8; 4]) -> bool {
+    matches!(sig, b"hibr" | b"HIBR" | b"HORM" | b"rstr" | b"RSTR" | b"wake" | b"WAKE" | b"watr")
+}
+
+/// One volume's hiberfil.sys as PreOS read it (#99).
+#[derive(Clone, Debug, PartialEq)]
+pub enum Hiber {
+    /// no hiberfil.sys at the root
+    Absent,
+    /// a hiberfil.sys whose header holds no hibernation image
+    Clear,
+    /// a hiberfil.sys holding a hibernation image
+    Image,
+    /// a hiberfil.sys that could not be read
+    Unreadable(String),
+}
+
+/// The reserving Windows' system volume (windows.txt) as PreOS finds it.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SystemVol {
+    /// no usable windows.txt: a queue reserved before #99
+    Unknown,
+    /// windows.txt names a partition that is not attached
+    Missing,
+    /// mounted here, at `root`
+    Mounted { root: String, hiber: Hiber },
+    /// BitLocker-encrypted: unreadable here by design; `hiberfil` is what the
+    /// reservation saw
+    Encrypted { hiberfil: bool },
+    /// MOVING: the system partition is the in-flight move. That move only
+    /// started after this check passed, and no Windows can start from it since
+    Moving,
+    /// attached, not encrypted, not moving, yet no filesystem to read
+    Unmounted,
+}
+
+/// PreOS start (#99): the refusal, if any, before the first write. A Windows
+/// hibernated by "shut down" with fast startup resumes trusting the partition
+/// table and NTFS caches in its memory, not the disk — a partition moved or
+/// grown under it is corrupted on resume. `others` are every other mounted
+/// volume's findings: an image there (another Windows) refuses too, and so
+/// does an unreadable one (an encrypted volume the image cannot mount is not
+/// among them — `unchecked` covers it). `unchecked` names the encrypted
+/// partitions PreOS found that windows.txt does not list as checked, and
+/// `uninventoried` the disks whose partitions could not be listed: either could
+/// hold a hibernated Windows nothing here can see, so they refuse.
+///
+/// Nothing about the system volume is guessed — except while C: moves
+/// (`inflight`: the boot default pinned here, or the system partition MOVING):
+/// the boot that pinned or began the move passed this check and no Windows
+/// starts from a half-moved C: since, and a refusal would strand it with no
+/// Windows left to `--rearm` from (spec/PreOS.tla HiberRefuse). While pinned
+/// that waiver is the reserving Windows' own volume only: another Windows can
+/// hibernate after the pin, and the pin brings the next boot back here, so its
+/// findings refuse (HiberRefuseOther). MOVING without the pin waives them all.
+pub fn hibernation_refusal(
+    system: &SystemVol,
+    others: &[(String, Hiber)],
+    unchecked: &[String],
+    uninventoried: &[String],
+    pinned: bool,
+) -> Option<String> {
+    // MOVING without the pin (the image could not be placed off C:): a refusal
+    // leaves the next boot to the Windows on the half-moved C:, which cannot
+    // start — only the media could finish it (spec SysMoveSelfArm), so the move
+    // goes on whatever else is found
+    if *system == SystemVol::Moving && !pinned {
+        return None;
+    }
+    let inflight = pinned;
+    let fix = "nothing was written. Start Windows, run `partmove preos --rearm`, then restart \
+               (do not shut down: with fast startup on, a shut down hibernates Windows)";
+    // the reserving Windows cannot start mid-move, and the pin brings every boot
+    // back here: the user starts the other Windows from the boot menu instead
+    let then = if inflight {
+        "C: is being moved, so the next boot comes back here and continues the move once nothing refuses"
+    } else {
+        "then in the Windows that reserved this run `partmove preos --rearm` and restart"
+    };
+    let own = if inflight { None } else { own_refusal(system) };
+    if let Some(why) = own {
+        return Some(format!("{why}; {fix}"));
+    }
+    for (root, h) in others {
+        match h {
+            Hiber::Image => {
+                return Some(format!(
+                    "{root}hiberfil.sys holds a hibernation image: the Windows on that volume is hibernated; nothing was written. \
+                     Start that Windows (from the boot menu) and shut it down fully (`shutdown /s /t 0`); {then}"
+                ));
+            }
+            Hiber::Unreadable(e) => {
+                return Some(format!(
+                    "cannot read {root}hiberfil.sys ({e}), so whether the Windows on that volume is hibernated is unknown; \
+                     nothing was written. Start that Windows and shut it down fully (`shutdown /s /t 0`), or detach its disk; {then}"
+                ));
+            }
+            Hiber::Absent | Hiber::Clear => {}
+        }
+    }
+    if !uninventoried.is_empty() {
+        return Some(format!(
+            "{} could not be inventoried, so a hibernated Windows on it would go unseen; nothing was written. \
+             Detach it or fix the disk; {then}",
+            uninventoried.join(", ")
+        ));
+    }
+    (!unchecked.is_empty()).then(|| {
+        let (who, verb) = match unchecked {
+            [one] => (one.clone(), "is BitLocker-encrypted and was"),
+            many => (many.join(", "), "are BitLocker-encrypted and were"),
+        };
+        if inflight {
+            format!(
+                "{who} {verb} not checked for a hibernated Windows when this run was reserved (PreOS has no BitLocker \
+                 driver); nothing was written. Detach it; {then}"
+            )
+        } else {
+            format!(
+                "{who} {verb} not checked for a hibernated Windows when this run was reserved (PreOS has no BitLocker \
+                 driver); nothing was written. Start Windows, unlock it, run `partmove preos --rearm` (which checks \
+                 again), then restart"
+            )
+        }
+    })
+}
+
+/// The reserving Windows' own volume: what refuses outside a C: move.
+fn own_refusal(system: &SystemVol) -> Option<String> {
+    match system {
+        SystemVol::Mounted { root, hiber: Hiber::Image } => Some(format!(
+            "{root}hiberfil.sys holds a hibernation image: the Windows that reserved this run is hibernated (a shut down with fast startup)"
+        )),
+        SystemVol::Mounted { root, hiber: Hiber::Unreadable(e) } => {
+            Some(format!("cannot read {root}hiberfil.sys ({e}), so whether the Windows that reserved this run is hibernated is unknown"))
+        }
+        SystemVol::Encrypted { hiberfil: true } => Some(
+            "the system volume is encrypted, so PreOS cannot read its hiberfil.sys, and hibernation was on when this run was reserved"
+                .to_string(),
+        ),
+        SystemVol::Missing => Some("the system partition of the Windows that reserved this run is not attached, so whether it is hibernated is unknown".to_string()),
+        SystemVol::Unmounted => {
+            Some("the system volume of the Windows that reserved this run has no readable filesystem here, so whether it is hibernated is unknown".to_string())
+        }
+        SystemVol::Unknown | SystemVol::Moving | SystemVol::Encrypted { hiberfil: false } | SystemVol::Mounted { .. } => None,
+    }
+}
+
+/// A partition PreOS found on an attached disk, for the BitLocker side of the
+/// hibernation check (#99): `ids` is (disk GUID, partition GUID) on a GPT disk,
+/// None on any other; `encrypted` is the BitLocker signature on its first
+/// sector, an unreadable one counting as encrypted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub name: String,
+    pub ids: Option<(Guid, Guid)>,
+    pub encrypted: bool,
+}
+
+/// The encrypted partitions windows.txt does not vouch for — neither the
+/// reserving Windows' system partition (its own rule) nor one listed `checked`.
+/// Without a usable windows.txt every encrypted partition is unchecked.
+pub fn unchecked_encrypted(w: Option<&WindowsRef>, found: &[Found]) -> Vec<String> {
+    let vouched = |ids: &(Guid, Guid)| w.is_some_and(|w| *ids == (w.disk, w.part) || w.checked.contains(ids));
+    found.iter().filter(|f| f.encrypted && !f.ids.as_ref().is_some_and(vouched)).map(|f| f.name.clone()).collect()
+}
+
+/// PreOS extend (#99): the range a partition grows into must still be free and
+/// inside the usable area — a partition made there after the queue was written
+/// would be overwritten by the grown filesystem (the engine re-checks a move's
+/// target the same way).
+pub fn extend_refusal(l: &Layout, part: &Guid, new_len: u64) -> Option<String> {
+    let p = l.find_id(part)?;
+    let Some(end) = p.start.checked_add(new_len) else {
+        return Some(format!("extend: #{} cannot grow to {new_len} bytes", p.number));
+    };
+    if end > l.usable_end {
+        return Some(format!("extend: #{} would end at {end}, past the usable area ({}); refusing", p.number, l.usable_end));
+    }
+    l.parts.iter().find(|o| o.id != *part && o.start < end && p.start < o.start + o.length).map(|o| {
+        format!(
+            "extend: #{} ({}..{}) lies in the range #{} grows into; the disk changed after the queue was written, refusing",
+            o.number,
+            o.start,
+            o.start + o.length,
+            p.number
+        )
+    })
+}
+
 /// `bcdedit /copy /d` description of the one-shot boot entry.
 pub const BCD_DESC: &str = "disk-manage PreOS";
 /// What the staged image is injected with so its boot runs `partmove
@@ -433,6 +688,48 @@ impl Journal {
                 ));
             }
         }
+        // A partition no step names must stay clear of what the pending steps
+        // write (#99): one made after the reservation in the space a move or an
+        // extend was to use would be overwritten. A move writes its source (the
+        // hidden boot sectors) and its destination, a resize the partition's
+        // extent at its largest — positioned by the replay, whose first state is
+        // pinned by a move's recorded `from` (a never-moved partition sits where
+        // the live table has it).
+        let mut start_of: HashMap<Guid, Option<u64>> = seqs.iter().map(|(g, s)| (*g, s[0].0)).collect();
+        let mut pending: Vec<(u64, u64)> = Vec::new();
+        for (i, s) in self.steps.iter().enumerate() {
+            match *s {
+                Step::Move { part, from, to, length, .. } => {
+                    if i >= self.done {
+                        pending.extend([(from, length), (to, length)]);
+                    }
+                    start_of.insert(part, Some(to));
+                }
+                Step::Shrink { num, part, from_len, new_len } | Step::Extend { num, part, from_len, new_len } => {
+                    let start = start_of
+                        .get(&part)
+                        .copied()
+                        .flatten()
+                        .or_else(|| l.find_id(&part).map(|p| p.start))
+                        .ok_or_else(|| format!("queued partition #{num} is gone; refusing"))?;
+                    if i >= self.done {
+                        if start.checked_add(new_len).is_none_or(|e| e > l.usable_end) {
+                            return Err(format!("journal: resize #{num} would end past the usable area; refusing"));
+                        }
+                        pending.push((start, from_len.max(new_len)));
+                    }
+                }
+                Step::WinreDisable { .. } | Step::WinreEnable { .. } => {}
+            }
+        }
+        if let Some(p) = l.parts.iter().find(|p| !seqs.contains_key(&p.id) && overlaps(&pending, p.start, p.length)) {
+            return Err(format!(
+                "partition #{} ({}..{}) lies where the queued steps write: the disk changed after the queue was written; refusing",
+                p.number,
+                p.start,
+                p.start + p.length
+            ));
+        }
         Ok(())
     }
 
@@ -640,7 +937,8 @@ pub fn next_boot(saved: Option<&str>) -> (u32, bool) {
 
 /// `preos --rearm`: Ok(false) = arm again (no result yet: an interrupted run);
 /// Ok(true) = arm after removing result.txt — a failed run that left a move in
-/// flight must be finishable, since --cancel refuses it.
+/// flight must be finishable, since --cancel refuses it. A boot that refused a
+/// hibernated Windows (#99) wrote no result at all, so it re-arms as None.
 pub fn rearm_plan(result: Option<&Outcome>, journal: Option<&str>) -> Result<bool, String> {
     match result {
         None => Ok(false),
@@ -932,6 +1230,13 @@ mod tests {
         }
     }
 
+    /// layout() without recovery and D, so queue()'s move of C to [60,100)
+    /// lands on free space as a real plan's would: validate refuses a queue
+    /// that writes over a partition none of its steps names.
+    fn free_layout() -> Layout {
+        Layout { parts: layout().parts[..3].to_vec(), ..layout() }
+    }
+
     fn queue() -> Journal {
         Journal::initial(
             0,
@@ -1064,21 +1369,23 @@ mod tests {
     #[test]
     fn guid_mismatch_is_rejected() {
         let q = queue();
-        let mut l = layout();
+        let mut l = free_layout();
         l.disk_guid = g(8);
         assert!(q.validate(&l).is_err());
         // a step's partition vanished since the queue was written
         let l2 = Layout { parts: layout().parts[..2].to_vec(), ..layout() };
         assert!(q.validate(&l2).is_err());
         // the partition is somewhere else now
-        let mut l3 = layout();
+        let mut l3 = free_layout();
         l3.parts[2].start = 30;
         assert!(q.validate(&l3).is_err());
         // ...and a wrong length
-        let mut l4 = layout();
+        let mut l4 = free_layout();
         l4.parts[2].length = 41;
         assert!(q.validate(&l4).is_err());
-        assert!(q.validate(&layout()).is_ok());
+        assert!(q.validate(&free_layout()).is_ok());
+        // the plan's destination is taken by a partition the queue never names
+        assert!(q.validate(&layout()).unwrap_err().contains("#4"));
     }
 
     #[test]
@@ -1100,14 +1407,14 @@ mod tests {
             let t = queue().to_text().replace("done=0", &format!("done={done}"));
             let t = if flying { format!("{t}inner=copy:8:0\n") } else { t };
             let q = Journal::from_text(&t).unwrap();
-            let mut l = layout();
+            let mut l = free_layout();
             l.parts[2].start = start;
             l.parts[2].ptype = ty;
             assert_eq!(q.validate(&l).is_ok(), ok, "done={done} at {start} {ty} flying={flying}: {:?}", q.validate(&l));
         }
         let mut q = queue();
         q.done = 2;
-        assert!(q.validate(&layout()).is_err(), "done past the steps");
+        assert!(q.validate(&free_layout()).is_err(), "done past the steps");
     }
 
     /// The composite's whole reachable-state space, per journal `done`:
@@ -1325,6 +1632,183 @@ mod tests {
         assert_eq!(Outcome::from_text(&ok.to_text()), Ok(ok.clone()));
         assert!(Outcome::from_text(&ok.to_text().replace("status=ok", "status=done")).is_err(), "unknown status");
         assert!(Outcome::from_text(&ok.to_text().replace("steps_done=2", "steps_done=x")).is_err());
+    }
+
+    #[test]
+    fn windows_ref_roundtrip() {
+        let w = |hiberfil, checked: Vec<(Guid, Guid)>| WindowsRef { disk: g(1), part: g(2), hiberfil, checked };
+        for r in [w(true, vec![]), w(false, vec![]), w(false, vec![(g(1), g(3))]), w(true, vec![(g(1), g(3)), (g(4), g(5))])] {
+            assert_eq!(WindowsRef::parse(&r.to_text()), Some(r.clone()), "{r:?}");
+            assert_eq!(WindowsRef::parse(&r.to_text().replace('\n', "  \r\n")), Some(r.clone()), "CRLF + blanks");
+        }
+        let t = w(true, vec![(g(1), g(3))]).to_text();
+        let head = t.lines().next().unwrap().to_string();
+        for bad in [
+            String::new(),
+            format!("{} {}", g(1), g(2)),
+            head.replace("hiberfil", "maybe"),
+            format!("{head} extra"),
+            head.replacen('3', "x", 1),
+            // a damaged checked line must not just drop that partition
+            t.replace("checked", "chekced"),
+            t.replace(&format!("checked {}", g(1)), "checked"),
+            format!("{t}checked {} {} extra\n", g(4), g(5)),
+            format!("{t}checked {} not-a-guid\n", g(4)),
+        ] {
+            assert_eq!(WindowsRef::parse(&bad), None, "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn hiberfil_signatures() {
+        for s in [b"hibr", b"HIBR", b"HORM", b"rstr", b"RSTR", b"wake", b"WAKE", b"watr"] {
+            assert!(hiber_image(s), "{s:?}");
+        }
+        for s in [b"\0\0\0\0", b"Hibr", b"horm", b"link", b"xxxx"] {
+            assert!(!hiber_image(s), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn hibernation_refusals() {
+        let m = |hiber| SystemVol::Mounted { root: "C:\\".into(), hiber };
+        let none: [(String, Hiber); 0] = [];
+        let all: [String; 0] = [];
+        let r = |sys: &SystemVol, o: &[(String, Hiber)], u: &[String]| hibernation_refusal(sys, o, u, &all, false);
+        // the reserving Windows: only a readable, image-free hiberfil (or none) passes
+        assert_eq!(r(&m(Hiber::Absent), &none, &all), None);
+        assert_eq!(r(&m(Hiber::Clear), &none, &all), None);
+        let x = r(&m(Hiber::Image), &none, &all).unwrap();
+        assert!(x.contains("C:\\hiberfil.sys holds a hibernation image"), "{x}");
+        assert!(x.contains("nothing was written") && x.contains("preos --rearm") && x.contains("do not shut down"), "{x}");
+        assert!(r(&m(Hiber::Unreadable("access denied".into())), &none, &all).unwrap().contains("access denied"));
+        // encrypted: the reservation's word, and only "hibernation was off" passes
+        assert_eq!(r(&SystemVol::Encrypted { hiberfil: false }, &none, &all), None);
+        assert!(r(&SystemVol::Encrypted { hiberfil: true }, &none, &all).is_some());
+        // mid-move (checked when it started), or a pre-#99 queue: nothing to refuse on
+        assert_eq!(r(&SystemVol::Moving, &none, &all), None);
+        assert_eq!(r(&SystemVol::Unknown, &none, &all), None);
+        // gone or unreadable without a reason: fail closed
+        assert!(r(&SystemVol::Missing, &none, &all).is_some());
+        assert!(r(&SystemVol::Unmounted, &none, &all).is_some());
+        // another Windows: an image refuses, and so does a hiberfil that cannot be read
+        let clear = [("F:\\".to_string(), Hiber::Clear), ("H:\\".to_string(), Hiber::Absent)];
+        assert_eq!(r(&m(Hiber::Absent), &clear, &all), None);
+        let unreadable = [("E:\\".to_string(), Hiber::Unreadable("sharing violation".into()))];
+        let x = r(&m(Hiber::Absent), &unreadable, &all).unwrap();
+        assert!(x.starts_with("cannot read E:\\hiberfil.sys (sharing violation)") && x.contains("nothing was written"), "{x}");
+        let img = [("G:\\".to_string(), Hiber::Image)];
+        assert!(r(&m(Hiber::Absent), &img, &all).unwrap().contains("G:\\hiberfil.sys"));
+        assert!(r(&SystemVol::Unknown, &img, &all).is_some());
+        // an encrypted partition the reservation did not check could hold a
+        // hibernated Windows PreOS cannot see: it refuses, named, with the way out
+        let one = ["disk 1 #3".to_string()];
+        for sys in [m(Hiber::Absent), SystemVol::Unknown, SystemVol::Encrypted { hiberfil: false }] {
+            let x = r(&sys, &none, &one).unwrap();
+            assert!(x.starts_with("disk 1 #3 is BitLocker-encrypted and was not checked"), "{x}");
+            assert!(x.contains("nothing was written") && x.contains("preos --rearm"), "{x}");
+        }
+        let two = ["disk 1 #3".to_string(), "disk 2 #1".to_string()];
+        assert!(r(&m(Hiber::Absent), &clear, &two).unwrap().starts_with("disk 1 #3, disk 2 #1 are"));
+        // a disk that could not be listed fails closed
+        let lost = ["disk 4 (cannot read its partitions: x)".to_string()];
+        let x = hibernation_refusal(&m(Hiber::Absent), &clear, &all, &lost, false).unwrap();
+        assert!(x.starts_with("disk 4 (cannot read") && x.contains("could not be inventoried"), "{x}");
+        // the system volume's own refusal is the one reported, then an image
+        assert!(r(&m(Hiber::Image), &img, &two).unwrap().starts_with("C:\\"));
+        assert!(r(&m(Hiber::Absent), &img, &two).unwrap().starts_with("G:\\"));
+        // while C: moves (MOVING, or the boot default pinned here) only the
+        // reserving Windows' own volume is waived: refusing it would strand the
+        // move, and nothing can have hibernated it since the run began. Another
+        // Windows can hibernate after the pin, so its findings still refuse
+        // MOVING without the pin waives everything: a refusal would hand the
+        // next boot to the Windows on the half-moved C:
+        assert_eq!(hibernation_refusal(&SystemVol::Moving, &img, &two, &lost, false), None);
+        for (sys, pinned) in [(SystemVol::Moving, true), (m(Hiber::Image), true), (SystemVol::Unmounted, true)] {
+            assert_eq!(hibernation_refusal(&sys, &clear, &all, &all, pinned), None);
+            let x = hibernation_refusal(&sys, &img, &all, &all, pinned).unwrap();
+            assert!(x.starts_with("G:\\") && x.contains("continues the move") && !x.contains("--rearm"), "{x}");
+            assert!(hibernation_refusal(&sys, &unreadable, &all, &all, pinned).is_some());
+            assert!(hibernation_refusal(&sys, &none, &all, &lost, pinned).is_some());
+            let x = hibernation_refusal(&sys, &none, &two, &all, pinned).unwrap();
+            assert!(x.contains("Detach it") && x.contains("continues the move") && !x.contains("--rearm"), "{x}");
+        }
+    }
+
+    #[test]
+    fn only_checked_encrypted_partitions_pass() {
+        let w = WindowsRef { disk: g(1), part: g(2), hiberfil: false, checked: vec![(g(1), g(3)), (g(4), g(5))] };
+        let f = |name: &str, ids: Option<(Guid, Guid)>, encrypted| Found { name: name.into(), ids, encrypted };
+        let found = [
+            f("system", Some((g(1), g(2))), true),
+            f("checked", Some((g(1), g(3))), true),
+            f("checked on another disk", Some((g(4), g(5))), true),
+            f("plain", Some((g(1), g(6))), false),
+            f("plain mbr", None, false),
+            f("new", Some((g(1), g(7))), true),
+            // the GUID pair must match, not the partition GUID alone
+            f("same part, other disk", Some((g(9), g(3))), true),
+            f("mbr", None, true),
+        ];
+        assert_eq!(unchecked_encrypted(Some(&w), &found), ["new", "same part, other disk", "mbr"]);
+        // no usable windows.txt vouches for nothing
+        assert_eq!(unchecked_encrypted(None, &found), ["system", "checked", "checked on another disk", "new", "same part, other disk", "mbr"]);
+        assert!(unchecked_encrypted(Some(&w), &found[..5]).is_empty());
+    }
+
+    #[test]
+    fn extend_needs_free_space_inside_the_usable_area() {
+        let l = layout(); // C [20,60) | recovery [70,80) | D [90,140), usable to 159
+        assert_eq!(extend_refusal(&l, &g(5), 69), None, "D grows to the usable end");
+        assert!(extend_refusal(&l, &g(5), 70).unwrap().contains("past the usable area"));
+        assert_eq!(extend_refusal(&l, &g(3), 50), None, "C grows into the free [60,70)");
+        let r = extend_refusal(&l, &g(3), 51).unwrap();
+        assert!(r.contains("#4") && r.contains("#3 grows into"), "{r}");
+        assert!(extend_refusal(&l, &g(3), u64::MAX).is_some());
+        assert_eq!(extend_refusal(&l, &g(42), 10), None, "a vanished partition is the caller's error");
+    }
+
+    #[test]
+    fn validate_refuses_a_partition_made_where_the_queue_writes() {
+        // allocate-shaped: recovery [70,80) slides right to [80,90)... here D is
+        // gone and the queue moves recovery to [95,105) then grows C into [60,95)
+        let mut l = layout();
+        l.parts.retain(|p| p.number != 5);
+        let q = Journal::initial(
+            0,
+            g(0),
+            g(9),
+            vec![
+                Step::Move { num: 4, part: g(4), orig_type: guid::RECOVERY, from: 70, to: 95, length: 10 },
+                Step::Extend { num: 3, part: g(3), from_len: 40, new_len: 75 },
+            ],
+        );
+        q.validate(&l).unwrap();
+        // a partition created in the extend's range after the reservation
+        let mut grown_into = l.clone();
+        grown_into.parts.push(part(6, 60, 5, guid::BASIC_DATA));
+        let e = q.validate(&grown_into).unwrap_err();
+        assert!(e.contains("#6") && e.contains("changed after the queue was written"), "{e}");
+        // ...or in the move's destination
+        let mut moved_onto = l.clone();
+        moved_onto.parts.push(part(6, 100, 20, guid::BASIC_DATA));
+        assert!(q.validate(&moved_onto).unwrap_err().contains("#6"));
+        // one outside every write range is fine
+        let mut beside = l.clone();
+        beside.parts.push(part(6, 110, 20, guid::BASIC_DATA));
+        q.validate(&beside).unwrap();
+        // once the move is done, only the extend's range still binds
+        let mut after = q.clone();
+        after.done = 1;
+        let mut l1 = beside.clone();
+        l1.parts.iter_mut().find(|p| p.number == 4).unwrap().start = 95;
+        after.validate(&l1).unwrap();
+        let mut l2 = l1.clone();
+        l2.parts.push(part(7, 80, 5, guid::BASIC_DATA));
+        assert!(after.validate(&l2).unwrap_err().contains("#7"));
+        // an extend past the usable area is refused before anything runs
+        let past = Journal::initial(0, g(0), g(9), vec![Step::Extend { num: 3, part: g(3), from_len: 40, new_len: 140 }]);
+        assert!(past.validate(&l).unwrap_err().contains("usable area"));
     }
 
     #[test]

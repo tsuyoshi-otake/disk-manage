@@ -184,6 +184,14 @@ With `--apply --yes`:
     `system`, `removable`, `style`, `parts[{number,start,length,kind,mount}]`) — the same
     identity the confirmation prompt renders.
   - `partition` is null only in `resume` when the partition cannot be located by id.
+  - `checks` (`move --preos` only, #99): the PreOS pre-checks in `allocate`'s check
+    shape (`id`/`status`/`name`/`detail`/`fix`/`action`). They are `preos_hibernation`
+    (the reserving Windows' hibernation; `fail` with action `hibernate_off` for an
+    encrypted C: with hiberfil.sys), `preos_encrypted` (each other BitLocker volume
+    checked for a hibernated Windows; also fails when a disk cannot be inventoried) and
+    `preos_other_hiber` (each other plain volume's hiberfil.sys: an image or an unreadable
+    one fails). A `fail` is followed by an `error` event, and the
+    GUI keeps the plan with `blocked`.
 - `resume` adds `"resume":true,"phase":"<phase>","done":<bytes>` to `plan`.
 - A warning can appear before or after `plan` (e.g. non-MiB-aligned `--to` warns before it).
 - `progress`: `phase` is `copy` (the only phase that reports); `done`/`total` are bytes
@@ -256,8 +264,10 @@ JSON Lines. A dry run:
     effective at once) or `{"kind":"shadows_delete","volume":"\\\\?\\Volume{…}"}`
     (run `partmove shadows --delete <volume> --apply`: delete every shadow copy
     stored on that volume — **the restore points are destroyed**). The last two
-    only ever appear on the `blocker_*` rows below a failed `shrink` check (the
-    online-shrink diagnosis, issue #13 stage A): `blocker_pagefile`,
+    appear on the `blocker_*` rows below a failed `shrink` check (the
+    online-shrink diagnosis, issue #13 stage A), and `hibernate_off` also on a
+    failed `preos_hibernation` check (`--preos` only, see the PreOS section):
+    `blocker_pagefile`,
     `blocker_hibernation`, `blocker_shadow` list what immovable thing holds the
     floor (with its size), `blocker_other` warns that nothing known was found
     (the "last unmovable file" is not diagnosed — skipped deliberately), and
@@ -266,7 +276,8 @@ JSON Lines. A dry run:
     to re-measure. `id` values: `size`, `parts`, `donor_fs`, `target_fs`,
     `bitlocker`, `system`, `pagefile`, `pagefile_sys`, `swapfile`, `hibernation`,
     `shrink`, `winre`, `type`, `donor_room`, `blocker_pagefile`,
-    `blocker_hibernation`, `blocker_shadow`, `blocker_other`, `shrink_offline`.
+    `blocker_hibernation`, `blocker_shadow`, `blocker_other`, `shrink_offline`,
+    `preos_hibernation` (`--preos` only).
   - `moves`: partition numbers that physically move — only those whose shift is
     nonzero (the donor is absent when the gaps cover the request).
   - `max_size`: how much the request could be — the donor's shrinkable room per
@@ -1357,9 +1368,38 @@ one `IOCTL_DISK_SET_DRIVE_LAYOUT_EX` for the GPT length while the volume is
 down plus `FSCTL_EXTEND_VOLUME` once it resurfaces — diskpart is never used in
 PreOS (its NTFS shrink was seen to fail in the image with no diagnosable
 output), and there is no PowerShell `Resize-Partition` and no reagentc there.
+The extend first checks that the range it grows into is still free and inside
+the usable area, and the queue's validation at PreOS start refuses a partition
+that none of its steps names lying where the pending steps write (one made
+after the reservation, #99).
+
+Hibernation (#99): a Windows "shut down" with fast startup on hibernates its
+kernel, which on resume trusts its in-memory partition table and file-system
+caches over the disk. Both reservations add the `preos_hibernation` check
+(`allocate`'s `checks[]`; `move --preos` turns a `warn` into a `warning`
+event and a `fail` into the error): `fail` with `hibernate_off` when the
+running Windows' system volume is BitLocker-encrypted and its hiberfil.sys
+exists (the image has no BitLocker driver, so PreOS could not tell whether
+that Windows is hibernated), `warn` when hibernation or fast startup is on
+(restart, do not shut down), else `ok`. The reservation records the system
+partition beside the queue (`windows.txt`: disk GUID, partition GUID,
+`hiberfil|nohiberfil`). Before its first write `preos-run` reads every
+mounted volume's hiberfil.sys signature (`HIBR`/`hibr`/`HORM`/`RSTR`/`rstr`/`wake`/`WAKE`/`watr`
+= an image) and refuses when the reserving Windows' system volume holds an
+image or cannot be checked (an encrypted one passes only when it had no
+hiberfil.sys at the reservation; a partition MOVING mid-run is the run's own),
+or another readable volume holds one. A refusal writes
+**nothing** — no `result.txt`, no log, no re-arm (the queue volume, often the
+ESP, is one that Windows had mounted) — and reboots, so the hibernated
+Windows resumes onto the disks as it left them. `preos --status` then
+reports `queued` with `armed` null: `preos --rearm` and a restart run it.
+While a C: move is in flight the boot default is pinned to the image (#63),
+so the check is logged, not enforced — the boot that pinned passed it.
 
 `partmove preos --status --json` emits one document. `status` is `idle` (no
-reservation), `queued` (queue written, no journal yet), `interrupted` (a journal
+reservation), `queued` (queue written, no journal yet; `armed` null means the
+reserved boot was spent without a run — e.g. the hibernation refusal above —
+and `preos --rearm` arms it again), `interrupted` (a journal
 exists but no result — a power loss/reboot mid-run; `armed` set means PreOS
 re-armed itself and the next restart resumes, otherwise `preos --rearm` re-arms the
 same image), `done` / `failed` (a `result.txt` exists), or `missing` (the state

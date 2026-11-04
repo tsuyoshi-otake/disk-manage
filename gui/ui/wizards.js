@@ -6,6 +6,7 @@ import * as guide from './guide.js';
 import { h, chip, btn, callout, diskBar, partTable, stepper, toggleCard, radioDiskCard, confirmDialog, pageHeader, diskMeta, segmentsOf } from './components.js';
 import { invoke, isMock } from './backend.js';
 import { askReboot } from './preos.js';
+import { checkRows } from './alloc.js';
 
 const CLONE_STEPS = [S.step.cloneSource, S.step.cloneTarget, S.step.cloneOptions, S.step.clonePlan, S.step.cloneRun, S.step.cloneDone];
 const MOVE_STEPS = [S.step.moveDisk, S.step.movePart, S.step.moveTo, S.step.movePlan, S.step.moveRun, S.step.moveDone];
@@ -522,11 +523,28 @@ function movePlan(ctx, st) {
   // dry-run the real CLI once per (disk, part, to, preos): refuses surface here, not at apply
   const planKey = `${st.disk}:${st.part}:${st.to}:${st.preos ? 'preos' : ''}`;
   if (st.planKey !== planKey) {
-    st.planKey = planKey; st.planErr = null; st.planOk = false;
+    st.planKey = planKey; st.planErr = null; st.planOk = false; st.plan = null;
     invoke('plan_move', { disk: st.disk, partition: st.part, to: st.to, allowSystem: moveAllowSystem(d), preos: !!st.preos })
-      .then(() => { st.planOk = true; ctx.rerender(); })
+      .then((plan) => { st.plan = plan; st.planOk = !plan?.blocked; ctx.rerender(); })
       .catch((e) => { st.planErr = String(e); ctx.rerender(); });
   }
+  // a failed PreOS pre-check (#99: hibernation on an encrypted C:, an encrypted
+  // volume it could not check) comes back as the plan + `blocked`: its checks
+  // carry the remedy, and fixing one plans again
+  const replan = () => { st.planKey = null; ctx.rerender(); };
+  if (st.plan?.blocked) {
+    return wizFrame(ctx, MOVE_STEPS, 3, {
+      title: S.preos.planTitle, why: S.preos.planWhy,
+      content: h('div', {},
+        callout('danger', 'error', S.alloc.blockedTitle, st.plan.blocked),
+        h('div', { class: 'ck-list', 'data-test': 'move-checks' }, checkRows(ctx, st.plan.checks ?? [], replan)),
+        h('div', { class: 'mt' },
+          btn(S.alloc.chkRecheck, { ic: 'refresh', test: 'move-recheck', onclick: replan }),
+          btn(T('移動先に戻る', 'Back to position'), { ic: 'arrowL', onclick: () => ctx.go('move/position') }))),
+    });
+  }
+  const notes = (st.plan?.checks ?? []).filter((c) => c.status !== 'ok');
+  if (notes.length) content.append(h('div', { class: 'ck-list mt', 'data-test': 'move-checks' }, checkRows(ctx, notes, replan)));
   if (st.planErr) {
     // a volume Windows is using refuses to lock/dismount online; offer the
     // 起動時実行 reservation instead of silently switching — the user picks it

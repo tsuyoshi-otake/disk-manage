@@ -960,7 +960,9 @@ BitLocker なら拒否 (PreOS のイメージに BitLocker のドライバはな
    一切確認しない)
 2. 確認後、操作内容を署名付きキューとして書き込む (場所は書き込み対象範囲と重ならない
    パーティションを ESP → 回復 → データ → 別ディスクの順で選択。重なりチェックは
-   キュー時と PreOS 起動時の両方で行う)
+   キュー時と PreOS 起動時の両方で行う)。PreOS 起動時の検証では、予約のあとで
+   キューの書き込む範囲 (移動元・移動先、拡張で伸びる範囲) に作られたパーティションが
+   あれば拒否し、拡張は書き込む直前にも伸ばす先が空いていることを確かめる (#99)
 3. ローカルの `winre.wim` を元に、partmove.exe と起動スクリプトを注入した
    WinRE 派生イメージを毎回作り直し、操作が書き込まないパーティションに置く
    (回復パーティション → C: → 他の NTFS/FAT パーティションの順。動かす C: しか
@@ -994,6 +996,68 @@ BitLocker なら拒否 (PreOS のイメージに BitLocker のドライバはな
    そのジャーナルだけがコピーの進み具合を知っていて、消すとパーティションが MOVING・
    隠したまま取り残されるため。原因を直して `--rearm` → 再起動で最後まで実行する
    (失敗後の `--rearm` は result.txt を消してから武装し直す)
+
+**予約したら「シャットダウン」ではなく「再起動」する (#99)。** 高速スタートアップが
+有効 (Windows 10/11 の既定) だと、シャットダウンは Windows の kernel を hiberfil.sys に
+休止させる。再開した Windows はメモリに残ったパーティション表とファイルシステムの
+キャッシュを信じるので、その間に PreOS がディスクを書き換えると壊れる。そのため:
+
+- 予約時: 休止状態か高速スタートアップが有効なら「再起動を使う」警告を出す
+  (`preos_hibernation` チェック)。実行中の Windows のシステム ボリュームが BitLocker で
+  暗号化されていて hiberfil.sys があるときは拒否する — PreOS のイメージには BitLocker の
+  ドライバがなく、休止中かどうかを確かめられないため。`partmove hibernate --off --apply`
+  (GUI ではボタン) で休止状態を無効にしてから予約し、終わったら `powercfg /h on` で戻す
+- システム ボリューム以外の BitLocker ボリュームも PreOS からは読めない (別の Windows が
+  休止していても見えない)。そこで予約時に 1 つずつ確かめる: ロック解除済みで
+  hiberfil.sys に休止イメージがなければ通す。ただし Windows がインストールされている
+  暗号化ボリュームは通さない (予約のあとで起動して休止させても、PreOS からは見えない)。
+  ロック中・読めない・休止イメージがある・
+  GPT でないディスクにある (PreOS で照合できない) ときは拒否する
+  (`preos_encrypted` チェック。ロックを解除する、休止中の Windows を起動して完全に
+  シャットダウンする、またはそのディスクを外してから予約し直す)。開けない・パーティションを
+  読めないディスク (カードリーダーの空きスロットは除く) も、確かめられないので拒否する
+- 暗号化されていないほかのボリュームも、予約時に `hiberfil.sys` を読む。休止イメージがある、
+  または読めないとき、また NTFS なのにボリュームとして見えていない (オフラインのディスクなど)
+  ときは、キュー・イメージ・ブート エントリを書く前 (`allocate --preos` では
+  縮小の前) に拒否する (`preos_other_hiber` チェック)。PreOS も起動時にもう一度確かめる
+- 予約時に、予約した Windows のシステム パーティション (ディスク GUID・パーティション
+  GUID と、そのとき hiberfil.sys があったか) と、確かめた BitLocker パーティションの
+  一覧をキューの隣の `windows.txt` に記録する。`--rearm` は同じチェックをやり直して
+  `windows.txt` を書き直す (予約のあとで休止状態を有効にした暗号化 C: はここで止まる)
+- PreOS は最初の書き込みの前に、見えるボリュームすべての `hiberfil.sys` の署名を読む
+  (`HIBR`/`hibr` = 休止イメージ、`HORM` = 起動のたびに再開するイメージ、`RSTR`/`rstr` =
+  途中で止まった再開、ほかに古い `wake`/`WAKE`/`watr`。再開に成功すると先頭ページは
+  ゼロになる)。予約した Windows のシステム ボリュームに休止イメージがある・確かめられ
+  ない、ほかのボリューム (別の Windows) に休止イメージがある・`hiberfil.sys` を読めない、
+  `windows.txt` にない BitLocker パーティション (予約のあとで付けたディスクなど) がある、
+  またはパーティションを読めないディスクがあるときは、**何も書かず
+  に** (result.txt・ログ・次の起動の武装も書かない。キューを置いたボリュームも休止中の
+  Windows がマウントしていたものなので) 再起動し、休止していた Windows がそのまま再開
+  する。`preos --status` は「予約済み・使われたが実行されていない」と出すので、
+  `--rearm` してから再起動する (GUI ではバナーの「再開する」ボタン)
+- C: の移動中 (既定が PreOS に切り替わっている間、または C: が移動途中) は、予約した
+  Windows 自身のボリュームについては、拒否すると起動のたびに戻ってくるか C: が取り残される
+  ので、確かめずに続ける。既定が切り替わっている間は、ほかの理由 (別の Windows の休止
+  など。切り替えのあとで休止したかもしれない) は拒否する。その Windows をブート メニュー
+  から起動して完全にシャットダウンすれば、次の起動で移動が続く。切り替えられなかった
+  ときの移動途中は、拒否すると次の起動が移動途中の C: の Windows に向かうので、どの理由
+  でも続ける。切り替えは
+  `default.txt` があるだけでは認めず、ブートマネージャーの既定がいま起動した PreOS の
+  項目であることを bcdedit で確かめる (確かめられなければ切り替えなしとして拒否する)。そこまで来た
+  起動はこの確認を通っていて、その後 Windows は起動していない。`spec/PreOS.tla` の
+  NoWriteUnderHiber (休止中の Windows の下では何も書かない) を確かめている。確認を
+  外した BugNoHiberCheck では破れる
+- 制限: WinPE が起動してボリュームをマウントすること自体は止められない (NTFS は
+  マウント時にログを再生することがある)。予約後は必ず「再起動」を使うこと
+- 制限: C: が暗号化されているとき、PreOS が頼れるのは予約時 (または `--rearm` 時) の
+  「休止状態は無効」という記録だけ。そのあとで休止状態を有効にしてシャットダウンすると、
+  PreOS には分からない。実行が終わるまで休止状態は無効のままにしておくこと (下の資料
+  どおりならブートマネージャーが先に Windows を再開させるが、未確認)
+- 資料上は、休止イメージがあるとブートマネージャーは起動項目 (PreOS の bootsequence)
+  を選ぶ前に Windows を再開させる。その場合 PreOS は起動せず、武装は次の再起動まで
+  残る。テスト用の VMware の VM はファームウェアが休止 (S4) をサポートしないため、
+  実際の高速スタートアップのシャットダウンからの経路は確認できておらず、拒否は偽の
+  休止イメージで確認している (下記の検証結果)
 
 **C: を動かす前に `partmove media` で WinPE メディアを作っておくこと。** C: の移動が
 途中で止まると、Windows は半分動いた C: から起動できないので `--rearm` もできない。
@@ -1337,6 +1401,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | 起動時実行 (`allocate --preos`) | — | ✅ | — | 実行中の WinRE を動かす計画は拒否。空き末尾に 2 つのパーティションを作り `--from` それ `--to Data` を予約 → 再起動 → イメージが shrink + 2 move + extend を 1 つのキューで実行 → 各パーティションの位置・長さ・ハッシュ・スキャンを確認 (`-Stage calloc`) |
 | 起動時実行で C: 自体を移動 | — | ✅ | — | 移動した C: から Windows が起動し、ハッシュ・`Repair-Volume`・WinRE・BCD が正常 |
 | 起動時実行の電源断と自動再開 | — | ✅ | — | コピー途中の電源断 → PreOS が自分を再武装していて自動で再開・完了。3 回続けた電源断で再武装が止まり、`--cancel` の拒否 → `--rearm` で完了。C: の移動中に 3 回続けて電源断 → 起動の既定の固定で 4 回目も PreOS → 完了 → 既定が元に戻る (`-Stage cfall`) |
+| 休止中の Windows の下での起動時実行の拒否 (#99) | — | ✅ 偽の休止イメージ | — | 実験的。予約した Windows の `C:\hiberfil.sys` に `HIBR` で始まる偽イメージを置いて再起動 → PreOS は何も書かずに再起動 (キューのフォルダのファイル名・サイズ・時刻が不変、ログなし、bootsequence は消費、Data は動かない)、`preos --status` が「使われたが実行されていない」。Data の `hiberfil.sys` (別の Windows) でも同じ。偽イメージを消して `--rearm` → 完了・ハッシュ一致、ログに予約した Windows のシステム ボリュームを確かめた記録。予約後に移動先へパーティションを作ると、PreOS は何も動かさずに失敗し、そのパーティションと中身は無傷 (`-Stage hiber`)。VM が休止 (S4) をサポートしないため、実際の高速スタートアップのシャットダウンは未確認 |
 | WinPE ブートメディア (`partmove media`) | ✅ | ✅ | — | VHDX は書いたファイルと BCD の中身、VMware はメディアだけで起動して partmove が動くこと |
 
 ## テストの種類
@@ -1376,7 +1441,7 @@ Windows 11 から実行したもの、実機は物理ディスク (SATA SSD 480 
 | VHDX (fsconvert NTFS→FAT32) | `tests/fsconvert-ntfs-vhdx-test.ps1`: NTFS 2 パーティションの VHDX にファイル・ハッシュ・ADS・ジャンクション・ハードリンク・圧縮ファイル・予約名・日本語名を置き、拒否 (4 GiB 超 sparse ファイルは --accept-loss でも、損失は --accept-loss なしで、使用中ファイル) を確認 → `--to fat32 --stage --accept-loss --apply --yes` を `--crash-after 2` で中断 → `resume` で完走、Get-Volume/fsutil で FAT32、ラベル・文字・全ハッシュ一致、ADS/ジャンクション/予約名は列挙どおり消失、chkdsk 無傷、GPT エントリ不変を確認 | 管理者 pwsh で `pwsh -File tests\fsconvert-ntfs-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VMware 起動 | `tests/vmware/boot-test.ps1`: ホストで Windows 11 を DISM 展開した 40 GB ディスク (ESP, MSR, C, 回復, Data) を VMware で起動。ゲスト自身が稼働中のシステムディスクを 48 GB の空ディスクへ `ssdclone` → 電源断 → 元ディスクを外して複製だけで起動 → ゲスト内でディスク GUID・パーティション配置・ファイルハッシュ (複製直前に書いた 64 MiB と、`FilesNotToSnapshot` に登録したファイルを含む)・`Repair-Volume -Scan`・WinRE・シャドウコピーが持ち込まれていないこと・複製上で VSS スナップショットが作れることを確認。複製の直後には `vssadmin list writers` で全ライターが Stable / No error であることを確認。`-GrowC` では `--grow-c` で複製し、C より後ろのパーティションがちょうど 8 GiB 後ろへ移ったこと、移動した NTFS の hidden sectors、WinRE (reagentc / ReAgent.xml / BCD)、回復パーティションの `Repair-Volume -Scan`、C を空きいっぱいまで拡張した後の `Repair-Volume -Scan` も確認 | 管理者 pwsh で `pwsh -File tests\vmware\boot-test.ps1`。ssdclone を直した後は Windows を作り直さず `pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"` (`--grow-c` の確認は `-GrowC` を付ける。payload 段でゲストに伝わる) |
 | PBT (PreOS) | `tests/preos_pbt.rs`: キューの実行をランダムな位置で電源断 → 再開する状態機械。どの時点でも書き込み範囲の外 (キューのあるパーティション含む) は不変、ジャーナルは常に署名付きで読めて同じキューに属し進捗がピース境界にある、パーティションは重ならず MOVING 以外は元の内容のまま、完了後は移動先に元の内容がある。改ざんしたキュー/ジャーナルはディスクに触れずに拒否。複合キュー (shrink + move + extend、allocate --preos と同じ形) も同じ状態機械でクラッシュ/再開を検証。ほかにキュー/ジャーナルの置き場 (`pick`) が書き込み範囲と重ならないこと、キューのテキスト形式の往復 | `cargo test --release` |
-| VMware (PreOS) | `tests/vmware/preos-test.ps1`: DISM 展開した Windows 11 を VMware で起動し、ゲストが Data パーティションの `move --preos` を予約 → 再起動 → WinRE 由来のイメージが実行して Windows に戻る → 配置・ハッシュ・`preos --status`・成功後にイメージ (`preos.wim`) が消えていることを確認 (以降の完了でも毎回)。次に予約 → 再起動 → コピー途中でホストが電源を切る → PreOS が自分を再武装しているのでそのまま PreOS で再開して完了 (`boot 2/3: armed`)、ハッシュ照合 (PreOS 開始前に落ちた場合は `interrupted` → `--rearm`)。続いて予約 → PreOS の起動ごとにコピー中 (VM プロセスの読み込み量がイメージの読み込み分 `-KillReadGateMB` を超えてから、書き込み量 `-KillWriteMB` で判定。VMware の書き込み量はゲストの書き込みより 2-3 倍遅れて増えるため) に 3 回電源を切る → 3 回目は再武装せず Windows が `interrupted` で起動 → `--cancel` の拒否 → `--rearm` (回数が 1 から) → 完了・ハッシュ照合。予約 → `--cancel` で bootsequence も消えることを確認。`allocate --preos` は、実行中の WinRE を動かす計画の拒否を確認したあと、空き末尾に 2 つのパーティション (StagE/StagF) を作って `--from StagF --to Data` を予約 → 再起動 → イメージが shrink + 2 move + extend を 1 つのキューで実行 → 各パーティションの位置・長さ・ファイルハッシュ・`Repair-Volume -Scan` を確認 (`-Stage calloc`)。最後に稼働中の C: 自体を扱う: C: にファイルを書き、512 MiB オンライン縮小 → C: の `+256M` 移動を予約 → 再起動 → 移動した C: から Windows が起動し、位置・ハッシュ・`Repair-Volume -Scan`・WinRE (Enabled)・BCD (`partition=C:`) を確認、後ろの空きへ拡張して再スキャン。続いて C: の移動をもう一度予約し (イメージは C: の外)、PreOS の起動ごとにコピー中に 3 回電源を切る → 3 回目は再武装しないが、固定した起動の既定で 4 回目も PreOS → 完了 → 既定が元に戻ることを確認 (`cfall`)。ホストのメモリ不足で途中で止められないよう、`cargo mutants` や別の VM が動いている間、または空きメモリが `-MemMB` + 2 GB に満たないときは開始せず、実行中の空きメモリの最低値をログに出す。データファイルは位置から再計算できる内容 (`preos-data.cs`) で、不一致なら壊れたセクタとその由来を表示 | 管理者 pwsh で `pwsh -File tests\vmware\preos-test.ps1`。修正後は `pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,queue-run,crash,bootlimit,cancel,cmove,cfall"` (payload は指定した最初の段からやり直す。C: だけなら `-Stage payload,cmove`。`-KillAfterSec` で電源断の時刻、`-MemMB` で VM のメモリを調整) |
+| VMware (PreOS) | `tests/vmware/preos-test.ps1`: DISM 展開した Windows 11 を VMware で起動し、ゲストが Data パーティションの `move --preos` を予約 → 再起動 → WinRE 由来のイメージが実行して Windows に戻る → 配置・ハッシュ・`preos --status`・成功後にイメージ (`preos.wim`) が消えていることを確認 (以降の完了でも毎回)。次に予約 → 再起動 → コピー途中でホストが電源を切る → PreOS が自分を再武装しているのでそのまま PreOS で再開して完了 (`boot 2/3: armed`)、ハッシュ照合 (PreOS 開始前に落ちた場合は `interrupted` → `--rearm`)。続いて予約 → PreOS の起動ごとにコピー中 (電源を入れ直した VM プロセスの読み込み量がイメージの読み込み分 `-KillReadGateMB` を超え、`-KillQuietSec` 秒ほぼ止まって (WinPE の起動中) から、さらに `-KillCopyMB` 読んだ時点で判定。コピーは各チャンクを読んでから書くので、読み込み量はゲストの進み具合に遅れない。VMware の書き込み量はゲストのコピーより 2-10 倍遅れて増えるため使わない) に 3 回電源を切る → 3 回目は再武装せず Windows が `interrupted` で起動 → `--cancel` の拒否 → `--rearm` (回数が 1 から) → 完了・ハッシュ照合。予約 → `--cancel` で bootsequence も消えることを確認。`allocate --preos` は、実行中の WinRE を動かす計画の拒否を確認したあと、空き末尾に 2 つのパーティション (StagE/StagF) を作って `--from StagF --to Data` を予約 → 再起動 → イメージが shrink + 2 move + extend を 1 つのキューで実行 → 各パーティションの位置・長さ・ファイルハッシュ・`Repair-Volume -Scan` を確認 (`-Stage calloc`)。最後に稼働中の C: 自体を扱う: C: にファイルを書き、512 MiB オンライン縮小 → C: の `+256M` 移動を予約 → 再起動 → 移動した C: から Windows が起動し、位置・ハッシュ・`Repair-Volume -Scan`・WinRE (Enabled)・BCD (`partition=C:`) を確認、後ろの空きへ拡張して再スキャン。続いて C: の移動をもう一度予約し (イメージは C: の外)、PreOS の起動ごとにコピー中に 3 回電源を切る → 3 回目は再武装しないが、固定した起動の既定で 4 回目も PreOS → 完了 → 既定が元に戻ることを確認 (`cfall`)。`-Stage hiber` (#99) は、予約した Windows の C: と Data に順に偽の休止イメージ (`HIBR`) を置いて再起動し、PreOS が何も書かずに戻ること (キューのフォルダ・ログ・Data の位置が不変) → 消して `--rearm` → 完了。VM が休止できるなら高速スタートアップを有効にしてシャットダウン (`shutdown /s /hybrid`) → ホストが電源を入れる → 再開した Windows (Kernel-Boot 27 の起動種別 0x1) で何も書かれていないことを確認 → 再起動で完了。最後に予約後の移動先へパーティションを作り、PreOS が何も動かさずに失敗することを確認する。ホストのメモリ不足で途中で止められないよう、`cargo mutants` や別の VM が動いている間、または空きメモリが `-MemMB` + 2 GB に満たないときは開始せず、実行中の空きメモリの最低値をログに出す。データファイルは位置から再計算できる内容 (`preos-data.cs`) で、不一致なら壊れたセクタとその由来を表示 | 管理者 pwsh で `pwsh -File tests\vmware\preos-test.ps1`。修正後は `pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,queue-run,crash,bootlimit,cancel,cmove,cfall"` (payload は指定した最初の段からやり直す。C: だけなら `-Stage payload,cmove`。`-KillAfterSec` で電源断の時刻、`-MemMB` で VM のメモリを調整) |
 | PBT (media) | `tests/media_pbt.rs`: ランダムなボリューム/フォルダの条件で、拒否されるはずの対象 (非 FAT32・システムディスク上・キュー保持・空き不足・既存ファイル) に計画が立たないこと、計画の書き込み先が常に 4 つのメディアパスとその `.tmp` に収まること、生成するすべての bcdedit 引数列が `/store <一時パス>` で始まり `{current}`/`{default}` を含まないこと、PreOS の注入セットがリファクタ後もバイト単位で不変なことを確認 | `cargo test --release` |
 | VHDX (media) | `tests/media-vhdx-test.ps1`: FAT32 ボリュームの 2 GB VHDX に `media --to` → 4 ファイルと BCD の中身 (`bcdedit /store ... /enum all` に ramdisk エントリ) を確認 → NTFS・小さすぎるボリューム・既存ファイルあり (`--overwrite` なし) の拒否 → `--dir` の作成と拒否まで確認 | 管理者 pwsh で `pwsh -File tests\media-vhdx-test.ps1 [-Dir <作業フォルダ>]` |
 | VMware (media) | `tests/vmware/media-test.ps1`: メディアを書いた VHD を UEFI VM の唯一のブートディスクにして起動 → WinPE のシェルが起動し、イメージ内で `partmove disks` / `partmove list 0` / ssdclone が PATH から動くことを確認 (メディアは `PARTMOVE_MEDIA_TEST_HOOK=1` で作り、起動時にメディア上の `media-test.cmd` が結果を `media-test.log` に書いて電源を切る。WinRE にはシリアルポートのドライバーがないため。ホストは停止後に VHD を読み取り専用でつないで確認) (注入される exe は静的 CRT ビルド。スクリプトが `target\guest` に作る) | 管理者 pwsh で `pwsh -File tests\vmware\media-test.ps1` (`-Stage media,boot` で分けられる) |
