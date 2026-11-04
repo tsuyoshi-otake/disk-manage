@@ -7502,6 +7502,11 @@ type ReserveSite = (Vec<(u64, u64)>, Vec<preos::Site>, preos::Site);
 /// holds the shrink pending, which `Journal::validate` refuses by design; the
 /// queue is validated after the shrink, on the post-shrink layout.
 fn preos_reserve_checks(q: &preos::Journal, l: &engine::Layout, validate: bool) -> Result<ReserveSite, String> {
+    // the plan's hibernation checks ran before the confirmation, which can wait
+    // indefinitely: a disk with a hibernated Windows attached meanwhile must
+    // refuse before the first write — clearing a finished queue below mounts
+    // and deletes, and allocate's online shrink follows this early pass
+    preos_gate(&preos_hiber_checks())?;
     if let Some(st) = load_state()? {
         // a queue PreOS finished successfully is history: clear it and go on.
         // Anything else (queued, interrupted, failed) is the user's to look at
@@ -7577,11 +7582,6 @@ fn preos_reserve_alloc(p: &alloc::Plan, disk: u32, l: &engine::Layout) -> Result
     // ranges cover the post-shrink ones, so what passes here passes again below;
     // validate waits for the post-shrink layout)
     preos_reserve_checks(&q, l, false)?;
-    // the plan's hibernation checks ran before the confirmation, which can wait
-    // indefinitely: a disk with a hibernated Windows attached meanwhile must
-    // stop the shrink, the first write (preos_windows_ref checks again later,
-    // but only after it)
-    preos_gate(&preos_hiber_checks())?;
     let mut l = l.clone();
     if let Some(alloc::Step::Shrink { num, part, new_len, from_len }) = q.steps.first().cloned() {
         println!(
@@ -7688,6 +7688,8 @@ fn preos_encrypted_scan() -> (alloc::Check, alloc::Check, Vec<(guid::Guid, guid:
         let d = match Disk::open_if_exists(n) {
             Ok(Some(d)) => d,
             Ok(None) => continue,
+            // an empty card-reader slot fails already at open (the geometry ioctl)
+            Err(e) if win::no_media(&e) => continue,
             Err(e) => {
                 bad.push(tr!("disk {n}: 開けません ({e})", "disk {n}: cannot open it ({e})"));
                 continue;
@@ -9376,6 +9378,8 @@ fn preos_hibernation(roots: &[(win::Volume, String)], dir: &Path, pinned: bool) 
         let d = match Disk::open_if_exists(n) {
             Ok(Some(d)) => d,
             Ok(None) => continue,
+            // an empty card-reader slot fails already at open (the geometry ioctl)
+            Err(e) if win::no_media(&e) => continue,
             Err(e) => {
                 uninventoried.push(format!("disk {n} (cannot open it: {e})"));
                 continue;
