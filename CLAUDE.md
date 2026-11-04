@@ -278,6 +278,24 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   ReclusterDefended keeps the pre-format re-tally while the journal is allowed to lie
   (BugJournalEarly drops both and the format erases P-only files); BugWipeStage drops the
   stage while a file exists only there.
+- `spec/NtfsShrink.tla` models the offline NTFS shrink's step order (#13 stage B; the engine
+  is not written yet, so this is the order it must follow). Two file extents share one record
+  r, r lives in an MFT extent m, and record 0 (fixed, mirrored in $MFTMirr) maps m. The new
+  backup boot sector's sector lies in a source extent. Crashes can land mid-copy and
+  mid-record-write (a torn record is unreadable, never an older valid one). Invariants:
+  - NoLoss: data is where the records a rerun acts on say;
+  - JournalSound: done = data + runlist + $Bitmap at the destination;
+  - MountableIsWhole: an unmasked boot sector means a whole volume;
+  - DoneOK, and Terminates.
+  ShrinkSafe's order: journal the plan, retype MOVING and mask both boot sectors. Then per
+  extent: copy, build the record image from the record as it is now, journal the image, write
+  the record (+ $MFTMirr), move the $Bitmap bits, journal done. Then the new backup boot
+  sector, the new size, the re-walk, unmask backup then primary, and one SET_DRIVE_LAYOUT_EX
+  for length + type. A rerun that finds the volume unmasked does only the GPT.
+  Each Bug* config drops one part: BugShrinkTypeOnly, BugShrinkNoWal, BugShrinkStaleImage
+  (images from the plan's snapshot), BugShrinkNoMirror, BugShrinkBackupEarly,
+  BugShrinkDoneEarly. ShrinkDefended shows that the re-walk refuses to unhide DoneEarly's
+  stale $Bitmap.
 
 ## Invariants that must not regress
 
