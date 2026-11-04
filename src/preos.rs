@@ -77,29 +77,61 @@ pub fn parse_image_ref(text: &str) -> Option<(Guid, Guid, &'static str)> {
     let path = IMAGE_PATHS.iter().find(|p| p.eq_ignore_ascii_case(path))?;
     Some((disk, part, path))
 }
-/// Written by the host at every reservation (#99): the reserving Windows' own
-/// system partition, `<disk guid> <partition guid> hiberfil|nohiberfil` — the
-/// last word says whether its hiberfil.sys existed then. PreOS refuses to write
-/// while that Windows is hibernated; on an encrypted system volume (no BitLocker
-/// driver in PreOS) the reservation's word is all it has to go on.
+/// Written by the host at every reservation and rearm (#99): see [`WindowsRef`].
 pub const WINDOWS_FILE: &str = "windows.txt";
 
-/// windows.txt for the system partition `part` of disk `disk`.
-pub fn windows_ref(disk: &Guid, part: &Guid, hiberfil: bool) -> String {
-    format!("{disk} {part} {}\n", if hiberfil { "hiberfil" } else { "nohiberfil" })
+/// windows.txt: the reserving Windows' own system partition, `<disk guid>
+/// <partition guid> hiberfil|nohiberfil` (whether its hiberfil.sys existed then),
+/// then a `checked <disk guid> <partition guid>` line for each other BitLocker
+/// partition the host found unlocked and holding no hibernation image. PreOS has
+/// no BitLocker driver, so for an encrypted volume the host's word is all it has:
+/// an encrypted system volume passes only on `nohiberfil`, and any other
+/// encrypted partition it finds that is not `checked` refuses the run.
+#[derive(Clone, Debug, PartialEq)]
+pub struct WindowsRef {
+    pub disk: Guid,
+    pub part: Guid,
+    pub hiberfil: bool,
+    pub checked: Vec<(Guid, Guid)>,
 }
 
-/// Parse windows.txt: (disk, partition, hiberfil existed). None unless all three parse.
-pub fn parse_windows_ref(text: &str) -> Option<(Guid, Guid, bool)> {
-    let mut it = text.split_whitespace();
-    let disk = Guid::parse(it.next()?)?;
-    let part = Guid::parse(it.next()?)?;
-    let hiberfil = match it.next()? {
-        "hiberfil" => true,
-        "nohiberfil" => false,
-        _ => return None,
-    };
-    it.next().is_none().then_some((disk, part, hiberfil))
+impl WindowsRef {
+    pub fn to_text(&self) -> String {
+        let mut s = format!("{} {} {}\n", self.disk, self.part, if self.hiberfil { "hiberfil" } else { "nohiberfil" });
+        for (d, p) in &self.checked {
+            s += &format!("checked {d} {p}\n");
+        }
+        s
+    }
+
+    /// None unless every line parses: a damaged file must not shorten the list.
+    pub fn parse(text: &str) -> Option<WindowsRef> {
+        let mut lines = text.lines().map(str::trim).filter(|l| !l.is_empty());
+        let mut it = lines.next()?.split_whitespace();
+        let disk = Guid::parse(it.next()?)?;
+        let part = Guid::parse(it.next()?)?;
+        let hiberfil = match it.next()? {
+            "hiberfil" => true,
+            "nohiberfil" => false,
+            _ => return None,
+        };
+        if it.next().is_some() {
+            return None;
+        }
+        let mut checked = Vec::new();
+        for l in lines {
+            let mut it = l.split_whitespace();
+            if it.next()? != "checked" {
+                return None;
+            }
+            let (d, p) = (Guid::parse(it.next()?)?, Guid::parse(it.next()?)?);
+            if it.next().is_some() {
+                return None;
+            }
+            checked.push((d, p));
+        }
+        Some(WindowsRef { disk, part, hiberfil, checked })
+    }
 }
 
 /// Whether hiberfil.sys's first 4 bytes (the PO_MEMORY_IMAGE signature) mean a
@@ -151,12 +183,15 @@ pub enum SystemVol {
 /// table and NTFS caches in its memory, not the disk — a partition moved or
 /// grown under it is corrupted on resume. `others` are every other mounted
 /// volume's findings: an image there (another Windows) refuses too, an
-/// unreadable one only gets logged (a locked BitLocker data volume must not
-/// stop every run). Nothing about the system volume is guessed — except that
-/// a MOVING one ends the check: the run that began moving it passed this
-/// check and no Windows starts from it since, and a refusal would strand it
-/// with no Windows left to `--rearm` from (spec/PreOS.tla HiberRefuse).
-pub fn hibernation_refusal(system: &SystemVol, others: &[(String, Hiber)]) -> Option<String> {
+/// unreadable one only gets logged (a BitLocker data volume the image cannot
+/// mount must not stop every run). `unchecked` names the encrypted partitions
+/// PreOS found that windows.txt does not list as checked: any of them could
+/// hold a hibernated Windows nothing here can see, so they refuse. Nothing
+/// about the system volume is guessed — except that a MOVING one ends the
+/// check: the run that began moving it passed this check and no Windows starts
+/// from it since, and a refusal would strand it with no Windows left to
+/// `--rearm` from (spec/PreOS.tla HiberRefuse).
+pub fn hibernation_refusal(system: &SystemVol, others: &[(String, Hiber)], unchecked: &[String]) -> Option<String> {
     if *system == SystemVol::Moving {
         return None;
     }
@@ -182,13 +217,43 @@ pub fn hibernation_refusal(system: &SystemVol, others: &[(String, Hiber)]) -> Op
     if let Some(why) = own {
         return Some(format!("{why}; {fix}"));
     }
-    others.iter().find(|(_, h)| *h == Hiber::Image).map(|(root, _)| {
-        format!(
+    if let Some((root, _)) = others.iter().find(|(_, h)| *h == Hiber::Image) {
+        return Some(format!(
             "{root}hiberfil.sys holds a hibernation image: the Windows on that volume is hibernated; nothing was written. \
              Start that Windows and shut it down fully (`shutdown /s /t 0`), then in the Windows that reserved this run \
              `partmove preos --rearm` and restart"
+        ));
+    }
+    (!unchecked.is_empty()).then(|| {
+        let (who, verb) = match unchecked {
+            [one] => (one.clone(), "is BitLocker-encrypted and was"),
+            many => (many.join(", "), "are BitLocker-encrypted and were"),
+        };
+        format!(
+            "{who} {verb} not checked for a hibernated Windows when this run was reserved (PreOS has no BitLocker \
+             driver); nothing was written. Start Windows, unlock it, run `partmove preos --rearm` (which checks \
+             again), then restart"
         )
     })
+}
+
+/// A partition PreOS found on an attached disk, for the BitLocker side of the
+/// hibernation check (#99): `ids` is (disk GUID, partition GUID) on a GPT disk,
+/// None on any other; `encrypted` is the BitLocker signature on its first
+/// sector, an unreadable one counting as encrypted.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Found {
+    pub name: String,
+    pub ids: Option<(Guid, Guid)>,
+    pub encrypted: bool,
+}
+
+/// The encrypted partitions windows.txt does not vouch for — neither the
+/// reserving Windows' system partition (its own rule) nor one listed `checked`.
+/// Without a usable windows.txt every encrypted partition is unchecked.
+pub fn unchecked_encrypted(w: Option<&WindowsRef>, found: &[Found]) -> Vec<String> {
+    let vouched = |ids: &(Guid, Guid)| w.is_some_and(|w| *ids == (w.disk, w.part) || w.checked.contains(ids));
+    found.iter().filter(|f| f.encrypted && !f.ids.as_ref().is_some_and(vouched)).map(|f| f.name.clone()).collect()
 }
 
 /// PreOS extend (#99): the range a partition grows into must still be free and
@@ -1518,12 +1583,26 @@ mod tests {
 
     #[test]
     fn windows_ref_roundtrip() {
-        let t = windows_ref(&g(1), &g(2), true);
-        assert_eq!(parse_windows_ref(&t), Some((g(1), g(2), true)));
-        assert_eq!(parse_windows_ref(&windows_ref(&g(1), &g(2), false)), Some((g(1), g(2), false)));
-        assert_eq!(parse_windows_ref(&format!("  {}  \r\n", t.trim())), Some((g(1), g(2), true)));
-        for bad in [String::new(), format!("{} {}", g(1), g(2)), t.replace("hiberfil", "maybe"), format!("{} extra", t.trim()), t.replacen('3', "x", 1)] {
-            assert_eq!(parse_windows_ref(&bad), None, "{bad:?}");
+        let w = |hiberfil, checked: Vec<(Guid, Guid)>| WindowsRef { disk: g(1), part: g(2), hiberfil, checked };
+        for r in [w(true, vec![]), w(false, vec![]), w(false, vec![(g(1), g(3))]), w(true, vec![(g(1), g(3)), (g(4), g(5))])] {
+            assert_eq!(WindowsRef::parse(&r.to_text()), Some(r.clone()), "{r:?}");
+            assert_eq!(WindowsRef::parse(&r.to_text().replace('\n', "  \r\n")), Some(r.clone()), "CRLF + blanks");
+        }
+        let t = w(true, vec![(g(1), g(3))]).to_text();
+        let head = t.lines().next().unwrap().to_string();
+        for bad in [
+            String::new(),
+            format!("{} {}", g(1), g(2)),
+            head.replace("hiberfil", "maybe"),
+            format!("{head} extra"),
+            head.replacen('3', "x", 1),
+            // a damaged checked line must not just drop that partition
+            t.replace("checked", "chekced"),
+            t.replace(&format!("checked {}", g(1)), "checked"),
+            format!("{t}checked {} {} extra\n", g(4), g(5)),
+            format!("{t}checked {} not-a-guid\n", g(4)),
+        ] {
+            assert_eq!(WindowsRef::parse(&bad), None, "{bad:?}");
         }
     }
 
@@ -1541,33 +1620,66 @@ mod tests {
     fn hibernation_refusals() {
         let m = |hiber| SystemVol::Mounted { root: "C:\\".into(), hiber };
         let none: [(String, Hiber); 0] = [];
+        let all: [String; 0] = [];
         // the reserving Windows: only a readable, image-free hiberfil (or none) passes
-        assert_eq!(hibernation_refusal(&m(Hiber::Absent), &none), None);
-        assert_eq!(hibernation_refusal(&m(Hiber::Clear), &none), None);
-        let r = hibernation_refusal(&m(Hiber::Image), &none).unwrap();
+        assert_eq!(hibernation_refusal(&m(Hiber::Absent), &none, &all), None);
+        assert_eq!(hibernation_refusal(&m(Hiber::Clear), &none, &all), None);
+        let r = hibernation_refusal(&m(Hiber::Image), &none, &all).unwrap();
         assert!(r.contains("C:\\hiberfil.sys holds a hibernation image"), "{r}");
         assert!(r.contains("nothing was written") && r.contains("preos --rearm") && r.contains("do not shut down"), "{r}");
-        assert!(hibernation_refusal(&m(Hiber::Unreadable("access denied".into())), &none).unwrap().contains("access denied"));
+        assert!(hibernation_refusal(&m(Hiber::Unreadable("access denied".into())), &none, &all).unwrap().contains("access denied"));
         // encrypted: the reservation's word, and only "hibernation was off" passes
-        assert_eq!(hibernation_refusal(&SystemVol::Encrypted { hiberfil: false }, &none), None);
-        assert!(hibernation_refusal(&SystemVol::Encrypted { hiberfil: true }, &none).is_some());
+        assert_eq!(hibernation_refusal(&SystemVol::Encrypted { hiberfil: false }, &none, &all), None);
+        assert!(hibernation_refusal(&SystemVol::Encrypted { hiberfil: true }, &none, &all).is_some());
         // mid-move (checked when it started), or a pre-#99 queue: nothing to refuse on
-        assert_eq!(hibernation_refusal(&SystemVol::Moving, &none), None);
-        assert_eq!(hibernation_refusal(&SystemVol::Unknown, &none), None);
+        assert_eq!(hibernation_refusal(&SystemVol::Moving, &none, &all), None);
+        assert_eq!(hibernation_refusal(&SystemVol::Unknown, &none, &all), None);
         // gone or unreadable without a reason: fail closed
-        assert!(hibernation_refusal(&SystemVol::Missing, &none).is_some());
-        assert!(hibernation_refusal(&SystemVol::Unmounted, &none).is_some());
+        assert!(hibernation_refusal(&SystemVol::Missing, &none, &all).is_some());
+        assert!(hibernation_refusal(&SystemVol::Unmounted, &none, &all).is_some());
         // another Windows: an image refuses, an unreadable volume does not
         let others = [("E:\\".to_string(), Hiber::Unreadable("locked".into())), ("F:\\".to_string(), Hiber::Clear)];
-        assert_eq!(hibernation_refusal(&m(Hiber::Absent), &others), None);
+        assert_eq!(hibernation_refusal(&m(Hiber::Absent), &others, &all), None);
         let img = [("G:\\".to_string(), Hiber::Image)];
-        assert!(hibernation_refusal(&m(Hiber::Absent), &img).unwrap().contains("G:\\hiberfil.sys"));
-        assert!(hibernation_refusal(&SystemVol::Unknown, &img).is_some());
+        assert!(hibernation_refusal(&m(Hiber::Absent), &img, &all).unwrap().contains("G:\\hiberfil.sys"));
+        assert!(hibernation_refusal(&SystemVol::Unknown, &img, &all).is_some());
+        // an encrypted partition the reservation did not check could hold a
+        // hibernated Windows PreOS cannot see: it refuses, named, with the way out
+        let one = ["disk 1 #3".to_string()];
+        for sys in [m(Hiber::Absent), SystemVol::Unknown, SystemVol::Encrypted { hiberfil: false }] {
+            let r = hibernation_refusal(&sys, &none, &one).unwrap();
+            assert!(r.starts_with("disk 1 #3 is BitLocker-encrypted and was not checked"), "{r}");
+            assert!(r.contains("nothing was written") && r.contains("preos --rearm"), "{r}");
+        }
+        let two = ["disk 1 #3".to_string(), "disk 2 #1".to_string()];
+        assert!(hibernation_refusal(&m(Hiber::Absent), &others, &two).unwrap().starts_with("disk 1 #3, disk 2 #1 are"));
         // ...but not while the reserving Windows' C: is mid-move: refusing would
         // strand it, and nothing can have hibernated it since the run began
-        assert_eq!(hibernation_refusal(&SystemVol::Moving, &img), None);
-        // the system volume's own refusal is the one reported
-        assert!(hibernation_refusal(&m(Hiber::Image), &img).unwrap().starts_with("C:\\"));
+        assert_eq!(hibernation_refusal(&SystemVol::Moving, &img, &two), None);
+        // the system volume's own refusal is the one reported, then an image
+        assert!(hibernation_refusal(&m(Hiber::Image), &img, &two).unwrap().starts_with("C:\\"));
+        assert!(hibernation_refusal(&m(Hiber::Absent), &img, &two).unwrap().starts_with("G:\\"));
+    }
+
+    #[test]
+    fn only_checked_encrypted_partitions_pass() {
+        let w = WindowsRef { disk: g(1), part: g(2), hiberfil: false, checked: vec![(g(1), g(3)), (g(4), g(5))] };
+        let f = |name: &str, ids: Option<(Guid, Guid)>, encrypted| Found { name: name.into(), ids, encrypted };
+        let found = [
+            f("system", Some((g(1), g(2))), true),
+            f("checked", Some((g(1), g(3))), true),
+            f("checked on another disk", Some((g(4), g(5))), true),
+            f("plain", Some((g(1), g(6))), false),
+            f("plain mbr", None, false),
+            f("new", Some((g(1), g(7))), true),
+            // the GUID pair must match, not the partition GUID alone
+            f("same part, other disk", Some((g(9), g(3))), true),
+            f("mbr", None, true),
+        ];
+        assert_eq!(unchecked_encrypted(Some(&w), &found), ["new", "same part, other disk", "mbr"]);
+        // no usable windows.txt vouches for nothing
+        assert_eq!(unchecked_encrypted(None, &found), ["system", "checked", "checked on another disk", "new", "same part, other disk", "mbr"]);
+        assert!(unchecked_encrypted(Some(&w), &found[..5]).is_empty());
     }
 
     #[test]

@@ -977,23 +977,21 @@ fn cmd_move(args: &[String]) -> Result<(), String> {
         mib(j.chunk)
     );
     let id = d.identity();
+    let preos = kv.iter().any(|(k, _)| k == "--preos");
+    // #99: what PreOS will be able to check about hibernation is settled now — on
+    // the plan too, so the GUI shows a failed check with its remedy
+    let checks = if preos { preos_hiber_checks() } else { Vec::new() };
     if json::enabled() {
-        json::emit(&json::move_plan(disk, Some(pnum), &p.id, &p.ptype, p.start, new_start, p.length, j.chunk, new_start % MIB == 0, &id, None));
+        let mut o = json::move_plan(disk, Some(pnum), &p.id, &p.ptype, p.start, new_start, p.length, j.chunk, new_start % MIB == 0, &id, None);
+        if preos {
+            json::plan_checks(&mut o, &checks);
+        }
+        json::emit(&o);
     } else {
         println!("{plan}");
         print!("{}", id.render("target"));
     }
-    let preos = kv.iter().any(|(k, _)| k == "--preos");
-    if preos {
-        // #99: what PreOS will be able to check about hibernation is settled now
-        for c in preos_hiber_checks() {
-            match c.status {
-                alloc::Status::Fail => return Err(format!("pre-check failed: {} — {} ({})", c.name, c.detail, c.fix)),
-                alloc::Status::Warn => json::warn(&c.detail),
-                alloc::Status::Ok => {}
-            }
-        }
-    }
+    preos_gate(&checks)?;
     if !o.apply {
         if json::enabled() {
             json::emit(&json::dry_run());
@@ -7628,8 +7626,10 @@ fn preos_reserve_alloc(p: &alloc::Plan, disk: u32, l: &engine::Layout) -> Result
 }
 
 /// windows.txt (#99): the running Windows' system partition by disk and
-/// partition GUID, and whether its hiberfil.sys exists now — what PreOS checks
-/// for a hibernated Windows before its first write.
+/// partition GUID, whether its hiberfil.sys exists now, and the other BitLocker
+/// partitions checked for a hibernated Windows — what PreOS checks before its
+/// first write. The encrypted scan runs again here, so a volume locked since the
+/// pre-check refuses the reservation instead of going unlisted.
 fn preos_windows_ref() -> Result<String, String> {
     let (disk, start) = win::system_partition()
         .ok_or("cannot find the running Windows' system partition, so PreOS could not check that Windows is not hibernated")?;
@@ -7640,7 +7640,113 @@ fn preos_windows_ref() -> Result<String, String> {
         .find(|p| p.start == start)
         .ok_or("the running Windows' system partition is not in its disk's GPT, so PreOS could not check that Windows is not hibernated")?;
     let hiberfil = win::root_file_exists(&win::system_drive()?, "hiberfil.sys");
-    Ok(preos::windows_ref(&l.disk_guid, &p.id, hiberfil))
+    let (c, checked) = preos_encrypted_scan();
+    preos_gate(std::slice::from_ref(&c))?;
+    Ok(preos::WindowsRef { disk: l.disk_guid, part: p.id, hiberfil, checked }.to_text())
+}
+
+/// The PreOS pre-checks as a gate: a Fail refuses, a Warn is printed.
+fn preos_gate(checks: &[alloc::Check]) -> Result<(), String> {
+    for c in checks {
+        match c.status {
+            alloc::Status::Fail => return Err(format!("pre-check failed: {} — {} ({})", c.name, c.detail, c.fix)),
+            alloc::Status::Warn => json::warn(&c.detail),
+            alloc::Status::Ok => {}
+        }
+    }
+    Ok(())
+}
+
+/// #99, while reserving: every BitLocker partition but the running Windows' own
+/// system partition (preos_hiber_checks has its rule). PreOS cannot read any of
+/// them — the image has no BitLocker driver — so each is checked here for a
+/// hibernated Windows: unlocked with no hibernation image passes, and windows.txt
+/// lists it. Locked, unreadable, holding an image, or on a disk without a GPT
+/// (windows.txt names partitions by GUID) fails. PreOS refuses an encrypted
+/// partition the list does not name, so this only spares a refusal at boot.
+fn preos_encrypted_scan() -> (alloc::Check, Vec<(guid::Guid, guid::Guid)>) {
+    use alloc::{Check, Status};
+    let sys = win::system_partition();
+    let (mut checked, mut bad) = (Vec::new(), Vec::new());
+    for n in 0..64 {
+        // a drive that cannot be opened (an empty card reader) holds no volume
+        let Ok(Some(d)) = Disk::open_if_exists(n) else { continue };
+        let Ok(l) = d.full_layout() else { continue };
+        for p in &l.parts {
+            if sys == Some((n, p.start)) {
+                continue;
+            }
+            let mut b = [0u8; 512];
+            let read = Dev::read_at(&d, p.start, &mut b);
+            let gpt = l.style as i32 == PARTITION_STYLE_GPT;
+            if read.is_ok() {
+                // masked by a PreOS move in flight (only PreOS moves an encrypted
+                // volume): nothing can mount it, so nothing ran from it since the
+                // reservation that queued the move checked it — a rearm keeps it listed
+                if gpt && &b[3..11] == engine::MASKED_FVE {
+                    checked.push((l.disk_guid, p.id));
+                    continue;
+                }
+                if !bitlocker::is_encrypted(&b) {
+                    continue;
+                }
+            }
+            let dev = win::volume_at(n, p.start).ok().flatten();
+            let name = match dev.as_deref().and_then(|v| win::volume_letters(v).into_iter().next()) {
+                Some(letter) => format!("{letter} (disk {n} #{})", p.number),
+                None => format!("disk {n} #{}", p.number),
+            };
+            // fail closed: an unreadable first sector could be BitLocker's
+            if let Err(e) = read {
+                bad.push(tr!("{name}: 先頭セクタを読めません ({e})", "{name}: its first sector is unreadable ({e})"));
+                continue;
+            }
+            if !gpt {
+                bad.push(tr!(
+                    "{name}: GPT でないディスクにあるため、起動時実行で照合できません",
+                    "{name}: on a disk without a GPT, so PreOS could not tell it was checked"
+                ));
+                continue;
+            }
+            let state = dev.as_deref().ok_or_else(|| tl("ボリュームがありません", "no volume").to_string()).and_then(|v| Ok((v, win::bde_state(v)?)));
+            match state {
+                Ok((_, s)) if s.locked => bad.push(tr!("{name} はロックされています", "{name} is locked")),
+                Ok((v, _)) => match win::hiberfil_header(v) {
+                    Ok(Some(sig)) if preos::hiber_image(&sig) => bad.push(tr!(
+                        "{name} の hiberfil.sys に休止イメージがあります (その Windows は休止中です)",
+                        "{name}: its hiberfil.sys holds a hibernation image (that Windows is hibernated)"
+                    )),
+                    Ok(_) => checked.push((l.disk_guid, p.id)),
+                    Err(e) => bad.push(tr!("{name}: hiberfil.sys を読めません ({e})", "{name}: cannot read its hiberfil.sys ({e})")),
+                },
+                Err(e) => bad.push(tr!("{name}: 状態を確認できませんでした ({e})", "{name}: cannot check its state ({e})")),
+            }
+        }
+    }
+    let name = tl("暗号化ボリュームの休止状態", "Hibernation on encrypted volumes");
+    let c = if bad.is_empty() {
+        let detail = match checked.len() {
+            0 => tl("ほかに BitLocker のボリュームはありません", "no other BitLocker volume").to_string(),
+            k => tr!("BitLocker のボリューム {k} 個を確認しました。休止中の Windows はありません", "{k} BitLocker volume(s) checked: no hibernated Windows on them"),
+        };
+        Check::new("preos_encrypted", Status::Ok, name, detail)
+    } else {
+        Check::new(
+            "preos_encrypted",
+            Status::Fail,
+            name,
+            tr!(
+                "起動時実行 (BitLocker ドライバーなし) は暗号化ボリュームを読めないため、休止中の Windows がないことを予約時に確かめます: {}",
+                "PreOS (no BitLocker driver) cannot read an encrypted volume, so reserving checks each for a hibernated Windows: {}",
+                bad.join("; ")
+            ),
+        )
+        .fix(tl(
+            "ロックを解除するか (manage-bde -unlock <ドライブ> -RecoveryPassword <回復キー>)、休止中の Windows を起動して完全にシャットダウンするか (shutdown /s /t 0)、そのディスクを取り外してから予約し直してください",
+            "unlock it (manage-bde -unlock <drive> -RecoveryPassword <recovery key>), start the hibernated Windows and shut it down fully (shutdown /s /t 0), or detach that disk, then reserve again",
+        ))
+    };
+    (c, checked)
 }
 
 /// #99, while reserving: PreOS refuses to write under a hibernated Windows, but
@@ -7695,7 +7801,7 @@ fn preos_hiber_checks() -> Vec<alloc::Check> {
     } else {
         Check::new("preos_hibernation", Status::Ok, name, tl("休止状態は無効です", "hibernation is off"))
     };
-    vec![c]
+    vec![c, preos_encrypted_scan().0]
 }
 
 fn preos_reserve_inner(
@@ -8930,7 +9036,17 @@ fn preos_cancel() -> Result<(), String> {
 /// same staged image again so the next restart resumes the journal.
 fn preos_rearm() -> Result<(), String> {
     let mut st = load_state()?.ok_or("no PreOS queue to rearm")?;
+    // #99: hibernation and the encrypted volumes are checked as when reserving,
+    // and windows.txt is written afresh — PreOS goes by this Windows' state now,
+    // not the reservation's (hibernation turned on since an encrypted C: was
+    // reserved refuses here; a volume unlocked since passes)
+    preos_gate(&preos_hiber_checks())?;
+    let wref = preos_windows_ref()?;
     let (dir, d, p) = mount_queue(&st)?;
+    if let Err(e) = write_journal(&dir.join(preos::WINDOWS_FILE), &wref) {
+        unmount_queue(d, p);
+        return Err(e);
+    }
     let (queue, _j, result) = read_queue_dir(&dir);
     let journal = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
     // a failed run that left a move in flight is re-armed too (--cancel refuses
@@ -9048,7 +9164,7 @@ fn preos_run_inner() -> Result<(), String> {
     // so a refusal would come back on every boot, and the boot that pinned
     // passed this check — no Windows starts from a half-moved C: since
     let (hiber_refusal, hiber_seen) = preos_hibernation(&roots, &dir);
-    let pinned = dir.join(preos::PIN_FILE).exists();
+    let pinned = preos_pin_holds(&dir);
     if let Some(msg) = &hiber_refusal
         && !pinned
     {
@@ -9143,9 +9259,9 @@ fn preos_hibernation(roots: &[(win::Volume, String)], dir: &Path) -> (Option<Str
             preos::Hiber::Unreadable(e)
         }
     };
-    let wref = std::fs::read_to_string(dir.join(preos::WINDOWS_FILE)).ok().and_then(|t| preos::parse_windows_ref(&t));
+    let wref = std::fs::read_to_string(dir.join(preos::WINDOWS_FILE)).ok().and_then(|t| preos::WindowsRef::parse(&t));
     // (disk number, partition number, byte offset) of the system partition
-    let at = wref.and_then(|(dg, pg, _)| find_part(&dg, &pg).ok().flatten());
+    let at = wref.as_ref().and_then(|w| find_part(&w.disk, &w.part).ok().flatten());
     let mut system = None;
     let mut others = Vec::new();
     for (v, root) in roots {
@@ -9156,10 +9272,11 @@ fn preos_hibernation(roots: &[(win::Volume, String)], dir: &Path) -> (Option<Str
             others.push((root.clone(), h));
         }
     }
-    let system = system.unwrap_or_else(|| match (wref, at) {
+    let system = system.unwrap_or_else(|| match (&wref, at) {
         (None, _) => preos::SystemVol::Unknown,
         (Some(_), None) => preos::SystemVol::Missing,
-        (Some((_, pg, hiberfil)), Some((d, _, off))) => {
+        (Some(w), Some((d, _, off))) => {
+            let (pg, hiberfil) = (w.part, w.hiberfil);
             // attached but not mounted here: encrypted (the image has no
             // BitLocker driver), mid-move, or neither — fail closed on a read error
             let Ok(disk) = Disk::open(d, false) else { return preos::SystemVol::Unmounted };
@@ -9173,8 +9290,30 @@ fn preos_hibernation(roots: &[(win::Volume, String)], dir: &Path) -> (Option<Str
             }
         }
     });
+    // the BitLocker side: this image mounts no encrypted volume, so each one must
+    // be the system partition (its rule above) or one the host checked while
+    // reserving. A drive that cannot be opened or read holds nothing a write
+    // here reaches
+    let mut found = Vec::new();
+    for n in 0..64 {
+        let Ok(Some(d)) = Disk::open_if_exists(n) else { continue };
+        let Ok(l) = d.full_layout() else { continue };
+        for p in &l.parts {
+            let mut b = [0u8; 512];
+            found.push(preos::Found {
+                name: format!("disk {n} #{}", p.number),
+                ids: (l.style as i32 == PARTITION_STYLE_GPT).then_some((l.disk_guid, p.id)),
+                encrypted: Dev::read_at(&d, p.start, &mut b).map_or(true, |_| bitlocker::is_encrypted(&b)),
+            });
+        }
+    }
+    let unchecked = preos::unchecked_encrypted(wref.as_ref(), &found);
+    let encrypted = found.iter().filter(|f| f.encrypted).count();
+    if encrypted > 0 {
+        seen.push(format!("{encrypted} encrypted partition(s), unchecked: {}", if unchecked.is_empty() { "none".into() } else { unchecked.join(", ") }));
+    }
     let account = format!("system {system:?}{}{}", if seen.is_empty() { "" } else { "; " }, seen.join(", "));
-    (preos::hibernation_refusal(&system, &others), account)
+    (preos::hibernation_refusal(&system, &others, &unchecked), account)
 }
 
 /// The run is ok and unqueued, so nothing can boot or re-arm the staged image any more:
@@ -9275,6 +9414,18 @@ fn preos_pin(dir: &Path, entry: &str) {
             preos_log(dir, &format!("could not pin the boot default: {e}"));
         }
     }
+}
+
+/// Whether the pin is in effect, not just recorded: {bootmgr}'s default is the entry
+/// this boot came from. default.txt alone proves nothing — an unpin cut off after the
+/// default was restored leaves it, and so does a rearm that could not read the default.
+/// Anything unknown is "not pinned" (#99: the pin is what waives the hibernation check).
+fn preos_pin_holds(dir: &Path) -> bool {
+    dir.join(preos::PIN_FILE).exists()
+        && matches!(
+            (win::bcd_self_entry(preos::BCD_DESC), win::bcd_default()),
+            (Ok(e), Ok(Some(d))) if d.eq_ignore_ascii_case(&e)
+        )
 }
 
 /// Put the boot default `preos_pin` saved back (spec/PreOS.tla Unpin). The file goes

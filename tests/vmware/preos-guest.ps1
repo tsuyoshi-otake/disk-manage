@@ -6,15 +6,15 @@
 # queue-run-1 -> restart -> [PreOS runs the queued move] -> queue-run-2 -> off
 # crash-1     -> restart -> [host powers the VM off mid-PreOS]
 # crash-2     -> [PreOS re-armed itself and finished] -> off, or --rearm -> restart -> crash-3 -> off
-# bootlimit-1 -> restart -> [host powers off 3 PreOS boots] -> bootlimit-2 -> --rearm -> restart
-#             -> [PreOS finishes] -> bootlimit-3 -> off
+# bootlimit-1 -> off -> [host powers on, then off on 3 PreOS boots] -> bootlimit-2 -> --rearm
+#             -> restart -> [PreOS finishes] -> bootlimit-3 -> off
 # cancel-1    -> off
 # calloc-1    -> refused composite that must move the live WinRE; create StagE/StagF in the
 #                free tail, queue `allocate --from StagF --to Data --preos` -> restart
 #             -> [PreOS runs Shrink+Move+Move+Extend] -> calloc-2 (geometry + files) -> off
 # cmove-1     -> shrink C:, queue C: +256MiB -> restart -> [PreOS moves C:] -> cmove-2 -> off
-# cfall-1     -> as cmove-1 -> restart -> [host powers off 3 PreOS boots mid-copy; the pinned
-#                boot default brings a 4th] -> cfall-2 (as cmove-2 + default given back) -> off
+# cfall-1     -> as cmove-1 -> off -> [host powers on, then off on 3 PreOS boots mid-copy; the
+#                pinned boot default brings a 4th] -> cfall-2 (as cmove-2 + default given back) -> off
 # bde-1       -> encrypt Data, refused moves, resize encrypted, locked refusal, decrypt -> off
 # bdemove-1   -> encrypt Data, online move refused, queue +256MiB --preos -> restart -> [PreOS] -> bdemove-2 -> off
 # bdec-1      -> encrypt C:, shrink it, move refused while protected, suspend, queue C: +256MiB -> restart
@@ -23,7 +23,9 @@
 # hiber-1     -> (#99) hibernation off, fake C:\hiberfil.sys (HIBR), queue Data +256MiB -> restart
 #             -> [PreOS refuses, writes nothing] -> hiber-2 (nothing changed) -> fake D:\hiberfil.sys
 #                instead, --rearm -> restart -> [refused again] -> hiber-3 (nothing changed), drop it,
-#                --rearm -> restart -> [PreOS moves Data] -> hiber-4 (moved), hibernation + fast
+#                --rearm, make a BitLocker partition at the disk's end -> restart -> [refused: not
+#                checked] -> hiber-3b (nothing changed), --rearm refused while it is locked, unlock,
+#                --rearm -> restart -> [PreOS moves Data] -> hiber-4 (moved, partition removed), hibernation + fast
 #                startup on, queue Data +256MiB, `shutdown /s /hybrid` -> [host powers on: Windows
 #                resumes, or PreOS refuses first] -> hiber-5 (via the resume tasks: nothing changed,
 #                --rearm if the boot was spent) -> restart -> [PreOS moves Data] -> hiber-6 (moved),
@@ -64,6 +66,11 @@ function Off {
     exit
 }
 function Restart { Say 'restart for PreOS'; shutdown.exe /r /f /t 0; exit }
+# bootlimit/cfall: off instead of a restart, and the host powers the VM on again, so
+# its I/O counters start in PreOS (a restart's count began in Windows, whose shut
+# down could pass both gates: the first power loss then hit Windows). /s without
+# /hybrid is a full shut down, and the bootsequence holds as across a restart
+function OffForPreos { Say 'power off for PreOS'; if ($com) { $com.Close() }; shutdown.exe /s /f /t 0; exit }
 function Pm {
     # partmove writes progress on stderr; capture both
     $o = & $pm @args 2>&1
@@ -86,6 +93,12 @@ function DataPart {
 # DataPart with room behind it to move right: each pass moves Data right (+512M,
 # +256M, ...), so once the tail runs out it slides back online over the gap in front
 function RoomyDataPart {
+    # a move an earlier run left unfinished (a Finish write refused, #103) blocks every
+    # new one: finish it first
+    if (Test-Path "$dir\partmove.journal") {
+        Say 'resuming the move journal an earlier run left'
+        Pm resume --journal "$dir\partmove.journal" --apply --yes --allow-system-disk | Out-Null
+    }
     $dp = DataPart
     $tail = (Get-Disk -Number $dp.Disk).Size - $dp.Part.Offset - $dp.Part.Size
     if ($tail -ge 1GB) { return $dp }
@@ -237,6 +250,37 @@ function FakeHiber([string]$root) {
     [Text.Encoding]::ASCII.GetBytes('HIBR').CopyTo($b, 0)
     [IO.File]::WriteAllBytes("$root\hiberfil.sys", $b)
     Say "wrote a fake hibernation image: $root\hiberfil.sys (HIBR)"
+}
+# a small BitLocker partition at the end of the system disk (behind the room the
+# queued Data +256MiB needs): its letter and recovery password go to bdex-*.txt
+function NewBdePart {
+    $d = Get-Disk | Select-Object -First 1
+    $size = 320MB
+    $off = [int64]([math]::Floor(($d.Size - $size - 2MB) / 1MB) * 1MB)
+    $p = New-Partition -DiskNumber $d.Number -Offset $off -Size $size -AssignDriveLetter
+    $x = "$($p.DriveLetter):"
+    Format-Volume -Partition $p -FileSystem NTFS -NewFileSystemLabel BdeX -Confirm:$false | Out-Null
+    $kp = Enable-BitLocker -MountPoint $x -EncryptionMethod XtsAes128 -UsedSpaceOnly -RecoveryPasswordProtector -WarningAction SilentlyContinue
+    $key = ($kp.KeyProtector | Where-Object KeyProtectorType -eq 'RecoveryPassword' | Select-Object -First 1).RecoveryPassword
+    if (-not $key) { Fail 'no recovery password for the BdeX partition' }
+    Set-Content -Encoding ascii "$dir\bdex-key.txt" $key
+    Set-Content -Encoding ascii "$dir\bdex-letter.txt" $x
+    Set-Content -Encoding ascii "$dir\bdex-offset.txt" $off
+    $t0 = Get-Date
+    while ((Get-BitLockerVolume -MountPoint $x).VolumeStatus -ne 'FullyEncrypted') {
+        if ((Get-Date) - $t0 -gt [timespan]::FromMinutes(15)) { Fail "$x not FullyEncrypted after 15 min" }
+        Start-Sleep 5
+    }
+    Say "made $x (BdeX) at $off, disk $($d.Number) #$($p.PartitionNumber), BitLocker, fully encrypted"
+}
+function RemoveBdePart {
+    $d = (Get-Disk | Select-Object -First 1).Number
+    $off = [int64](Get-Content "$dir\bdex-offset.txt")
+    $p = @(Get-Partition -DiskNumber $d | Where-Object Offset -eq $off)
+    if ($p.Count -ne 1) { Fail "cannot find the BdeX partition at $off to remove ($($p.Count) matches)" }
+    Remove-Partition -DiskNumber $d -PartitionNumber $p[0].PartitionNumber -Confirm:$false
+    Remove-Item -Force -ErrorAction SilentlyContinue "$dir\bdex-key.txt", "$dir\bdex-letter.txt", "$dir\bdex-offset.txt"
+    Say "removed the BdeX partition (#$($p[0].PartitionNumber))"
 }
 # the PreOS queue folder on the ESP as name/size/write-time lines: a boot that
 # refuses must write nothing there (#99)
@@ -459,7 +503,7 @@ switch ($mode) {
         Pm move $dp.Disk $dp.Part.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
 
         Set-Content -Encoding ascii "$dir\mode" 'bootlimit-2'
-        Restart
+        OffForPreos
     }
     'bootlimit-2' {
         $st = Status
@@ -635,7 +679,7 @@ switch ($mode) {
             Fail 'the PreOS image went onto C: (no room elsewhere)'
         }
         Set-Content -Encoding ascii "$dir\mode" ($mode -replace '-1$', '-2')
-        Restart
+        if ($mode -eq 'cfall-1') { OffForPreos } else { Restart }
     }
     { $_ -in 'cmove-2', 'cfall-2' } {
         # this boot itself is the main check: Windows came up from the moved C:
@@ -746,6 +790,14 @@ switch ($mode) {
         if ($v.VolumeStatus -ne 'FullyEncrypted' -or $v.LockStatus -ne 'Unlocked') { Fail "after resize: $($v.VolumeStatus) / $($v.LockStatus)" }
         Say 'PHASE bde-resize OK'
         Lock-BitLocker -MountPoint $q -ForceDismount | Out-Null
+        # PreOS moves an encrypted volume whole, but only a settled, unlocked one
+        $o = & $pm move $dp.Disk $num --by -16M --preos --allow-system-disk 2>&1
+        $rc = $LASTEXITCODE
+        Say ($o | Out-String -Width 160)
+        if ($rc -eq 0) { Fail 'the PreOS move of a locked volume was not refused' }
+        if ((Flat $o) -notmatch 'manage-bde -unlock') { Fail "locked PreOS move refused for another reason (exit $rc)" }
+        if ((Status) -notmatch 'no PreOS queue') { Fail 'the refused PreOS move queued something' }
+        Say 'PHASE bde-locked-preos-refused OK'
         $o = & $pm resize $dp.Disk $num --by -128M --apply --yes --allow-system-disk 2>&1
         $rc = $LASTEXITCODE
         Say ($o | Out-String -Width 160)
@@ -985,6 +1037,30 @@ switch ($mode) {
         CheckNotRun "after the boot that found $($dp.Part.DriveLetter):\hiberfil.sys"
         Say 'PHASE hiber-refused-other OK'
         Pm preos --rearm
+        # then a BitLocker volume made after that rearm checked the disks: PreOS
+        # cannot read it, windows.txt does not list it, so it refuses as well
+        NewBdePart
+        SaveQueueFiles
+        Set-Content -Encoding ascii "$dir\mode" 'hiber-3b'
+        Restart
+    }
+    'hiber-3b' {
+        CheckNotRun 'after the boot that found an unchecked BitLocker partition'
+        Say 'PHASE hiber-refused-unchecked OK'
+        # locked (no auto-unlock without an encrypted C:), it cannot be checked:
+        # --rearm checks again and refuses, arming nothing
+        $x = "$(Get-Content "$dir\bdex-letter.txt")".Trim()
+        if ((Get-BitLockerVolume -MountPoint $x).LockStatus -ne 'Locked') { Lock-BitLocker -MountPoint $x -ForceDismount | Out-Null }
+        $o = & $pm preos --rearm 2>&1
+        $rc = $LASTEXITCODE
+        Say ($o | Out-String -Width 160)
+        if ($rc -eq 0) { Fail '--rearm with a locked BitLocker partition was not refused' }
+        if ((Flat $o) -notmatch 'manage-bde -unlock') { Fail "--rearm refused for another reason (exit $rc)" }
+        if ((& bcdedit.exe /enum '{bootmgr}' | Out-String) -match 'bootsequence') { Fail 'the refused --rearm armed a boot' }
+        Say 'PHASE hiber-rearm-locked-refused OK'
+        # unlocked, --rearm checks it and lists it: the run goes ahead
+        Unlock-BitLocker -MountPoint $x -RecoveryPassword "$(Get-Content "$dir\bdex-key.txt")".Trim() | Out-Null
+        Pm preos --rearm
         Set-Content -Encoding ascii "$dir\mode" 'hiber-4'
         Restart
     }
@@ -996,7 +1072,9 @@ switch ($mode) {
         CheckMoved ([int64](Get-Content "$dir\moved-offset.txt")) 268435456 'after the refusals and --rearm'
         $hl = HiberLine $st
         if ($hl -notmatch 'system Mounted') { Fail "PreOS did not find the reserving Windows' volume: $hl" }
+        if ($hl -notmatch 'unchecked: none') { Fail "PreOS did not account for the checked BitLocker partition: $hl" }
         Say 'PHASE hiber-rearm OK'
+        RemoveBdePart
         # then the real thing: fast startup on, a move reserved, and a shut down
         $null = & powercfg.exe /h on
         if (-not (Test-Path C:\hiberfil.sys)) {

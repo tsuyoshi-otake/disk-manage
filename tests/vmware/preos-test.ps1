@@ -50,7 +50,10 @@
 #              hibernation off, then one on Data: each restart into PreOS must refuse and write
 #              nothing (queue folder, Data and its files as they were, nothing armed), `preos
 #              --status` reads the boot as spent, and --rearm runs the move once the image is
-#              gone. Then the real thing: fast startup on, a move reserved, `shutdown /s /hybrid`;
+#              gone. A BitLocker partition made after the last --rearm refuses the same way
+#              (windows.txt does not list it); while it is locked --rearm itself refuses, and
+#              once it is unlocked --rearm lists it and the run goes ahead.
+#              Then the real thing: fast startup on, a move reserved, `shutdown /s /hybrid`;
 #              the HOST powers the VM back on, Windows resumes (or PreOS refuses first) with the
 #              disk untouched, and a restart runs the move - the resumed hiberfil.sys must not
 #              read as an image. The guest logs which way bootmgr went and the raw headers.
@@ -72,8 +75,8 @@ param(
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
     [int]$KillAfterSec = 45,
     # bootlimit/cfall: a PreOS boot first reads its whole image (~800 MB) into a ramdisk;
-    # once the VM process has read -KillReadGateMB since the restart for PreOS / since
-    # power-on, power off as soon as it has written -KillWriteMB more: PreOS is copying.
+    # once the VM process has read -KillReadGateMB since power-on, power off as soon as
+    # it has written -KillWriteMB more: PreOS is copying.
     # VMware's write counter trails the guest 2-3x (200 MB counted = ~600 MB copied), and
     # the whole copy is only ~1.6 GB, so three boots must each be cut early
     [int]$KillReadGateMB = 500,
@@ -396,11 +399,11 @@ Add-Type -Namespace PreosTest -Name Io -MemberDefinition @'
 public static extern bool GetProcessIoCounters(IntPtr h, out IO_COUNTERS c);
 '@
 $script:vmProc = $null; $script:vmGone = 0
+function Vm-Procs { @(Get-CimInstance Win32_Process -Filter "Name='vmware-vmx.exe'" | Where-Object { $_.CommandLine -like "*$vmx*" }) }
 # (bytes read, bytes written) of the vmx process, or $null while there is none
 function Vm-Io {
     if (-not $script:vmProc -or $script:vmProc.HasExited) {
-        $p = Get-CimInstance Win32_Process -Filter "Name='vmware-vmx.exe'" |
-            Where-Object { $_.CommandLine -like "*$vmx*" -and $_.ProcessId -ne $script:vmGone } | Select-Object -First 1
+        $p = Vm-Procs | Where-Object { $_.ProcessId -ne $script:vmGone } | Select-Object -First 1
         $script:vmProc = if ($p) { Get-Process -Id $p.ProcessId -ErrorAction SilentlyContinue } else { $null }
         if (-not $script:vmProc) { return $null }
     }
@@ -409,8 +412,11 @@ function Vm-Io {
     , @([int64]$c.ReadBytes, [int64]$c.WriteBytes)
 }
 
-# $copyKills: instead, after $killAfterLine power off once PreOS has loaded its image
-# (-KillReadGateMB read) and then written -KillWriteMB, on that many PreOS boots in a row.
+# $copyKills: instead, after $killAfterLine wait for the guest to power itself off, power
+# it on, and power off once PreOS has loaded its image (-KillReadGateMB read) and then
+# written -KillWriteMB, on that many PreOS boots in a row. Counting from a fresh VM
+# process keeps Windows out of it: a restart's shut down (Defender reading the new image?)
+# once passed both gates, so the first power loss hit Windows and the third boot finished.
 # $minutes: a shorter limit than -TimeoutMin for this start
 function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int]$copyKills = 0, [int]$minutes = 0) {
     $limit = if ($minutes) { $minutes } else { $TimeoutMin }
@@ -420,7 +426,7 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
     Assert-HostMemory ($MemMB + 2048)
     $t0 = Get-Date
     Exec $vmrun -T ws start $vmx nogui
-    $seen = 0; $armed = $false; $killed = 0; $lowMB = [int]::MaxValue; $memAt = $t0
+    $seen = 0; $armed = $false; $cycle = $false; $killed = 0; $lowMB = [int]::MaxValue; $memAt = $t0
     do {
         # PreOS copies ~300 MB/s: a coarse poll overshoots a whole boot's share
         if ($copyKills) { Start-Sleep -Milliseconds 200 } else { Start-Sleep 5 }
@@ -436,9 +442,8 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
             $new | ForEach-Object { Write-Host "  guest | $_" }
             $seen = $lines.Count
             if ($copyKills -and -not $armed -and ($lines | Select-String -Quiet -SimpleMatch $killAfterLine)) {
-                $armed = $true; $gated = $false
-                $rbase = (Vm-Io)[0]
-                Write-Host "  host  | marker seen; waiting for PreOS to read its image ($KillReadGateMB MB), then $KillWriteMB MB of writes"
+                $armed = $true; $cycle = $true; $gated = $false
+                Write-Host "  host  | marker seen; once the guest is off, power on and wait for PreOS to read its image ($KillReadGateMB MB), then $KillWriteMB MB of writes"
             } elseif ($killAfterLine -and -not $armed -and ($lines | Select-String -Quiet -SimpleMatch $killAfterLine)) {
                 $armed = $true
                 Write-Host "  host  | marker seen; hard power-off in $KillAfterSec s (the power-loss test)"
@@ -450,7 +455,19 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
                     Exec $vmrun -T ws start $vmx nogui
                 }
             }
-            $io = if ($copyKills -and $armed -and $killed -lt $copyKills) { Vm-Io } else { $null }
+            if ($cycle -and -not (Test-Running)) {
+                # the old process can outlive `vmrun list` by a moment; its counters must not be read
+                $w = Get-Date
+                while ((Vm-Procs).Count) {
+                    if ((Get-Date) - $w -gt [timespan]::FromSeconds(60)) { throw 'the powered-off VM process did not exit' }
+                    Start-Sleep 1
+                }
+                $script:vmProc = $null; $script:vmGone = 0
+                Exec $vmrun -T ws start $vmx nogui
+                Write-Host '  host  | the guest is off; powered on again (into PreOS)'
+                $cycle = $false; $rbase = 0
+            }
+            $io = if ($copyKills -and $armed -and -not $cycle -and $killed -lt $copyKills) { Vm-Io } else { $null }
             if ($io -and -not $gated -and $io[0] - $rbase -gt $KillReadGateMB * 1MB) {
                 $gated = $true; $wbase = $io[1]
                 Write-Host ("  host  | {0:N0} MB read: the image is loading; counting writes" -f (($io[0] - $rbase) / 1MB))
@@ -469,7 +486,7 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
             & $vmrun -T ws stop $vmx hard
             throw "VM still running after $limit minutes"
         }
-    } while (($script:vmProc -and -not $script:vmProc.HasExited) -or (Test-Running))
+    } while ($cycle -or ($script:vmProc -and -not $script:vmProc.HasExited) -or (Test-Running))
     if (Test-Path $log) { Get-Content $log | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" } }
     Write-Host ("VM powered off after {0:N0} min (host RAM free, lowest: {1} MB)" -f ((Get-Date) - $t0).TotalMinutes, $lowMB)
     if (-not ((Test-Path $log) -and (Select-String -Quiet -SimpleMatch $expect $log))) { throw "the guest did not report '$expect' (see $log)" }
@@ -489,7 +506,7 @@ if (Has 'all', 'crash') {
 }
 if (Has 'all', 'bootlimit') {
     Write-Vmx 'serial-preos-bootlimit.log'
-    Start-Vm 'serial-preos-bootlimit.log' 'PHASE boot-limit-resume OK' 'restart for PreOS' 3
+    Start-Vm 'serial-preos-bootlimit.log' 'PHASE boot-limit-resume OK' 'power off for PreOS' 3
 }
 if (Has 'all', 'cancel') {
     Write-Vmx 'serial-preos-cancel.log'
@@ -505,7 +522,7 @@ if (Has 'all', 'cmove') {
 }
 if (Has 'all', 'cfall') {
     Write-Vmx 'serial-preos-cfall.log'
-    Start-Vm 'serial-preos-cfall.log' 'PHASE cfall OK' 'restart for PreOS' 3
+    Start-Vm 'serial-preos-cfall.log' 'PHASE cfall OK' 'power off for PreOS' 3
 }
 if (Has 'all', 'bde') {
     Write-Vmx 'serial-preos-bde.log'
