@@ -368,7 +368,8 @@ fn list_entries(v: &[u8], num: u64) -> Result<Vec<ListEntry>, String> {
     let mut pos = 0usize;
     while pos < v.len() {
         let len = le(v, pos + 4, 2).ok_or_else(|| format!("record {num}: attribute list entry past its end"))? as usize;
-        if len < 0x1A || pos + len > v.len() {
+        // entries are quadword aligned
+        if len < 0x1A || !len.is_multiple_of(8) || pos + len > v.len() {
             return Err(format!("record {num}: attribute list entry of length {len}"));
         }
         let e = &v[pos..pos + len];
@@ -387,6 +388,21 @@ fn list_entries(v: &[u8], num: u64) -> Result<Vec<ListEntry>, String> {
             instance: le(e, 0x18, 2).unwrap() as u16,
         });
         pos += len;
+    }
+    // sorted by type, a name's VCNs never descending, and no entry twice.
+    // (type, name, VCN) alone repeats legitimately: each hard link is its own
+    // $FILE_NAME at VCN 0, told apart by record and instance
+    for w in out.windows(2) {
+        let (a, b) = (&w[0], &w[1]);
+        let same = a.ty == b.ty && a.name == b.name;
+        if b.ty < a.ty || (same && b.lowest_vcn < a.lowest_vcn) {
+            return Err(format!("record {num}: attribute list entries out of order (0x{:x} at VCN {} after 0x{:x} at VCN {})", b.ty, b.lowest_vcn, a.ty, a.lowest_vcn));
+        }
+    }
+    let mut keys: Vec<_> = out.iter().map(|e| (e.ty, &e.name, e.lowest_vcn, e.rec, e.instance)).collect();
+    keys.sort_unstable();
+    if let Some(w) = keys.windows(2).find(|w| w[0] == w[1]) {
+        return Err(format!("record {num}: attribute list names 0x{:x} at VCN {} in record {} twice", w[0].0, w[0].2, w[0].3));
     }
     Ok(out)
 }
@@ -491,6 +507,11 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
         mft_runs.extend(runs);
         mft_end = end;
     }
+    // the MFT is never sparse: a hole would let a damaged size make the walk
+    // scan billions of zero records. Without one, every record is on disk
+    if mft_runs.iter().any(|r| r.lcn.is_none()) {
+        return Err("$MFT's $DATA has a hole".into());
+    }
     let (_, data_size, init) = mft_sizes;
     if !data_size.is_multiple_of(rs) || mft_end * cs < data_size || init > data_size {
         return Err(format!("$MFT's sizes do not fit its runs (data {data_size}, initialized {init}, {mft_end} clusters mapped)"));
@@ -553,8 +574,10 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
                 match fixup(rec, b"FILE") {
                     Ok(true) => le(rec, 0x16, 2).unwrap() as u16 & REC_IN_USE != 0,
                     Ok(false) => false,
-                    // a torn record nobody uses is no one's business
-                    Err(e) if marked => return Err(format!("record {num}: {e}")),
+                    // a torn record nobody uses is no one's business — unless
+                    // its header still says in use: the header and the bitmap
+                    // disagree, and its contents are unknown
+                    Err(e) if marked || le(rec, 0x16, 2).unwrap() as u16 & REC_IN_USE != 0 => return Err(format!("record {num}: {e}")),
                     Err(_) => false,
                 }
             } else {
@@ -603,6 +626,9 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
                     (Body::Resident(v), AT_VOLUME_INFORMATION) if num == VOLUME => {
                         if v.len() < 0x0C {
                             return Err("$Volume: short $VOLUME_INFORMATION".into());
+                        }
+                        if volume_info.is_some() {
+                            return Err("$Volume holds two $VOLUME_INFORMATION attributes".into());
                         }
                         volume_info = Some((v[8], v[9], le(v, 0x0A, 2).unwrap() as u16));
                     }
@@ -891,9 +917,15 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
             }
         }
         for e in r.list.iter().filter(|e| e.rec == r.num && e.seq != r.seq) {
+            if p.len() >= PROBLEM_LIMIT {
+                break;
+            }
             p.push(format!("record {} lists itself with sequence {}, it has {}", r.num, e.seq, r.seq));
         }
         for e in r.list.iter().filter(|e| e.rec != r.num) {
+            if p.len() >= PROBLEM_LIMIT {
+                break;
+            }
             match by_num(e.rec) {
                 Some(x) if x.base == r.num && x.seq == e.seq && x.base_seq == r.seq => {
                     let nonres = map.segments.iter().any(|s| s.rec == e.rec && s.ty == e.ty && s.name == e.name);
@@ -1552,6 +1584,15 @@ mod tests {
         let at = (900 * 512 + (24 - 20) * 1024) as usize + 0x20; // the MFT's second run holds records 20..
         selfref[at..at + 8].copy_from_slice(&(24u64 | 1 << 48).to_le_bytes());
         assert!(read_map(&mut reader(&selfref, 512), 512).is_err_and(|e| e.contains("names itself")));
+        // an attribute list out of order, repeated or unaligned is refused
+        let e = |ty, vcn| list_entry(ty, &[], vcn, 30);
+        assert!(list_entries(&[e(AT_DATA, 0), e(AT_DATA, 4)].concat(), 24).is_ok());
+        assert!(list_entries(&[e(AT_DATA, 0), e(AT_DATA, 0)].concat(), 24).is_err(), "a repeated entry");
+        assert!(list_entries(&[e(AT_DATA, 4), e(AT_DATA, 0)].concat(), 24).is_err(), "VCNs descending");
+        assert!(list_entries(&[e(AT_DATA, 0), e(AT_FILE_NAME, 0)].concat(), 24).is_err(), "types descending");
+        let mut odd = e(AT_DATA, 0);
+        odd[4] = 0x1C;
+        assert!(list_entries(&odd[..0x1C], 24).is_err(), "an unaligned entry");
         // the same hole without the sparse flag is lost data
         let mut plain = m.clone();
         plain.segments.iter_mut().filter(|s| s.base == 24).for_each(|s| s.flags = 0);
