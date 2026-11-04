@@ -56,6 +56,7 @@ $expect = [ordered]@{
     BugShrinkStaleImage  = 'NtfsShrink', 'MountableIsWhole'  # images from the plan's snapshot: the 2nd write of r undoes the 1st
     BugShrinkNoMirror    = 'NtfsShrink', 'MountableIsWhole'  # $MFT's base record rewritten without its $MFTMirr copy
     BugShrinkBackupEarly = 'NtfsShrink', 'NoLoss'            # the new backup boot sector lands on data not yet moved
+    BugShrinkBackupStale = 'NtfsShrink', 'MountableIsWhole'  # the backup copied from the primary before its new size
     BugShrinkDoneEarly   = 'NtfsShrink', 'MountableIsWhole'  # done journaled before $Bitmap follows, no re-walk
 }
 $known = Get-ChildItem $PSScriptRoot -Filter *.cfg | ForEach-Object BaseName
