@@ -227,7 +227,10 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     must be unlocked with no hibernation image, on a GPT disk; one masked by
     an in-flight PreOS move stays listed) and `preos_other_hiber` (the same
     scan reads every plain volume's hiberfil.sys: an image or an unreadable
-    one fails before the reservation writes or shrinks anything; a disk that
+    one fails before the reservation writes or shrinks anything, and so does
+    an NTFS partition with no volume surfaced; an encrypted volume holding
+    `\Windows\System32\ntoskrnl.exe` is never vouched for — a check now
+    cannot outlast a later boot + hibernate PreOS cannot see; a disk that
     cannot be opened or listed fails `preos_encrypted`, an empty card-reader
     slot — `win::no_media` — is skipped). `--rearm` re-runs all three and rewrites
     windows.txt. Before its first

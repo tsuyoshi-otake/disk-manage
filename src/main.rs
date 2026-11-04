@@ -7700,7 +7700,8 @@ fn preos_encrypted_scan() -> (alloc::Check, alloc::Check, Vec<(guid::Guid, guid:
             let mut b = [0u8; 512];
             let read = Dev::read_at(&d, p.start, &mut b);
             let gpt = l.style as i32 == PARTITION_STYLE_GPT;
-            let dev = win::volume_at(n, p.start).ok().flatten();
+            let at = win::volume_at(n, p.start);
+            let dev = at.as_ref().ok().cloned().flatten();
             let name = match dev.as_deref().and_then(|v| win::volume_letters(v).into_iter().next()) {
                 Some(letter) => format!("{letter} (disk {n} #{})", p.number),
                 None => format!("disk {n} #{}", p.number),
@@ -7714,16 +7715,26 @@ fn preos_encrypted_scan() -> (alloc::Check, alloc::Check, Vec<(guid::Guid, guid:
                     continue;
                 }
                 if !bitlocker::is_encrypted(&b) {
-                    // a plain volume: PreOS reads its hiberfil.sys at boot as well
-                    if let Some(v) = dev.as_deref() {
-                        match win::hiberfil_header(v) {
+                    // a plain volume: PreOS reads its hiberfil.sys at boot as well.
+                    // Windows only runs from NTFS, so an NTFS partition with no
+                    // volume to read it through (an offline disk) is unverified;
+                    // MSR, a FAT ESP or a masked boot sector cannot hold one
+                    let ntfs = &b[3..11] == b"NTFS    ";
+                    match (&at, dev.as_deref()) {
+                        (Err(e), _) if ntfs => plain_bad.push(tr!("{name}: ボリュームを確認できません ({e})", "{name}: cannot find its volume ({e})")),
+                        (_, None) if ntfs => plain_bad.push(tr!(
+                            "{name}: NTFS ですがボリュームとして見えていない (オフラインのディスク?) ため、hiberfil.sys を読めません",
+                            "{name}: NTFS with no volume surfaced (an offline disk?), so its hiberfil.sys cannot be read"
+                        )),
+                        (_, Some(v)) => match win::hiberfil_header(v) {
                             Ok(Some(sig)) if preos::hiber_image(&sig) => plain_bad.push(tr!(
                                 "{name} の hiberfil.sys に休止イメージがあります (その Windows は休止中です)",
                                 "{name}: its hiberfil.sys holds a hibernation image (that Windows is hibernated)"
                             )),
                             Ok(_) => {}
                             Err(e) => plain_bad.push(tr!("{name}: hiberfil.sys を読めません ({e})", "{name}: cannot read its hiberfil.sys ({e})")),
-                        }
+                        },
+                        _ => {}
                     }
                     continue;
                 }
@@ -7743,6 +7754,13 @@ fn preos_encrypted_scan() -> (alloc::Check, alloc::Check, Vec<(guid::Guid, guid:
             let state = dev.as_deref().ok_or_else(|| tl("ボリュームがありません", "no volume").to_string()).and_then(|v| Ok((v, win::bde_state(v)?)));
             match state {
                 Ok((_, s)) if s.locked => bad.push(tr!("{name} はロックされています", "{name} is locked")),
+                // a check now cannot vouch for a Windows on it: it could be started
+                // from another boot entry and hibernated before PreOS runs, and
+                // PreOS cannot read it. Only data volumes are vouched for
+                Ok((v, _)) if Path::new(&format!("{v}\\Windows\\System32\\ntoskrnl.exe")).exists() => bad.push(tr!(
+                    "{name} には Windows がインストールされています。予約のあとで起動して休止しても、起動時実行からは見えません",
+                    "{name} holds a Windows installation: it could be started and hibernated after this check, and PreOS cannot see that"
+                )),
                 Ok((v, _)) => match win::hiberfil_header(v) {
                     Ok(Some(sig)) if preos::hiber_image(&sig) => bad.push(tr!(
                         "{name} の hiberfil.sys に休止イメージがあります (その Windows は休止中です)",
