@@ -186,6 +186,14 @@ struct MemDev {
     layout: RefCell<Layout>,
     fault: Fault,
     written: Cell<u64>,
+    /// [lo, hi) of a volume Windows mounted and nobody has locked: raw writes into it
+    /// fail as on Windows (ERROR_ACCESS_DENIED). Windows mounts a moved partition the
+    /// moment its entry points at an NTFS / BitLocker header — modelled as at once,
+    /// the race an online move lost in the VMware test (#103). Windows' state: it
+    /// outlives a crash of the tool.
+    mounted: Cell<Option<(u64, u64)>>,
+    /// writes refused that way
+    denied: Cell<u64>,
 }
 
 impl Dev for MemDev {
@@ -211,8 +219,14 @@ impl Dev for MemDev {
         if !crash || self.fault.coin() {
             let mut l = self.layout.borrow_mut();
             let p = l.parts.iter_mut().find(|p| p.id == *id).ok_or("no such partition")?;
+            let moved = p.start != start;
             p.start = start;
             p.ptype = ptype;
+            let d = self.data.borrow();
+            let hdr = &d[start as usize + 3..start as usize + 11];
+            if moved && (hdr == b"NTFS    " || hdr == bitlocker::FVE_SIGNATURE) {
+                self.mounted.set(Some((start, start + p.length)));
+            }
         }
         if crash { Err(CRASH.into()) } else { Ok(()) }
     }
@@ -233,6 +247,13 @@ impl Dev for MemDev {
         assert!(off.is_multiple_of(ss) && (buf.len() as u64).is_multiple_of(ss) && !buf.is_empty(), "unaligned write {off}+{}", buf.len());
         let (lo, hi) = self.geo.region();
         assert!(off >= lo && off + buf.len() as u64 <= hi, "write {off}+{} outside move region {lo}..{hi}", buf.len());
+        if let Some((vlo, vhi)) = self.mounted.get()
+            && off < vhi
+            && off + buf.len() as u64 > vlo
+        {
+            self.denied.set(self.denied.get() + 1);
+            return Err(format!("write at {off} failed (Win32 error 5)"));
+        }
         let crash = self.fault.tick();
         self.written.set(self.written.get() + buf.len() as u64);
         let mut d = self.data.borrow_mut();
@@ -246,7 +267,13 @@ impl Dev for MemDev {
         if crash { Err(CRASH.into()) } else { Ok(()) }
     }
 
-    fn lock_volume(&self, _start: u64, _len: u64) -> Result<(), String> {
+    fn lock_volume(&self, start: u64, len: u64) -> Result<(), String> {
+        if let Some((lo, hi)) = self.mounted.get()
+            && start < hi
+            && start + len > lo
+        {
+            self.mounted.set(None);
+        }
         Ok(())
     }
 }
@@ -368,6 +395,8 @@ impl World {
                 layout: RefCell::new(Layout { disk_guid: id(0), usable_start: 0, usable_end: g.disk_size(), parts: parts.clone() }),
                 fault,
                 written: Cell::new(0),
+                mounted: Cell::new(None),
+                denied: Cell::new(0),
             },
             journal: Rc::new(RefCell::new(None)),
             orig_disk: disk,
@@ -467,8 +496,8 @@ impl World {
         }
         // 3. MountableIsWhole: if Windows could mount it, it is complete where the GPT points.
         // The MOVING type does not stop a mount: an NTFS boot sector where the entry starts
-        // does, whatever the type (the backup boot sector is fixed only after the GPT
-        // moves: its OEM ID may still be masked, its hidden sectors stale)
+        // does, whatever the type (a left move by length - 1 fixes the backup boot sector
+        // only after the GPT moves: its OEM ID may still be masked, its hidden sectors stale)
         let p = self.part();
         assert!(p.start == g.old() || p.start == g.new(), "start {}", p.start);
         assert!(p.ptype == g.ptype || p.ptype == guid::MOVING);
@@ -1041,6 +1070,36 @@ fn done_off_a_piece_boundary_is_refused() {
     let r = engine::run(&w.dev, &mut store, j, None, &mut |_, _| {});
     assert!(r.unwrap_err().contains("boundary"));
     assert!(w.snapshot() == before, "a refused resume must not touch anything");
+}
+
+#[test]
+fn a_volume_mounted_as_soon_as_the_gpt_moves_does_not_stop_the_move() {
+    // #103: the online move in the VMware test (left by more than its length) lost
+    // the race to Windows mounting the moved volume: its last write, the backup boot
+    // sector after the GPT update, got ERROR_ACCESS_DENIED. Both boot sectors now go
+    // before the GPT; a left move by length - 1 (the backup must wait) locks the
+    // mounted volume and writes again. Crash at every operation too.
+    for (dist, right) in [(12, false), (8, false), (3, false), (7, false), (3, true), (12, true)] {
+        let g = Geo { ss: 512, len: 8, dist, right, max_chunk: 2, ntfs: true, ptype: guid::BASIC_DATA, seed: 7, sparse: None, extents: None, fve: false };
+        let w = World::new(&g);
+        w.attempt(None).unwrap_or_else(|e| panic!("dist {dist} right {right}: {e}"));
+        w.check();
+        assert!(w.done());
+        // only the backup that has to wait ever meets the mounted volume, once
+        let waits = !right && dist == g.len - 1;
+        assert_eq!(w.dev.denied.get(), u64::from(waits), "dist {dist} right {right}: writes into the mounted volume");
+        for budget in 0.. {
+            let w = World::new(&g);
+            let r = w.attempt(Some(budget));
+            w.check();
+            if r.is_ok() {
+                break;
+            }
+            w.attempt(None).unwrap_or_else(|e| panic!("dist {dist} right {right} budget {budget}: {e}"));
+            w.check();
+            assert!(w.done());
+        }
+    }
 }
 
 #[test]

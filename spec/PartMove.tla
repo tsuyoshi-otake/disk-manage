@@ -22,7 +22,8 @@ CONSTANTS PLen,       \* partition length in blocks
           MaxCrashes, \* bound on crashes so the model is finite and terminates
           Hide,       \* TRUE: retype the partition to MOVING before copying
           Mask,       \* TRUE: Hide also masks both boot sectors (mask_ntfs_boot)
-          BackupLast  \* TRUE: Finish unmasks the backup boot sector after the GPT moves
+          BackupFirst \* TRUE (the bug): Finish unmasks the backup before the GPT moves even
+                      \* where that is the sector the GPT entry still starts at
 
 Right   == New > Old
 Size    == (IF Old > New THEN Old ELSE New) + PLen
@@ -120,23 +121,26 @@ CopyDone == /\ pc = "read" /\ done = PLen
             /\ UNCHANGED <<disk, ptStart, ptType, jDone, done, buf, bOff, written, crashes>>
 
 \* finish_boot_sector (idempotent): unmask a copied boot sector at the destination.
-\* The primary goes before the GPT moves, the backup only after: the backup's slot
-\* New+PLen-1 can be the very sector the GPT still points at (a left move by PLen-1),
-\* and an NTFS boot sector there would let Windows mount the moved-away source.
+\* Both go before the GPT moves: once it points at New, Windows may mount the volume
+\* there at any moment and then refuses raw writes into it (#103; not modelled — a
+\* refused write is a stop + resume, which Crash covers). The exception is a backup
+\* whose slot New+PLen-1 is the very sector the GPT still points at (a left move by
+\* PLen-1): an NTFS boot sector there would let Windows mount the moved-away source,
+\* so that one waits until after the GPT moves.
 UnmaskBlock(k) == disk' = [disk EXCEPT ![New + k] = IF @ = M(k) THEN V(k) ELSE @]
+BackupEarly == BackupFirst \/ New + PLen - 1 # Old
 
 UnmaskPrimary == /\ pc = "finish" /\ UnmaskBlock(0)
-                 /\ pc' = IF BackupLast THEN "settable" ELSE "early"
+                 /\ pc' = IF BackupEarly THEN "early" ELSE "settable"
                  /\ UNCHANGED <<ptStart, ptType, jPhase, jDone, done, buf, bOff, written, crashes>>
 
-\* BackupLast = FALSE: the order before the fix, both boot sectors before the GPT
 EarlyBackup == /\ pc = "early" /\ UnmaskBlock(PLen - 1) /\ pc' = "settable"
                /\ UNCHANGED <<ptStart, ptType, jPhase, jDone, done, buf, bOff, written, crashes>>
 
 \* single IOCTL_DISK_SET_DRIVE_LAYOUT_EX: start and type change together
 SetTable == /\ pc = "settable"
             /\ ptStart' = New /\ ptType' = "orig"
-            /\ pc' = IF BackupLast THEN "backup" ELSE "cleanup"
+            /\ pc' = IF BackupEarly THEN "cleanup" ELSE "backup"
             /\ UNCHANGED <<disk, jPhase, jDone, done, buf, bOff, written, crashes>>
 
 UnmaskBackup == /\ pc = "backup" /\ UnmaskBlock(PLen - 1) /\ pc' = "cleanup"
