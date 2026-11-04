@@ -596,13 +596,23 @@ switch ($mode) {
         }
         # a C: ask slides the live WinRE's recovery partition: the queue cannot
         # carry the disable/enable bracket (no reagentc in PreOS) - refused
-        $cnum = (Get-Partition -DriveLetter C).PartitionNumber
-        Refused 'allocate --preos that must move the live WinRE' 'reagentc' allocate $d --from $dp.Part.PartitionNumber --to $cnum --size 512M --preos --apply --yes --allow-system-disk
+        # (an interrupted earlier phase can leave free space right after C:, which
+        # allocate takes first: ask for more than that so the recovery must slide)
+        $cp = Get-Partition -DriveLetter C
+        $cnum = $cp.PartitionNumber
+        $next = Get-Partition -DiskNumber $d | Where-Object { $_.Offset -gt $cp.Offset } | Sort-Object Offset | Select-Object -First 1
+        $cgap = [math]::Floor(($next.Offset - $cp.Offset - $cp.Size) / 1MB)
+        $ask = $cgap + 256
+        Say "$cgap MiB free right after C:: asking for ${ask} MiB"
+        Refused 'allocate --preos that must move the live WinRE' 'reagentc' allocate $d --from $dp.Part.PartitionNumber --to $cnum --size "${ask}M" --preos --apply --yes --allow-system-disk
         if ((Status) -notmatch 'no PreOS queue') { Fail 'the refused allocate left a queue' }
         # StagE between the target and the donor slides right; StagF (the donor)
         # shrinks online at reservation, then slides right into its own freed tail
-        Pm create $d --size 1200M --fs ntfs --label StagE --letter E --apply --yes --allow-system-disk | Out-Null
-        Pm create $d --size 1200M --fs ntfs --label StagF --letter F --apply --yes --allow-system-disk | Out-Null
+        # placed explicitly right behind Data: first-fit would take any hole an
+        # earlier phase left in front (cmove leaves one before C:)
+        $dend = [math]::Ceiling(($dp.Part.Offset + $dp.Part.Size) / 1MB)
+        Pm create $d --size 1200M --offset "${dend}M" --fs ntfs --label StagE --letter E --apply --yes --allow-system-disk | Out-Null
+        Pm create $d --size 1200M --offset "$($dend + 1200)M" --fs ntfs --label StagF --letter F --apply --yes --allow-system-disk | Out-Null
         if (-not ('PreosData' -as [type])) { Add-Type -Path "$dir\preos-data.cs" }
         foreach ($t in 'E', 'F') { foreach ($i in 1..2) { [IO.File]::WriteAllBytes("${t}:\stag$i.bin", [PreosData]::Make($i * 10 + [int][char]$t, 16MB)) } }
         $e = Get-Partition -DriveLetter E; $f = Get-Partition -DriveLetter F

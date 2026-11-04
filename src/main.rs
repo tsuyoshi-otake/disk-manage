@@ -7577,6 +7577,11 @@ fn preos_reserve_alloc(p: &alloc::Plan, disk: u32, l: &engine::Layout) -> Result
     // ranges cover the post-shrink ones, so what passes here passes again below;
     // validate waits for the post-shrink layout)
     preos_reserve_checks(&q, l, false)?;
+    // the plan's hibernation checks ran before the confirmation, which can wait
+    // indefinitely: a disk with a hibernated Windows attached meanwhile must
+    // stop the shrink, the first write (preos_windows_ref checks again later,
+    // but only after it)
+    preos_gate(&preos_hiber_checks())?;
     let mut l = l.clone();
     if let Some(alloc::Step::Shrink { num, part, new_len, from_len }) = q.steps.first().cloned() {
         println!(
@@ -7675,7 +7680,11 @@ fn preos_encrypted_scan() -> (alloc::Check, alloc::Check, Vec<(guid::Guid, guid:
     use alloc::{Check, Status};
     let sys = win::system_partition();
     let (mut checked, mut bad, mut plain_bad) = (Vec::new(), Vec::new(), Vec::new());
-    for n in 0..64 {
+    let disks = win::disk_numbers().unwrap_or_else(|e| {
+        bad.push(tr!("ディスクの一覧を取得できません ({e})", "cannot list the disks ({e})"));
+        Vec::new()
+    });
+    for n in disks {
         let d = match Disk::open_if_exists(n) {
             Ok(Some(d)) => d,
             Ok(None) => continue,
@@ -9359,7 +9368,11 @@ fn preos_hibernation(roots: &[(win::Volume, String)], dir: &Path, pinned: bool) 
     // reserving. A disk that is there but cannot be listed fails closed: a
     // hibernated Windows on it would go unseen
     let (mut found, mut uninventoried) = (Vec::new(), Vec::new());
-    for n in 0..64 {
+    let disks = win::disk_numbers().unwrap_or_else(|e| {
+        uninventoried.push(format!("the disk list (cannot list the disks: {e})"));
+        Vec::new()
+    });
+    for n in disks {
         let d = match Disk::open_if_exists(n) {
             Ok(Some(d)) => d,
             Ok(None) => continue,

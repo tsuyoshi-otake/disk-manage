@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, GENERIC_READ, GE
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, DeleteVolumeMountPointW, FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, FlushFileBuffers,
     GetDiskFreeSpaceExW, GetLogicalDrives, GetVolumeInformationW, GetVolumeNameForVolumeMountPointW, GetVolumePathNameW,
-    GetVolumePathNamesForVolumeNameW, MoveFileExW, ReadFile,
+    GetVolumePathNamesForVolumeNameW, MoveFileExW, QueryDosDeviceW, ReadFile,
     SetFilePointerEx, SetVolumeLabelW, SetVolumeMountPointW, WriteFile,
     FILE_BEGIN, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH, FILE_READ_ATTRIBUTES,
     FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, OPEN_EXISTING,
@@ -56,6 +56,31 @@ const ERROR_NOT_ALL_ASSIGNED: u32 = 1300;
 /// callers compare numbers: matching "error 234" as text would also match 2340-2349.
 fn err_code(e: &str) -> Option<u32> {
     e.strip_suffix(')')?.rsplit_once("Win32 error ")?.1.parse().ok()
+}
+
+/// Every disk number Windows has a `PhysicalDriveN` name for, in order — the
+/// whole set, not a probe up to a guessed ceiling (a safety inventory that
+/// stopped at 64 would miss disk 64 and up).
+pub fn disk_numbers() -> Result<Vec<u32>, String> {
+    let mut buf = vec![0u16; 1 << 16];
+    loop {
+        let n = unsafe { QueryDosDeviceW(null(), buf.as_mut_ptr(), buf.len() as u32) };
+        if n != 0 {
+            let mut out: Vec<u32> = buf[..n as usize]
+                .split(|c| *c == 0)
+                .filter_map(|s| String::from_utf16_lossy(s).strip_prefix("PhysicalDrive").and_then(|d| d.parse().ok()))
+                .collect();
+            out.sort_unstable();
+            out.dedup();
+            return Ok(out);
+        }
+        let e = last_err("QueryDosDeviceW");
+        // ERROR_INSUFFICIENT_BUFFER: the list grew past the buffer
+        if err_code(&e) != Some(122) || buf.len() >= 1 << 24 {
+            return Err(e);
+        }
+        buf.resize(buf.len() * 4, 0);
+    }
 }
 
 /// A drive with no medium in it (an empty card-reader slot): the device opens,
