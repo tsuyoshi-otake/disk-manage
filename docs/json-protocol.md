@@ -187,8 +187,10 @@ With `--apply --yes`:
   - `checks` (`move --preos` only, #99): the PreOS pre-checks in `allocate`'s check
     shape (`id`/`status`/`name`/`detail`/`fix`/`action`). They are `preos_hibernation`
     (the reserving Windows' hibernation; `fail` with action `hibernate_off` for an
-    encrypted C: with hiberfil.sys) and `preos_encrypted` (each other BitLocker volume
-    checked for a hibernated Windows). A `fail` is followed by an `error` event, and the
+    encrypted C: with hiberfil.sys), `preos_encrypted` (each other BitLocker volume
+    checked for a hibernated Windows; also fails when a disk cannot be inventoried) and
+    `preos_other_hiber` (each other plain volume's hiberfil.sys: an image or an unreadable
+    one fails). A `fail` is followed by an `error` event, and the
     GUI keeps the plan with `blocked`.
 - `resume` adds `"resume":true,"phase":"<phase>","done":<bytes>` to `plan`.
 - A warning can appear before or after `plan` (e.g. non-MiB-aligned `--to` warns before it).

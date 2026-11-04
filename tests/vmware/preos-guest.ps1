@@ -22,7 +22,8 @@
 # diag-1      -> queue a move, `partmove diag` (files present, secrets gone, --json, no overwrite), cancel -> off
 # hiber-1     -> (#99) hibernation off, fake C:\hiberfil.sys (HIBR), queue Data +256MiB -> restart
 #             -> [PreOS refuses, writes nothing] -> hiber-2 (nothing changed) -> fake D:\hiberfil.sys
-#                instead, --rearm -> restart -> [refused again] -> hiber-3 (nothing changed), drop it,
+#                instead: --rearm refused (preos_other_hiber); drop it, --rearm, fake it again
+#                -> restart -> [refused again] -> hiber-3 (nothing changed), drop it,
 #                --rearm, make a BitLocker partition at the disk's end -> restart -> [refused: not
 #                checked] -> hiber-3b (nothing changed), --rearm refused while it is locked, unlock,
 #                --rearm -> restart -> [PreOS moves Data] -> hiber-4 (moved, partition removed), hibernation + fast
@@ -1004,6 +1005,12 @@ switch ($mode) {
         # volume's. Every refused boot must leave the disk as it was
         if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
         Remove-Item -Force -ErrorAction SilentlyContinue "$dir\claim-*"
+        # a cut-short earlier run leaves its fake image on Data (no Windows lives there)
+        $dl = (DataPart).Part.DriveLetter
+        if (Test-Path "$($dl):\hiberfil.sys") { Say "removing a leftover $($dl):\hiberfil.sys"; Remove-Item -Force "$($dl):\hiberfil.sys" }
+        # ...and on C: (FakeHiber's 4 KiB file; a real one is far larger and powercfg owns it)
+        $f = Get-Item -Force -ErrorAction SilentlyContinue C:\hiberfil.sys
+        if ($f -and $f.Length -eq 4096) { Say 'removing a leftover fake C:\hiberfil.sys'; Remove-Item -Force C:\hiberfil.sys }
         Say (& powercfg.exe /a | Out-String)
         $had = Test-Path C:\hiberfil.sys
         $hb = (Get-ItemProperty $powerKey -Name HiberbootEnabled -ErrorAction SilentlyContinue).HiberbootEnabled
@@ -1025,9 +1032,20 @@ switch ($mode) {
         CheckNotRun 'after the boot that found C:\hiberfil.sys'
         Say 'PHASE hiber-refused-system OK'
         $dp = DataPart
+        # another volume's image is caught while re-arming, before any write...
         FakeHiber "$($dp.Part.DriveLetter):"
+        $o = & $pm preos --rearm 2>&1
+        $rc = $LASTEXITCODE
+        Say ($o | Out-String -Width 160)
+        if ($rc -eq 0) { Fail '--rearm with a hibernation image on another volume was not refused' }
+        if ((Flat $o) -notmatch 'Hibernation on other volumes') { Fail "--rearm refused for another reason (exit $rc)" }
+        if ((& bcdedit.exe /enum '{bootmgr}' | Out-String) -match 'bootsequence') { Fail 'the refused --rearm armed a boot' }
+        Say 'PHASE hiber-rearm-other-refused OK'
+        # ...and, made after the rearm, by PreOS at boot
+        Remove-Item -Force "$($dp.Part.DriveLetter):\hiberfil.sys"
         Pm preos --rearm
         if ((Status) -notmatch 'next restart is armed') { Fail 'not armed after --rearm' }
+        FakeHiber "$($dp.Part.DriveLetter):"
         SaveQueueFiles
         Set-Content -Encoding ascii "$dir\mode" 'hiber-3'
         Restart

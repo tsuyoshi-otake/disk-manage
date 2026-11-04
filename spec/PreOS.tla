@@ -187,9 +187,14 @@ HiberRefuse == /\ InPE /\ pc = "run" /\ Refuses
                /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, cur, crashes, fallback, image, hiber>>
 
 \* the same no-op boot for the refusal's other causes (another Windows
-\* hibernated, the system volume unreadable), with the same exemptions;
-\* counted like a crash (a cause that persists is the user's to clear)
-HiberRefuseOther == /\ HiberCheck /\ InPE /\ pc = "run" /\ queue /\ ~Exempt /\ crashes < MaxCrashes
+\* hibernated or unreadable, an encrypted or uninventoried disk nothing
+\* checked, the system volume unreadable); counted like a crash (a cause that
+\* persists is the user's to clear). While pinned only the reserving Windows'
+\* own volume is exempt: another Windows may have hibernated after the pin,
+\* and the pin brings the next boot back here, so its refusal stands. Mid-step
+\* without the pin everything stays exempt: the next boot would go to the
+\* Windows on the half-moved C: (SysMoveSelfArm's Completes)
+HiberRefuseOther == /\ HiberCheck /\ InPE /\ pc = "run" /\ queue /\ (fallback \/ ~SysMidStep) /\ crashes < MaxCrashes
                     /\ boot' = "off" /\ pc' = "idle" /\ crashes' = crashes + 1
                     /\ UNCHANGED <<part, queue, jexists, jdone, jinner, result, boots, state, armed, cur, fallback, image, hiber>>
 

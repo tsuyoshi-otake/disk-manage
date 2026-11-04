@@ -182,22 +182,96 @@ pub enum SystemVol {
 /// hibernated by "shut down" with fast startup resumes trusting the partition
 /// table and NTFS caches in its memory, not the disk — a partition moved or
 /// grown under it is corrupted on resume. `others` are every other mounted
-/// volume's findings: an image there (another Windows) refuses too, an
-/// unreadable one only gets logged (a BitLocker data volume the image cannot
-/// mount must not stop every run). `unchecked` names the encrypted partitions
-/// PreOS found that windows.txt does not list as checked: any of them could
-/// hold a hibernated Windows nothing here can see, so they refuse. Nothing
-/// about the system volume is guessed — except that a MOVING one ends the
-/// check: the run that began moving it passed this check and no Windows starts
-/// from it since, and a refusal would strand it with no Windows left to
-/// `--rearm` from (spec/PreOS.tla HiberRefuse).
-pub fn hibernation_refusal(system: &SystemVol, others: &[(String, Hiber)], unchecked: &[String]) -> Option<String> {
-    if *system == SystemVol::Moving {
+/// volume's findings: an image there (another Windows) refuses too, and so
+/// does an unreadable one (an encrypted volume the image cannot mount is not
+/// among them — `unchecked` covers it). `unchecked` names the encrypted
+/// partitions PreOS found that windows.txt does not list as checked, and
+/// `uninventoried` the disks whose partitions could not be listed: either could
+/// hold a hibernated Windows nothing here can see, so they refuse.
+///
+/// Nothing about the system volume is guessed — except while C: moves
+/// (`inflight`: the boot default pinned here, or the system partition MOVING):
+/// the boot that pinned or began the move passed this check and no Windows
+/// starts from a half-moved C: since, and a refusal would strand it with no
+/// Windows left to `--rearm` from (spec/PreOS.tla HiberRefuse). While pinned
+/// that waiver is the reserving Windows' own volume only: another Windows can
+/// hibernate after the pin, and the pin brings the next boot back here, so its
+/// findings refuse (HiberRefuseOther). MOVING without the pin waives them all.
+pub fn hibernation_refusal(
+    system: &SystemVol,
+    others: &[(String, Hiber)],
+    unchecked: &[String],
+    uninventoried: &[String],
+    pinned: bool,
+) -> Option<String> {
+    // MOVING without the pin (the image could not be placed off C:): a refusal
+    // leaves the next boot to the Windows on the half-moved C:, which cannot
+    // start — only the media could finish it (spec SysMoveSelfArm), so the move
+    // goes on whatever else is found
+    if *system == SystemVol::Moving && !pinned {
         return None;
     }
+    let inflight = pinned;
     let fix = "nothing was written. Start Windows, run `partmove preos --rearm`, then restart \
                (do not shut down: with fast startup on, a shut down hibernates Windows)";
-    let own = match system {
+    // the reserving Windows cannot start mid-move, and the pin brings every boot
+    // back here: the user starts the other Windows from the boot menu instead
+    let then = if inflight {
+        "C: is being moved, so the next boot comes back here and continues the move once nothing refuses"
+    } else {
+        "then in the Windows that reserved this run `partmove preos --rearm` and restart"
+    };
+    let own = if inflight { None } else { own_refusal(system) };
+    if let Some(why) = own {
+        return Some(format!("{why}; {fix}"));
+    }
+    for (root, h) in others {
+        match h {
+            Hiber::Image => {
+                return Some(format!(
+                    "{root}hiberfil.sys holds a hibernation image: the Windows on that volume is hibernated; nothing was written. \
+                     Start that Windows (from the boot menu) and shut it down fully (`shutdown /s /t 0`); {then}"
+                ));
+            }
+            Hiber::Unreadable(e) => {
+                return Some(format!(
+                    "cannot read {root}hiberfil.sys ({e}), so whether the Windows on that volume is hibernated is unknown; \
+                     nothing was written. Start that Windows and shut it down fully (`shutdown /s /t 0`), or detach its disk; {then}"
+                ));
+            }
+            Hiber::Absent | Hiber::Clear => {}
+        }
+    }
+    if !uninventoried.is_empty() {
+        return Some(format!(
+            "{} could not be inventoried, so a hibernated Windows on it would go unseen; nothing was written. \
+             Detach it or fix the disk; {then}",
+            uninventoried.join(", ")
+        ));
+    }
+    (!unchecked.is_empty()).then(|| {
+        let (who, verb) = match unchecked {
+            [one] => (one.clone(), "is BitLocker-encrypted and was"),
+            many => (many.join(", "), "are BitLocker-encrypted and were"),
+        };
+        if inflight {
+            format!(
+                "{who} {verb} not checked for a hibernated Windows when this run was reserved (PreOS has no BitLocker \
+                 driver); nothing was written. Detach it; {then}"
+            )
+        } else {
+            format!(
+                "{who} {verb} not checked for a hibernated Windows when this run was reserved (PreOS has no BitLocker \
+                 driver); nothing was written. Start Windows, unlock it, run `partmove preos --rearm` (which checks \
+                 again), then restart"
+            )
+        }
+    })
+}
+
+/// The reserving Windows' own volume: what refuses outside a C: move.
+fn own_refusal(system: &SystemVol) -> Option<String> {
+    match system {
         SystemVol::Mounted { root, hiber: Hiber::Image } => Some(format!(
             "{root}hiberfil.sys holds a hibernation image: the Windows that reserved this run is hibernated (a shut down with fast startup)"
         )),
@@ -213,28 +287,7 @@ pub fn hibernation_refusal(system: &SystemVol, others: &[(String, Hiber)], unche
             Some("the system volume of the Windows that reserved this run has no readable filesystem here, so whether it is hibernated is unknown".to_string())
         }
         SystemVol::Unknown | SystemVol::Moving | SystemVol::Encrypted { hiberfil: false } | SystemVol::Mounted { .. } => None,
-    };
-    if let Some(why) = own {
-        return Some(format!("{why}; {fix}"));
     }
-    if let Some((root, _)) = others.iter().find(|(_, h)| *h == Hiber::Image) {
-        return Some(format!(
-            "{root}hiberfil.sys holds a hibernation image: the Windows on that volume is hibernated; nothing was written. \
-             Start that Windows and shut it down fully (`shutdown /s /t 0`), then in the Windows that reserved this run \
-             `partmove preos --rearm` and restart"
-        ));
-    }
-    (!unchecked.is_empty()).then(|| {
-        let (who, verb) = match unchecked {
-            [one] => (one.clone(), "is BitLocker-encrypted and was"),
-            many => (many.join(", "), "are BitLocker-encrypted and were"),
-        };
-        format!(
-            "{who} {verb} not checked for a hibernated Windows when this run was reserved (PreOS has no BitLocker \
-             driver); nothing was written. Start Windows, unlock it, run `partmove preos --rearm` (which checks \
-             again), then restart"
-        )
-    })
 }
 
 /// A partition PreOS found on an attached disk, for the BitLocker side of the
@@ -1621,44 +1674,65 @@ mod tests {
         let m = |hiber| SystemVol::Mounted { root: "C:\\".into(), hiber };
         let none: [(String, Hiber); 0] = [];
         let all: [String; 0] = [];
+        let r = |sys: &SystemVol, o: &[(String, Hiber)], u: &[String]| hibernation_refusal(sys, o, u, &all, false);
         // the reserving Windows: only a readable, image-free hiberfil (or none) passes
-        assert_eq!(hibernation_refusal(&m(Hiber::Absent), &none, &all), None);
-        assert_eq!(hibernation_refusal(&m(Hiber::Clear), &none, &all), None);
-        let r = hibernation_refusal(&m(Hiber::Image), &none, &all).unwrap();
-        assert!(r.contains("C:\\hiberfil.sys holds a hibernation image"), "{r}");
-        assert!(r.contains("nothing was written") && r.contains("preos --rearm") && r.contains("do not shut down"), "{r}");
-        assert!(hibernation_refusal(&m(Hiber::Unreadable("access denied".into())), &none, &all).unwrap().contains("access denied"));
+        assert_eq!(r(&m(Hiber::Absent), &none, &all), None);
+        assert_eq!(r(&m(Hiber::Clear), &none, &all), None);
+        let x = r(&m(Hiber::Image), &none, &all).unwrap();
+        assert!(x.contains("C:\\hiberfil.sys holds a hibernation image"), "{x}");
+        assert!(x.contains("nothing was written") && x.contains("preos --rearm") && x.contains("do not shut down"), "{x}");
+        assert!(r(&m(Hiber::Unreadable("access denied".into())), &none, &all).unwrap().contains("access denied"));
         // encrypted: the reservation's word, and only "hibernation was off" passes
-        assert_eq!(hibernation_refusal(&SystemVol::Encrypted { hiberfil: false }, &none, &all), None);
-        assert!(hibernation_refusal(&SystemVol::Encrypted { hiberfil: true }, &none, &all).is_some());
+        assert_eq!(r(&SystemVol::Encrypted { hiberfil: false }, &none, &all), None);
+        assert!(r(&SystemVol::Encrypted { hiberfil: true }, &none, &all).is_some());
         // mid-move (checked when it started), or a pre-#99 queue: nothing to refuse on
-        assert_eq!(hibernation_refusal(&SystemVol::Moving, &none, &all), None);
-        assert_eq!(hibernation_refusal(&SystemVol::Unknown, &none, &all), None);
+        assert_eq!(r(&SystemVol::Moving, &none, &all), None);
+        assert_eq!(r(&SystemVol::Unknown, &none, &all), None);
         // gone or unreadable without a reason: fail closed
-        assert!(hibernation_refusal(&SystemVol::Missing, &none, &all).is_some());
-        assert!(hibernation_refusal(&SystemVol::Unmounted, &none, &all).is_some());
-        // another Windows: an image refuses, an unreadable volume does not
-        let others = [("E:\\".to_string(), Hiber::Unreadable("locked".into())), ("F:\\".to_string(), Hiber::Clear)];
-        assert_eq!(hibernation_refusal(&m(Hiber::Absent), &others, &all), None);
+        assert!(r(&SystemVol::Missing, &none, &all).is_some());
+        assert!(r(&SystemVol::Unmounted, &none, &all).is_some());
+        // another Windows: an image refuses, and so does a hiberfil that cannot be read
+        let clear = [("F:\\".to_string(), Hiber::Clear), ("H:\\".to_string(), Hiber::Absent)];
+        assert_eq!(r(&m(Hiber::Absent), &clear, &all), None);
+        let unreadable = [("E:\\".to_string(), Hiber::Unreadable("sharing violation".into()))];
+        let x = r(&m(Hiber::Absent), &unreadable, &all).unwrap();
+        assert!(x.starts_with("cannot read E:\\hiberfil.sys (sharing violation)") && x.contains("nothing was written"), "{x}");
         let img = [("G:\\".to_string(), Hiber::Image)];
-        assert!(hibernation_refusal(&m(Hiber::Absent), &img, &all).unwrap().contains("G:\\hiberfil.sys"));
-        assert!(hibernation_refusal(&SystemVol::Unknown, &img, &all).is_some());
+        assert!(r(&m(Hiber::Absent), &img, &all).unwrap().contains("G:\\hiberfil.sys"));
+        assert!(r(&SystemVol::Unknown, &img, &all).is_some());
         // an encrypted partition the reservation did not check could hold a
         // hibernated Windows PreOS cannot see: it refuses, named, with the way out
         let one = ["disk 1 #3".to_string()];
         for sys in [m(Hiber::Absent), SystemVol::Unknown, SystemVol::Encrypted { hiberfil: false }] {
-            let r = hibernation_refusal(&sys, &none, &one).unwrap();
-            assert!(r.starts_with("disk 1 #3 is BitLocker-encrypted and was not checked"), "{r}");
-            assert!(r.contains("nothing was written") && r.contains("preos --rearm"), "{r}");
+            let x = r(&sys, &none, &one).unwrap();
+            assert!(x.starts_with("disk 1 #3 is BitLocker-encrypted and was not checked"), "{x}");
+            assert!(x.contains("nothing was written") && x.contains("preos --rearm"), "{x}");
         }
         let two = ["disk 1 #3".to_string(), "disk 2 #1".to_string()];
-        assert!(hibernation_refusal(&m(Hiber::Absent), &others, &two).unwrap().starts_with("disk 1 #3, disk 2 #1 are"));
-        // ...but not while the reserving Windows' C: is mid-move: refusing would
-        // strand it, and nothing can have hibernated it since the run began
-        assert_eq!(hibernation_refusal(&SystemVol::Moving, &img, &two), None);
+        assert!(r(&m(Hiber::Absent), &clear, &two).unwrap().starts_with("disk 1 #3, disk 2 #1 are"));
+        // a disk that could not be listed fails closed
+        let lost = ["disk 4 (cannot read its partitions: x)".to_string()];
+        let x = hibernation_refusal(&m(Hiber::Absent), &clear, &all, &lost, false).unwrap();
+        assert!(x.starts_with("disk 4 (cannot read") && x.contains("could not be inventoried"), "{x}");
         // the system volume's own refusal is the one reported, then an image
-        assert!(hibernation_refusal(&m(Hiber::Image), &img, &two).unwrap().starts_with("C:\\"));
-        assert!(hibernation_refusal(&m(Hiber::Absent), &img, &two).unwrap().starts_with("G:\\"));
+        assert!(r(&m(Hiber::Image), &img, &two).unwrap().starts_with("C:\\"));
+        assert!(r(&m(Hiber::Absent), &img, &two).unwrap().starts_with("G:\\"));
+        // while C: moves (MOVING, or the boot default pinned here) only the
+        // reserving Windows' own volume is waived: refusing it would strand the
+        // move, and nothing can have hibernated it since the run began. Another
+        // Windows can hibernate after the pin, so its findings still refuse
+        // MOVING without the pin waives everything: a refusal would hand the
+        // next boot to the Windows on the half-moved C:
+        assert_eq!(hibernation_refusal(&SystemVol::Moving, &img, &two, &lost, false), None);
+        for (sys, pinned) in [(SystemVol::Moving, true), (m(Hiber::Image), true), (SystemVol::Unmounted, true)] {
+            assert_eq!(hibernation_refusal(&sys, &clear, &all, &all, pinned), None);
+            let x = hibernation_refusal(&sys, &img, &all, &all, pinned).unwrap();
+            assert!(x.starts_with("G:\\") && x.contains("continues the move") && !x.contains("--rearm"), "{x}");
+            assert!(hibernation_refusal(&sys, &unreadable, &all, &all, pinned).is_some());
+            assert!(hibernation_refusal(&sys, &none, &all, &lost, pinned).is_some());
+            let x = hibernation_refusal(&sys, &none, &two, &all, pinned).unwrap();
+            assert!(x.contains("Detach it") && x.contains("continues the move") && !x.contains("--rearm"), "{x}");
+        }
     }
 
     #[test]

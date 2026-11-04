@@ -225,7 +225,11 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     hibernation/fast startup warns: restart, not shut down) and
     `preos_encrypted` (`preos_encrypted_scan`: every other BitLocker partition
     must be unlocked with no hibernation image, on a GPT disk; one masked by
-    an in-flight PreOS move stays listed). `--rearm` re-runs both and rewrites
+    an in-flight PreOS move stays listed) and `preos_other_hiber` (the same
+    scan reads every plain volume's hiberfil.sys: an image or an unreadable
+    one fails before the reservation writes or shrinks anything; a disk that
+    cannot be opened or listed fails `preos_encrypted`, an empty card-reader
+    slot — `win::no_media` — is skipped). `--rearm` re-runs all three and rewrites
     windows.txt. Before its first
     write `preos-run` reads every mounted volume's hiberfil.sys signature
     (`hiber_image`: HIBR/hibr/HORM/RSTR/rstr/wake/WAKE/watr; a successful
@@ -234,14 +238,22 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     first sector; `hibernation_refusal`
     refuses when the reserving Windows
     is hibernated or its system volume cannot be checked, another volume
-    holds an image, or a BitLocker partition is not `checked`
-    (`unchecked_encrypted`) — and the refusal writes nothing at all, not even
+    holds an image or an unreadable hiberfil.sys, a BitLocker partition is
+    not `checked` (`unchecked_encrypted`), or a disk cannot be inventoried
+    (open/layout errors other than not-found / no medium) — and the refusal
+    writes nothing at all, not even
     result.txt (the queue volume was mounted by the hibernated kernel; its
     stale FAT/MFT could cross-link a new file), so `--status` shows the queue
-    unarmed and `--rearm` takes it. Not enforced while pinned — verified:
-    default.txt plus {bootmgr}'s default being this boot's entry
-    (`preos_pin_holds`) — or while the system partition is MOVING: a refusal
-    would loop or strand C:. With an encrypted C: PreOS trusts the
+    unarmed and `--rearm` takes it. The reserving Windows' own volume is not
+    checked while pinned — verified: default.txt plus {bootmgr}'s default
+    being this boot's entry (`preos_pin_holds`) — or while the system
+    partition is MOVING: a refusal would loop or strand C:. While pinned,
+    every other cause still refuses (another Windows can hibernate after the
+    pin; the message says to start it from the boot menu and shut it down,
+    and the pinned boot comes back and continues the move). MOVING without
+    the pin waives every cause, as a refusal would hand the next boot to the
+    Windows on the half-moved C: (spec HiberRefuseOther, SysMoveSelfArm's
+    Completes). With an encrypted C: PreOS trusts the
     reservation's (or rearm's) "nohiberfil": hibernation turned on after that
     goes unseen (README's limit). `partmove move --preos`
     / `allocate --preos` reserve on the host; `partmove preos-run` in the staged

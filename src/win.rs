@@ -58,6 +58,12 @@ fn err_code(e: &str) -> Option<u32> {
     e.strip_suffix(')')?.rsplit_once("Win32 error ")?.1.parse().ok()
 }
 
+/// A drive with no medium in it (an empty card-reader slot): the device opens,
+/// but its layout query fails ERROR_NOT_READY or ERROR_NO_MEDIA_IN_DRIVE.
+pub fn no_media(e: &str) -> bool {
+    matches!(err_code(e), Some(21 | 1112))
+}
+
 pub struct Handle(HANDLE);
 
 impl Drop for Handle {
