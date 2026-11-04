@@ -170,6 +170,18 @@ pub struct Record {
     pub names: Vec<FileName>,
     /// the $ATTRIBUTE_LIST entries, for a base record that has one
     pub list: Vec<ListEntry>,
+    /// every attribute the record holds, as an attribute list would name it
+    pub attrs: Vec<AttrKey>,
+}
+
+/// What identifies an attribute (segment) in its record — what an
+/// $ATTRIBUTE_LIST entry must match.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AttrKey {
+    pub ty: u32,
+    pub name: Vec<u16>,
+    pub lowest_vcn: u64,
+    pub instance: u16,
 }
 
 /// What the walk found.
@@ -193,6 +205,8 @@ struct Attr<'a> {
     ty: u32,
     name: Vec<u16>,
     flags: u16,
+    /// the attribute's instance number within its record (header 0x0E)
+    instance: u16,
     body: Body<'a>,
 }
 
@@ -348,8 +362,9 @@ fn parse_attrs(rec: &[u8], num: u64, clusters: u64) -> Result<Vec<Attr<'_>>, Str
                     return Err(bad(&format!("attribute 0x{ty:x}'s mapping pairs offset {moff}")));
                 }
                 let (runs, end) = decode_runs(&a[moff..], lowest, clusters).map_err(|e| bad(&format!("attribute 0x{ty:x}: {e}")))?;
-                // highest VCN is inclusive: -1 for an empty attribute
-                if highest < -1 || (highest + 1) as u64 != end || end < lowest {
+                // highest VCN is inclusive: -1 for an empty attribute, which
+                // only a VCN-0 header can be — a continuation maps something
+                if highest < -1 || (highest + 1) as u64 != end || end < lowest || (lowest > 0 && end == lowest) {
                     return Err(bad(&format!("attribute 0x{ty:x} maps VCNs {lowest}..{end} but says it ends at {highest}")));
                 }
                 let sizes = (le(a, 0x28, 8).unwrap(), le(a, 0x30, 8).unwrap(), le(a, 0x38, 8).unwrap());
@@ -357,7 +372,7 @@ fn parse_attrs(rec: &[u8], num: u64, clusters: u64) -> Result<Vec<Attr<'_>>, Str
             }
             v => return Err(bad(&format!("attribute 0x{ty:x} has resident flag {v}"))),
         };
-        out.push(Attr { ty, name, flags, body });
+        out.push(Attr { ty, name, flags, instance: le(a, 0x0E, 2).unwrap() as u16, body });
         pos += len;
     }
 }
@@ -419,7 +434,8 @@ fn read_runs(read: &mut Read<'_>, g: &Geom, runs: &[Run], off: u64, buf: &mut [u
             .iter()
             .find(|r| r.vcn <= vcn && vcn < r.vcn + r.len)
             .ok_or_else(|| format!("byte {at} of the stream lies past its runs"))?;
-        let n = (((r.vcn + r.len) * cs - at) as usize).min(buf.len() - done);
+        let end = r.vcn.checked_add(r.len).and_then(|v| v.checked_mul(cs)).ok_or_else(|| format!("a run of the stream ends past any byte offset (VCN {} + {})", r.vcn, r.len))?;
+        let n = ((end - at) as usize).min(buf.len() - done);
         match r.lcn {
             Some(lcn) => read_bytes(read, lcn * cs + (at - r.vcn * cs), &mut buf[done..done + n], g.sector)?,
             None => buf[done..done + n].fill(0),
@@ -615,6 +631,7 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
                 used: le(rec, 0x18, 4).unwrap(),
                 names: Vec::new(),
                 list: Vec::new(),
+                attrs: Vec::new(),
             };
             for a in parse_attrs(rec, num, clusters)? {
                 match (&a.body, a.ty) {
@@ -635,8 +652,16 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
                     _ => {}
                 }
                 if a.ty == AT_ATTRIBUTE_LIST && a.name.is_empty() {
+                    if r.attrs.iter().any(|k| k.ty == AT_ATTRIBUTE_LIST && k.name.is_empty()) {
+                        return Err(format!("record {num} holds two attribute lists"));
+                    }
                     r.list = list_entries(&attr_value(read, &geom, &a, 1 << 24)?, num)?;
                 }
+                let lowest = match &a.body {
+                    Body::NonResident { lowest_vcn, .. } => *lowest_vcn,
+                    Body::Resident(_) => 0,
+                };
+                r.attrs.push(AttrKey { ty: a.ty, name: a.name.clone(), lowest_vcn: lowest, instance: a.instance });
                 if let Body::NonResident { lowest_vcn, end_vcn, sizes, runs } = a.body {
                     segments.push(Segment { rec: num, base, ty: a.ty, name: a.name, flags: a.flags, lowest_vcn, end_vcn, sizes, runs });
                 }
@@ -884,6 +909,11 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
             p.push(format!("{what}: sizes (allocated {alloc}, data {data}, initialized {init}) do not fit its {at} clusters"));
         }
     }
+    // $Boot owns the boot sector: its data starts at cluster 0
+    let boot = attr_segments(map, BOOT, AT_DATA, &[]).first().and_then(|s| (s.lowest_vcn == 0).then(|| s.runs.first().and_then(|r| r.lcn)).flatten());
+    if boot != Some(0) {
+        p.push(format!("$Boot's $DATA starts at {boot:?}, not cluster 0"));
+    }
     // the boot sector's recovery pointer names $MFTMirr's data
     let mirr = attr_segments(map, MFT_MIRR, AT_DATA, &[]).first().and_then(|s| (s.lowest_vcn == 0).then(|| s.runs.first().and_then(|r| r.lcn)).flatten());
     if mirr != Some(map.geom.mft_mirr_lcn) {
@@ -895,21 +925,22 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
         if p.len() >= PROBLEM_LIMIT {
             break;
         }
-        // the sequence numbers must match too: a reused slot or a stale
-        // reference names another generation of the record
-        // a base record with a list must list each of its segments, wherever
-        // it lives (the list itself excepted); one entry naming the extension
-        // record does not vouch for its other segments
+        // a base record with a list must list each attribute of the file,
+        // wherever it lives (the list itself excepted), and each entry must
+        // name one that is there — type, name, lowest VCN and instance: one
+        // entry naming an extension record does not vouch for its others
+        let names = |e: &ListEntry, k: &AttrKey| e.ty == k.ty && e.name == k.name && e.lowest_vcn == k.lowest_vcn && e.instance == k.instance;
         if r.base == r.num && !r.list.is_empty() {
-            for s in map.segments.iter().filter(|s| s.base == r.num && s.ty != AT_ATTRIBUTE_LIST) {
-                if p.len() >= PROBLEM_LIMIT {
-                    break;
-                }
-                if !r.list.iter().any(|e| e.rec == s.rec && e.ty == s.ty && e.name == s.name && e.lowest_vcn == s.lowest_vcn) {
-                    p.push(format!("record {} holds 0x{:x} at VCN {} for record {}, whose attribute list does not name it", s.rec, s.ty, s.lowest_vcn, r.num));
+            for x in map.records.iter().filter(|x| x.base == r.num) {
+                for k in x.attrs.iter().filter(|k| !(k.ty == AT_ATTRIBUTE_LIST && k.name.is_empty())) {
+                    if p.len() < PROBLEM_LIMIT && !r.list.iter().any(|e| e.rec == x.num && names(e, k)) {
+                        p.push(format!("record {} holds 0x{:x} at VCN {} for record {}, whose attribute list does not name it", x.num, k.ty, k.lowest_vcn, r.num));
+                    }
                 }
             }
         }
+        // the sequence numbers must match too: a reused slot or a stale
+        // reference names another generation of the record
         if r.base != r.num {
             let listed = by_num(r.base).is_some_and(|b| b.base == b.num && b.seq == r.base_seq && b.list.iter().any(|e| e.rec == r.num && e.seq == r.seq));
             if !listed {
@@ -922,16 +953,19 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
             }
             p.push(format!("record {} lists itself with sequence {}, it has {}", r.num, e.seq, r.seq));
         }
+        for e in r.list.iter().filter(|e| e.rec == r.num) {
+            if p.len() < PROBLEM_LIMIT && !r.attrs.iter().any(|k| names(e, k)) {
+                p.push(format!("record {} lists 0x{:x} at VCN {} (instance {}) in itself, which does not hold it", r.num, e.ty, e.lowest_vcn, e.instance));
+            }
+        }
         for e in r.list.iter().filter(|e| e.rec != r.num) {
             if p.len() >= PROBLEM_LIMIT {
                 break;
             }
             match by_num(e.rec) {
                 Some(x) if x.base == r.num && x.seq == e.seq && x.base_seq == r.seq => {
-                    let nonres = map.segments.iter().any(|s| s.rec == e.rec && s.ty == e.ty && s.name == e.name);
-                    let seg = map.segments.iter().any(|s| s.rec == e.rec && s.ty == e.ty && s.name == e.name && s.lowest_vcn == e.lowest_vcn);
-                    if nonres && !seg {
-                        p.push(format!("record {} lists 0x{:x} at VCN {} in record {}, which does not hold it", r.num, e.ty, e.lowest_vcn, e.rec));
+                    if !x.attrs.iter().any(|k| names(e, k)) {
+                        p.push(format!("record {} lists 0x{:x} at VCN {} (instance {}) in record {}, which does not hold it", r.num, e.ty, e.lowest_vcn, e.instance, e.rec));
                     }
                 }
                 _ => p.push(format!("record {} lists an attribute in record {} (sequence {}), which is not its in-use extension", r.num, e.rec, e.seq)),
@@ -1312,7 +1346,8 @@ pub mod testvol {
             let mut a0 = vec![file_name(ROOT, "$MFT")];
             let mut in_use: Vec<u64> = (0..12).collect();
             if self.mft_split {
-                let mut list = list_entry(AT_DATA, &[], 0, 0);
+                let mut list = list_entry(AT_FILE_NAME, &[], 0, 0);
+                list.extend(list_entry(AT_DATA, &[], 0, 0));
                 list.extend(list_entry(AT_DATA, &[], seg0.iter().map(|r| r.len).sum(), 16));
                 list.extend(list_entry(AT_BITMAP, &[], 0, 0));
                 a0.insert(0, resident(AT_ATTRIBUTE_LIST, &[], &list));
@@ -1363,7 +1398,7 @@ pub mod testvol {
             for (fi, f) in self.files.iter().enumerate() {
                 let num = file_recs[fi];
                 let mut base_attrs = vec![file_name(f.parent, &f.name)];
-                let mut list = Vec::new();
+                let mut list = list_entry(AT_FILE_NAME, &[], 0, num);
                 let mut exts = ext_of[fi].iter().copied();
                 let mut ext_recs: Vec<(u64, Vec<u8>)> = Vec::new();
                 for a in &f.attrs {
@@ -1603,10 +1638,13 @@ mod tests {
         assert!(check(&mirr, &bm).iter().any(|s| s.contains("$MFTMirr")), "{:?}", check(&mirr, &bm));
         // a second attribute in a listed extension record still needs its own entry
         let mut extra = m.clone();
-        let mut s = attr_segments(&m, 24, AT_DATA, &[])[1].clone();
-        (s.ty, s.lowest_vcn, s.end_vcn, s.runs) = (AT_BITMAP, 0, 0, Vec::new());
-        extra.segments.push(s);
+        extra.records[ext].attrs.push(AttrKey { ty: AT_BITMAP, name: Vec::new(), lowest_vcn: 0, instance: 7 });
         assert!(check(&extra, &bm).iter().any(|s| s.contains("record 25 holds 0xb0 at VCN 0 for record 24")), "{:?}", check(&extra, &bm));
+        // and every entry must name an attribute that is there, instance and all
+        let mut ghost = m.clone();
+        let base = ghost.records.iter().position(|r| r.num == 24).unwrap();
+        ghost.records[base].list[0].instance = 9;
+        assert!(check(&ghost, &bm).iter().any(|s| s.contains("in itself, which does not hold it")), "{:?}", check(&ghost, &bm));
         let mut stale = m.clone();
         stale.records[ext].base_seq = 2;
         assert!(check(&stale, &bm).iter().any(|s| s.contains("not listed by its base record 24")), "{:?}", check(&stale, &bm));
