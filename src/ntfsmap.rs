@@ -52,6 +52,9 @@ pub const VOLUME_PENDING: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020 | 0x4
 pub const LOG_CLEAN: u16 = 0x0002;
 /// The restart area's empty client list.
 pub const LOG_NO_CLIENT: u16 = 0xFFFF;
+/// Attribute header flags: the compression unit mask and sparse.
+pub const ATTR_COMPRESSED: u16 = 0x00FF;
+pub const ATTR_SPARSE: u16 = 0x8000;
 /// How many problems the walk and `check` list before they stop adding more.
 pub const PROBLEM_LIMIT: usize = 50;
 
@@ -839,10 +842,16 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
         let what = format!("record {base} attribute 0x{ty:x}{}", if name.is_empty() { String::new() } else { format!(":{}", name_str(name)) });
         let mut at = 0u64;
         for s in &segs {
-            if s.lowest_vcn != at {
+            if s.lowest_vcn != at && p.len() < PROBLEM_LIMIT {
                 p.push(format!("{what}: its segments leave VCNs {at}..{} unmapped or mapped twice", s.lowest_vcn));
             }
             at = s.end_vcn;
+        }
+        // only a sparse or compressed attribute has holes; $BadClus:$Bad is
+        // one hole over the volume by design. Elsewhere a hole is lost data
+        let holey = segs[0].flags & (ATTR_SPARSE | ATTR_COMPRESSED) != 0 || (base == BAD_CLUS && ty == AT_DATA && name_str(name) == "$Bad");
+        if !holey && segs.iter().any(|s| s.runs.iter().any(|r| r.lcn.is_none())) && p.len() < PROBLEM_LIMIT {
+            p.push(format!("{what}: a hole in an attribute that is neither sparse nor compressed"));
         }
         let (alloc, data, init) = segs[0].sizes;
         if segs[0].lowest_vcn == 0 && (at.checked_mul(cs) != Some(alloc) || data > alloc || init > data) {
@@ -1159,6 +1168,10 @@ pub mod testvol {
         a[0x10..0x18].copy_from_slice(&lowest.to_le_bytes());
         a[0x18..0x20].copy_from_slice(&(end as i64 - 1).to_le_bytes());
         a[0x20..0x22].copy_from_slice(&(moff as u16).to_le_bytes());
+        // a stream with holes is a sparse one
+        if runs.iter().any(|r| r.lcn.is_none()) {
+            a[0x0C..0x0E].copy_from_slice(&ATTR_SPARSE.to_le_bytes());
+        }
         if lowest == 0 {
             a[0x28..0x30].copy_from_slice(&sizes.0.to_le_bytes());
             a[0x30..0x38].copy_from_slice(&sizes.1.to_le_bytes());
@@ -1334,7 +1347,11 @@ pub mod testvol {
                     let mut vcn = 0u64;
                     for w in cuts.windows(2) {
                         let seg = runs_from(vcn, &a.runs[w[0]..w[1]]);
-                        let block = nonresident(a.ty, &a.name, vcn, &seg, (total * cs, total * cs, total * cs));
+                        let mut block = nonresident(a.ty, &a.name, vcn, &seg, (total * cs, total * cs, total * cs));
+                        // every segment carries the attribute's flags
+                        if a.runs.iter().any(|r| r.0.is_none()) {
+                            block[0x0C..0x0E].copy_from_slice(&ATTR_SPARSE.to_le_bytes());
+                        }
                         if w[0] == 0 {
                             list.extend(list_entry(a.ty, &a.name, 0, num));
                             base_attrs.push(block);
@@ -1535,6 +1552,10 @@ mod tests {
         let at = (900 * 512 + (24 - 20) * 1024) as usize + 0x20; // the MFT's second run holds records 20..
         selfref[at..at + 8].copy_from_slice(&(24u64 | 1 << 48).to_le_bytes());
         assert!(read_map(&mut reader(&selfref, 512), 512).is_err_and(|e| e.contains("names itself")));
+        // the same hole without the sparse flag is lost data
+        let mut plain = m.clone();
+        plain.segments.iter_mut().filter(|s| s.base == 24).for_each(|s| s.flags = 0);
+        assert!(check(&plain, &bm).iter().any(|s| s.contains("neither sparse nor compressed")), "{:?}", check(&plain, &bm));
         // a boot sector whose $MFTMirr pointer names other clusters
         let mut mirr = m.clone();
         mirr.geom.mft_mirr_lcn += 1;
