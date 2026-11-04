@@ -20,10 +20,28 @@
 # bdec-1      -> encrypt C:, shrink it, move refused while protected, suspend, queue C: +256MiB -> restart
 #             -> [PreOS moves the encrypted C:] -> bdec-2 (boots from it, extend, decrypt) -> off
 # diag-1      -> queue a move, `partmove diag` (files present, secrets gone, --json, no overwrite), cancel -> off
+# hiber-1     -> (#99) hibernation off, fake C:\hiberfil.sys (HIBR), queue Data +256MiB -> restart
+#             -> [PreOS refuses, writes nothing] -> hiber-2 (nothing changed) -> fake D:\hiberfil.sys
+#                instead, --rearm -> restart -> [refused again] -> hiber-3 (nothing changed), drop it,
+#                --rearm -> restart -> [PreOS moves Data] -> hiber-4 (moved), hibernation + fast
+#                startup on, queue Data +256MiB, `shutdown /s /hybrid` -> [host powers on: Windows
+#                resumes, or PreOS refuses first] -> hiber-5 (via the resume tasks: nothing changed,
+#                --rearm if the boot was spent) -> restart -> [PreOS moves Data] -> hiber-6 (moved),
+#                queue Data +256MiB, make a partition where it would move to -> restart -> [PreOS
+#                refuses the changed disk] -> hiber-7 (failed, nothing moved, the partition intact) -> off
 param([string]$Event = 'startup')
 $ErrorActionPreference = 'Continue'
 $dir = 'C:\ssdtest'
 $pm = "$dir\partmove.exe"
+$mode = (Get-Content "$dir\mode" -ErrorAction SilentlyContinue | Select-Object -First 1)
+# hiber (#99): a resume from fast startup is no boot, so no startup task runs -
+# the logon and boot-type event tasks call in with -Event resume. Only hiber-5
+# is theirs, and whichever caller comes first runs it: decided before COM1 is
+# opened, so a loser never holds the port the winner writes to
+if ($Event -eq 'resume' -and $mode -ne 'hiber-5') { exit }
+if ($mode -eq 'hiber-5' -and $Event -ne 'register') {
+    try { [IO.File]::Open("$dir\claim-hiber-5", 'CreateNew').Close() } catch { exit }
+}
 $com = $null
 try { $com = New-Object System.IO.Ports.SerialPort 'COM1', 115200; $com.Open() } catch { $com = $null }
 
@@ -154,6 +172,175 @@ function Refused {
     if ((Flat $o) -notmatch [regex]::Escape($want)) { Fail "$why refused for another reason (exit $rc)" }
 }
 
+# --- hiber (#99) ---
+$powerKey = 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager\Power'
+# The first 4 bytes of <letter>\hiberfil.sys read off the raw volume: while
+# hibernation is on the kernel holds the file open exclusively, but a handle
+# with no data access still gets its clusters, and \\.\<letter> reads them
+$hiberSigSrc = @'
+using System;
+using System.Runtime.InteropServices;
+using Microsoft.Win32.SafeHandles;
+public static class HiberSig {
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern SafeFileHandle CreateFileW(string name, uint access, uint share, IntPtr sa, uint disposition, uint flags, IntPtr template);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool DeviceIoControl(SafeFileHandle h, uint code, ref long input, int inputLen, byte[] output, int outputLen, out int returned, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool SetFilePointerEx(SafeFileHandle h, long distance, out long newPos, uint method);
+    [DllImport("kernel32.dll", SetLastError = true)]
+    static extern bool ReadFile(SafeFileHandle h, byte[] buf, int len, out int read, IntPtr overlapped);
+    [DllImport("kernel32.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+    static extern bool GetDiskFreeSpaceW(string root, out uint sectorsPerCluster, out uint bytesPerSector, out uint freeClusters, out uint totalClusters);
+
+    public static string Read(string letter) {
+        // FILE_READ_ATTRIBUTES only: no share-mode conflict with the kernel's open
+        SafeFileHandle f = CreateFileW(letter + "\\hiberfil.sys", 0x80, 7, IntPtr.Zero, 3, 0x02000000, IntPtr.Zero);
+        if (f.IsInvalid) return "no hiberfil.sys (" + Marshal.GetLastWin32Error() + ")";
+        long vcn = 0;
+        byte[] rp = new byte[64];
+        int got;
+        // FSCTL_GET_RETRIEVAL_POINTERS; ERROR_MORE_DATA still fills the first extent
+        bool ok = DeviceIoControl(f, 0x00090073, ref vcn, 8, rp, rp.Length, out got, IntPtr.Zero);
+        int err = Marshal.GetLastWin32Error();
+        f.Dispose();
+        if (!ok && err != 234) return "no retrieval pointers (" + err + ")";
+        if (BitConverter.ToInt32(rp, 0) < 1) return "no extents";
+        long lcn = BitConverter.ToInt64(rp, 24);
+        if (lcn < 0) return "first cluster not allocated";
+        uint spc, bps, fc, tc;
+        if (!GetDiskFreeSpaceW(letter + "\\", out spc, out bps, out fc, out tc)) return "no geometry (" + Marshal.GetLastWin32Error() + ")";
+        SafeFileHandle v = CreateFileW("\\\\.\\" + letter, 0x80000000, 3, IntPtr.Zero, 3, 0, IntPtr.Zero);
+        if (v.IsInvalid) return "volume not opened (" + Marshal.GetLastWin32Error() + ")";
+        try {
+            long pos;
+            if (!SetFilePointerEx(v, lcn * spc * bps, out pos, 0)) return "seek failed (" + Marshal.GetLastWin32Error() + ")";
+            byte[] b = new byte[Math.Max(4096, (int)bps)];
+            int n;
+            if (!ReadFile(v, b, b.Length, out n, IntPtr.Zero) || n < 4) return "read failed (" + Marshal.GetLastWin32Error() + ")";
+            char[] c = new char[4];
+            for (int i = 0; i < 4; i++) c[i] = (b[i] > 32 && b[i] < 127) ? (char)b[i] : '.';
+            return new string(c);
+        } finally { v.Dispose(); }
+    }
+}
+'@
+function HiberSig([string]$letter = 'C:') {
+    try {
+        if (-not ('HiberSig' -as [type])) { Add-Type -TypeDefinition $hiberSigSrc }
+        [HiberSig]::Read($letter)
+    } catch { "not read: $_" }
+}
+# a hiberfil.sys whose header says HIBR (a fast-startup image) and nothing more
+function FakeHiber([string]$root) {
+    $b = New-Object byte[] 4096
+    [Text.Encoding]::ASCII.GetBytes('HIBR').CopyTo($b, 0)
+    [IO.File]::WriteAllBytes("$root\hiberfil.sys", $b)
+    Say "wrote a fake hibernation image: $root\hiberfil.sys (HIBR)"
+}
+# the PreOS queue folder on the ESP as name/size/write-time lines: a boot that
+# refuses must write nothing there (#99)
+function QueueFiles {
+    $l = 'S'
+    if (Test-Path "${l}:\") { Fail "drive ${l}: is taken; QueueFiles mounts the ESP there" }
+    $null = & mountvol.exe "${l}:" /s
+    try {
+        if (-not (Test-Path "${l}:\disk-manage\preos")) { return 'no queue folder on the ESP' }
+        (Get-ChildItem -Force "${l}:\disk-manage\preos" | Sort-Object Name |
+            ForEach-Object { "$($_.Name) $($_.Length) $($_.LastWriteTimeUtc.Ticks)" }) -join '; '
+    } finally { $null = & mountvol.exe "${l}:" /d }
+}
+function SaveQueueFiles { $q = QueueFiles; Set-Content -Encoding ascii "$dir\queue-files.txt" $q; Say "queue folder: $q" }
+# the latest Kernel-Boot 27 ("The boot type was 0x..."): 0x0 cold boot, 0x1 a
+# resume from fast startup (hybrid boot), 0x2 a resume from hibernation
+function BootType {
+    $e = Get-WinEvent -FilterHashtable @{ LogName = 'System'; ProviderName = 'Microsoft-Windows-Kernel-Boot'; Id = 27 } -MaxEvents 1 -ErrorAction SilentlyContinue
+    if (-not $e) { return 'none logged' }
+    $m = [regex]::Match("$($e.Message)", '0x[0-9a-fA-F]+')
+    $t = if ($m.Success) { $m.Value } else { "$($e.Properties | ForEach-Object Value)" }
+    "$t at $($e.TimeCreated.ToString('s'))"
+}
+# the run log's hibernation-check line
+function HiberLine([string]$st) {
+    "$($st -split "`r?`n" | Where-Object { $_ -match 'hibernation check:' } | Select-Object -Last 1)".Trim()
+}
+# a PreOS boot that refused (#99) wrote nothing: queued with the boot spent, no
+# run log, the queue folder as it was, nothing armed, Data where it was
+function CheckNotRun([string]$why) {
+    $st = Status
+    if ($st -notmatch 'used without running it') { Fail "$why : not 'queued, boot spent'" }
+    if ($st -match 'PreOS run log') { Fail "$why : PreOS wrote a run log" }
+    $was = "$(Get-Content -Raw "$dir\queue-files.txt")".Trim()
+    $now = "$(QueueFiles)".Trim()
+    if ($now -ne $was) { Fail "$why : the queue folder changed (was: $was) (now: $now)" }
+    if ((& bcdedit.exe /enum '{bootmgr}' | Out-String) -match 'bootsequence') { Fail "$why : a boot is still armed" }
+    CheckMoved ([int64](Get-Content "$dir\moved-offset.txt")) 0 $why
+}
+# a reservation of Data +256MiB for PreOS; with $warn (hibernation or fast
+# startup on) it must warn to restart, not shut down
+function ReserveData([bool]$warn = $true) {
+    $dp = RoomyDataPart
+    Set-Content "$dir\moved-offset.txt" $dp.Part.Offset
+    Hashes "$($dp.Part.DriveLetter):" | Export-Csv -NoTypeInformation "$dir\hashes.csv"
+    Say "queueing: move disk $($dp.Disk) part #$($dp.Part.PartitionNumber) by +256MiB"
+    $o = Pm move $dp.Disk $dp.Part.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
+    if ($warn -and (Flat $o) -notmatch 'restart, not a shut down') { Fail 'the reservation did not warn to restart, not shut down' }
+    if ((Status) -notmatch 'next restart is armed') { Fail 'not armed after move --preos' }
+    SaveQueueFiles
+}
+# after a fast-startup resume: a logon (autologon) and the boot-type event
+# start this script with -Event resume
+function ResumeHooks {
+    $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    Set-ItemProperty $wl AutoAdminLogon '1'
+    Set-ItemProperty $wl DefaultUserName 'tester'
+    Set-ItemProperty $wl DefaultPassword 'preos-test'
+    Set-ItemProperty $wl DefaultDomainName $env:COMPUTERNAME
+    Remove-ItemProperty $wl AutoLogonCount -ErrorAction SilentlyContinue
+    $tr = 'powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\preos-guest.ps1 -Event resume'
+    $null = schtasks.exe /create /tn ssdtest-resume-logon /sc onlogon /ru SYSTEM /rl HIGHEST /tr $tr /f
+    if ($LASTEXITCODE -ne 0) { Fail 'could not register the logon task' }
+    $q = "*[System[Provider[@Name='Microsoft-Windows-Kernel-Boot'] and EventID=27]]"
+    $null = schtasks.exe /create /tn ssdtest-resume-boot /sc onevent /ec System /mo $q /ru SYSTEM /rl HIGHEST /tr $tr /f
+    if ($LASTEXITCODE -ne 0) { Fail 'could not register the boot-type event task' }
+    Say 'registered the resume tasks (logon with autologon, Kernel-Boot 27)'
+}
+# the hibernation settings hiber-1 found, and no resume tasks
+function RestoreHiber {
+    $null = schtasks.exe /delete /tn ssdtest-resume-logon /f 2>&1
+    $null = schtasks.exe /delete /tn ssdtest-resume-boot /f 2>&1
+    $s = "$(Get-Content "$dir\hiber-state.txt")" -split ' '
+    if ($s[0] -ne 'True') { $null = & powercfg.exe /h off }
+    if ($s.Count -gt 1 -and $s[1] -ne '') { Set-ItemProperty $powerKey HiberbootEnabled -Value ([int]$s[1]) -Type DWord }
+    Say "hibernation as found: C:\hiberfil.sys $(Test-Path C:\hiberfil.sys)"
+}
+# the same PreOS start refuses a disk that changed after the reservation: a
+# partition made where the queued move writes -> restart -> hiber-7
+function ReserveBlocked {
+    ReserveData $false
+    $dp = DataPart
+    $end = $dp.Part.Offset + $dp.Part.Size
+    $np = New-Partition -DiskNumber $dp.Disk -Offset $end -Size 64MB -GptType '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -AssignDriveLetter
+    $null = $np | Format-Volume -FileSystem NTFS -NewFileSystemLabel Block -Confirm:$false
+    $np = Get-Partition -DiskNumber $dp.Disk -PartitionNumber $np.PartitionNumber
+    Set-Content "$($np.DriveLetter):\block.txt" 'made after the reservation, inside the range the move writes'
+    Set-Content "$dir\block.txt" "$($np.PartitionNumber) $($np.Offset) $($np.Size)"
+    Say "made partition #$($np.PartitionNumber) ($($np.DriveLetter):) at $($np.Offset), behind Data: inside the move's target"
+    if ((Status) -notmatch 'next restart is armed') { Fail 'the reservation is no longer armed' }
+    Set-Content -Encoding ascii "$dir\mode" 'hiber-7'
+    Restart
+}
+# shut down with fast startup: Windows hibernates its session and the VM powers
+# off; the host powers it on again
+function HybridOff {
+    Start-Sleep 15
+    $o = & shutdown.exe /s /hybrid /f /t 10 2>&1
+    if ($LASTEXITCODE -ne 0) { Fail "shutdown /s /hybrid failed (exit $LASTEXITCODE): $o" }
+    Say 'PHASE hiber-shutdown: shutting down with fast startup'
+    if ($com) { $com.Close() }
+    exit
+}
+
 if ($Event -eq 'register') {
     schtasks.exe /create /tn ssdtest-onlogon /sc onstart /ru SYSTEM /rl HIGHEST `
         /tr "powershell.exe -NoProfile -ExecutionPolicy Bypass -File C:\ssdtest\preos-guest.ps1" /f | Out-Null
@@ -161,7 +348,6 @@ if ($Event -eq 'register') {
     exit
 }
 
-$mode = (Get-Content "$dir\mode" -ErrorAction SilentlyContinue | Select-Object -First 1)
 if (-not $mode) { $mode = 'queue-run-1' }
 Say "preos-guest: mode=$mode"
 Set-Location $dir
@@ -660,6 +846,15 @@ switch ($mode) {
         } else { Say 'C: protection is not on yet: the refusal is not exercised' }
         Suspend-BitLocker -MountPoint C: -RebootCount 2 | Out-Null
         Say "C: protection $((Get-BitLockerVolume -MountPoint C:).ProtectionStatus) (suspended for 2 restarts)"
+        # #99: PreOS cannot read an encrypted C:'s hiberfil.sys, so with
+        # hibernation on the reservation is refused until it is turned off
+        if (Test-Path C:\hiberfil.sys) {
+            Refused 'encrypted C: move with hibernation on' 'hibernate --off' move $c.DiskNumber $c.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
+            if ((Status) -notmatch 'no PreOS queue') { Fail 'the refused move queued something' }
+            Pm hibernate --off --apply --yes | Out-Null
+            Set-Content "$dir\bdec-hiber.txt" 'on'
+            Say 'PHASE bdec-hiber-refused OK'
+        } else { Say 'hibernation is off: the encrypted-C: hibernation refusal is not exercised' }
         $o = Pm move $c.DiskNumber $c.PartitionNumber --by +256M --preos --apply --yes --allow-system-disk
         if ((Status) -notmatch 'queued') { Fail 'C: move not queued' }
         Set-Content -Encoding ascii "$dir\mode" 'bdec-2'
@@ -693,6 +888,11 @@ switch ($mode) {
         Disable-BitLocker -MountPoint C: | Out-Null
         Wait-Bde 'C:' 'FullyDecrypted' 90
         Remove-Item 'HKLM:\SOFTWARE\Policies\Microsoft\FVE' -Recurse -Force -ErrorAction SilentlyContinue
+        if (Test-Path "$dir\bdec-hiber.txt") {
+            $null = & powercfg.exe /h on
+            Remove-Item "$dir\bdec-hiber.txt"
+            Say "hibernation back on: C:\hiberfil.sys $(Test-Path C:\hiberfil.sys)"
+        }
         Start-Sleep 30
         Set-Content -Encoding ascii "$dir\mode" 'diag-1'
         Say 'PHASE bdec OK'
@@ -739,7 +939,135 @@ switch ($mode) {
         if ($LASTEXITCODE -eq 0 -or (Get-Item $zip).Length -ne $len) { Fail 'diag overwrote an existing --out' }
         Pm preos --cancel
         if ((Status) -notmatch 'no PreOS queue') { Fail 'still queued after --cancel' }
+        Set-Content -Encoding ascii "$dir\mode" 'hiber-1'
         Say 'PHASE diag OK'
+        Off
+    }
+    'hiber-1' {
+        # #99: PreOS must not write under a hibernated Windows. First with fake
+        # images, so the refusal is certain to be reached: the reserving Windows'
+        # C:\hiberfil.sys (hibernation off, so the file is ours), then another
+        # volume's. Every refused boot must leave the disk as it was
+        if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
+        Remove-Item -Force -ErrorAction SilentlyContinue "$dir\claim-*"
+        Say (& powercfg.exe /a | Out-String)
+        $had = Test-Path C:\hiberfil.sys
+        $hb = (Get-ItemProperty $powerKey -Name HiberbootEnabled -ErrorAction SilentlyContinue).HiberbootEnabled
+        Set-Content "$dir\hiber-state.txt" "$had $hb"
+        Say "at the start: C:\hiberfil.sys $had, HiberbootEnabled $hb"
+        if ($had) {
+            Say "C:\hiberfil.sys header after a cold boot: $(HiberSig)"
+            $null = & powercfg.exe /h off
+            if (Test-Path C:\hiberfil.sys) { Fail 'powercfg /h off left C:\hiberfil.sys' }
+        }
+        FakeHiber 'C:'
+        ReserveData
+        Set-Content -Encoding ascii "$dir\mode" 'hiber-2'
+        Restart
+    }
+    'hiber-2' {
+        # PreOS found C:\hiberfil.sys holding an image: refused before its first write
+        Remove-Item -Force -ErrorAction SilentlyContinue C:\hiberfil.sys
+        CheckNotRun 'after the boot that found C:\hiberfil.sys'
+        Say 'PHASE hiber-refused-system OK'
+        $dp = DataPart
+        FakeHiber "$($dp.Part.DriveLetter):"
+        Pm preos --rearm
+        if ((Status) -notmatch 'next restart is armed') { Fail 'not armed after --rearm' }
+        SaveQueueFiles
+        Set-Content -Encoding ascii "$dir\mode" 'hiber-3'
+        Restart
+    }
+    'hiber-3' {
+        # ... and another volume's image (another Windows, hibernated): refused too
+        $dp = DataPart
+        Remove-Item -Force "$($dp.Part.DriveLetter):\hiberfil.sys"
+        CheckNotRun "after the boot that found $($dp.Part.DriveLetter):\hiberfil.sys"
+        Say 'PHASE hiber-refused-other OK'
+        Pm preos --rearm
+        Set-Content -Encoding ascii "$dir\mode" 'hiber-4'
+        Restart
+    }
+    'hiber-4' {
+        # no image anywhere: the same reservation runs once re-armed
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "not finished with the images gone: $st" }
+        CheckUnstaged $st
+        CheckMoved ([int64](Get-Content "$dir\moved-offset.txt")) 268435456 'after the refusals and --rearm'
+        $hl = HiberLine $st
+        if ($hl -notmatch 'system Mounted') { Fail "PreOS did not find the reserving Windows' volume: $hl" }
+        Say 'PHASE hiber-rearm OK'
+        # then the real thing: fast startup on, a move reserved, and a shut down
+        $null = & powercfg.exe /h on
+        if (-not (Test-Path C:\hiberfil.sys)) {
+            # the VM's firmware offers no S4 (powercfg /a above): nothing to
+            # hibernate, so no fast-startup shut down to resume from here
+            Say 'PHASE hiber-nos4: no C:\hiberfil.sys after powercfg /h on; the real shut down with fast startup is not exercised'
+            RestoreHiber
+            ReserveBlocked
+        }
+        Set-ItemProperty $powerKey HiberbootEnabled -Value 1 -Type DWord
+        Say "C:\hiberfil.sys header with hibernation on: $(HiberSig)"
+        ResumeHooks
+        ReserveData
+        Remove-Item -Force -ErrorAction SilentlyContinue "$dir\claim-*"
+        Set-Content -Encoding ascii "$dir\mode" 'hiber-5'
+        HybridOff
+    }
+    'hiber-5' {
+        # the host powered the VM on after the shut down: bootmgr resumed the
+        # hibernated Windows - or booted PreOS first, which had to refuse. Either
+        # way nothing may have been written
+        $bt = BootType
+        Say "started by: $Event; boot type (Kernel-Boot 27): $bt"
+        $armed = (& bcdedit.exe /enum '{bootmgr}' | Out-String) -match 'bootsequence'
+        Say "PreOS boot still armed: $armed"
+        Say "C:\hiberfil.sys header after the resume: $(HiberSig)"
+        $st = Status
+        if ($bt -notmatch '^0x1 ') { Fail "not a resume from fast startup ($bt): the shut down did not hibernate" }
+        if ($st -match 'PreOS run log') { Fail 'PreOS wrote its run log under the hibernated Windows' }
+        $was = "$(Get-Content -Raw "$dir\queue-files.txt")".Trim()
+        $now = "$(QueueFiles)".Trim()
+        if ($now -ne $was) { Fail "the queue folder changed under the hibernated Windows (was: $was) (now: $now)" }
+        CheckMoved ([int64](Get-Content "$dir\moved-offset.txt")) 0 'after the resume'
+        if ($armed) {
+            if ($st -notmatch 'next restart is armed') { Fail 'armed, yet the status does not say so' }
+            Say 'bootmgr resumed the hibernated Windows and left the PreOS boot armed'
+        } else {
+            if ($st -notmatch 'used without running it') { Fail "the boot was spent, yet the status does not say so" }
+            Say 'the PreOS boot was spent without a run (PreOS refused, or bootmgr dropped it): --rearm'
+            Pm preos --rearm
+        }
+        Say 'PHASE hiber-resume OK'
+        Set-Content -Encoding ascii "$dir\mode" 'hiber-6'
+        Restart
+    }
+    'hiber-6' {
+        # a restart after the resume: the resumed Windows' hiberfil.sys must not
+        # read as an image, or every later run would be refused
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "not finished after a resume + restart (a resumed hiberfil.sys refused?): $st" }
+        CheckUnstaged $st
+        CheckMoved ([int64](Get-Content "$dir\moved-offset.txt")) 268435456 'after the resume and a restart'
+        Say "PreOS: $(HiberLine $st)"
+        Say 'PHASE hiber-resume-run OK'
+        RestoreHiber
+        ReserveBlocked
+    }
+    'hiber-7' {
+        $st = Status
+        if ($st -notmatch 'PreOS run failed') { Fail "the run with a partition in its way did not fail: $st" }
+        if ((Flat $st) -notmatch 'changed after the queue was written') { Fail 'the run failed for another reason' }
+        CheckMoved ([int64](Get-Content "$dir\moved-offset.txt")) 0 'after the refused run'
+        $w = (Get-Content "$dir\block.txt") -split ' '
+        $np = Get-Partition -DiskNumber (DataPart).Disk -PartitionNumber ([int]$w[0])
+        if ($np.Offset -ne [int64]$w[1] -or $np.Size -ne [int64]$w[2]) { Fail "the partition in the way moved: $($np.Offset)/$($np.Size)" }
+        if ("$(Get-Content "$($np.DriveLetter):\block.txt")" -notmatch '^made after the reservation') { Fail 'the partition in the way lost its file' }
+        Pm preos --cancel
+        if ((Status) -notmatch 'no PreOS queue') { Fail 'still queued after --cancel' }
+        Remove-Partition -DiskNumber $np.DiskNumber -PartitionNumber $np.PartitionNumber -Confirm:$false
+        Say 'PHASE hiber-overlap OK'
+        Say 'PHASE hiber OK'
         Off
     }
     default { Fail "unknown mode $mode" }

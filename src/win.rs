@@ -1550,11 +1550,16 @@ pub fn root_file_len(letter: &str, name: &str) -> Option<u64> {
     std::fs::metadata(format!("{letter}\\{name}")).ok().map(|m| m.len())
 }
 
-/// Is `<letter>:\hiberfil.sys` a real hibernation image? The first 4 bytes carry
-/// the PO_MEMORY_IMAGE signature ('hibr' hibernated, 'wake' resuming). Ok(None)
-/// when the file is absent; Err when it exists but cannot be read — a moved
-/// partition with an unreadable hiberfil cannot be called safe.
+/// Is `<letter>:\hiberfil.sys` a real hibernation image (preos::hiber_image)?
+/// Ok(None) when the file is absent; Err when it exists but cannot be read — a
+/// moved partition with an unreadable hiberfil cannot be called safe.
 pub fn hibernation_active(letter: &str) -> Result<Option<bool>, String> {
+    Ok(hiberfil_header(letter)?.map(|sig| partmove::preos::hiber_image(&sig)))
+}
+
+/// The first 4 bytes of `<letter>:\hiberfil.sys` (the PO_MEMORY_IMAGE
+/// signature); Ok(None) when there is no such file.
+pub fn hiberfil_header(letter: &str) -> Result<Option<[u8; 4]>, String> {
     let path = format!("{letter}\\hiberfil.sys");
     if !Path::new(&path).exists() {
         return Ok(None);
@@ -1579,7 +1584,8 @@ pub fn hibernation_active(letter: &str) -> Result<Option<bool>, String> {
     if unsafe { ReadFile(h.0, b.as_mut_ptr(), 4, &mut n, null_mut()) } == 0 {
         return Err(last_err(&format!("read {path}")));
     }
-    Ok(Some(matches!(&b, b"hibr" | b"wake" | b"watr" | b"WAKE")))
+    // a file shorter than the signature holds no image: the zeros stay
+    Ok(Some(b))
 }
 
 /// CallNtPowerInformation(SystemReserveHiberFile, reserve) — the documented

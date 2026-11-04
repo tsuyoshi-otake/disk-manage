@@ -212,7 +212,28 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     PreOS calls diskpart or PowerShell). `Journal::validate` replays each
     partition's (start, length) states through the queued steps: the live disk may
     sit at any reachable state no earlier than the done prefix, and an `inner`
-    journal delegates its partition's check to the engine. `partmove move --preos`
+    journal delegates its partition's check to the engine; a partition no step
+    names must not lie where the pending steps write (a move's source and
+    destination, a resize's extent at its largest), and `extend_refusal`
+    re-checks the grown range right before the GPT write (#99). Hibernation
+    (#99): the reservation writes `windows.txt` (the reserving Windows' system
+    partition GUIDs + whether hiberfil.sys existed) and adds the
+    `preos_hibernation` check (encrypted system volume + hiberfil.sys fails
+    with `hibernate_off` — PreOS has no BitLocker driver to read it — else
+    hibernation/fast startup warns: restart, not shut down). Before its first
+    write `preos-run` reads every mounted volume's hiberfil.sys signature
+    (`hiber_image`: HIBR/hibr/HORM/RSTR/rstr/wake/WAKE/watr; a successful
+    resume zeroes the header page, so anything else is no image — failing
+    closed on it would refuse every run after a resume); `hibernation_refusal`
+    refuses when the reserving Windows
+    is hibernated or its system volume cannot be checked, or another volume
+    holds an image — and the refusal writes nothing at all, not even
+    result.txt (the queue volume was mounted by the hibernated kernel; its
+    stale FAT/MFT could cross-link a new file), so `--status` shows the queue
+    unarmed and `--rearm` takes it. Not enforced while pinned (default.txt —
+    `--rearm` drops a stale one whose saved default is the current default)
+    or while the system partition is MOVING: a refusal would loop or strand
+    C:. `partmove move --preos`
     / `allocate --preos` reserve on the host; `partmove preos-run` in the staged
     WinRE-derived image runs it and `wpeutil reboot`s; `preos
     --status/--cancel/--rearm` manage the reservation. split/merge/create/delete/
@@ -266,6 +287,12 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   image went; after an ok run removes the queue, PreOS deletes the image (`preos_unstage`).
   ImageWhileNeeded: the image stays while a boot is armed/pinned or the queue is unfinished;
   BugUnstageEarly (deleting it when the steps finish, before the result) violates it.
+  Hibernation (#99): HiberShutdown (a shut down with fast startup) leaves `hiber`; bootmgr may
+  resume that Windows or honour the one-shot (both modelled — which one is not known yet).
+  HiberRefuse is the no-write refusal, HiberRefuseOther its other causes (bounded like a
+  crash); the pin and a mid-step C: exempt it. NoWriteUnderHiber: PreOS never passes RunStart
+  under a hibernated Windows — the exemptions never meet one, since the boot that took them
+  passed the check and no Windows has run since. BugNoHiberCheck (HiberCheck = FALSE) breaks it.
 - `spec/FileMove.tla` models fmove::move_one under crashes and silently bad copies: NoLoss (each
   file whole on at least one side), NeverRefused, Clean, Completes. BugNoVerify / BugDeleteFirst /
   BugInPlace drop the hash compare, the delete-after-publish order, or the `.dm-partial` name.
@@ -288,6 +315,9 @@ partmove:
 - the journal may live on the same disk as the operation only when its partition is disjoint
   from every byte range the operation writes (PreOS queues on a single-disk machine rely on
   this); the disjointness is verified both when the queue is written and again at PreOS start;
+- PreOS writes nothing — no boots.txt, re-arm, log or result — while it finds a hibernated
+  Windows (#99), except while pinned or with the system partition MOVING (spec/PreOS.tla
+  NoWriteUnderHiber);
 - the type is set to `MOVING` before copying, and start + type are restored in a single
   `IOCTL_DISK_SET_DRIVE_LAYOUT_EX`;
 - both boot sectors are unmasked at the destination before that IOCTL: from then on Windows
@@ -390,6 +420,7 @@ pwsh -File tests\wipe-recover-vhdx-test.ps1   # 2 NTFS parts + files -> delete o
 pwsh -File tests\backup-vhdx-test.ps1         # backup --compress/raw -> image-info --verify -> restore --new/--part + NTFS extend, corrupt-image refusal; disk-0 dry run only
 pwsh -File tests\backup-incr-vhdx-test.ps1    # full -> incr1 -> incr2 chain restores, mid-chain corrupt/missing refusals, wrong-partition --base refusal
 pwsh -Command "& tests\vmware\schedule-test.ps1"   # VMware (~60 min, X:\Virtual Machines\preos-test): scheduled backups — Program Files exe gate, SYSTEM task, ACL refusals, full/incr/retention, restore, remove
+pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,hiber"   # VMware PreOS (same VM); stages queue-run,crash,bootlimit,cancel,calloc,cmove,cfall,bde,bdemove,bdec,diag,hiber — every one after a change to what PreOS does at start. hiber (#99) uses fake HIBR images: the VM's firmware has no S4, so a real fast-startup shut down only runs where it has
 pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
 ```
 The VMware test needs the Windows 11 eval ISO at `X:\Download\win11eval\` and VMware Workstation

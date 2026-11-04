@@ -6,7 +6,7 @@
 # part; its serial output lands in <Dir>\serial-preos-*.log as `guest | ...`.
 #
 # Elevated, from the repo root:  pwsh -File tests\vmware\preos-test.ps1 [-Stage <stage>[,<stage>...]]
-#   all (default): build, provision, payload, queue-run, crash, bootlimit, cancel, calloc, cmove, cfall, bde, bdemove, bdec, diag
+#   all (default): build, provision, payload, queue-run, crash, bootlimit, cancel, calloc, cmove, cfall, bde, bdemove, bdec, diag, hiber
 #   build:     fixed VHD (ESP, MSR, Windows, Recovery, Data + free tail) + DISM apply, then provision
 #   provision: boot files, WinRE, payload, unattend; detach -> VMDK descriptor
 #   payload:   new partmove.exe + preos-guest.ps1 into the installed disk (re-test after a change)
@@ -46,6 +46,16 @@
 #   diag:      `partmove diag` with a move queued: every listing, log and PreOS queue file in the
 #              zip, nothing failed to collect, no disk serial or computer name left, --json, an
 #              existing --out refused; then the queue is cancelled
+#   hiber:     PreOS under a hibernated Windows (#99). Fake images first - C:\hiberfil.sys with
+#              hibernation off, then one on Data: each restart into PreOS must refuse and write
+#              nothing (queue folder, Data and its files as they were, nothing armed), `preos
+#              --status` reads the boot as spent, and --rearm runs the move once the image is
+#              gone. Then the real thing: fast startup on, a move reserved, `shutdown /s /hybrid`;
+#              the HOST powers the VM back on, Windows resumes (or PreOS refuses first) with the
+#              disk untouched, and a restart runs the move - the resumed hiberfil.sys must not
+#              read as an image. The guest logs which way bootmgr went and the raw headers.
+#              Last, a partition made after a reservation where the move writes: PreOS refuses
+#              the changed disk (failed result), Data and that partition untouched
 # payload restarts the guest's phases at the first stage listed (so `-Stage payload,cmove`
 # runs only that one)
 param(
@@ -56,7 +66,7 @@ param(
     # Recovery and Data volumes (Esp,Win,Rec,Data)
     [string[]]$Letters = @('V', 'W', 'Y', 'Q'),
     [int]$SourceGB = 40,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec', 'diag')] [string[]]$Stage = 'all',
+    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec', 'diag', 'hiber')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 120,
     # seconds to wait after the guest's restart-for-PreOS line before the hard
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
@@ -353,7 +363,7 @@ function Payload {
         }
         Write-TestData "$($data.DriveLetter):"
         # a re-test starts the guest's phases over, at the first stage asked for
-        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec', 'diag') | Where-Object { Has $_ } | Select-Object -First 1
+        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec', 'diag', 'hiber') | Where-Object { Has $_ } | Select-Object -First 1
         if (-not $first) { $first = 'queue-run' }
         Set-Content -Encoding ascii "$($win.DriveLetter):\ssdtest\mode" "$first-1"
         Write-Host "refreshed $($win.DriveLetter):\ssdtest"
@@ -400,8 +410,10 @@ function Vm-Io {
 }
 
 # $copyKills: instead, after $killAfterLine power off once PreOS has loaded its image
-# (-KillReadGateMB read) and then written -KillWriteMB, on that many PreOS boots in a row
-function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int]$copyKills = 0) {
+# (-KillReadGateMB read) and then written -KillWriteMB, on that many PreOS boots in a row.
+# $minutes: a shorter limit than -TimeoutMin for this start
+function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int]$copyKills = 0, [int]$minutes = 0) {
+    $limit = if ($minutes) { $minutes } else { $TimeoutMin }
     $log = Join-Path $Dir $serial
     Remove-Item -ErrorAction SilentlyContinue $log
     # guest RAM + the VMware process's own overhead + the PreOS ramdisk's slack
@@ -453,9 +465,9 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
                 $gated = $false; $rbase = 0
             }
         }
-        if ((Get-Date) - $t0 -gt [timespan]::FromMinutes($TimeoutMin)) {
+        if ((Get-Date) - $t0 -gt [timespan]::FromMinutes($limit)) {
             & $vmrun -T ws stop $vmx hard
-            throw "VM still running after $TimeoutMin minutes"
+            throw "VM still running after $limit minutes"
         }
     } while (($script:vmProc -and -not $script:vmProc.HasExited) -or (Test-Running))
     if (Test-Path $log) { Get-Content $log | Select-Object -Skip $seen | ForEach-Object { Write-Host "  guest | $_" } }
@@ -510,5 +522,20 @@ if (Has 'all', 'bdec') {
 if (Has 'all', 'diag') {
     Write-Vmx 'serial-preos-diag.log'
     Start-Vm 'serial-preos-diag.log' 'PHASE diag OK'
+}
+if (Has 'all', 'hiber') {
+    # the fake-image refusals, then - where the VM can hibernate - a reservation
+    # and a shut down with fast startup: the VM powers off with Windows hibernated
+    Write-Vmx 'serial-preos-hiber.log'
+    Start-Vm 'serial-preos-hiber.log' 'PHASE hiber-rearm OK'
+    $hlog = Join-Path $Dir 'serial-preos-hiber.log'
+    if (Select-String -Quiet -SimpleMatch 'PHASE hiber-shutdown:' $hlog) {
+        # the power button: whatever bootmgr does with a hibernated Windows and an
+        # armed PreOS boot. A boot menu waiting for a key would hang here - shorter limit
+        Write-Vmx 'serial-preos-hiber-resume.log'
+        Start-Vm 'serial-preos-hiber-resume.log' 'PHASE hiber OK' -minutes 45
+    } elseif (-not (Select-String -Quiet -SimpleMatch 'PHASE hiber OK' $hlog)) {
+        throw "the guest neither shut down with fast startup nor finished the stage (see $hlog)"
+    }
 }
 Write-Host "PASS: $($Stage -join ', ') verified"
