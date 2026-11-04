@@ -1,5 +1,6 @@
 # Model-checks every config in this directory against its spec (PartMove.tla: the engine's
-# move; PreOS.tla: the PreOS session around it; Alloc.tla: the allocate composite; FileMove.tla: the split/merge file move). The good configs must pass (all invariants +
+# move; PreOS.tla: the PreOS session around it; Alloc.tla: the allocate composite; FileMove.tla: the split/merge file move;
+# Recluster.tla: the recluster step order; NtfsShrink.tla: the offline shrink's step order). The good configs must pass (all invariants +
 # their temporal property); each Bug* config must break the invariant or property it was
 # written to break, so a spec that silently stopped modelling the bug fails here too.
 #   pwsh -File spec/tlc.ps1 [-Jar <tla2tools.jar>]
@@ -48,6 +49,15 @@ $expect = [ordered]@{
     ReclusterDefended = 'Recluster', $null              # a lying stage journal: the pre-format re-tally refuses, NoLoss holds
     BugJournalEarly   = 'Recluster', 'NoLoss'           # staging journaled early with no re-tally: format erases P
     BugWipeStage      = 'Recluster', 'NoLoss'           # the stage dropped while a file exists only there
+    ShrinkSafe        = 'NtfsShrink', $null
+    ShrinkDefended    = 'NtfsShrink', $null             # DoneEarly's stale $Bitmap: the re-walk refuses to unhide it
+    BugShrinkTypeOnly    = 'NtfsShrink', 'MountableIsWhole'  # MOVING alone: Windows mounts the half-shrunk volume
+    BugShrinkNoWal       = 'NtfsShrink', 'NoLoss'            # a record written in place tears with no journaled image
+    BugShrinkStaleImage  = 'NtfsShrink', 'MountableIsWhole'  # images from the plan's snapshot: the 2nd write of r undoes the 1st
+    BugShrinkNoMirror    = 'NtfsShrink', 'MountableIsWhole'  # $MFT's base record rewritten without its $MFTMirr copy
+    BugShrinkBackupEarly = 'NtfsShrink', 'NoLoss'            # the new backup boot sector lands on data not yet moved
+    BugShrinkBackupStale = 'NtfsShrink', 'MountableIsWhole'  # the backup copied from the primary before its new size
+    BugShrinkDoneEarly   = 'NtfsShrink', 'MountableIsWhole'  # done journaled before $Bitmap follows, no re-walk
 }
 $known = Get-ChildItem $PSScriptRoot -Filter *.cfg | ForEach-Object BaseName
 $unlisted = $known | Where-Object { -not $expect.Contains($_) }

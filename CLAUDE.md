@@ -278,6 +278,29 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   ReclusterDefended keeps the pre-format re-tally while the journal is allowed to lie
   (BugJournalEarly drops both and the format erases P-only files); BugWipeStage drops the
   stage while a file exists only there.
+- `spec/NtfsShrink.tla` models the offline NTFS shrink's step order (#13 stage B; the engine
+  is not written yet, so this is the order it must follow). Two file extents share one record
+  r, r lives in an MFT extent m, and record 0 (fixed, mirrored in $MFTMirr) maps m. v1 moves
+  neither $MFT's first run nor $MFTMirr: the planner refuses an N that would need either.
+  $Bitmap's record is cut to the new size in the finish. The new backup boot sector is a
+  copy of the primary and its sector lies in a source extent. Crashes can land mid-copy and
+  mid-record-write (a torn record is unreadable, never an older valid one). Invariants:
+  - NoLoss: every record a rerun acts on is readable, and data is where they say;
+  - JournalSound: done = data + runlist + $Bitmap at the destination;
+  - MountableIsWhole: an unmasked boot sector means a whole volume ($Bitmap and the
+    backup sized like the primary);
+  - DoneOK, and Terminates.
+  ShrinkSafe's order: journal the plan, retype MOVING and mask both boot sectors. Then per
+  extent: copy, build the record image from the record as it is now, journal the image, write
+  the record (+ $MFTMirr), move the $Bitmap bits, journal done. Then cut $Bitmap's record
+  (journaled image first), the new size in the primary, the backup copied from it, the
+  re-walk, unmask backup then primary, and one SET_DRIVE_LAYOUT_EX for length + type. A
+  rerun that finds the volume unmasked does only the GPT.
+  Each Bug* config drops one part: BugShrinkTypeOnly, BugShrinkNoWal, BugShrinkStaleImage
+  (images from the plan's snapshot), BugShrinkNoMirror, BugShrinkBackupEarly,
+  BugShrinkBackupStale (backup copied before the new size), BugShrinkDoneEarly.
+  ShrinkDefended shows that the re-walk refuses to unhide DoneEarly's stale $Bitmap, and
+  checks Settles (done or failed).
 
 ## Invariants that must not regress
 
