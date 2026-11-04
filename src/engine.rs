@@ -443,16 +443,27 @@ pub fn run<D: Dev, S: JournalStore>(
         store.save(&j)?;
     }
 
-    // Unmask the copied boot sectors: the primary before the GPT moves, the backup
-    // only after. A left move by length - 1 sector puts the destination's backup on
-    // the very sector the GPT entry still starts at, and an NTFS boot sector there
-    // would let Windows mount (and "repair") the moved-away source. All idempotent:
-    // a resume in Finish may find any of it already done.
+    // Unmask the copied boot sectors before the GPT moves: once the entry starts at
+    // new_start, Windows may mount the volume there at any moment and then refuses raw
+    // writes into its range (an online move stopped at 100% with Win32 error 5, #103).
+    // The one exception: a left move by length - 1 sector puts the destination's backup
+    // on the very sector the GPT entry still starts at, and an NTFS boot sector there
+    // would let Windows mount (and "repair") the moved-away source. That backup waits
+    // for the GPT, and if the new volume got mounted first, it is locked (dismounted)
+    // and written again. All idempotent: a resume in Finish may find any of it done.
     let ss = d.sector_size();
+    let backup = j.new_start + j.length - ss;
+    let early = backup != j.old_start;
     finish_boot_sector(d, &j, j.new_start)?;
+    if early {
+        finish_boot_sector(d, &j, backup)?;
+    }
     d.flush()?;
     d.set_part(&j.part_id, j.new_start, j.orig_type)?;
-    finish_boot_sector(d, &j, j.new_start + j.length - ss)?;
+    if !early && finish_boot_sector(d, &j, backup).is_err() {
+        d.lock_volume(j.new_start, j.length)?;
+        finish_boot_sector(d, &j, backup)?;
+    }
     d.flush()?;
     store.remove()
 }

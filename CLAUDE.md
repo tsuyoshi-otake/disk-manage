@@ -290,6 +290,11 @@ partmove:
   this); the disjointness is verified both when the queue is written and again at PreOS start;
 - the type is set to `MOVING` before copying, and start + type are restored in a single
   `IOCTL_DISK_SET_DRIVE_LAYOUT_EX`;
+- both boot sectors are unmasked at the destination before that IOCTL: from then on Windows
+  may mount the new volume and refuse raw writes into it (#103). The exception is a backup
+  that lands on the sector the GPT entry still starts at (a left move by length - 1). It is
+  written after the IOCTL, and if the write is refused the new volume is locked and it is
+  written again (spec BackupEarly, BugBackupFirst; the PBT mounts the moved volume at once);
 - resume checks the journal against the disk GUID, partition GUID, position, length and type.
 - a partition `wipe` writes only inside its byte range (the table survives a crash by
   construction); a whole-disk `wipe` is refused on the running Windows' disk
