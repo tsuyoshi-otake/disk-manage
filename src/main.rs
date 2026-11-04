@@ -24,7 +24,7 @@ use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::lang::t as tl;
 use partmove::support::{self, PartType, Style};
 use partmove::tr;
-use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, image, json, media, ntfs, pagefile, partops, preos, recluster, recover, resize, runlog, schedule, splitmerge, sysconvert, wipe};
+use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, image, json, media, ntfs, ntfsmap, pagefile, partops, preos, recluster, recover, resize, runlog, schedule, splitmerge, sysconvert, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -129,6 +129,7 @@ fn main() {
         Some("recover") => cmd_recover(&args[1..]),
         Some("resize") => cmd_resize(&args[1..]),
         Some("check") => cmd_check(&args[1..]),
+        Some("ntfs-map") => cmd_ntfs_map(&args[1..]),
         Some("fsconvert") => cmd_fsconvert(&args[1..]),
         Some("recluster") => cmd_recluster(&args[1..]),
         Some("backup") => cmd_backup(&args[1..]),
@@ -179,6 +180,7 @@ fn main() {
                  partmove convert <disk#> --to gpt|mbr [--allow-system-disk] [--apply] [--json] [--yes] [--log <file>]\n  \
                  partmove check <disk#> <part#> [--surface] [--repair] \
                  [--allow-system-disk] [--apply] [--json] [--yes] [--log <file>]\n  \
+                 partmove ntfs-map <disk#> <part#> [--json]   (read-only)\n  \
                  partmove fsconvert <disk#> <part#> --to ntfs|fat32 [--stage <X:\\dir>] [--accept-loss] [--force-system] \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove split <disk#> <part#> --dir <folder> [--dir <folder>]... [--label <L>] [--letter <X> | --no-letter] \
@@ -248,6 +250,10 @@ fn main() {
                  instead reads the partition's whole range in 1 MiB blocks and lists the \
                  unreadable ranges, --repair runs chkdsk /f and needs --apply (never the \
                  running Windows' partition).\n\
+                 ntfs-map reads a partition's whole NTFS off the raw sectors (the volume locked and \
+                 dismounted meanwhile; never the running Windows') and checks every attribute run \
+                 against $Bitmap and the volume's health; exits 0 clean, 2 not quiescent \
+                 (pending work, an unclean log, a hibernation image), 3 inconsistent.\n\
                  fsconvert converts a FAT/FAT32 partition's volume to NTFS in place via \
                  Windows' own convert /fs:ntfs (needs a drive letter and free space for the \
                  NTFS metadata). That direction is one-way — there is no in-place path back.\n\
@@ -8311,6 +8317,137 @@ fn cmd_check(args: &[String]) -> Result<(), String> {
         json::emit(&json::attr_done("check", t0.elapsed().as_secs()));
     } else {
         println!("done in {}s", t0.elapsed().as_secs());
+    }
+    EXIT_CODE.store(v.code(), std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+// ---- ntfs-map: the whole-volume NTFS map, read off the raw sectors (#13) ----
+
+/// `ntfs-map <disk#> <part#>`: walk the partition's NTFS straight off the
+/// disk — every in-use MFT record and every attribute run — and check the map
+/// against $Bitmap and the volume's health, the ground the offline shrink
+/// builds on. Read-only: the volume is locked + dismounted for the walk so
+/// nothing changes under it (a lock refused because files are open fails the
+/// run), and Windows remounts it on the next access once the handles close.
+fn cmd_ntfs_map(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    if pos.len() != 2 || kv.iter().any(|(k, _)| !k.is_empty()) {
+        return Err("need <disk#> <part#>".into());
+    }
+    if o.apply {
+        return Err("ntfs-map only reads: there is nothing to --apply".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    let d = Disk::open(disk, false)?;
+    let l = d.layout()?;
+    let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?.clone();
+    let ss = d.sector_size as u64;
+    let running_windows = match win::system_partition() {
+        Some((dsk, st)) => Some(dsk == disk && st == p.start),
+        None if win::system_disk().ok() == Some(disk) => None,
+        None => Some(false),
+    };
+    let mut boot = vec![0u8; ss as usize];
+    let boot = Dev::read_at(&d, p.start, &mut boot).map(|_| boot);
+    let mut plan = check::plan(&l, pnum);
+    plan.checks.extend(ntfsmap::host_checks(pnum, &ntfsmap::Host { boot, length: p.length, sector: ss, running_windows }));
+    let id = d.identity();
+    if json::enabled() {
+        json::emit(&json::ntfs_map_plan(disk, &p, &plan.checks, &id));
+    } else {
+        println!(
+            "{}",
+            tr!(
+                "ntfs-map ディスク {disk}: パーティション #{pnum} — NTFS 全体のマップを生セクタから読む (読み取りのみ。読む間ボリュームをロックしてマウント解除する)",
+                "ntfs-map disk {disk}: partition #{pnum} — the whole NTFS map off the raw sectors (read-only; the volume is locked and dismounted while it is read)"
+            )
+        );
+        print_checks(&plan.checks);
+        print!("{}", id.render("target"));
+    }
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    let t0 = std::time::Instant::now();
+    // every volume on the range, locked + dismounted until `d` drops: the walk
+    // must see metadata nothing is changing, flushed and closed cleanly
+    Dev::lock_volume(&d, p.start, p.length)?;
+    let (map, problems, h, health) = {
+        let mut rd = |off: u64, buf: &mut [u8]| {
+            if off.checked_add(buf.len() as u64).is_none_or(|end| end > p.length) {
+                return Err(format!("read at {off} runs past the partition's end"));
+            }
+            clone::ReadAt::read_at(&d, p.start + off, buf)
+        };
+        let map = ntfsmap::read_map(&mut rd, ss)?;
+        let bitmap = ntfsmap::volume_bitmap(&mut rd, &map)?;
+        let problems = ntfsmap::check(&map, &bitmap);
+        let h = ntfsmap::health(&mut rd, &map);
+        let health = ntfsmap::health_problems(&h, preos::hiber_image);
+        (map, problems, h, health)
+    };
+    drop(d);
+    let s = ntfsmap::summary(&map);
+    let v = ntfsmap::Verdict::of(&problems, &health);
+    if json::enabled() {
+        json::emit(&json::ntfs_map_result(&map, &s, &h, &problems, &health, v));
+    } else {
+        let g = &map.geom;
+        let ver = map.volume_info.map(|(a, b, _)| format!("NTFS {a}.{b}")).unwrap_or_else(|| "NTFS".into());
+        println!(
+            "{}",
+            tr!(
+                "{ver}: クラスタ {} B × {}、MFT レコード {} B × {}",
+                "{ver}: {} B × {} clusters, {} B × {} MFT records",
+                g.cluster,
+                g.clusters,
+                g.rec_size,
+                map.mft_records
+            )
+        );
+        println!(
+            "{}",
+            tr!(
+                "  使用中のレコード {} (うち拡張レコード {})、属性セグメント {}、ラン {} (スパース {})",
+                "  in-use records {} ({} extension records), attribute segments {}, runs {} ({} sparse)",
+                s.records,
+                s.extension_records,
+                s.segments,
+                s.runs,
+                s.sparse_runs
+            )
+        );
+        println!(
+            "{}",
+            tr!(
+                "  データのあるクラスタ {} ({})、最も後ろのデータはクラスタ {} まで ({})",
+                "  clusters holding data {} ({}); the last one ends at cluster {} ({})",
+                s.owned,
+                mib(s.owned * g.cluster),
+                s.high,
+                mib(s.high * g.cluster)
+            )
+        );
+        if problems.is_empty() {
+            println!("{}", tl("マップ: 整合 — 割り当て済みのクラスタはすべてちょうど 1 つの属性に属する", "map: consistent — every allocated cluster belongs to exactly one attribute"));
+        } else {
+            println!("{}", tr!("マップ: 不整合 {} 件:", "map: {} inconsistencies:", problems.len()));
+            for e in &problems {
+                println!("  {e}");
+            }
+        }
+        if health.is_empty() {
+            println!("{}", tl("状態: 静止 — 保留中の処理なし、$LogFile は正常に閉じている、休止イメージなし", "health: quiescent — nothing pending, $LogFile closed cleanly, no hibernation image"));
+        } else {
+            println!("{}", tr!("状態: {} 件:", "health: {} problems:", health.len()));
+            for e in &health {
+                println!("  {e}");
+            }
+        }
+        println!("{} ({}s)", tr!("判定: {} (終了コード {})", "verdict: {} (exit code {})", v.name(), v.code()), t0.elapsed().as_secs());
     }
     EXIT_CODE.store(v.code(), std::sync::atomic::Ordering::Relaxed);
     Ok(())

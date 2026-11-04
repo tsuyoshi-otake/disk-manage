@@ -190,6 +190,29 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   - `ntfs.rs`: the NTFS $Bitmap read back off a locked + dismounted volume's raw
     sectors (FSCTL_GET_VOLUME_BITMAP fails on a locked volume, so move parses the
     MFT itself). Anything unexpected yields None and the move copies everything.
+  - `ntfsmap.rs`: `partmove ntfs-map` (#13 stage B), the base of the offline shrink.
+    It builds the whole-volume NTFS map off a quiescent volume's raw sectors:
+    - every in-use MFT record, with fixups, attribute lists and extension
+      records, including $MFT's own extension records;
+    - every non-resident attribute segment's runs.
+
+    `check` holds the map against $Bitmap:
+    - no cluster is owned twice;
+    - the runs' union is exactly $Bitmap;
+    - $MFT:$BITMAP matches the records' in-use flags;
+    - segments tile their VCNs and sizes fit;
+    - attribute lists and extension records point at each other.
+
+    `health` reads the $Volume flags, the $LogFile restart area and the
+    hiberfil.sys signature (via `preos::hiber_image`). `host_checks` holds the
+    refusals: BitLocker (ciphertext), non-NTFS, a boot sector that does not fit
+    the partition, and the running Windows. `Verdict` gives the exit code:
+    0 clean, 2 not quiescent, 3 inconsistent.
+
+    Anything the walk does not fully understand is an error, never a guess.
+    main.rs locks + dismounts the volume for the walk. A lock refused because
+    files are open fails the run, and nothing is dismounted. `testvol` builds
+    the synthetic volumes the unit tests walk.
   - `support.rs`: which disks are accepted (basic GPT only; no MBR, LDM, Storage Spaces; same
     logical sector size on both sides of a clone).
   - `bitlocker.rs`: the `-FVE-FS-` check and the guidance printed when ssdclone refuses.
@@ -466,6 +489,7 @@ pwsh -Command "& tests\vmware\mbr2gpt-test.ps1"   # VMware (~90 min, X:\Virtual 
 pwsh -File tests\mbr-attr-vhdx-test.ps1       # MBR set-type (type bytes) + set-attr --active (primary exclusivity) + the refusal matrix
 pwsh -File tests\splitmerge-vhdx-test.ps1     # split 2 folders off (open-file refusal, --crash-after 4, resume) -> merge back (--crash-after 2, resume); hashes, ADS, junction, chkdsk
 pwsh -File tests\wipe-recover-vhdx-test.ps1   # 2 NTFS parts + files -> delete one -> recover --apply --pick -> hashes+chkdsk; wipe --verify the other + whole-disk wipe
+pwsh -File tests\ntfs-map-vhdx-test.ps1 [-SectorSize 4096]   # ntfs-map: ~1000-fragment file, 300 hard links, sparse/compressed/ADS -> clean, owned == used clusters, hashes; dirty / HIBR hiberfil -> exit 2; open file, FAT32, C: refused
 pwsh -File tests\backup-vhdx-test.ps1         # backup --compress/raw -> image-info --verify -> restore --new/--part + NTFS extend, corrupt-image refusal; disk-0 dry run only
 pwsh -File tests\backup-incr-vhdx-test.ps1    # full -> incr1 -> incr2 chain restores, mid-chain corrupt/missing refusals, wrong-partition --base refusal
 pwsh -Command "& tests\vmware\schedule-test.ps1"   # VMware (~60 min, X:\Virtual Machines\preos-test): scheduled backups — Program Files exe gate, SYSTEM task, ACL refusals, full/incr/retention, restore, remove
