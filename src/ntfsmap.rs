@@ -45,8 +45,9 @@ pub const REC_DIRECTORY: u16 = 2;
 
 /// $VOLUME_INFORMATION flags that mean work is pending on the volume: dirty,
 /// resize the log file, upgrade on mount, deleting the USN journal, repairing
-/// object ids, chkdsk under way. Any of them refuses an offline shrink.
-pub const VOLUME_PENDING: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020 | 0x4000;
+/// object ids, chkdsk under way, modified by chkdsk (Windows wants to mount
+/// it before anyone else writes). Any of them refuses an offline shrink.
+pub const VOLUME_PENDING: u16 = 0x0001 | 0x0002 | 0x0004 | 0x0010 | 0x0020 | 0x4000 | 0x8000;
 /// The $LogFile restart area flag a clean shut down leaves.
 pub const LOG_CLEAN: u16 = 0x0002;
 /// The restart area's empty client list.
@@ -58,6 +59,11 @@ pub fn ref_num(r: u64) -> u64 {
     r & 0x0000_FFFF_FFFF_FFFF
 }
 
+/// The sequence number in an MFT reference: which generation of the slot.
+pub fn ref_seq(r: u64) -> u16 {
+    (r >> 48) as u16
+}
+
 /// The boot sector facts the walk needs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Geom {
@@ -67,6 +73,8 @@ pub struct Geom {
     pub rec_size: u64,
     pub mft_lcn: u64,
     pub mft_mirr_lcn: u64,
+    /// the boot sector's sector count; the backup boot sector is the one after
+    pub sectors: u64,
 }
 
 impl Geom {
@@ -88,7 +96,7 @@ impl Geom {
         if mft_lcn >= clusters || mft_mirr_lcn >= clusters {
             return Err("the boot sector places the MFT or its mirror outside the volume".into());
         }
-        Ok(Geom { sector: g.bytes_per_sector, cluster, clusters, rec_size, mft_lcn, mft_mirr_lcn })
+        Ok(Geom { sector: g.bytes_per_sector, cluster, clusters, rec_size, mft_lcn, mft_mirr_lcn, sectors: g.total_sectors })
     }
 }
 
@@ -136,6 +144,8 @@ pub struct ListEntry {
     pub name: Vec<u16>,
     pub lowest_vcn: u64,
     pub rec: u64,
+    /// the sequence number the reference names
+    pub seq: u16,
     pub instance: u16,
 }
 
@@ -147,6 +157,8 @@ pub struct Record {
     pub flags: u16,
     /// the base record; its own number for a base record
     pub base: u64,
+    /// the sequence number the base reference names (0 for a base record)
+    pub base_seq: u16,
     /// bytes in use (header field 0x18): the attributes plus the end marker;
     /// the rest of the record is free space an attribute may grow into
     pub used: u64,
@@ -366,6 +378,7 @@ fn list_entries(v: &[u8], num: u64) -> Result<Vec<ListEntry>, String> {
             name,
             lowest_vcn: le(e, 8, 8).unwrap(),
             rec: ref_num(le(e, 0x10, 8).unwrap()),
+            seq: ref_seq(le(e, 0x10, 8).unwrap()),
             instance: le(e, 0x18, 2).unwrap() as u16,
         });
         pos += len;
@@ -530,6 +543,7 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
                 seq: le(rec, 0x10, 2).unwrap() as u16,
                 flags: le(rec, 0x16, 2).unwrap() as u16,
                 base,
+                base_seq: ref_seq(base_ref),
                 used: le(rec, 0x18, 4).unwrap(),
                 names: Vec::new(),
                 list: Vec::new(),
@@ -592,7 +606,7 @@ pub fn volume_bitmap(read: &mut Read<'_>, map: &Map) -> Result<Vec<u8>, String> 
     Ok(b)
 }
 
-/// The first restart page of $LogFile.
+/// The newer of $LogFile's two restart pages.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LogRestart {
     pub magic: [u8; 4],
@@ -602,6 +616,8 @@ pub struct LogRestart {
     pub flags: u16,
     /// the in-use client list; LOG_NO_CLIENT when nobody holds the log open
     pub clients: u16,
+    /// the restart area's current LSN: which of the two pages is newer
+    pub lsn: u64,
 }
 
 /// What decides whether an offline shrink may touch the volume.
@@ -610,20 +626,35 @@ pub struct Health {
     /// $VOLUME_INFORMATION (major, minor, flags)
     pub volume: Option<(u8, u8, u16)>,
     pub log: Result<LogRestart, String>,
-    /// the first 4 bytes of \hiberfil.sys, when the volume has one
-    pub hiberfil: Option<[u8; 4]>,
+    /// the first 4 bytes of \hiberfil.sys, when the volume has one; Err when
+    /// its clusters could not be read
+    pub hiberfil: Option<Result<[u8; 4], String>>,
 }
 
-/// The restart area of $LogFile's first page.
+/// The restart area $LogFile's two restart pages agree on: NTFS alternates
+/// between them, so the one with the higher current LSN is authoritative.
+/// Both must read: a torn or foreign page may be the newer one, and guessing
+/// the older page clean would let a shrink run under a pending log.
 fn log_restart(read: &mut Read<'_>, map: &Map) -> Result<LogRestart, String> {
-    let mut page = read_attr(read, map, LOG_FILE, AT_DATA, &[], 4096)?;
-    if page.len() < 4096 {
-        return Err("$LogFile is shorter than one page".into());
+    let pages = read_attr(read, map, LOG_FILE, AT_DATA, &[], 8192)?;
+    if pages.len() < 8192 {
+        return Err("$LogFile is shorter than its two restart pages".into());
     }
+    let a = restart_page(pages[..4096].to_vec()).map_err(|e| format!("first restart page: {e}"))?;
+    let b = restart_page(pages[4096..].to_vec()).map_err(|e| format!("second restart page: {e}"))?;
+    // CHKD (chkdsk rewrote it) or anything else on either page: not clean
+    Ok(match (&a.magic == b"RSTR", &b.magic == b"RSTR") {
+        (false, _) => a,
+        (_, false) => b,
+        _ if b.lsn > a.lsn => b,
+        _ => a,
+    })
+}
+
+fn restart_page(mut page: Vec<u8>) -> Result<LogRestart, String> {
     let magic: [u8; 4] = page[..4].try_into().unwrap();
     if &magic != b"RSTR" {
-        // CHKD (chkdsk rewrote it) or anything else: not a log NTFS left clean
-        return Ok(LogRestart { magic, major: 0, minor: 0, flags: 0, clients: 0 });
+        return Ok(LogRestart { magic, major: 0, minor: 0, flags: 0, clients: 0, lsn: 0 });
     }
     let size = le(&page, 0x10, 4).unwrap();
     if size != 4096 {
@@ -640,6 +671,7 @@ fn log_restart(read: &mut Read<'_>, map: &Map) -> Result<LogRestart, String> {
         major: le(&page, 0x1C, 2).unwrap() as u16 as i16,
         clients: le(&page, ra + 0x0C, 2).unwrap() as u16,
         flags: le(&page, ra + 0x0E, 2).unwrap() as u16,
+        lsn: le(&page, ra, 8).unwrap(),
     })
 }
 
@@ -653,11 +685,12 @@ pub fn root_file(map: &Map, name: &str) -> Option<u64> {
 
 pub fn health(read: &mut Read<'_>, map: &Map) -> Health {
     let hiberfil = root_file(map, "hiberfil.sys").map(|rec| {
-        // a resident or empty stream holds no image: zeros
-        let b = read_attr(read, map, rec, AT_DATA, &[], 4).unwrap_or_default();
+        // a resident (or no) $DATA is too small to hold an image: zeros. A
+        // non-resident one that cannot be read is unknown, never "no image"
+        let b = if attr_segments(map, rec, AT_DATA, &[]).is_empty() { Vec::new() } else { read_attr(read, map, rec, AT_DATA, &[], 4)? };
         let mut sig = [0u8; 4];
         sig[..b.len()].copy_from_slice(&b);
-        sig
+        Ok(sig)
     });
     Health { volume: map.volume_info, log: log_restart(read, map), hiberfil }
 }
@@ -685,10 +718,10 @@ pub fn health_problems(h: &Health, hiber_image: impl Fn(&[u8; 4]) -> bool) -> Ve
         }
         _ => {}
     }
-    if let Some(sig) = &h.hiberfil
-        && hiber_image(sig)
-    {
-        p.push("hiberfil.sys holds a hibernation image (a Windows on this volume is hibernated)".into());
+    match &h.hiberfil {
+        Some(Ok(sig)) if hiber_image(sig) => p.push("hiberfil.sys holds a hibernation image (a Windows on this volume is hibernated)".into()),
+        Some(Err(e)) => p.push(format!("hiberfil.sys cannot be read ({e}): whether a Windows on this volume is hibernated is unknown")),
+        _ => {}
     }
     p
 }
@@ -777,22 +810,27 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
         if p.len() >= LIMIT {
             break;
         }
+        // the sequence numbers must match too: a reused slot or a stale
+        // reference names another generation of the record
         if r.base != r.num {
-            let listed = by_num(r.base).is_some_and(|b| b.base == b.num && b.list.iter().any(|e| e.rec == r.num));
+            let listed = by_num(r.base).is_some_and(|b| b.base == b.num && b.seq == r.base_seq && b.list.iter().any(|e| e.rec == r.num && e.seq == r.seq));
             if !listed {
-                p.push(format!("extension record {} is not listed by its base record {}", r.num, r.base));
+                p.push(format!("extension record {} (sequence {}) is not listed by its base record {} (sequence {})", r.num, r.seq, r.base, r.base_seq));
             }
+        }
+        for e in r.list.iter().filter(|e| e.rec == r.num && e.seq != r.seq) {
+            p.push(format!("record {} lists itself with sequence {}, it has {}", r.num, e.seq, r.seq));
         }
         for e in r.list.iter().filter(|e| e.rec != r.num) {
             match by_num(e.rec) {
-                Some(x) if x.base == r.num => {
+                Some(x) if x.base == r.num && x.seq == e.seq && x.base_seq == r.seq => {
                     let nonres = map.segments.iter().any(|s| s.rec == e.rec && s.ty == e.ty && s.name == e.name);
                     let seg = map.segments.iter().any(|s| s.rec == e.rec && s.ty == e.ty && s.name == e.name && s.lowest_vcn == e.lowest_vcn);
                     if nonres && !seg {
                         p.push(format!("record {} lists 0x{:x} at VCN {} in record {}, which does not hold it", r.num, e.ty, e.lowest_vcn, e.rec));
                     }
                 }
-                _ => p.push(format!("record {} lists an attribute in record {}, which is not its in-use extension", r.num, e.rec)),
+                _ => p.push(format!("record {} lists an attribute in record {} (sequence {}), which is not its in-use extension", r.num, e.rec, e.seq)),
             }
         }
     }
@@ -867,7 +905,8 @@ pub fn host_checks(num: u32, h: &Host) -> Vec<Check> {
                 g.sector,
                 h.sector
             )),
-            Ok(g) if g.clusters.checked_mul(g.cluster).is_none_or(|n| n > h.length) => fail(crate::tr!(
+            // the backup boot sector follows the counted sectors
+            Ok(g) if g.sectors.checked_add(1).and_then(|s| s.checked_mul(g.sector)).is_none_or(|n| n > h.length) => fail(crate::tr!(
                 "#{}: ブートセクタの NTFS ({} B × {} クラスタ) がパーティション ({} B) に収まりません",
                 "#{}: the boot sector's NTFS ({} B × {} clusters) does not fit the partition ({} B)",
                 num,
@@ -1130,7 +1169,7 @@ pub mod testvol {
             let mut v = vec![(0, boot)];
             v.extend(self.mft.iter().copied());
             v.push((boot, mirr));
-            v.push((self.log_at, 4096u64.div_ceil(cs)));
+            v.push((self.log_at, 8192u64.div_ceil(cs)));
             v.push((self.bitmap_at, bm));
             v
         }
@@ -1199,7 +1238,7 @@ pub mod testvol {
             let (boot, mirr) = (meta[0], meta[meta.len() - 3]);
             let (log, bmr) = (meta[meta.len() - 2], meta[meta.len() - 1]);
             recs[1] = Some(record(rs, 1, 1, REC_IN_USE, &[file_name(ROOT, "$MFTMirr"), nonresident(AT_DATA, &[], 0, &one(mirr.0, mirr.1), (mirr.1 * cs, 4 * self.rec_size, 4 * self.rec_size))]));
-            recs[2] = Some(record(rs, 2, 2, REC_IN_USE, &[file_name(ROOT, "$LogFile"), nonresident(AT_DATA, &[], 0, &one(log.0, log.1), (log.1 * cs, 4096, 4096))]));
+            recs[2] = Some(record(rs, 2, 2, REC_IN_USE, &[file_name(ROOT, "$LogFile"), nonresident(AT_DATA, &[], 0, &one(log.0, log.1), (log.1 * cs, 8192, 8192))]));
             let mut vi = vec![0u8; 0x0C];
             vi[8] = 3;
             vi[9] = 1;
@@ -1268,22 +1307,35 @@ pub mod testvol {
             let mirror = mft_bytes[..4 * rs].to_vec();
             img[(mirr.0 * cs) as usize..(mirr.0 * cs) as usize + mirror.len()].copy_from_slice(&mirror);
             img[(bmr.0 * cs) as usize..(bmr.0 * cs) as usize + bm.len()].copy_from_slice(&bm);
-            // a clean restart page
-            let mut page = vec![0u8; 4096];
-            page[..4].copy_from_slice(b"RSTR");
-            page[4..6].copy_from_slice(&0x1Eu16.to_le_bytes());
-            page[6..8].copy_from_slice(&9u16.to_le_bytes());
-            page[0x10..0x14].copy_from_slice(&4096u32.to_le_bytes());
-            page[0x14..0x18].copy_from_slice(&4096u32.to_le_bytes());
-            page[0x18..0x1A].copy_from_slice(&0x30u16.to_le_bytes());
-            page[0x1A..0x1C].copy_from_slice(&1u16.to_le_bytes());
-            page[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
-            page[0x30 + 0x0C..0x30 + 0x0E].copy_from_slice(&LOG_NO_CLIENT.to_le_bytes());
-            page[0x30 + 0x0E..0x30 + 0x10].copy_from_slice(&LOG_CLEAN.to_le_bytes());
-            protect(&mut page, 0x1E);
-            img[(log.0 * cs) as usize..(log.0 * cs) as usize + 4096].copy_from_slice(&page);
+            // two clean restart pages, the first one newer
+            let at = (log.0 * cs) as usize;
+            img[at..at + 4096].copy_from_slice(&rs_page(2, LOG_NO_CLIENT, LOG_CLEAN));
+            img[at + 4096..at + 8192].copy_from_slice(&rs_page(1, LOG_NO_CLIENT, LOG_CLEAN));
             (img, file_recs)
         }
+
+        /// The byte offset of $LogFile's first restart page in `build`'s image.
+        pub fn log_offset(&self) -> usize {
+            (self.log_at * self.cluster()) as usize
+        }
+    }
+
+    /// A $LogFile restart page whose restart area carries `lsn`, `clients`, `flags`.
+    pub fn rs_page(lsn: u64, clients: u16, flags: u16) -> Vec<u8> {
+        let mut page = vec![0u8; 4096];
+        page[..4].copy_from_slice(b"RSTR");
+        page[4..6].copy_from_slice(&0x1Eu16.to_le_bytes());
+        page[6..8].copy_from_slice(&9u16.to_le_bytes());
+        page[0x10..0x14].copy_from_slice(&4096u32.to_le_bytes());
+        page[0x14..0x18].copy_from_slice(&4096u32.to_le_bytes());
+        page[0x18..0x1A].copy_from_slice(&0x30u16.to_le_bytes());
+        page[0x1A..0x1C].copy_from_slice(&1u16.to_le_bytes());
+        page[0x1C..0x1E].copy_from_slice(&1u16.to_le_bytes());
+        page[0x30..0x38].copy_from_slice(&lsn.to_le_bytes());
+        page[0x30 + 0x0C..0x30 + 0x0E].copy_from_slice(&clients.to_le_bytes());
+        page[0x30 + 0x0E..0x30 + 0x10].copy_from_slice(&flags.to_le_bytes());
+        protect(&mut page, 0x1E);
+        page
     }
 }
 
@@ -1401,6 +1453,15 @@ mod tests {
         let segs = attr_segments(&m, 24, AT_DATA, &[]);
         assert_eq!(segs.iter().map(|s| (s.rec, s.lowest_vcn)).collect::<Vec<_>>(), vec![(24, 0), (25, 4), (26, 15)]);
         assert_eq!(summary(&m).extension_records, 3);
+        // a reused slot: same number, another generation — the list entry and
+        // the extension's base reference no longer prove the link
+        let ext = m.records.iter().position(|r| r.num == 25).unwrap();
+        let mut reused = m.clone();
+        reused.records[ext].seq = 2;
+        assert!(check(&reused, &bm).iter().any(|s| s.contains("record 25")), "{:?}", check(&reused, &bm));
+        let mut stale = m.clone();
+        stale.records[ext].base_seq = 2;
+        assert!(check(&stale, &bm).iter().any(|s| s.contains("not listed by its base record 24")), "{:?}", check(&stale, &bm));
     }
 
     #[test]
@@ -1445,8 +1506,36 @@ mod tests {
         let mut rd = reader(&img, 512);
         let m = read_map(&mut rd, 512).unwrap();
         let h = health(&mut rd, &m);
-        assert_eq!(h.hiberfil, Some(*b"HIBR"));
-        assert_eq!(h.log.as_ref().map(|l| (l.flags, l.clients)), Ok((LOG_CLEAN, LOG_NO_CLIENT)));
+        assert_eq!(h.hiberfil, Some(Ok(*b"HIBR")));
+        assert_eq!(h.log.as_ref().map(|l| (l.flags, l.clients, l.lsn)), Ok((LOG_CLEAN, LOG_NO_CLIENT, 2)));
+        // the modified-by-chkdsk flag is pending work too
+        let mut hv = h.clone();
+        hv.volume = Some((3, 1, 0x8000));
+        assert_eq!(health_problems(&hv, |_| false).len(), 1);
+        // an unreadable hiberfil.sys is unknown, never "no image"
+        let mut bad = img.clone();
+        bad.truncate(700 * 512);
+        let mut brd = reader(&bad, 512);
+        let hb = health(&mut brd, &m);
+        assert!(matches!(hb.hiberfil, Some(Err(_))), "{:?}", hb.hiberfil);
+        assert!(health_problems(&hb, |_| false).iter().any(|s| s.contains("hiberfil.sys cannot be read")));
+        // the newer restart page decides: a dirty second page with the higher
+        // LSN is not clean; a torn or foreign page fails closed
+        let at = v.log_offset();
+        let with = |second: Vec<u8>| {
+            let mut i = img.clone();
+            i[at + 4096..at + 8192].copy_from_slice(&second);
+            let mut r = reader(&i, 512);
+            health_problems(&health(&mut r, &m), |_| false)
+        };
+        assert!(with(rs_page(1, 0, 0)).is_empty(), "an older dirty page is history");
+        assert_eq!(with(rs_page(3, 0, 0)).len(), 1, "a newer dirty page");
+        let mut torn = rs_page(3, LOG_NO_CLIENT, LOG_CLEAN);
+        torn[511] ^= 1;
+        assert_eq!(with(torn).len(), 1, "a torn page");
+        let mut chkd = rs_page(3, LOG_NO_CLIENT, LOG_CLEAN);
+        chkd[..4].copy_from_slice(b"CHKD");
+        assert_eq!(with(chkd).len(), 1, "a CHKD page");
         let p = health_problems(&h, |s| s == b"HIBR");
         assert_eq!(p.len(), 1, "{p:?}");
         assert!(health_problems(&h, |_| false).is_empty());
@@ -1466,12 +1555,16 @@ mod tests {
         let v = vol(512, 1);
         let (img, _) = v.build();
         let boot = img[..512].to_vec();
-        let len = img.len() as u64;
+        // the boot sector counts the image's sectors; the backup boot sector
+        // takes one more
+        let len = v.clusters * 512 + 512;
         let fs_of = |h: &Host| host_checks(3, h).into_iter().find(|c| c.id == "fs").unwrap().status;
         let mut h = Host { boot: Ok(boot.clone()), length: len, sector: 512, running_windows: Some(false) };
         assert_eq!(host_checks(3, &h).iter().map(|c| c.status).collect::<Vec<_>>(), vec![Status::Ok, Status::Ok]);
         h.length = v.clusters * 512 - 1;
         assert_eq!(fs_of(&h), Status::Fail, "an NTFS larger than its partition");
+        h.length = len - 512;
+        assert_eq!(fs_of(&h), Status::Fail, "a partition cut off before its backup boot sector");
         h.length = len;
         h.sector = 4096;
         assert_eq!(fs_of(&h), Status::Fail, "a sector size the boot sector does not state");

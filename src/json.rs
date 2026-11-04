@@ -1709,7 +1709,10 @@ pub fn ntfs_map_result(
         }),
         None => o.set("volume", Val::Null),
     };
-    let sig = h.hiberfil.map(|b| b.iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '.' }).collect::<String>());
+    let sig = h.hiberfil.as_ref().map(|r| match r {
+        Ok(b) => b.iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '.' }).collect::<String>(),
+        Err(_) => "unreadable".into(),
+    });
     o.opt_str("hiberfil", sig.as_deref())
         .arr("problems", strs(problems))
         .arr("health", strs(health))
