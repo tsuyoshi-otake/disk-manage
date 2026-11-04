@@ -413,6 +413,10 @@ Tee stdout into `testenv/` (gitignored).
 - `pwsh -File script -Stage a,b` passes one string. Use `pwsh -Command "& script -Stage a,b"`.
 - Release and guest binaries are built with `RUSTFLAGS=-C target-feature=+crt-static`, because a
   fresh Windows has no VC++ runtime.
+- A raw disk transfer must be whole sectors: a 4Kn disk fails a 512-byte read with Win32 error
+  87. `Disk::read_at` widens a partial-sector read to its covering sectors (#104); writes are
+  never widened, so size write buffers from `sector_size()`. Run `vhdx-test.ps1 -SectorSize 4096`
+  after touching a raw read or write.
 
 ## Release
 

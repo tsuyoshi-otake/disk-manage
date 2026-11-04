@@ -1283,7 +1283,7 @@ ssdclone clone 0 N --decrypt --apply
 | 環境 | 状態 |
 |---|---|
 | Windows 11, ベーシック GPT ディスク, 512e (論理セクタ 512 B) | **検証済み**。Windows 11 評価版 (26300) のシステムディスクを VSS 経由で複製し、複製のみで起動することを VMware で確認 (下記)。ホスト上の VHDX テストも通る |
-| 4Kn (論理セクタ 4096 B) | **検証済み (VHDX)**。4Kn VHDX で partmove の移動と 4Kn → 4Kn の複製が通る。物理 4Kn ディスクでは未検証 |
+| 4Kn (論理セクタ 4096 B) | **検証済み (VHDX)**。4Kn VHDX で partmove の移動 (途中クラッシュ → 再開を含む)、MBR ⇔ GPT 変換、4Kn → 4Kn の複製が通る (ブートセクタ読み取りの修正 #104 の後に再確認)。物理 4Kn ディスクでは未検証 |
 | MBR ディスク | **拒否** (移動・複製・作成など)。`disk N is an MBR disk` と分かりやすく失敗する。ただしデータディスクなら `partmove convert --to gpt` で中身を消さずに GPT 化できる ([convert](#convert-mbr--gpt-変換)。稼働中のシステムディスクの MBR → GPT は `--to gpt --allow-system-disk` で mbr2gpt 経由、GPT → MBR は未対応) |
 | ダイナミックディスク (LDM)・Storage Spaces | **拒否**。GPT タイプ GUID / MBR タイプバイトで検出し `dynamic disks are not supported` / `Storage Spaces are not supported`。ボリュームが他のディスクにまたがりうるメタデータをツールが解釈しないため (単体テストで網羅。実ディスクでの確認はこの Windows では `convert dynamic` が使えず未実施) |
 | 論理セクタサイズが違う複製 (512 ↔ 4Kn) | **拒否**。GPT と NTFS ブートセクタの LBA は論理セクタ単位のため |
