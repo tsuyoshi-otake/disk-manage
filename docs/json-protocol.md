@@ -876,6 +876,70 @@ run. JSON Lines. A dry run:
   Exit code is the verdict (0/1/2/3), not the apply success/failure split —
   an `error` event or a refused plan still exits 1.
 
+## `partmove ntfs-map <disk#> <part#> --json`
+
+Walks the partition's whole NTFS straight off the raw sectors: every in-use
+MFT record and every attribute run, checked against `$Bitmap`, plus the
+volume's health (#13, the ground the offline shrink builds on). Read-only.
+`--apply` is refused. The volume is locked and dismounted while the walk
+reads, and Windows remounts it on the next access. If the lock is refused
+because files are open, the command fails and the volume stays as it was.
+JSON Lines:
+
+```json
+{"event":"plan","op":"ntfs-map","disk":4,"partition":2,
+ "part_id":"a1b2c3d4-…","kind":"basic","type_name":"data",
+ "start":17825792,"length":2147483648,
+ "checks":[{"id":"part","status":"ok",…},{"id":"fs","status":"ok",…},{"id":"windows","status":"ok",…}],
+ "apply":false,"target":{…}}
+{"event":"ntfs_map","cluster_size":4096,"clusters":524031,"record_size":1024,
+ "mft_records":4352,"records":4210,"extension_records":3,"segments":2050,
+ "runs":3911,"sparse_runs":12,"owned":398112,"high":523990,
+ "volume":{"major":3,"minor":1,"flags":0},"hiberfil":null,
+ "problems":[],"health":[],"code":0,"verdict":"clean"}
+```
+
+- `checks[]` `id` values:
+  - `part`: the partition exists and is not MOVING.
+  - `fs`: `ok` only for a plaintext NTFS boot sector the walk can read. It
+    must state the disk's sector size, and its clusters must fit the
+    partition. `fail` for BitLocker, because the sectors are ciphertext,
+    for any other filesystem, and when the first sector cannot be read.
+  - `windows`: always `fail` for the running Windows' partition, whose
+    volume can never be locked, and when that partition cannot be
+    identified.
+
+  A `fail` sends an `error` event and nothing is locked.
+- `ntfs_map` fields:
+  - `owned`: the clusters that hold attribute data.
+  - `high`: one past the highest of them.
+  - `records`: in-use base and extension records. `extension_records` is
+    the extension records among them.
+  - `segments`: non-resident attribute segments.
+  - `runs`: their runs that hold clusters. `sparse_runs` counts the others.
+  - `volume`: `$VOLUME_INFORMATION`, or null when it is missing.
+  - `hiberfil`: the first 4 bytes of `\hiberfil.sys` as ASCII (`.` for
+    anything else), or null when there is none.
+- `problems`: every inconsistency, at most 50:
+  - a run shared by two attributes;
+  - `$Bitmap` bits no run explains, or runs on clusters `$Bitmap` calls free;
+  - `$MFT:$BITMAP` against the records' in-use flags;
+  - an attribute's segments not tiling its VCNs, or sizes that do not fit;
+  - attribute lists and extension records that do not point at each other.
+- `health`: what keeps the volume from being quiescent:
+  - pending `$Volume` work (dirty, log resize, upgrade, repair);
+  - an NTFS version other than 3.1;
+  - a `$LogFile` that was not closed cleanly;
+  - a hibernation image in `hiberfil.sys` (the same signatures PreOS
+    refuses).
+- `code` / `verdict`, which is also the process exit code:
+  - `0` `clean`;
+  - `2` `not_quiescent`: the map is consistent but `health` is not empty;
+  - `3` `inconsistent`: `problems` is not empty.
+
+  A walk that meets a structure it does not fully understand fails with an
+  `error` event and exits 1, so the map never guesses.
+
 ## `partmove fsconvert <disk#> <part#> --to ntfs [--force-system] [--apply --yes] --json`
 
 Converts a FAT/FAT32 partition's volume to NTFS in place with Windows' own

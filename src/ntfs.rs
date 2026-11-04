@@ -18,7 +18,7 @@ const ATTR_END: u32 = 0xFFFF_FFFF;
 
 /// A partition-relative read: `read(off, buf)` fills `buf` from the volume;
 /// offsets and lengths are whole sectors.
-type Read<'a> = dyn FnMut(u64, &mut [u8]) -> Result<(), String> + 'a;
+pub(crate) type Read<'a> = dyn FnMut(u64, &mut [u8]) -> Result<(), String> + 'a;
 
 /// Read the boot sector and, when it is NTFS, walk the $Bitmap MFT record's
 /// runlist and return (bitmap bytes, cluster count) in the FSCTL format — bit i
@@ -75,7 +75,7 @@ pub fn raw_bitmap(read: &mut Read<'_>, sector: u64) -> Result<Option<(Vec<u8>, u
 /// `buf.len()` partition-relative bytes at `off`, always through whole-sector
 /// reads — the disk side is unbuffered and rejects anything not sector-aligned
 /// in both offset and length (a 1 KiB MFT record on a 4Kn disk sits mid-sector).
-fn read_bytes(read: &mut Read<'_>, off: u64, buf: &mut [u8], sector: u64) -> Result<(), String> {
+pub(crate) fn read_bytes(read: &mut Read<'_>, off: u64, buf: &mut [u8], sector: u64) -> Result<(), String> {
     let ss = sector as usize;
     let mut cur = off - off % sector;
     let mut skip = (off - cur) as usize;
@@ -267,7 +267,7 @@ fn runlist(b: &[u8], clusters: u64) -> Option<Vec<(u64, u64)>> {
 }
 
 /// Little-endian unsigned, at most 8 bytes; None past the buffer end.
-fn le(b: &[u8], at: usize, n: usize) -> Option<u64> {
+pub(crate) fn le(b: &[u8], at: usize, n: usize) -> Option<u64> {
     if n > 8 {
         return None;
     }
@@ -279,7 +279,7 @@ fn le(b: &[u8], at: usize, n: usize) -> Option<u64> {
 }
 
 /// Little-endian signed (two's complement over n bytes); n = 0 reads as 0.
-fn sle(b: &[u8], at: usize, n: usize) -> Option<i64> {
+pub(crate) fn sle(b: &[u8], at: usize, n: usize) -> Option<i64> {
     if n > 8 {
         return None;
     }

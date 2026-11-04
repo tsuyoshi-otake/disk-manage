@@ -16,6 +16,8 @@ pub mod gpt;
 pub mod guid;
 /// the NTFS allocation bitmap read back from the raw (dismounted) volume
 pub mod ntfs;
+/// the whole-volume NTFS map and its consistency check under the offline shrink (#13)
+pub mod ntfsmap;
 /// PagingFiles entries: which drives hold a pagefile, and moving it off a drive
 pub mod pagefile;
 pub mod support;

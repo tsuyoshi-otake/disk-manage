@@ -1661,6 +1661,66 @@ pub fn surface_result(scanned: u64, bad: &[crate::check::Bad]) -> Obj {
     o
 }
 
+/// The `plan` event of `partmove ntfs-map`: the partition, the checklist and
+/// the disk identity. `apply` is always false — the command only reads.
+pub fn ntfs_map_plan(disk: u32, p: &crate::engine::Part, checks: &[alloc::Check], target: &DiskIdentity) -> Obj {
+    let mut o = event("plan");
+    o.str("op", "ntfs-map")
+        .num("disk", disk as u64)
+        .num("partition", p.number as u64)
+        .str("part_id", &p.id.to_string())
+        .str("kind", kind(&p.ptype))
+        .str("type_name", p.ptype.type_name())
+        .num("start", p.start)
+        .num("length", p.length)
+        .arr("checks", checks.iter().map(check_json).collect())
+        .bool("apply", false)
+        .set("target", identity(target));
+    o
+}
+
+/// `{"event":"ntfs_map",…}` — the finished walk: the geometry, the counts,
+/// the map's inconsistencies (`problems`), what keeps the volume from being
+/// quiescent (`health`), and the verdict partmove exits with (`code`).
+pub fn ntfs_map_result(
+    m: &crate::ntfsmap::Map,
+    s: &crate::ntfsmap::Summary,
+    h: &crate::ntfsmap::Health,
+    problems: &[String],
+    health: &[String],
+    v: crate::ntfsmap::Verdict,
+) -> Obj {
+    let strs = |l: &[String]| -> Vec<Val> { l.iter().map(|s| Val::Str(s.clone())).collect() };
+    let mut o = event("ntfs_map");
+    o.num("cluster_size", m.geom.cluster)
+        .num("clusters", m.geom.clusters)
+        .num("record_size", m.geom.rec_size)
+        .num("mft_records", m.mft_records)
+        .num("records", s.records)
+        .num("extension_records", s.extension_records)
+        .num("segments", s.segments)
+        .num("runs", s.runs)
+        .num("sparse_runs", s.sparse_runs)
+        .num("owned", s.owned)
+        .num("high", s.high);
+    match m.volume_info {
+        Some((major, minor, flags)) => o.obj("volume", |e| {
+            e.num("major", major as u64).num("minor", minor as u64).num("flags", flags as u64);
+        }),
+        None => o.set("volume", Val::Null),
+    };
+    let sig = h.hiberfil.as_ref().map(|r| match r {
+        Ok(b) => b.iter().map(|&c| if c.is_ascii_graphic() { c as char } else { '.' }).collect::<String>(),
+        Err(_) => "unreadable".into(),
+    });
+    o.opt_str("hiberfil", sig.as_deref())
+        .arr("problems", strs(problems))
+        .arr("health", strs(health))
+        .num("code", v.code())
+        .str("verdict", v.name());
+    o
+}
+
 /// The `plan` event of `partmove fsconvert`: the partition and its volume, the
 /// filesystem it converts from (`fs`), `to` (always "ntfs" in v1), the
 /// free-space estimate convert needs (`used_bytes`/`free_bytes`/`need_bytes`,
