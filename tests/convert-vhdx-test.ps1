@@ -10,6 +10,8 @@
 #   pwsh -File tests\convert-vhdx-test.ps1 [-Dir <scratch dir>] [-SectorSize 4096]
 param([string]$Dir = 'X:\disk-manage-testenv', [ValidateSet(512, 4096)] [int]$SectorSize = 512)
 $ErrorActionPreference = 'Stop'
+# the refusal checks match English messages; a Japanese Windows would print them in Japanese
+$env:DISK_MANAGE_LANG = 'en'
 $root = Split-Path $PSScriptRoot
 $exe = Join-Path $root 'target\release\partmove.exe'
 $vhd = Join-Path $Dir 'convert.vhdx'
@@ -51,11 +53,39 @@ function Set-PartLetter([int]$disk, [int64]$offset, [char]$letter) {
     $p = Get-Partition -DiskNumber $disk | Where-Object Offset -eq $offset
     if (-not $p) { throw "partition at offset $offset is gone" }
     if ($p.DriveLetter -ne $letter) {
+        # an attach may have handed our letter to a sibling volume on its own
+        $o = Get-Partition -DiskNumber $disk | Where-Object { $_.DriveLetter -eq $letter -and $_.Offset -ne $offset }
+        if ($o) { Remove-PartitionAccessPath -DiskNumber $disk -PartitionNumber $o.PartitionNumber -AccessPath "${letter}:\" }
         Set-Partition -DiskNumber $disk -PartitionNumber $p.PartitionNumber -NewDriveLetter $letter | Out-Null
         $p = Get-Partition -DiskNumber $disk | Where-Object Offset -eq $offset
     }
     if ($p.DriveLetter -ne $letter) { throw "could not give letter ${letter}: to the partition at $offset" }
     $p
+}
+function Get-OfflineParts { @(Get-Partition -DiskNumber $disk | Where-Object { $_.MbrType -notin 5, 15 -and $_.IsOffline }) }
+# Windows can bring a reattached crashed disk's partitions up offline, with no
+# drive letters (seen after the GPT->MBR crash on 512 and 4Kn, on and off, and
+# with partmove builds from before #104 too). Set-Partition -IsOffline answers
+# Not Supported for them; attaching once more has brought them up every time.
+# The bytes are untouched either way: the hashes below decide.
+function Restore-OnlineParts {
+    if (-not (Get-OfflineParts).Count) { return }
+    Write-Host '    Windows left the partitions offline after the reattach; attaching once more'
+    Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk noerr`nattach vdisk" | Out-Null
+    Start-Sleep 2
+    $script:disk = (Get-DiskImage $vhd | Get-Disk).Number
+    if ((Get-OfflineParts).Count) { throw "partitions still offline after attaching once more" }
+}
+# Take the test's letters off before the final detach: here, the volumes this test
+# detached with their letters kept them as not-ready drives until a reboot.
+function Remove-TestLetters {
+    $img = Get-DiskImage $vhd -ErrorAction SilentlyContinue | Get-Disk -ErrorAction SilentlyContinue
+    if (-not $img -or $img.BusType -ne 'File Backed Virtual') { return }
+    foreach ($p in @(Get-Partition -DiskNumber $img.Number -ErrorAction SilentlyContinue)) {
+        if ($p.DriveLetter -and "$($p.DriveLetter)" -in @("$L1", "$L2", "$L3")) {
+            Remove-PartitionAccessPath -DiskNumber $img.Number -PartitionNumber $p.PartitionNumber -AccessPath "$($p.DriveLetter):\" -ErrorAction SilentlyContinue
+        }
+    }
 }
 # The partition list Windows reports, reduced to (offset,size) pairs in order.
 function Get-Ranges([int]$n) {
@@ -69,11 +99,12 @@ function Compare-Ranges($before, $after, [string]$what) {
 }
 
 try {
-    # three letters the test can rely on across re-enumerations
+    # three letters the test can rely on across re-enumerations: the highest free
+    # ones, away from the low letters Windows hands new volumes on its own
     # GetLogicalDrives also lists stale DOS-device links a dead volume left behind
     $used = [IO.Directory]::GetLogicalDrives() | ForEach-Object { $_[0] }
-    $L = [char[]]([int][char]'M'..[int][char]'Z') | Where-Object { $_ -notin $used }
-    if ($L.Count -lt 3) { throw "need three free drive letters M:-Z:" }
+    $L = [char[]]([int][char]'Z'..[int][char]'G') | Where-Object { $_ -notin $used }
+    if ($L.Count -lt 3) { throw "need three free drive letters G:-Z:" }
     ($L1, $L2, $L3) = $L[0..2]
 
     # fresh VHDX; diskpart cannot set the sector size, so 4Kn goes through virtdisk.dll
@@ -174,6 +205,7 @@ assign letter=$L3
     if ((Get-Disk $disk).PartitionStyle -ne 'GPT') { throw "re-run did not finish" }
     Compare-Ranges $parts0 (Get-Ranges $disk) 're-run'
     Start-Sleep 2
+    Restore-OnlineParts
     $i = 0; foreach ($d in @($L1, $L2, $L3)) { Set-PartLetter $disk $parts0[$i].Offset $d | Out-Null; $i++ }
     foreach ($d in @($L1, $L2, $L3)) { Compare-Hashes $h0[$d] (Get-Hashes $d) 'crash+re-run' }
 
@@ -193,6 +225,7 @@ assign letter=$L3
     if ((Get-Disk $disk).PartitionStyle -ne 'MBR') { throw "re-run did not finish" }
     Compare-Ranges $parts0 (Get-Ranges $disk) 're-run'
     Start-Sleep 2
+    Restore-OnlineParts
     $i = 0; foreach ($d in @($L1, $L2, $L3)) { Set-PartLetter $disk $parts0[$i].Offset $d | Out-Null; $i++ }
     foreach ($d in @($L1, $L2, $L3)) {
         Compare-Hashes $h0[$d] (Get-Hashes $d) 'crash+re-run'
@@ -210,5 +243,8 @@ assign letter=$L3
 
     Write-Host 'PASS: convert round-trip kept every partition byte range and file; crashes left a readable disk that re-running finished'
 } finally {
-    if (Test-Path $vhd) { Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk noerr" -NoThrow | Out-Null; Remove-Item -ErrorAction SilentlyContinue $vhd }
+    if (Test-Path $vhd) {
+        Remove-TestLetters
+        Invoke-DP "select vdisk file=`"$vhd`"`ndetach vdisk noerr" -NoThrow | Out-Null; Remove-Item -ErrorAction SilentlyContinue $vhd
+    }
 }

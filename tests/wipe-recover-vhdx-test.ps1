@@ -71,7 +71,7 @@ function Test-Hashes([hashtable]$hashes, [string]$dir) {
 }
 
 try {
-    $letters = @([char[]]([int][char]'E'..[int][char]'Z') | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 2)
+    $letters = @([char[]]([int][char]'E'..[int][char]'Z') | Where-Object { "${_}:\" -notin [IO.DriveInfo]::GetDrives().Name } | Select-Object -First 2)
     if ($letters.Count -ne 2) { throw "need two free drive letters" }
     $la, $lb = $letters[0], $letters[1]
     $init = @"

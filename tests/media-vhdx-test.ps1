@@ -64,7 +64,7 @@ function Assert-MediaTree([string]$base) {
 }
 
 try {
-    $free = [char[]]([int][char]'E'..[int][char]'Z') | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 3
+    $free = [char[]]([int][char]'E'..[int][char]'Z') | Where-Object { "${_}:\" -notin [IO.DriveInfo]::GetDrives().Name } | Select-Object -First 3
     if ($free.Count -lt 3) { throw "need three free drive letters" }
     $letter, $ntfsLetter, $tinyLetter = $free
 

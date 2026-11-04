@@ -63,7 +63,7 @@ function Get-Part([int]$disk, [string]$gptType) {
 
 try {
     # a free drive letter for the volume the test creates (T: may be taken on the host)
-    $letter = [char]([char[]]([int][char]'E'..[int][char]'Z') | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 1)
+    $letter = [char]([char[]]([int][char]'E'..[int][char]'Z') | Where-Object { "${_}:\" -notin [IO.DriveInfo]::GetDrives().Name } | Select-Object -First 1)
     if (-not $letter) { throw "no free drive letter" }
     $init = @"
 convert gpt

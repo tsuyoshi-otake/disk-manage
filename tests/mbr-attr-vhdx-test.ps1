@@ -72,7 +72,7 @@ function DP-Detail([int]$n, [int]$num) {
 }
 
 # two drive letters free on this host
-$LA, $LB = [char[]]([int][char]'F'..[int][char]'Y') | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 2 | ForEach-Object { [string]$_ }
+$LA, $LB = [char[]]([int][char]'F'..[int][char]'Y') | Where-Object { "${_}:\" -notin [IO.DriveInfo]::GetDrives().Name } | Select-Object -First 2 | ForEach-Object { [string]$_ }
 if (-not $LB) { throw "need two free drive letters" }
 
 try {
