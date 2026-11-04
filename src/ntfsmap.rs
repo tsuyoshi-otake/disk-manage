@@ -129,6 +129,8 @@ pub struct Segment {
     pub end_vcn: u64,
     /// (allocated, data, initialized) bytes; only the VCN-0 segment carries them
     pub sizes: (u64, u64, u64),
+    /// TotalAllocated (bytes really allocated), on a sparse or compressed VCN-0 segment
+    pub total: Option<u64>,
     pub runs: Vec<Run>,
 }
 
@@ -212,7 +214,7 @@ struct Attr<'a> {
 
 enum Body<'a> {
     Resident(&'a [u8]),
-    NonResident { lowest_vcn: u64, end_vcn: u64, sizes: (u64, u64, u64), runs: Vec<Run> },
+    NonResident { lowest_vcn: u64, end_vcn: u64, sizes: (u64, u64, u64), total: Option<u64>, runs: Vec<Run> },
 }
 
 /// Undo the multi-sector protection of one `magic` record (FILE, RSTR) in
@@ -368,7 +370,17 @@ fn parse_attrs(rec: &[u8], num: u64, clusters: u64) -> Result<Vec<Attr<'_>>, Str
                     return Err(bad(&format!("attribute 0x{ty:x} maps VCNs {lowest}..{end} but says it ends at {highest}")));
                 }
                 let sizes = (le(a, 0x28, 8).unwrap(), le(a, 0x30, 8).unwrap(), le(a, 0x38, 8).unwrap());
-                Body::NonResident { lowest_vcn: lowest, end_vcn: end, sizes, runs }
+                // a sparse or compressed VCN-0 header carries TotalAllocated
+                // (the clusters really allocated) in an extended header
+                let total = if lowest == 0 && flags & (ATTR_SPARSE | ATTR_COMPRESSED) != 0 {
+                    if len < 0x48 || moff < 0x48 {
+                        return Err(bad(&format!("sparse or compressed attribute 0x{ty:x} lacks its total allocated size")));
+                    }
+                    Some(le(a, 0x40, 8).unwrap())
+                } else {
+                    None
+                };
+                Body::NonResident { lowest_vcn: lowest, end_vcn: end, sizes, total, runs }
             }
             v => return Err(bad(&format!("attribute 0x{ty:x} has resident flag {v}"))),
         };
@@ -455,7 +467,9 @@ fn attr_value(read: &mut Read<'_>, g: &Geom, a: &Attr<'_>, max: u64) -> Result<V
                 return Err("the attribute's first segment is elsewhere".into());
             }
             let mut buf = vec![0u8; sizes.1.min(max) as usize];
-            read_runs(read, g, runs, 0, &mut buf)?;
+            // past the initialized size NTFS reads zeros, whatever the clusters hold
+            let ib = (sizes.2.min(buf.len() as u64)) as usize;
+            read_runs(read, g, runs, 0, &mut buf[..ib])?;
             Ok(buf)
         }
     }
@@ -487,7 +501,7 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
     }
     let a0 = parse_attrs(&r0, MFT, clusters)?;
     let unnamed = |a: &&Attr<'_>, ty: u32| a.ty == ty && a.name.is_empty();
-    let Some(Body::NonResident { lowest_vcn: 0, end_vcn, sizes, runs }) = a0.iter().find(|a| unnamed(a, AT_DATA)).map(|a| &a.body) else {
+    let Some(Body::NonResident { lowest_vcn: 0, end_vcn, sizes, runs, .. }) = a0.iter().find(|a| unnamed(a, AT_DATA)).map(|a| &a.body) else {
         return Err("$MFT has no non-resident $DATA starting at VCN 0".into());
     };
     // the boot sector names the live MFT: a stale record 0 there whose $DATA
@@ -528,8 +542,13 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
     if mft_runs.iter().any(|r| r.lcn.is_none()) {
         return Err("$MFT's $DATA has a hole".into());
     }
+    // nor longer than the volume: a mapping that repeats a run could
+    // otherwise make it (and the scan) arbitrarily long
+    if mft_runs.iter().try_fold(0u64, |s, r| s.checked_add(r.len)).is_none_or(|n| n > clusters) {
+        return Err("$MFT's $DATA maps more clusters than the volume has".into());
+    }
     let (_, data_size, init) = mft_sizes;
-    if !data_size.is_multiple_of(rs) || mft_end * cs < data_size || init > data_size {
+    if !data_size.is_multiple_of(rs) || mft_end.checked_mul(cs).is_none_or(|b| b < data_size) || init > data_size {
         return Err(format!("$MFT's sizes do not fit its runs (data {data_size}, initialized {init}, {mft_end} clusters mapped)"));
     }
     let mft_records = data_size / rs;
@@ -538,7 +557,7 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
     // $MFT:$BITMAP may be split too: its later segments sit in the extension
     // records the list names, readable now that $DATA is whole
     let mft_bitmap = match a0.iter().find(|a| unnamed(a, AT_BITMAP)) {
-        Some(Attr { body: Body::NonResident { lowest_vcn: 0, end_vcn, sizes, runs }, .. }) => {
+        Some(Attr { body: Body::NonResident { lowest_vcn: 0, end_vcn, sizes, runs, .. }, .. }) => {
             let (mut bruns, mut bend) = (runs.clone(), *end_vcn);
             let mut bext: Vec<&ListEntry> = list0.iter().filter(|e| e.ty == AT_BITMAP && e.name.is_empty() && e.rec != MFT).collect();
             bext.sort_by_key(|e| e.lowest_vcn);
@@ -562,7 +581,9 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
                 bend = end;
             }
             let mut b = vec![0u8; sizes.1.min(mft_records.div_ceil(8)) as usize];
-            read_runs(read, &geom, &bruns, 0, &mut b).map_err(|e| format!("$MFT:$BITMAP: {e}"))?;
+            // past the initialized size NTFS reads zeros, whatever the clusters hold
+            let ib = (sizes.2.min(b.len() as u64)) as usize;
+            read_runs(read, &geom, &bruns, 0, &mut b[..ib]).map_err(|e| format!("$MFT:$BITMAP: {e}"))?;
             b
         }
         Some(a @ Attr { body: Body::Resident(_), .. }) => attr_value(read, &geom, a, mft_records.div_ceil(8))?,
@@ -652,6 +673,10 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
                     _ => {}
                 }
                 if a.ty == AT_ATTRIBUTE_LIST && a.name.is_empty() {
+                    // the list locates the extension records: it lives in the base
+                    if base != num {
+                        return Err(format!("extension record {num} holds an attribute list"));
+                    }
                     if r.attrs.iter().any(|k| k.ty == AT_ATTRIBUTE_LIST && k.name.is_empty()) {
                         return Err(format!("record {num} holds two attribute lists"));
                     }
@@ -662,8 +687,8 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
                     Body::Resident(_) => 0,
                 };
                 r.attrs.push(AttrKey { ty: a.ty, name: a.name.clone(), lowest_vcn: lowest, instance: a.instance });
-                if let Body::NonResident { lowest_vcn, end_vcn, sizes, runs } = a.body {
-                    segments.push(Segment { rec: num, base, ty: a.ty, name: a.name, flags: a.flags, lowest_vcn, end_vcn, sizes, runs });
+                if let Body::NonResident { lowest_vcn, end_vcn, sizes, total, runs } = a.body {
+                    segments.push(Segment { rec: num, base, ty: a.ty, name: a.name, flags: a.flags, lowest_vcn, end_vcn, sizes, total, runs });
                 }
             }
             records.push(r);
@@ -688,7 +713,9 @@ pub fn read_attr(read: &mut Read<'_>, map: &Map, base: u64, ty: u32, name: &[u16
     };
     let runs: Vec<Run> = segs.iter().flat_map(|s| s.runs.iter().copied()).collect();
     let mut buf = vec![0u8; first.sizes.1.min(max) as usize];
-    read_runs(read, &map.geom, &runs, 0, &mut buf)?;
+    // past the initialized size NTFS reads zeros, whatever the clusters hold
+    let ib = (first.sizes.2.min(buf.len() as u64)) as usize;
+    read_runs(read, &map.geom, &runs, 0, &mut buf[..ib])?;
     Ok(buf)
 }
 
@@ -775,20 +802,35 @@ fn restart_page(mut page: Vec<u8>) -> Result<LogRestart, String> {
 /// ASCII case-insensitive). The $FILE_NAME may sit in an extension record
 /// (a crowded base record, many hard links): its base is the file.
 pub fn root_file(map: &Map, name: &str) -> Option<u64> {
+    root_files(map, name).first().copied()
+}
+
+/// Every distinct file the root names `name` — more than one is a damaged
+/// directory the caller must not pick from.
+pub fn root_files(map: &Map, name: &str) -> Vec<u64> {
     let want: Vec<u16> = name.encode_utf16().collect();
     let eq = |a: &[u16]| a.len() == want.len() && a.iter().zip(&want).all(|(&x, &y)| x == y || (x < 128 && y < 128 && (x as u8).eq_ignore_ascii_case(&(y as u8))));
-    map.records.iter().find(|r| r.names.iter().any(|n| n.parent == ROOT && eq(&n.name))).map(|r| r.base)
+    let mut v: Vec<u64> = map.records.iter().filter(|r| r.names.iter().any(|n| n.parent == ROOT && eq(&n.name))).map(|r| r.base).collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 pub fn health(read: &mut Read<'_>, map: &Map) -> Health {
-    let hiberfil = root_file(map, "hiberfil.sys").map(|rec| {
-        // a resident (or no) $DATA is too small to hold an image: zeros. A
-        // non-resident one that cannot be read is unknown, never "no image"
-        let b = if attr_segments(map, rec, AT_DATA, &[]).is_empty() { Vec::new() } else { read_attr(read, map, rec, AT_DATA, &[], 4)? };
-        let mut sig = [0u8; 4];
-        sig[..b.len()].copy_from_slice(&b);
-        Ok(sig)
-    });
+    let files = root_files(map, "hiberfil.sys");
+    let hiberfil = match files.as_slice() {
+        [] => None,
+        // which one Windows would resume from is not ours to guess
+        [_, _, ..] => Some(Err(format!("{} files in the root are named hiberfil.sys (records {files:?})", files.len()))),
+        &[rec] => Some((|| {
+            // a resident (or no) $DATA is too small to hold an image: zeros. A
+            // non-resident one that cannot be read is unknown, never "no image"
+            let b = if attr_segments(map, rec, AT_DATA, &[]).is_empty() { Vec::new() } else { read_attr(read, map, rec, AT_DATA, &[], 4)? };
+            let mut sig = [0u8; 4];
+            sig[..b.len()].copy_from_slice(&b);
+            Ok(sig)
+        })()),
+    };
     Health { volume: map.volume_info, log: log_restart(read, map), hiberfil }
 }
 
@@ -897,6 +939,14 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
                 p.push(format!("{what}: its segments leave VCNs {at}..{} unmapped or mapped twice", s.lowest_vcn));
             }
             at = s.end_vcn;
+        }
+        // a sparse or compressed attribute's TotalAllocated is the clusters
+        // its runs really hold
+        if let Some(total) = segs[0].total.filter(|_| segs[0].lowest_vcn == 0) {
+            let real = segs.iter().flat_map(|s| &s.runs).filter(|r| r.lcn.is_some()).try_fold(0u64, |n, r| n.checked_add(r.len)).and_then(|n| n.checked_mul(cs));
+            if real != Some(total) && p.len() < PROBLEM_LIMIT {
+                p.push(format!("{what}: total allocated {total} bytes, its runs hold {real:?}"));
+            }
         }
         // only a sparse or compressed attribute has holes; $BadClus:$Bad is
         // one hole over the volume by design. Elsewhere a hole is lost data
@@ -1202,7 +1252,8 @@ pub mod testvol {
     }
 
     fn header(ty: u32, nonres: bool, name: &[u16], body: usize) -> (Vec<u8>, usize) {
-        let noff = if nonres { 0x40 } else { 0x18 };
+        // non-resident headers are the extended (0x48) form, room for TotalAllocated
+        let noff = if nonres { 0x48 } else { 0x18 };
         let voff = (noff + 2 * name.len() + 7) & !7;
         let len = (voff + body + 7) & !7;
         let mut a = vec![0u8; len];
@@ -1234,10 +1285,6 @@ pub mod testvol {
         a[0x10..0x18].copy_from_slice(&lowest.to_le_bytes());
         a[0x18..0x20].copy_from_slice(&(end as i64 - 1).to_le_bytes());
         a[0x20..0x22].copy_from_slice(&(moff as u16).to_le_bytes());
-        // a stream with holes is a sparse one
-        if runs.iter().any(|r| r.lcn.is_none()) {
-            a[0x0C..0x0E].copy_from_slice(&ATTR_SPARSE.to_le_bytes());
-        }
         if lowest == 0 {
             a[0x28..0x30].copy_from_slice(&sizes.0.to_le_bytes());
             a[0x30..0x38].copy_from_slice(&sizes.1.to_le_bytes());
@@ -1415,9 +1462,14 @@ pub mod testvol {
                     for w in cuts.windows(2) {
                         let seg = runs_from(vcn, &a.runs[w[0]..w[1]]);
                         let mut block = nonresident(a.ty, &a.name, vcn, &seg, (total * cs, total * cs, total * cs));
-                        // every segment carries the attribute's flags
+                        // a stream with holes is sparse: every segment carries
+                        // the flag, the VCN-0 one the clusters really allocated
                         if a.runs.iter().any(|r| r.0.is_none()) {
                             block[0x0C..0x0E].copy_from_slice(&ATTR_SPARSE.to_le_bytes());
+                            if w[0] == 0 {
+                                let real: u64 = a.runs.iter().filter(|r| r.0.is_some()).map(|r| r.1).sum();
+                                block[0x40..0x48].copy_from_slice(&(real * cs).to_le_bytes());
+                            }
                         }
                         if w[0] == 0 {
                             list.extend(list_entry(a.ty, &a.name, 0, num));
@@ -1628,6 +1680,12 @@ mod tests {
         let mut odd = e(AT_DATA, 0);
         odd[4] = 0x1C;
         assert!(list_entries(&odd[..0x1C], 24).is_err(), "an unaligned entry");
+        // a sparse stream's TotalAllocated must be what its runs hold
+        let mut tot = m.clone();
+        let i = tot.segments.iter().position(|s| s.base == 24 && s.lowest_vcn == 0).unwrap();
+        assert_eq!(tot.segments[i].total, Some(8 * 512), "the generator writes it");
+        tot.segments[i].total = Some(9 * 512);
+        assert!(check(&tot, &bm).iter().any(|s| s.contains("total allocated")), "{:?}", check(&tot, &bm));
         // the same hole without the sparse flag is lost data
         let mut plain = m.clone();
         plain.segments.iter_mut().filter(|s| s.base == 24).for_each(|s| s.flags = 0);
@@ -1702,6 +1760,12 @@ mod tests {
         (ext.num, ext.base, ext.names) = (999, hib, names);
         moved.records.push(ext);
         assert_eq!(root_file(&moved, "HIBERFIL.SYS"), Some(hib));
+        // two files claiming the name: unknown, never the first one's answer
+        let mut twin = moved.records[i].clone();
+        (twin.num, twin.base, twin.names) = (998, 998, moved.records.last().unwrap().names.clone());
+        moved.records.push(twin);
+        let ht = health(&mut rd, &moved);
+        assert!(matches!(ht.hiberfil, Some(Err(_))), "{:?}", ht.hiberfil);
         assert_eq!(h.log.as_ref().map(|l| (l.flags, l.clients, l.lsn)), Ok((LOG_CLEAN, LOG_NO_CLIENT, 2)));
         // a restart page of an LFS version this does not know fails closed
         let mut hl = h.clone();
