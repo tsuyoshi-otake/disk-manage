@@ -675,12 +675,13 @@ fn restart_page(mut page: Vec<u8>) -> Result<LogRestart, String> {
     })
 }
 
-/// The root folder's in-use base record named `name` (any namespace, ASCII
-/// case-insensitive).
+/// The in-use base record of the root folder's file `name` (any namespace,
+/// ASCII case-insensitive). The $FILE_NAME may sit in an extension record
+/// (a crowded base record, many hard links): its base is the file.
 pub fn root_file(map: &Map, name: &str) -> Option<u64> {
     let want: Vec<u16> = name.encode_utf16().collect();
     let eq = |a: &[u16]| a.len() == want.len() && a.iter().zip(&want).all(|(&x, &y)| x == y || (x < 128 && y < 128 && (x as u8).eq_ignore_ascii_case(&(y as u8))));
-    map.records.iter().find(|r| r.base == r.num && r.names.iter().any(|n| n.parent == ROOT && eq(&n.name))).map(|r| r.num)
+    map.records.iter().find(|r| r.names.iter().any(|n| n.parent == ROOT && eq(&n.name))).map(|r| r.base)
 }
 
 pub fn health(read: &mut Read<'_>, map: &Map) -> Health {
@@ -812,6 +813,19 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
         }
         // the sequence numbers must match too: a reused slot or a stale
         // reference names another generation of the record
+        // a base record with a list must list each of its segments, wherever
+        // it lives (the list itself excepted); one entry naming the extension
+        // record does not vouch for its other segments
+        if r.base == r.num && !r.list.is_empty() {
+            for s in map.segments.iter().filter(|s| s.base == r.num && s.ty != AT_ATTRIBUTE_LIST) {
+                if p.len() >= LIMIT {
+                    break;
+                }
+                if !r.list.iter().any(|e| e.rec == s.rec && e.ty == s.ty && e.name == s.name && e.lowest_vcn == s.lowest_vcn) {
+                    p.push(format!("record {} holds 0x{:x} at VCN {} for record {}, whose attribute list does not name it", s.rec, s.ty, s.lowest_vcn, r.num));
+                }
+            }
+        }
         if r.base != r.num {
             let listed = by_num(r.base).is_some_and(|b| b.base == b.num && b.seq == r.base_seq && b.list.iter().any(|e| e.rec == r.num && e.seq == r.seq));
             if !listed {
@@ -1459,6 +1473,12 @@ mod tests {
         let mut reused = m.clone();
         reused.records[ext].seq = 2;
         assert!(check(&reused, &bm).iter().any(|s| s.contains("record 25")), "{:?}", check(&reused, &bm));
+        // a second attribute in a listed extension record still needs its own entry
+        let mut extra = m.clone();
+        let mut s = attr_segments(&m, 24, AT_DATA, &[])[1].clone();
+        (s.ty, s.lowest_vcn, s.end_vcn, s.runs) = (AT_BITMAP, 0, 0, Vec::new());
+        extra.segments.push(s);
+        assert!(check(&extra, &bm).iter().any(|s| s.contains("record 25 holds 0xb0 at VCN 0 for record 24")), "{:?}", check(&extra, &bm));
         let mut stale = m.clone();
         stale.records[ext].base_seq = 2;
         assert!(check(&stale, &bm).iter().any(|s| s.contains("not listed by its base record 24")), "{:?}", check(&stale, &bm));
@@ -1507,6 +1527,15 @@ mod tests {
         let m = read_map(&mut rd, 512).unwrap();
         let h = health(&mut rd, &m);
         assert_eq!(h.hiberfil, Some(Ok(*b"HIBR")));
+        // the name found in an extension record still leads to the file
+        let mut moved = m.clone();
+        let hib = root_file(&m, "hiberfil.sys").unwrap();
+        let i = moved.records.iter().position(|r| r.num == hib).unwrap();
+        let names = std::mem::take(&mut moved.records[i].names);
+        let mut ext = moved.records[i].clone();
+        (ext.num, ext.base, ext.names) = (999, hib, names);
+        moved.records.push(ext);
+        assert_eq!(root_file(&moved, "HIBERFIL.SYS"), Some(hib));
         assert_eq!(h.log.as_ref().map(|l| (l.flags, l.clients, l.lsn)), Ok((LOG_CLEAN, LOG_NO_CLIENT, 2)));
         // the modified-by-chkdsk flag is pending work too
         let mut hv = h.clone();
