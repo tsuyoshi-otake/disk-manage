@@ -96,7 +96,7 @@ function Settle {
 }
 
 # three drive letters free on this host (fixed ones like X: may be real drives here)
-$LA, $LB, $LC = [char[]]([int][char]'F'..[int][char]'Y') | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 3 | ForEach-Object { [string]$_ }
+$LA, $LB, $LC = [char[]]([int][char]'F'..[int][char]'Y') | Where-Object { "${_}:\" -notin [IO.DriveInfo]::GetDrives().Name } | Select-Object -First 3 | ForEach-Object { [string]$_ }
 if (-not $LC) { throw "need three free drive letters" }
 
 try {

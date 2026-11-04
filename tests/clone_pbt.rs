@@ -368,6 +368,19 @@ proptest! {
         prop_assert_eq!(at, len);
     }
 
+    // the smallest whole-sector range holding [off, off + len)
+    #[test]
+    fn sector_span_is_the_covering_sectors(ss_pow in 9u32..13, off in 0u64..1 << 40, len in 0u64..1 << 22) {
+        let ss = 1u64 << ss_pow;
+        let (lo, hi) = clone::sector_span(off, len, ss);
+        prop_assert!(lo % ss == 0 && hi % ss == 0);
+        prop_assert!(lo <= off && off + len <= hi);
+        prop_assert!(off - lo < ss && hi - (off + len) < ss);
+        if off % ss == 0 && len % ss == 0 {
+            prop_assert_eq!((lo, hi), (off, off + len));
+        }
+    }
+
     // ---------------- NTFS geometry ----------------
 
     #[test]

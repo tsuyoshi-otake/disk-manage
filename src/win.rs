@@ -407,6 +407,15 @@ impl Disk {
         }
         Ok(())
     }
+
+    fn read_exact(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        self.seek(off)?;
+        let mut n = 0u32;
+        if unsafe { ReadFile(self.h.0, buf.as_mut_ptr(), buf.len() as u32, &mut n, null_mut()) } == 0 || n as usize != buf.len() {
+            return Err(last_err(&format!("read at {off}")));
+        }
+        Ok(())
+    }
 }
 
 impl Dev for Disk {
@@ -453,12 +462,18 @@ impl Dev for Disk {
     }
 
     fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
-        self.seek(off)?;
-        let mut n = 0u32;
-        if unsafe { ReadFile(self.h.0, buf.as_mut_ptr(), buf.len() as u32, &mut n, null_mut()) } == 0 || n as usize != buf.len() {
-            return Err(last_err(&format!("read at {off}")));
+        // a partial-sector request (a 512-byte boot sector on a 4Kn disk, #104) reads its
+        // covering sectors through an aligned buffer; writes stay exact, a read-modify-write
+        // is the caller's to make
+        let (lo, hi) = partmove::clone::sector_span(off, buf.len() as u64, self.sector_size as u64);
+        if (lo, hi) != (off, off + buf.len() as u64) {
+            let mut b = AlignedBuf::new((hi - lo) as usize);
+            self.read_exact(lo, b.as_mut())?;
+            let s = (off - lo) as usize;
+            buf.copy_from_slice(&b.as_mut()[s..s + buf.len()]);
+            return Ok(());
         }
-        Ok(())
+        self.read_exact(off, buf)
     }
 
     fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String> {

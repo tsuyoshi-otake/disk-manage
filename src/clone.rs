@@ -9,6 +9,13 @@ pub trait WriteAt: ReadAt {
     fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String>;
 }
 
+/// The whole sectors (start, end) covering `len` bytes at `off`: a raw disk read must
+/// be a sector multiple, and a 4Kn disk refuses a 512-byte boot-sector read (#104).
+pub fn sector_span(off: u64, len: u64, ss: u64) -> (u64, u64) {
+    let ss = ss.max(1);
+    (off / ss * ss, (off + len).div_ceil(ss) * ss)
+}
+
 /// Copy `len` bytes from `src` offset to `dst` offset.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Extent {

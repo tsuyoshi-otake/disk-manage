@@ -90,7 +90,7 @@ function Get-PartLetter([int]$disk, [uint64]$start) {
 }
 
 try {
-    $letters = @([char[]]([int][char]'E'..[int][char]'Z') | Where-Object { -not (Test-Path "${_}:\") } | Select-Object -First 3)
+    $letters = @([char[]]([int][char]'E'..[int][char]'Z') | Where-Object { "${_}:\" -notin [IO.DriveInfo]::GetDrives().Name } | Select-Object -First 3)
     if ($letters.Count -ne 3) { throw "need three free drive letters" }
     $ls, $lt, $ln = $letters[0], $letters[1], $letters[2]
     # SRC: 1500 MB NTFS with files. DST: 1600 MB TGT partition + free tail.

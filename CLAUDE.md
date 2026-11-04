@@ -413,6 +413,18 @@ Tee stdout into `testenv/` (gitignored).
 - `pwsh -File script -Stage a,b` passes one string. Use `pwsh -Command "& script -Stage a,b"`.
 - Release and guest binaries are built with `RUSTFLAGS=-C target-feature=+crt-static`, because a
   fresh Windows has no VC++ runtime.
+- A raw disk transfer must be whole sectors: a 4Kn disk fails a 512-byte read with Win32 error
+  87. `Disk::read_at` widens a partial-sector read to its covering sectors (#104); writes are
+  never widened, so size write buffers from `sector_size()`. Run `vhdx-test.ps1 -SectorSize 4096`
+  after touching a raw read or write.
+- Tests pick free drive letters from `[IO.DriveInfo]::GetDrives()`, not `Test-Path`: a drive
+  that is not ready (an empty card-reader slot, a stale mapping) holds its letter while
+  `Test-Path` calls it free, and diskpart's `assign letter=` then fails. VHDX volumes detached
+  with their letters have left such stale letters until a reboot, so take the test's letters
+  off before the final detach (convert-vhdx-test's `Remove-TestLetters`).
+- After a crashed VHDX is detached and attached, Windows sometimes leaves its partitions offline
+  with no letters. `Set-Partition -IsOffline $false` answers Not Supported; attaching once more
+  brings them up (convert-vhdx-test's `Restore-OnlineParts`).
 
 ## Release
 
