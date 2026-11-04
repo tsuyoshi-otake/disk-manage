@@ -507,7 +507,7 @@ switch ($mode) {
     }
     'bootlimit-2' {
         $st = Status
-        if ($st -match 'finished') { Fail 'the run finished between the power losses (retune -KillWriteMB)' }
+        if ($st -match 'finished') { Fail 'the run finished between the power losses (retune -KillCopyMB)' }
         if ($st -notmatch 'interrupted') { Fail "unexpected status after the power losses: $st" }
         if ($st -notmatch 'boot 2/3: armed') { Fail 'PreOS did not re-arm after the first power loss' }
         if ($st -notmatch 'boot 3/3: not re-arming \(limit\)') { Fail 'Windows came up before the boot limit (a power loss missed PreOS?)' }
@@ -586,8 +586,10 @@ switch ($mode) {
         $tail = (Get-Disk -Number $d).Size - $dp.Part.Offset - $dp.Part.Size
         $prev = Get-Partition -DiskNumber $d | Where-Object { $_.Offset -lt $dp.Part.Offset } | Sort-Object Offset | Select-Object -Last 1
         $gap = [math]::Floor(($dp.Part.Offset - $prev.Offset - $prev.Size) / 1MB)
-        if ($tail -lt 2500MB -and $gap -gt 0) {
-            Say "only $([math]::Floor($tail / 1MB)) MiB behind Data: moving it back by $gap MiB first"
+        # always close a gap in front of Data: create is first-fit, and a Stag
+        # partition that lands in that gap is not between the target and the donor
+        if ($gap -gt 0) {
+            Say "$gap MiB free in front of Data ($([math]::Floor($tail / 1MB)) MiB behind it): moving it back first"
             Pm move $d $dp.Part.PartitionNumber --by "-${gap}M" --apply --yes --allow-system-disk | Out-Null
             $dp = DataPart
         }
@@ -689,7 +691,7 @@ switch ($mode) {
         if ($mode -eq 'cfall-2') {
             # the host cut 3 PreOS boots off mid-copy: the third did not re-arm (limit),
             # and only the pinned boot default brought the 4th back into PreOS
-            if ($st -notmatch 'boot 3/3: not re-arming \(limit\)') { Fail 'the boot limit was not reached (retune -KillWriteMB)' }
+            if ($st -notmatch 'boot 3/3: not re-arming \(limit\)') { Fail 'the boot limit was not reached (retune -KillCopyMB)' }
             if ($st -notmatch 'boot 4/3') { Fail 'no 4th PreOS boot: the pinned default did not boot' }
             if ($st -notmatch 'while C: moves') { Fail 'PreOS did not pin the boot default' }
             if ($st -notmatch 'boot default back to') { Fail 'PreOS did not give the boot default back' }

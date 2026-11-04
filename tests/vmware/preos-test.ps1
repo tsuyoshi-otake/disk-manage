@@ -74,13 +74,16 @@ param(
     # seconds to wait after the guest's restart-for-PreOS line before the hard
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
     [int]$KillAfterSec = 45,
-    # bootlimit/cfall: a PreOS boot first reads its whole image (~800 MB) into a ramdisk;
-    # once the VM process has read -KillReadGateMB since power-on, power off as soon as
-    # it has written -KillWriteMB more: PreOS is copying.
-    # VMware's write counter trails the guest 2-3x (200 MB counted = ~600 MB copied), and
-    # the whole copy is only ~1.6 GB, so three boots must each be cut early
+    # bootlimit/cfall: a PreOS boot first reads its whole image (~800 MB) into a ramdisk.
+    # Once the VM process has read -KillReadGateMB since power-on and then read under
+    # 4 MB for -KillQuietSec (the image is in RAM, WinPE is starting), power off as soon
+    # as it has read -KillCopyMB more: PreOS is copying, and reads every chunk before
+    # writing it. Reads, not writes: a guest read waits for the host file, while
+    # VMware's write counter trailed the copy 2-10x (80 MB counted = 600-800 MB copied).
+    # The whole copy is only ~1.6 GB, so three boots must each be cut early
     [int]$KillReadGateMB = 500,
-    [int]$KillWriteMB = 80,
+    [int]$KillQuietSec = 3,
+    [int]$KillCopyMB = 160,
 
     # guest RAM; the VMware process takes well over this on the host, and the
     # PreOS boot also holds the whole staged image in a ramdisk
@@ -364,7 +367,11 @@ function Payload {
             $data | Set-Partition -NewDriveLetter $L.Data
             $data = Get-Partition -DiskNumber $n -PartitionNumber $data.PartitionNumber
         }
-        Write-TestData "$($data.DriveLetter):"
+        # a bde run cut short leaves Data encrypted, locked to the host: bde-1
+        # recreates it in the guest, so there is nothing to write here
+        $fs = ($data | Get-Volume -ErrorAction SilentlyContinue).FileSystemType
+        if ("$fs" -eq 'NTFS') { Write-TestData "$($data.DriveLetter):" }
+        else { Write-Host "Data reads as '$fs' (BitLocker-locked by an earlier bde run?): no test data written" }
         # a re-test starts the guest's phases over, at the first stage asked for
         $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'bde', 'bdemove', 'bdec', 'diag', 'hiber') | Where-Object { Has $_ } | Select-Object -First 1
         if (-not $first) { $first = 'queue-run' }
@@ -413,8 +420,8 @@ function Vm-Io {
 }
 
 # $copyKills: instead, after $killAfterLine wait for the guest to power itself off, power
-# it on, and power off once PreOS has loaded its image (-KillReadGateMB read) and then
-# written -KillWriteMB, on that many PreOS boots in a row. Counting from a fresh VM
+# it on, and power off once PreOS has loaded its image (-KillReadGateMB read, then
+# -KillQuietSec quiet) and then read -KillCopyMB, on that many PreOS boots in a row. Counting from a fresh VM
 # process keeps Windows out of it: a restart's shut down (Defender reading the new image?)
 # once passed both gates, so the first power loss hit Windows and the third boot finished.
 # $minutes: a shorter limit than -TimeoutMin for this start
@@ -442,8 +449,8 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
             $new | ForEach-Object { Write-Host "  guest | $_" }
             $seen = $lines.Count
             if ($copyKills -and -not $armed -and ($lines | Select-String -Quiet -SimpleMatch $killAfterLine)) {
-                $armed = $true; $cycle = $true; $gated = $false
-                Write-Host "  host  | marker seen; once the guest is off, power on and wait for PreOS to read its image ($KillReadGateMB MB), then $KillWriteMB MB of writes"
+                $armed = $true; $cycle = $true; $gated = $false; $rq = $null
+                Write-Host "  host  | marker seen; once the guest is off, power on, wait for PreOS to read its image ($KillReadGateMB MB) and go quiet ($KillQuietSec s), then power off after $KillCopyMB MB more reads"
             } elseif ($killAfterLine -and -not $armed -and ($lines | Select-String -Quiet -SimpleMatch $killAfterLine)) {
                 $armed = $true
                 Write-Host "  host  | marker seen; hard power-off in $KillAfterSec s (the power-loss test)"
@@ -469,17 +476,24 @@ function Start-Vm([string]$serial, [string]$expect, [string]$killAfterLine, [int
             }
             $io = if ($copyKills -and $armed -and -not $cycle -and $killed -lt $copyKills) { Vm-Io } else { $null }
             if ($io -and -not $gated -and $io[0] - $rbase -gt $KillReadGateMB * 1MB) {
-                $gated = $true; $wbase = $io[1]
-                Write-Host ("  host  | {0:N0} MB read: the image is loading; counting writes" -f (($io[0] - $rbase) / 1MB))
-            } elseif ($io -and $gated -and $io[1] - $wbase -gt $KillWriteMB * 1MB) {
+                $gated = $true; $rq = $null; $rlast = $io[0]; $still = Get-Date
+                Write-Host ("  host  | {0:N0} MB read: the image is loading" -f (($io[0] - $rbase) / 1MB))
+            } elseif ($io -and $gated -and $null -eq $rq) {
+                if ($io[0] - $rlast -gt 4MB) {
+                    $rlast = $io[0]; $still = Get-Date
+                } elseif ((Get-Date) - $still -gt [timespan]::FromSeconds($KillQuietSec)) {
+                    $rq = $io[0]
+                    Write-Host ("  host  | {0:N0} MB read, then quiet: WinPE is starting; counting reads" -f (($rq - $rbase) / 1MB))
+                }
+            } elseif ($io -and $null -ne $rq -and $io[0] - $rq -gt $KillCopyMB * 1MB) {
                 $killed++
                 $script:vmGone = $script:vmProc.Id; $script:vmProc = $null
                 & $vmrun -T ws stop $vmx hard | Out-Null
-                Write-Host ("  host  | {0:N0} MB written: vmrun stop hard ({1}/{2}); powering on again" -f (($io[1] - $wbase) / 1MB), $killed, $copyKills)
+                Write-Host ("  host  | {0:N0} MB read since: vmrun stop hard ({1}/{2}); powering on again" -f (($io[0] - $rq) / 1MB), $killed, $copyKills)
                 Start-Sleep 5
                 Exec $vmrun -T ws start $vmx nogui
                 # a new vmx process: its counters start at 0
-                $gated = $false; $rbase = 0
+                $gated = $false; $rq = $null; $rbase = 0
             }
         }
         if ((Get-Date) - $t0 -gt [timespan]::FromMinutes($limit)) {

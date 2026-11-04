@@ -942,9 +942,10 @@ fn cmd_move(args: &[String]) -> Result<(), String> {
         if !kv.iter().any(|(k, _)| k == "--preos") {
             return Err(bitlocker::move_refusal(&name));
         }
-        // a settled volume only: mid-conversion BitLocker keeps rewriting it
+        // an unlocked, settled volume only: mid-conversion BitLocker keeps rewriting it,
+        // and a locked one cannot be vouched for (windows.txt)
         let dev = dev.ok_or(tr!("{name}: BitLocker の状態を確認できませんでした (ボリュームがありません)", "{name}: cannot check the BitLocker state (no volume)"))?;
-        bitlocker::check_stable(&name, &win::bde_state(&dev)?)?;
+        bitlocker::check_unlocked_stable(&name, &win::bde_state(&dev)?)?;
         // the running Windows' own volume must unlock at the next boot without a prompt
         if win::system_partition() == Some((disk, p.start)) && win::bde_protected(&dev)? == Some(true) {
             return Err(bitlocker::protection_refusal(&name));
@@ -1230,7 +1231,7 @@ fn host_checks(d: &Disk, l: &engine::Layout, vols: &[win::Volume], p: &mut alloc
                     .into())
                 } else {
                     match vol(num).map(bde_query) {
-                        Some((name, Ok(s))) => bitlocker::check_resizable(&name, &s),
+                        Some((name, Ok(s))) => bitlocker::check_unlocked_stable(&name, &s),
                         Some((_, Err(e))) => Err(tr!("BitLocker の状態を確認できませんでした ({e})", "cannot check the BitLocker state ({e})")),
                         None => Err(tl("BitLocker のボリュームがロックされているか、マウントされていません", "the BitLocker volume is locked or not mounted").into()),
                     }
