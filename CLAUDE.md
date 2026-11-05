@@ -249,7 +249,12 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     record on a 4Kn disk shares its sector: record I/O goes through
     `read_bytes`/`write_bytes` (read-modify-write of the covering sectors;
     the volume is locked and a sector lands whole); random_vol makes 4Kn
-    volumes a quarter of the time.
+    volumes a quarter of the time. A journal still in Hide is `rehide`d
+    on resume: the volume may have been mounted and changed (a crash before
+    the masks), so it is walked again through the masks and gets a fresh plan
+    when clean + quiescent; otherwise the hide is undone (unmask, original
+    type, journal removed — nothing has moved yet). `resume` re-checks the
+    journal is off the target volume before locking it.
     Mapping-pair lengths are signed to Windows: `80` reads as -128 and chkdsk
     calls the attribute corrupt, so `encode_runs` sizes lengths with a sign
     bit and `decode_runs` refuses a length with its top bit set (a PBT that

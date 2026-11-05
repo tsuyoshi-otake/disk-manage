@@ -8601,8 +8601,8 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
                 alloc::Status::Fail,
                 "VSS",
                 tr!(
-                    "このボリュームのシャドウ コピー {of} 個 / ここに置かれた差分領域 {on} 個。オフライン縮小はクラスタを動かすので、どちらも壊れます",
-                    "{of} shadow copies of this volume / {on} diff areas stored on it: the offline shrink moves clusters, which breaks both"
+                    "このボリュームのシャドウ コピー {of} 個 / ここに差分データを置くシャドウ コピー {on} 個。オフライン縮小はクラスタを動かすので、どちらも壊れます",
+                    "{of} shadow copies of this volume / {on} shadow copies with their diff data on it: the offline shrink moves clusters, which breaks both"
                 ),
             )
             .fix(tl("partmove shadows --delete <ドライブ> で削除してから実行してください (復元ポイントは失われます)", "delete them first with partmove shadows --delete <drive> (the restore points are lost)")),
@@ -8723,10 +8723,22 @@ fn resume_shrink(text: &str, o: &Opts) -> Result<(), String> {
         return Ok(());
     }
     confirm::gate("partmove", &[("target", &id)], &[line])?;
-    // whatever mounted the range since (a finished primary is NTFS again)
+    // whatever mounted the range since (a finished primary is NTFS again; a
+    // Hide crash may have left the volume mountable all along). The journal
+    // must not sit on it — the lock would trap it
+    let vols = win::volumes()?;
+    if let Some(v) = win::find_volume(&vols, disk, st.start) {
+        shrink_journal_check(&o.journal, &v.dev)?;
+    }
     Dev::lock_volume(&d, st.start, st.old_length)?;
     let new_len = st.new_length;
-    shrinkrun::run(&ShrinkDev(&d), &mut store, &job, &plan_text, st, o.crash_after, &mut shrink_progress())?;
+    let dev = ShrinkDev(&d);
+    let (job, plan_text, st) = if st.phase == shrinkrun::Phase::Hide {
+        shrinkrun::rehide(&dev, &mut store, st, &plan_text)?
+    } else {
+        (job, plan_text, st)
+    };
+    shrinkrun::run(&dev, &mut store, &job, &plan_text, st, o.crash_after, &mut shrink_progress())?;
     drop(d);
     eprintln!();
     runlog::note(&[format!("resumed shrink finished: {new_len} bytes")]);

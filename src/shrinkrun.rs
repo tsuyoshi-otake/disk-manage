@@ -700,6 +700,83 @@ fn mask<D: Dev>(d: &D, at: u64, ss: u64) -> Result<(), String> {
     Ok(())
 }
 
+/// A journal still in Hide has written at most the MOVING type and the
+/// masks, but the volume may have been mounted and changed since its plan was
+/// made (a crash before the masks landed). Walk it again through the masks:
+/// a clean, quiescent volume goes on with a plan made from it now (the saved
+/// one when nothing changed); anything else is put back as it was — boot
+/// sectors unmasked, the original type — and the journal removed, since no
+/// cluster has moved yet. Returns (job, plan text, state) to `run`.
+pub fn rehide<D: Dev, S: Store>(d: &D, store: &mut S, mut st: State, plan_text: &str) -> Result<(Job, String, State), String> {
+    if st.phase != Phase::Hide {
+        return Err("rehide is for a journal still in Hide".into());
+    }
+    let old = Job::from_text(plan_text)?;
+    let ss = old.sector;
+    let l = d.layout()?;
+    if l.disk_guid != st.disk_guid {
+        return Err(format!("journal belongs to a different disk ({}), refusing", l.disk_guid));
+    }
+    let p = l.find_id(&st.part_id).ok_or(format!("partition {} is not on this disk", st.part_id))?;
+    if p.start != st.start || p.length != st.old_length || !(p.ptype == st.orig_type || p.ptype == guid::MOVING) {
+        return Err(format!("the partition is {} bytes at {} of {}, not what the journal says", p.length, p.start, p.ptype));
+    }
+    let (start, len, backup) = (st.start, st.old_length, st.old_length - ss);
+    let walked = (|| -> Result<Job, String> {
+        let mut rd = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+            if off + buf.len() as u64 > len {
+                return Err(format!("the walk reads past the partition (byte {off})"));
+            }
+            let (a, e) = (off / ss * ss, (off + buf.len() as u64).div_ceil(ss) * ss);
+            let mut tmp = vec![0u8; (e - a) as usize];
+            d.read_at(start + a, &mut tmp)?;
+            for b in [0, backup] {
+                if (a..e).contains(&b) {
+                    engine::unmask(&mut tmp[(b - a) as usize..(b - a + ss) as usize]);
+                }
+            }
+            buf.copy_from_slice(&tmp[(off - a) as usize..(off - a) as usize + buf.len()]);
+            Ok(())
+        };
+        let map = ntfsmap::read_map(&mut rd, ss)?;
+        let bm = ntfsmap::volume_bitmap(&mut rd, &map)?;
+        if let Some(e) = ntfsmap::check(&map, &bm).first() {
+            return Err(format!("the map is inconsistent: {e}"));
+        }
+        let h = ntfsmap::health(&mut rd, &map);
+        if let Some(e) = ntfsmap::health_problems(&h, crate::preos::hiber_image).first() {
+            return Err(format!("the volume is not quiescent: {e}"));
+        }
+        let plan = crate::shrink::plan(&map, &bm, old.new_clusters)?;
+        Job::new(&map, &plan)
+    })();
+    match walked {
+        Ok(job) => {
+            let text = job.to_text();
+            if text != plan_text {
+                store.save_plan(&text)?;
+                st.plan_sha = plan_sha(&text);
+                store.save(&st)?;
+            }
+            Ok((job, text, st))
+        }
+        Err(e) => {
+            for at in [start, start + backup] {
+                let mut b = vec![0u8; ss as usize];
+                d.read_at(at, &mut b)?;
+                engine::unmask(&mut b);
+                d.write_at(at, &b)?;
+            }
+            d.flush()?;
+            if p.ptype != st.orig_type {
+                d.set_part(&st.part_id, st.old_length, st.orig_type)?;
+            }
+            store.remove()?;
+            Err(format!("the volume no longer fits the shrink's plan ({e}); nothing had moved, so it is restored as it was and the journal removed — check it and run ntfs-shrink again"))
+        }
+    }
+}
+
 /// The whole shrunk volume, walked and checked as ntfs-map would, through
 /// its masked boot sector: what unmasking would publish.
 fn verify<D: Dev>(d: &D, job: &Job, st: &State) -> Result<(), String> {

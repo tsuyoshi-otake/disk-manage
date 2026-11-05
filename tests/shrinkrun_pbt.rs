@@ -218,9 +218,19 @@ fn kept(m: &ntfsmap::Map, vol: &[u8]) -> std::collections::BTreeMap<(u64, u32, V
     c
 }
 
-/// Plan, then run with up to `cuts` power cuts. None when no plan (or no v1
-/// job) exists for this volume and size.
-fn shrink_with_cuts(seed: u64, new_seed: u64, mut fault: u64, cuts: u32) -> Option<Result<u32, String>> {
+/// A planned shrink, begun: the disk, the store holding its first journal,
+/// the job and plan, the files' bytes and the sector size.
+struct Setup {
+    disk: Rc<RefCell<Disk>>,
+    store: MemStore,
+    job: Job,
+    plan: shrink::Plan,
+    before: std::collections::BTreeMap<(u64, u32, Vec<u16>), Vec<u8>>,
+    ss: u64,
+}
+
+/// None when no plan (or no v1 job) exists for this volume and size.
+fn setup(seed: u64, new_seed: u64) -> Option<Setup> {
     let v = random_vol(seed);
     let (vol, _) = v.build();
     let ss = v.sector;
@@ -249,7 +259,13 @@ fn shrink_with_cuts(seed: u64, new_seed: u64, mut fault: u64, cuts: u32) -> Opti
     let mut store = MemStore::default();
     let l = Layout { disk_guid: disk_guid(), usable_start: 0, usable_end: 0, parts: vec![disk.borrow().part.clone()] };
     shrinkrun::begin(&mut store, &l, &part_guid(), &job).unwrap();
+    Some(Setup { disk, store, job, plan, before, ss })
+}
 
+/// Plan, then run with up to `cuts` power cuts. None when no plan (or no v1
+/// job) exists for this volume and size.
+fn shrink_with_cuts(seed: u64, new_seed: u64, mut fault: u64, cuts: u32) -> Option<Result<u32, String>> {
+    let Setup { disk, mut store, job, plan, before, ss } = setup(seed, new_seed)?;
     let mut n = 0u32;
     loop {
         // mostly early cuts, now and then one deep into the run
@@ -270,7 +286,14 @@ fn shrink_with_cuts(seed: u64, new_seed: u64, mut fault: u64, cuts: u32) -> Opti
             Ok(s) => s,
             Err(e) => return Some(Err(format!("journal: {e}"))),
         };
-        match shrinkrun::run(&dev, &mut store, &job, &text, st, None, &mut |_, _| {}) {
+        // a journal still in Hide is walked again first; nothing touches the
+        // volume between runs here, so the plan must come back unchanged
+        let resumed = if st.phase == shrinkrun::Phase::Hide {
+            shrinkrun::rehide(&dev, &mut store, st, &text).and_then(|r| if r.1 == text { Ok(r) } else { Err("rehide changed an untouched volume's plan".into()) })
+        } else {
+            Ok((job, text, st))
+        };
+        match resumed.and_then(|(job, text, st)| shrinkrun::run(&dev, &mut store, &job, &text, st, None, &mut |_, _| {})) {
             Ok(()) => break,
             Err(_) if power.dead.get() => {
                 n += 1;
@@ -361,5 +384,64 @@ fn the_runs_are_reached_and_cut() {
     }
     println!("runs: {ran} of 300, {cut} cuts");
     assert!(ran >= 60 && cut >= 300, "runs: {ran} of 300, {cut} cuts");
+}
+
+/// A cut while hiding, then Windows mounts the still-visible volume and
+/// changes it: the resumed run must not replay the stale plan. Here the
+/// change marks a free cluster below the new end in $Bitmap (where a step
+/// may be headed): the walk no longer checks clean, so the hide is undone —
+/// original type, NTFS boot sectors, journal gone, every other byte as it was.
+#[test]
+fn a_volume_changed_while_hidden_is_restored_not_shrunk() {
+    let mut tried = 0;
+    for i in 0..300u64 {
+        let s = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let Some(Setup { disk, mut store, job, plan, ss, .. }) = setup(s, s.rotate_left(17)) else { continue };
+        if plan.steps.is_empty() {
+            continue;
+        }
+        // cut at the type, the primary's mask or the backup's mask
+        let power = Rc::new(Power { budget: Cell::new(Some(i % 3)), dead: Cell::new(false) });
+        let dev = MemDev { disk: disk.clone(), sector: ss, power: power.clone(), seed: Cell::new(s | 1) };
+        store.power = Some(power.clone());
+        let text = store.plan.clone().unwrap();
+        let st = State::from_text(store.state.as_ref().unwrap()).unwrap();
+        assert!(shrinkrun::run(&dev, &mut store, &job, &text, st, None, &mut |_, _| {}).is_err() && power.dead.get());
+        // Windows' change, through an unmasked view of the volume
+        {
+            let mut d = disk.borrow_mut();
+            let vol: Vec<u8> = d.img[START as usize..(START + d.part.length) as usize].to_vec();
+            let mut rd = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+                buf.copy_from_slice(&vol[off as usize..off as usize + buf.len()]);
+                if off == 0 {
+                    buf[3..11].copy_from_slice(b"NTFS    ");
+                }
+                Ok(())
+            };
+            let m = ntfsmap::read_map(&mut rd, ss).unwrap();
+            let bm = ntfsmap::volume_bitmap(&mut rd, &m).unwrap();
+            let free = (0..plan.tail).find(|&c| !ntfsmap::bit(&bm, c)).unwrap();
+            let run = &ntfsmap::attr_segments(&m, BITMAP, ntfsmap::AT_DATA, &[])[0].runs[0];
+            let at = (START + run.lcn.unwrap() * m.geom.cluster + free / 8) as usize;
+            d.img[at] |= 1 << (free % 8);
+        }
+        let changed = disk.borrow().img.clone();
+        let power = Rc::new(Power::default());
+        let dev = MemDev { disk: disk.clone(), sector: ss, power: power.clone(), seed: Cell::new(1) };
+        store.power = Some(power);
+        let st = State::from_text(store.state.as_ref().unwrap()).unwrap();
+        assert_eq!(st.phase, shrinkrun::Phase::Hide, "seed {s}");
+        let e = shrinkrun::rehide(&dev, &mut store, st, &text).map(|_| ()).unwrap_err();
+        assert!(e.contains("restored"), "seed {s}: {e}");
+        let d = disk.borrow();
+        assert!(store.state.is_none(), "seed {s}: the journal is still there");
+        assert_eq!((d.part.length, d.part.ptype), (changed.len() as u64 - START - (1 << 12), guid::BASIC_DATA), "seed {s}");
+        let diff: Vec<usize> = (0..changed.len()).filter(|&k| changed[k] != d.img[k]).collect();
+        let boots = [START as usize, (START + d.part.length - ss) as usize];
+        assert!(diff.iter().all(|&k| boots.iter().any(|&b| (b + 3..b + 11).contains(&k))), "seed {s}: bytes other than the masks changed: {diff:?}");
+        assert_eq!(&d.img[START as usize + 3..START as usize + 11], b"NTFS    ", "seed {s}");
+        tried += 1;
+    }
+    assert!(tried >= 30, "only {tried} volumes reached the case");
 }
 
