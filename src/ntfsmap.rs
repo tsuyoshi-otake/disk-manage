@@ -55,7 +55,6 @@ pub const LOG_NO_CLIENT: u16 = 0xFFFF;
 /// Attribute header flags: the compression unit mask and sparse.
 pub const ATTR_COMPRESSED: u16 = 0x00FF;
 pub const ATTR_SPARSE: u16 = 0x8000;
-pub const ATTR_ENCRYPTED: u16 = 0x4000;
 /// How many problems the walk and `check` list before they stop adding more.
 pub const PROBLEM_LIMIT: usize = 50;
 
@@ -348,9 +347,13 @@ fn parse_attrs(rec: &[u8], num: u64, clusters: u64) -> Result<Vec<Attr<'_>>, Str
         let body = match a[8] {
             0 => {
                 let (vlen, voff) = (le(a, 0x10, 4).unwrap() as usize, le(a, 0x14, 2).unwrap() as usize);
-                // the value follows the 24-byte header and the name: one that
-                // overlaps either would read header bytes as the value
-                if !voff.is_multiple_of(8) || voff < 0x18 || (nlen > 0 && voff < noff + 2 * nlen) {
+                // the 24-byte header, then the name, then the value: a name or
+                // value overlapping the header would read its fields as data
+                // (and a name decides which stream an attribute is)
+                if nlen > 0 && (noff < 0x18 || (vlen > 0 && noff + 2 * nlen > voff)) {
+                    return Err(bad(&format!("attribute 0x{ty:x}'s name offset {noff}")));
+                }
+                if vlen > 0 && (!voff.is_multiple_of(8) || voff < 0x18) {
                     return Err(bad(&format!("attribute 0x{ty:x}'s value offset {voff}")));
                 }
                 Body::Resident(
@@ -386,6 +389,11 @@ fn parse_attrs(rec: &[u8], num: u64, clusters: u64) -> Result<Vec<Attr<'_>>, Str
                 } else {
                     None
                 };
+                // the name sits between the header and the mapping pairs
+                let head = if total.is_some() { 0x48 } else { 0x40 };
+                if nlen > 0 && (noff < head || noff + 2 * nlen > moff) {
+                    return Err(bad(&format!("attribute 0x{ty:x}'s name offset {noff}")));
+                }
                 Body::NonResident { lowest_vcn: lowest, end_vcn: end, sizes, total, runs }
             }
             v => return Err(bad(&format!("attribute 0x{ty:x} has resident flag {v}"))),
@@ -520,6 +528,10 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
     }
     let a0 = parse_attrs(&r0, MFT, clusters)?;
     let unnamed = |a: &&Attr<'_>, ty: u32| a.ty == ty && a.name.is_empty();
+    // one $DATA locates the MFT; with two, which runs to walk is a guess
+    if a0.iter().filter(|a| unnamed(a, AT_DATA)).count() > 1 {
+        return Err("$MFT's first record holds two $DATA attributes".into());
+    }
     let Some(Body::NonResident { lowest_vcn: 0, end_vcn, sizes, runs, .. }) = a0.iter().find(|a| unnamed(a, AT_DATA)).map(|a| &a.body) else {
         return Err("$MFT has no non-resident $DATA starting at VCN 0".into());
     };
@@ -839,6 +851,8 @@ pub fn root_files(map: &Map, name: &str) -> Vec<u64> {
     v
 }
 
+const NO_ROOT: &str = "record 5 (the root folder) is not an in-use directory";
+
 /// Record 5 is the root folder: in use, a directory, a base record.
 fn root_ok(map: &Map) -> bool {
     map.records.binary_search_by_key(&ROOT, |r| r.num).is_ok_and(|i| {
@@ -851,7 +865,7 @@ pub fn health(read: &mut Read<'_>, map: &Map) -> Health {
     let files = root_files(map, "hiberfil.sys");
     let hiberfil = match files.as_slice() {
         // no root, no answer: "no hiberfil.sys" needs a root that lacks one
-        _ if !root_ok(map) => Some(Err("record 5 (the root folder) is not an in-use directory".into())),
+        _ if !root_ok(map) => Some(Err(NO_ROOT.into())),
         [] => None,
         // which one Windows would resume from is not ours to guess
         [_, _, ..] => Some(Err(format!("{} files in the root are named hiberfil.sys (records {files:?})", files.len()))),
@@ -987,8 +1001,8 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
         }
         // one attribute has one form: a sparse first segment must not lend
         // its holes to an ordinary continuation (the low byte is the
-        // compression format)
-        let form = |s: &Segment| s.flags & (ATTR_SPARSE | ATTR_COMPRESSED | ATTR_ENCRYPTED);
+        // compression format). Seen on real split sparse and compressed files
+        let form = |s: &Segment| s.flags & (ATTR_SPARSE | ATTR_COMPRESSED);
         if let Some(s) = segs.iter().find(|s| form(s) != form(segs[0])).filter(|_| p.len() < PROBLEM_LIMIT) {
             p.push(format!("{what}: the segment at VCN {} has flags 0x{:04x}, the first 0x{:04x}", s.lowest_vcn, s.flags, segs[0].flags));
         }
@@ -1015,8 +1029,8 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
     }
     // attribute lists and extension records point at each other
     let by_num = |n: u64| map.records.binary_search_by_key(&n, |r| r.num).ok().map(|i| &map.records[i]);
-    if !root_ok(map) {
-        p.push("record 5 (the root folder) is not an in-use directory".into());
+    if !root_ok(map) && p.len() < PROBLEM_LIMIT {
+        p.push(NO_ROOT.into());
     }
     for r in &map.records {
         if p.len() >= PROBLEM_LIMIT {
@@ -1771,22 +1785,33 @@ mod tests {
 
     #[test]
     fn a_resident_value_must_follow_its_header_and_name() {
-        let rec = |value_at: Option<u16>| {
+        let n: Vec<u16> = "n".encode_utf16().collect();
+        let rec = |mut a: Vec<u8>, patch: &[(usize, u16)]| {
+            for &(at, v) in patch {
+                a[at..at + 2].copy_from_slice(&v.to_le_bytes());
+            }
             let mut r = vec![0u8; 1024];
             r[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
-            let mut a = resident(AT_VOLUME_INFORMATION, &"n".encode_utf16().collect::<Vec<_>>(), &[0; 12]);
-            if let Some(v) = value_at {
-                a[0x14..0x16].copy_from_slice(&v.to_le_bytes());
-            }
             let end = 0x38 + a.len();
             r[0x38..end].copy_from_slice(&a);
             r[end..end + 4].copy_from_slice(&AT_END.to_le_bytes());
             r[0x18..0x1C].copy_from_slice(&((end + 8) as u32).to_le_bytes());
             r
         };
-        assert!(parse_attrs(&rec(None), 3, 100).is_ok());
-        for bad in [0x10, 0x18, 0x19] {
-            assert!(parse_attrs(&rec(Some(bad)), 3, 100).is_err_and(|e| e.contains("value offset")), "offset {bad:#x}");
+        let res = resident(AT_VOLUME_INFORMATION, &n, &[0; 12]);
+        assert!(parse_attrs(&rec(res.clone(), &[]), 3, 100).is_ok());
+        // value inside the header, over the name, unaligned; name in the header
+        for (patch, what) in [((0x14, 0x10), "offset"), ((0x14, 0x18), "name offset"), ((0x14, 0x19), "offset"), ((0x0A, 0x0C), "name offset")] {
+            assert!(parse_attrs(&rec(res.clone(), &[patch]), 3, 100).is_err_and(|e| e.contains(what)), "{patch:?}");
+        }
+        // an empty value's offset reads nothing
+        assert!(parse_attrs(&rec(res.clone(), &[(0x10, 0), (0x14, 0)]), 3, 100).is_ok());
+        // a non-resident name over its header or its mapping pairs
+        let nr = nonresident(AT_DATA, &n, 0, &[Run { vcn: 0, lcn: Some(10), len: 2 }], (1024, 1024, 1024));
+        assert!(parse_attrs(&rec(nr.clone(), &[]), 30, 100).is_ok());
+        let moff = le(&nr, 0x20, 2).unwrap() as u16;
+        for patch in [(0x0A, 0x20), (0x0A, moff - 1)] {
+            assert!(parse_attrs(&rec(nr.clone(), &[patch]), 30, 100).is_err_and(|e| e.contains("name offset")), "{patch:?}");
         }
     }
 

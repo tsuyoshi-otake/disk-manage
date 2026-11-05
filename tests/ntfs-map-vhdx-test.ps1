@@ -199,6 +199,14 @@ assign letter=$lf
     [IO.File]::WriteAllText($cz, (('compressible line ' * 16) + "`n") * 40000)
     compact /c /q $cz | Out-Null
     if ($LASTEXITCODE) { throw "compact failed" }
+    # 64 KiB compression units each half random, half zeros: every unit
+    # compresses to a run and a hole, ~2000 runs — a split compressed $DATA
+    $czs = "${lt}:\compressed-split.bin"
+    $unit = [byte[]]::new(64KB)
+    $fs = [IO.File]::Open($czs, 'CreateNew', 'Write')
+    try { foreach ($i in 0..999) { [Random]::new($i).NextBytes($unit); [Array]::Clear($unit, 32KB, 32KB); $fs.Write($unit, 0, $unit.Length) } } finally { $fs.Close() }
+    compact /c /q $czs | Out-Null
+    if ($LASTEXITCODE) { throw "compact of compressed-split.bin failed" }
     Set-Content -LiteralPath "${lt}:\ads.txt" -Value 'main stream'
     Set-Content -LiteralPath "${lt}:\ads.txt" -Stream big -Value ([string]::new([char]'s', 2MB)) -NoNewline
     $h0 = Get-Hashes $lt
@@ -208,6 +216,14 @@ assign letter=$lf
     $r = Assert-Clean $disk $tnum $lt 'populated'
     $m = $r.Map
     Write-Host "    $($m.records) records ($($m.extension_records) extension), $($m.segments) segments, $($m.runs) runs ($($m.sparse_runs) sparse), $($m.owned) of $($m.clusters) clusters"
+    # after the walk's dismount every write is allocated: 1000+ data extents
+    # cannot fit one record (even 4 KiB), so both $DATAs were split and the
+    # clean verdict covered their continuation segments' flags
+    foreach ($f in $sps, $czs) {
+        $ext = @(fsutil file queryextents $f | Where-Object { $_ -match 'LCN: 0x' -and $_ -notmatch 'LCN: 0xffffffffffffffff' }).Count
+        Write-Host "    $(Split-Path -Leaf $f): $ext data extents"
+        if ($ext -lt 1000) { throw "$f has only $ext data extents: its `$DATA need not be split" }
+    }
     if ($m.extension_records -lt 2) { throw "only $($m.extension_records) extension records: the fragmented file and the hard links should need some" }
     if ($m.sparse_runs -lt 2) { throw "only $($m.sparse_runs) sparse runs: the sparse and compressed files should have some" }
     if ($m.volume.major -ne 3 -or $m.volume.minor -ne 1 -or $null -ne $m.hiberfil) { throw "volume $($m.volume | ConvertTo-Json -Compress), hiberfil '$($m.hiberfil)'" }
