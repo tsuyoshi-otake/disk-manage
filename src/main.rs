@@ -8656,6 +8656,11 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
     }
     // locked + dismounted from the walk to the end: the map the plan is made
     // from must still be the volume the engine rewrites
+    // a snapshot taken between the check and the lock would break too, so
+    // look again right before it. Not after: VSS answers OBJECT_NOT_FOUND for
+    // a locked volume, dismounted or not (seen on Windows 11); the lock then
+    // keeps any new snapshot out
+    shrink_shadow_recheck(vol.as_deref())?;
     Dev::lock_volume(&d, p.start, p.length)?;
     let (map, bitmap) = {
         let mut rd = |off: u64, buf: &mut [u8]| {
@@ -8741,6 +8746,17 @@ fn shrink_shadow_check(vol: Option<&str>) -> alloc::Check {
     }
 }
 
+fn shrink_shadow_recheck(vol: Option<&str>) -> Result<(), String> {
+    let c = [shrink_shadow_check(vol)];
+    match first_fail(&c) {
+        Some(e) => {
+            print_checks(&c);
+            Err(e)
+        }
+        None => Ok(()),
+    }
+}
+
 /// `resume` on an ntfs-shrink journal: find the disk by its GUID, gate, run.
 fn resume_shrink(text: &str, o: &Opts) -> Result<(), String> {
     if json::enabled() {
@@ -8784,17 +8800,15 @@ fn resume_shrink(text: &str, o: &Opts) -> Result<(), String> {
     // Hide crash may have left the volume mountable all along). The journal
     // must not sit on it — the lock would trap it
     let vols = win::volumes()?;
-    if let Some(v) = win::find_volume(&vols, disk, st.start) {
-        shrink_journal_check(&o.journal, &v.dev)?;
-        // Hide re-plans from a volume that was mountable: a snapshot taken
-        // meanwhile would break once its clusters move
-        if st.phase == shrinkrun::Phase::Hide {
-            let c = [shrink_shadow_check(Some(&v.dev))];
-            if let Some(e) = first_fail(&c) {
-                print_checks(&c);
-                return Err(e);
-            }
-        }
+    let vol = win::find_volume(&vols, disk, st.start).map(|v| v.dev.clone());
+    // Hide re-plans from a volume that was mountable: a snapshot taken
+    // meanwhile would break once its clusters move
+    let hide_vol = vol.as_deref().filter(|_| st.phase == shrinkrun::Phase::Hide);
+    if let Some(v) = &vol {
+        shrink_journal_check(&o.journal, v)?;
+    }
+    if hide_vol.is_some() {
+        shrink_shadow_recheck(hide_vol)?;
     }
     Dev::lock_volume(&d, st.start, st.old_length)?;
     let new_len = st.new_length;
