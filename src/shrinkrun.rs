@@ -739,6 +739,10 @@ pub fn rehide<D: Dev, S: Store>(d: &D, store: &mut S, mut st: State, plan_text: 
             Ok(())
         };
         let map = ntfsmap::read_map(&mut rd, ss)?;
+        // the backup boot sector the masks cover is the partition's last
+        if (map.geom.sectors + 1) * ss != len {
+            return Err(format!("the NTFS ({} sectors) does not fill the partition", map.geom.sectors));
+        }
         let bm = ntfsmap::volume_bitmap(&mut rd, &map)?;
         if let Some(e) = ntfsmap::check(&map, &bm).first() {
             return Err(format!("the map is inconsistent: {e}"));

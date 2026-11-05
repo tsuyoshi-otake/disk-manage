@@ -8681,6 +8681,17 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
         }
         (map, bitmap)
     };
+    // the engine masks the backup boot sector at the partition's last sector:
+    // a shorter NTFS keeps its real backup elsewhere, visible to a recovery
+    // mount while clusters move
+    if (map.geom.sectors + 1) * ss != p.length {
+        return Err(tr!(
+            "NTFS ({} セクタ) がパーティション ({}) を埋めていません。先に Windows で拡張してください",
+            "the NTFS ({} sectors) does not fill the partition ({}); extend it with Windows first",
+            map.geom.sectors,
+            mib(p.length)
+        ));
+    }
     let cs = map.geom.cluster;
     if !new_len.is_multiple_of(cs) {
         return Err(tr!("--size はクラスタ サイズ ({cs} B) の倍数にしてください", "--size must be a multiple of the cluster size ({cs} B)"));
