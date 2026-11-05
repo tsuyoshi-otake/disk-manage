@@ -677,6 +677,12 @@ proptest! {
             vec![
                 Step::Move { num: 2, part: id(2), orig_type: guid::BASIC_DATA, from, to, length: len },
                 Step::Move { num: 4, part: id(4), orig_type: guid::BASIC_DATA, from: from + len, to: to + len, length: MIB },
+                // the rest of the alphabet a queue text can carry (#86)
+                Step::Shrink { num: 4, part: id(4), from_len: MIB, new_len: MIB / 2 },
+                Step::Create { num: 5, part: id(5), start: to + len, len: MIB },
+                Step::Files { num: 5, from: id(2), src: "Dir\\Sub".into(), to: id(5), dst: "Dir".into() },
+                Step::Delete { num: 6, part: id(6), start: from, len: MIB },
+                Step::Extend { num: 2, part: id(2), from_len: len, new_len: len + MIB },
             ],
         );
         q.done = q.steps.len() * done_frac / 100;

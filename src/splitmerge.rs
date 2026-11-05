@@ -54,6 +54,12 @@ pub enum Step {
     Move { from: Guid, src: String, to: Guid, dst: String },
     /// delete B; refused while anything but ROOT_SKIP is left on it
     Delete { part: Guid },
+    /// `split --preos` only (issue #86): the file moves, deferred to the queued
+    /// PreOS run — the host still runs the resize and create above while
+    /// reserving; this step then writes the queue, stages the image and arms
+    /// the boot. `from_len` is P's pre-shrink length, which the queue's
+    /// recorded-done shrink pins. Always the last step.
+    Reserve { from: Guid, from_len: u64, to: Guid, files: Vec<(String, String)> },
 }
 
 /// Folder sizes the host measured, for the plan.
@@ -276,6 +282,10 @@ fn step_text(s: &Step) -> String {
         }
         Step::Move { from, src, to, dst } => format!("move:{from}:{to}:{}:{}", hex(src), hex(dst)),
         Step::Delete { part } => format!("delete:{part}"),
+        Step::Reserve { from, from_len, to, files } => {
+            let pairs: String = files.iter().map(|(s, d)| format!(":{}:{}", hex(s), hex(d))).collect();
+            format!("reserve:{from}:{to}:{from_len}:{}{pairs}", files.len())
+        }
     }
 }
 
@@ -295,6 +305,17 @@ fn parse_step(v: &str) -> Result<Step, String> {
         }
         ["move", a, b, s, d] => Step::Move { from: g(a)?, to: g(b)?, src: unhex(s)?, dst: unhex(d)? },
         ["delete", p] => Step::Delete { part: g(p)? },
+        ["reserve", a, b, fl, cnt, rest @ ..] => {
+            let cnt: usize = cnt.parse().map_err(|_| "journal: bad reserve step".to_string())?;
+            if rest.len() != cnt * 2 {
+                return Err("journal: bad reserve step".into());
+            }
+            let files = rest
+                .chunks_exact(2)
+                .map(|w| Ok((unhex(w[0])?, unhex(w[1])?)))
+                .collect::<Result<Vec<_>, String>>()?;
+            Step::Reserve { from: g(a)?, to: g(b)?, from_len: n(fl)?, files }
+        }
         _ => return Err(format!("journal: bad step {v}")),
     };
     match &step {
@@ -302,8 +323,35 @@ fn parse_step(v: &str) -> Result<Step, String> {
             Err("journal: length is not a whole number of MiB".into())
         }
         Step::Move { dst, .. } if dst.is_empty() => Err("journal: empty move destination".into()),
+        Step::Reserve { files, .. } if files.is_empty() || files.iter().any(|(s, d)| s.is_empty() || d.is_empty() || !rel_ok(s) || !rel_ok(d)) => {
+            Err("journal: bad reserve step".into())
+        }
         _ => Ok(step),
     }
+}
+
+/// `split --preos` (#86): rewrite a split plan so its moves queue for the next
+/// restart's PreOS run — the resize and create still run on the host while
+/// reserving; the folders become `Files` steps of the queued journal (see
+/// `preos_queue`). `from_len` is P's pre-shrink length, which the queue's
+/// recorded-done shrink pins.
+pub fn as_preos_plan(plan: &mut Plan, from: Guid, from_len: u64, to: Guid) {
+    let mut steps = Vec::new();
+    let mut files = Vec::new();
+    for s in plan.steps.drain(..) {
+        match s {
+            Step::Move { src, dst, .. } => files.push((src, dst)),
+            s => steps.push(s),
+        }
+    }
+    steps.push(Step::Reserve { from, from_len, to, files });
+    plan.steps = steps;
+}
+
+/// A path relative to a volume root: `\`-separated, never climbing out
+/// ("" names the volume itself and stays legal).
+fn rel_ok(p: &str) -> bool {
+    !p.starts_with('\\') && !p.contains(':') && !p.split('\\').any(|c| c == ".." || c == ".")
 }
 
 impl SmJournal {
@@ -375,6 +423,14 @@ pub trait Ops {
     /// The volume's root as `fs` paths take it (`\\?\Volume{...}` on Windows).
     fn root(&self, part: &Guid) -> Result<String, String>;
     fn fs(&mut self) -> &mut dyn Fs;
+    /// A reserve step's job (#86): write the PreOS queue (`preos_queue` built
+    /// it — `done` of the steps already ran on this host), stage the image and
+    /// arm the boot. The host never runs it in a plain split, and a merge
+    /// journal holds no reserve steps; the default refuses.
+    fn reserve(&mut self, steps: &[crate::alloc::Step], done: usize) -> Result<(), String> {
+        let _ = (steps, done);
+        Err("this op cannot reserve a PreOS run".into())
+    }
 }
 
 /// Crash injection for the tests and `--crash-after`: stop just before the Nth
@@ -388,6 +444,12 @@ pub fn validate(j: &SmJournal, l: &Layout) -> Result<(), String> {
     if l.disk_guid != j.disk_guid {
         return Err("journal's disk GUID does not match; refusing".into());
     }
+    // a reserve step is always the last one: it defers the moves it carries
+    // to the queued PreOS run, and the journal is removed when it finishes —
+    // anything behind it would never run
+    if j.steps.iter().any(|s| matches!(s, Step::Reserve { .. })) && !matches!(j.steps.last(), Some(Step::Reserve { .. })) {
+        return Err("journal: a step sits behind the reserve".into());
+    }
     // partitions a pending step needs must exist — except Q before its create
     // ran, which may or may not exist yet
     let created: Vec<Guid> = j.steps.iter().filter_map(|s| if let Step::Create { part, .. } = s { Some(*part) } else { None }).collect();
@@ -397,6 +459,7 @@ pub fn validate(j: &SmJournal, l: &Layout) -> Result<(), String> {
             Step::Create { .. } => vec![],
             Step::Move { from, to, .. } => vec![from, to],
             Step::Delete { .. } => vec![],
+            Step::Reserve { from, to, .. } => vec![from, to],
         };
         for g in need {
             let pending_create = created.contains(g) && j.steps[..i].iter().enumerate().any(|(k, s)| matches!(s, Step::Create { part, .. } if part == g && k >= j.done));
@@ -406,6 +469,45 @@ pub fn validate(j: &SmJournal, l: &Layout) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// The queue a reserve step writes (#86): each host-run resize/create becomes
+/// the done prefix of a `kind=preos` journal — the shrink pins P's pre-shrink
+/// length (recorded on the reserve step) so a disk where it never ran is
+/// refused — and the deferred moves become `Files` steps. Called on the
+/// pending last step, so `j.steps[..j.done]` are exactly the host-run prefix.
+/// Returns (queue steps, the count to record done).
+pub fn preos_queue(j: &SmJournal, l: &Layout) -> Result<(Vec<crate::alloc::Step>, usize), String> {
+    if j.done >= j.steps.len() || !matches!(&j.steps[j.done], Step::Reserve { .. }) || j.done + 1 != j.steps.len() {
+        return Err("journal: the queue can only be written at a pending last reserve step".into());
+    }
+    let Step::Reserve { from, from_len, to, files } = &j.steps[j.done] else { unreachable!() };
+    let num = |g: &Guid| -> Result<u32, String> {
+        l.find_id(g).map(|p| p.number).ok_or_else(|| format!("journal's partition {g} is gone"))
+    };
+    let mut steps = Vec::new();
+    for s in &j.steps[..j.done] {
+        match s {
+            Step::Resize { part, new_len } => {
+                steps.push(crate::alloc::Step::Shrink {
+                    num: num(part)?,
+                    part: *part,
+                    // the only resize a split journal holds is P's shrink; its
+                    // original length is the reserve step's recorded one
+                    from_len: if part == from { *from_len } else { return Err("journal: a resize has no recorded original length".into()) },
+                    new_len: *new_len,
+                });
+            }
+            Step::Create { part, start, len, .. } => {
+                steps.push(crate::alloc::Step::Create { num: num(part)?, part: *part, start: *start, len: *len });
+            }
+            _ => return Err("journal: a split reservation only carries host-run resize and create steps".into()),
+        }
+    }
+    for (src, dst) in files {
+        steps.push(crate::alloc::Step::Files { num: num(to)?, from: *from, src: src.clone(), to: *to, dst: dst.clone() });
+    }
+    Ok((steps, j.done))
 }
 
 /// Runs the journal's remaining steps. `on_step(n, step)` fires before each step
@@ -429,14 +531,14 @@ pub fn run<S: SmStore, O: Ops>(
         }
         let step = j.steps[j.done].clone();
         on_step(n as u32, &step);
-        run_step(ops, &step, on_progress)?;
+        run_step(ops, &j, &step, on_progress)?;
         j.done += 1;
         store.save(&j)?;
     }
     store.remove()
 }
 
-fn run_step<O: Ops>(ops: &mut O, step: &Step, on_progress: &mut dyn FnMut(Tally, Tally)) -> Result<(), String> {
+fn run_step<O: Ops>(ops: &mut O, j: &SmJournal, step: &Step, on_progress: &mut dyn FnMut(Tally, Tally)) -> Result<(), String> {
     match step {
         Step::Resize { part, new_len } => {
             let l = ops.layout()?;
@@ -485,6 +587,41 @@ fn run_step<O: Ops>(ops: &mut O, step: &Step, on_progress: &mut dyn FnMut(Tally,
             }
             ops.delete(part)
         }
+        Step::Reserve { .. } => {
+            // the moves were just deferred to a PreOS queue: build it from the
+            // journal's own record so what is written matches what ran
+            let (steps, done) = preos_queue(j, &ops.layout()?)?;
+            ops.reserve(&steps, done)
+        }
+    }
+}
+
+/// Whether a `split --preos --dir` may sit at this path of the running
+/// Windows' own volume (#86): the volume layout Windows needs to boot and the
+/// profile roots that moving would orphan are refused; anything else (a
+/// user's own folders, a known folder's subfolders like `…\Videos\Archive`)
+/// may go. `rel` is the folder's path from the volume root, `\`-separated.
+/// The reason is returned for the refusal message.
+pub fn c_folder_refusal(rel: &str) -> Option<String> {
+    let c: Vec<String> = rel.split('\\').map(|s| s.to_ascii_lowercase()).collect();
+    let is = |i: usize, names: &[&str]| i < c.len() && names.contains(&c[i].as_str());
+    // the profile roots' known folders: the root itself refuses (Windows
+    // finds it by path), a folder below it may move
+    const KNOWN: &[&str] =
+        &["desktop", "documents", "downloads", "music", "pictures", "videos", "favorites", "contacts", "links", "saved games", "searches"];
+    match c[0].as_str() {
+        // moving any of these breaks the boot or the servicing stack
+        "windows" | "program files" | "program files (x86)" | "programdata" | "recovery" | "$recycle.bin" | "system volume information" => {
+            Some(format!("{rel}: Windows needs this folder where it is"))
+        }
+        "users" => match c.len() {
+            1 => Some(format!("{rel}: moving the profile container would take every profile with it")),
+            _ if is(2, &["appdata"]) => Some(format!("{rel}: AppData stays with its profile")),
+            2 => Some(format!("{rel}: a user profile's root cannot move (Windows finds it by path)")),
+            3 if is(2, KNOWN) => Some(format!("{rel}: a known folder's root cannot move — pick a folder inside it")),
+            _ => None,
+        },
+        _ => None,
     }
 }
 
@@ -512,6 +649,8 @@ mod tests {
         crash_op: Option<usize>,
         ops: usize,
         formatted: Vec<Guid>,
+        /// what a reserve step left (split --preos): the queue it wrote
+        queued: Option<(Vec<crate::alloc::Step>, usize)>,
     }
 
     fn root_of(g: &Guid) -> String {
@@ -560,6 +699,11 @@ mod tests {
         }
         fn fs(&mut self) -> &mut dyn Fs {
             &mut self.fs
+        }
+        fn reserve(&mut self, steps: &[crate::alloc::Step], done: usize) -> Result<(), String> {
+            self.tick()?;
+            self.queued = Some((steps.to_vec(), done));
+            Ok(())
         }
     }
 
@@ -610,7 +754,7 @@ mod tests {
         ] {
             fs.nodes.insert(k, v.map(Node::File).unwrap_or(Node::Dir));
         }
-        World { l, fs, crash_op: None, ops: 0, formatted: vec![g(1), g(2)] }
+        World { l, fs, crash_op: None, ops: 0, formatted: vec![g(1), g(2)], queued: None }
     }
 
     fn photos() -> Folder {
@@ -729,9 +873,15 @@ mod tests {
         let mut want = base.clone();
         run(&mut Store::default(), &mut want, journal(p), Crash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap();
         let mut k = 1;
-        let mut finished = [false, false];
+        // a --preos plan moves no files itself (the reserve step defers them to
+        // the queue), so it has no fs crash point to try
+        let has_fs = p.steps.iter().any(|s| matches!(s, Step::Move { .. }));
+        let mut finished = [false, !has_fs];
         while !(finished[0] && finished[1]) {
             for fs_crash in [false, true] {
+                if finished[fs_crash as usize] {
+                    continue;
+                }
                 let mut w = base.clone();
                 if fs_crash { w.fs.budget = Some(k - 1) } else { w.crash_op = Some(k) }
                 let mut st = Store::default();
@@ -768,6 +918,164 @@ mod tests {
         let w = world();
         let p = plan_merge(&w.l, 1, 2, "_merged_B", 30 * GIB, Tally { files: 2, bytes: 9001 }, 4096);
         crash_everywhere(&p, &w, &|w| assert_eq!(w.l.parts[0].length, 60 * GIB));
+    }
+
+    /// A split plan the --preos rewrite produces: resize + create on the host,
+    /// the folders deferred to the reserve step's file list.
+    fn preos_plan() -> (Plan, Guid) {
+        let w = world();
+        let q = g(3);
+        let mut p = plan_split(&w.l, 1, &[photos()], 0, 4096, q, "P", Some('P'));
+        assert!(p.ok(), "{:?}", p.checks);
+        as_preos_plan(&mut p, g(1), w.l.find_id(&g(1)).unwrap().length, q);
+        (p, q)
+    }
+
+    /// The post-reserve layout a real run reaches: P shrunk, Q made where the
+    /// create step put it.
+    fn after_reserve(p: &Plan, q: Guid) -> Layout {
+        let (mut w, mut st) = (world(), Store::default());
+        let mut j = journal(p);
+        j.steps.truncate(2);
+        run(&mut st, &mut w, j, Crash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap();
+        let _ = q;
+        w.l
+    }
+
+    #[test]
+    fn reserve_step_roundtrip() {
+        let s = Step::Reserve {
+            from: g(1),
+            from_len: 40 * GIB,
+            to: g(3),
+            files: vec![("Photos".into(), "Photos".into()), ("Old\\Docs".into(), "Docs".into())],
+        };
+        let j = SmJournal { kind: Kind::Split, disk: 1, disk_guid: g(9), steps: vec![s], done: 0 };
+        assert_eq!(SmJournal::from_text(&j.to_text()).unwrap(), j);
+        // an empty list, a list that miscounts, and an escaping path all refuse
+        for steps in [
+            vec![Step::Reserve { from: g(1), from_len: GIB, to: g(3), files: vec![] }],
+            vec![Step::Reserve { from: g(1), from_len: GIB, to: g(3), files: vec![("..\\up".into(), "x".into())] }],
+            vec![Step::Reserve { from: g(1), from_len: GIB, to: g(3), files: vec![("a".into(), String::new())] }],
+            vec![Step::Reserve { from: g(1), from_len: GIB, to: g(3), files: vec![(String::new(), "x".into())] }],
+        ] {
+            let j = SmJournal { kind: Kind::Split, disk: 1, disk_guid: g(9), steps, done: 0 };
+            assert!(SmJournal::from_text(&j.to_text()).is_err());
+        }
+        // a count that does not match its pairs
+        let one = Step::Reserve { from: g(1), from_len: GIB, to: g(3), files: vec![("a".into(), "a".into())] };
+        let j = SmJournal { kind: Kind::Split, disk: 1, disk_guid: g(9), steps: vec![one], done: 0 };
+        let t = j.to_text().replace(":1:", ":2:");
+        assert!(SmJournal::from_text(&t).is_err());
+    }
+
+    #[test]
+    fn split_preos_plan_defers_the_moves() {
+        let (p, q) = preos_plan();
+        let [resize, create, reserve] = &p.steps[..] else { panic!("{:?}", p.steps) };
+        assert!(matches!(resize, Step::Resize { part, .. } if *part == g(1)));
+        assert!(matches!(create, Step::Create { part, .. } if *part == q));
+        let Step::Reserve { from, from_len, to, files } = reserve else { panic!("{reserve:?}") };
+        assert_eq!((*from, *to), (g(1), q));
+        assert_eq!(*from_len, 40 * GIB);
+        assert_eq!(files.as_slice(), &[("Photos".to_string(), "Photos".to_string())]);
+    }
+
+    #[test]
+    fn reserve_must_be_last_and_at_the_pending_step() {
+        let (p, _q) = preos_plan();
+        let mut j = journal(&p);
+        // a step behind the reserve refuses
+        let mut bad = j.clone();
+        bad.steps.push(Step::Delete { part: g(2) });
+        assert!(validate(&bad, &world().l).is_err());
+        // the queue builds only at the pending last reserve
+        j.done = 0;
+        assert!(preos_queue(&j, &world().l).is_err());
+        j.done = 1;
+        assert!(preos_queue(&j, &world().l).is_err());
+        j.done = 2;
+        assert!(preos_queue(&j, &world().l).is_err(), "Q is not made yet");
+    }
+
+    #[test]
+    fn preos_queue_translates_and_validates() {
+        let (p, q) = preos_plan();
+        let l = after_reserve(&p, q);
+        let mut j = journal(&p);
+        j.done = 2;
+        let (steps, done) = preos_queue(&j, &l).unwrap();
+        assert_eq!(done, 2);
+        let [shrink, create, files @ ..] = &steps[..] else { panic!("{steps:?}") };
+        assert!(matches!(shrink, crate::alloc::Step::Shrink { part, from_len, .. } if *part == g(1) && *from_len == 40 * GIB));
+        assert!(matches!(create, crate::alloc::Step::Create { part, .. } if *part == q));
+        assert!(matches!(files, [crate::alloc::Step::Files { from, src, to, dst, .. }] if *from == g(1) && *to == q && src == "Photos" && dst == "Photos"));
+        // the queue validates as a real preos journal on the live layout — the
+        // shrink/create it records done are replayed against the post-run disk
+        let mut queue = crate::preos::Journal::initial(1, l.disk_guid, g(8), steps.clone());
+        queue.done = done;
+        queue.validate(&l).unwrap_or_else(|e| panic!("{e}"));
+        // a disk where the host's half never ran refuses: the done prefix's
+        // pinned states are not reached
+        let before = world().l;
+        assert!(queue.validate(&before).is_err());
+        // and a pending create is never a queue
+        queue.done = 0;
+        assert!(queue.validate(&l).is_err());
+    }
+
+    #[test]
+    fn split_preos_run_reserves_and_stays_put() {
+        let (p, q) = preos_plan();
+        let mut w = world();
+        let mut st = Store::default();
+        run(&mut st, &mut w, journal(&p), Crash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap();
+        assert!(st.removed);
+        let (steps, done) = w.queued.as_ref().expect("the reserve step queued nothing");
+        assert_eq!(*done, 2);
+        assert_eq!(steps.len(), 3, "{steps:?}");
+        // the host did its half: P shrunk, Q made; the files have not moved
+        let pl = w.l.find_id(&g(1)).unwrap();
+        assert!(pl.length < 40 * GIB);
+        assert!(w.l.find_id(&q).is_some());
+        assert!(w.fs.nodes.contains_key(&format!("{}\\Photos\\b.jpg", root_of(&g(1)))));
+    }
+
+    #[test]
+    fn split_preos_survives_a_crash_anywhere() {
+        let w = world();
+        let (p, q) = preos_plan();
+        let _ = q;
+        crash_everywhere(&p, &w, &|w| {
+            let (steps, done) = w.queued.as_ref().expect("reserve never ran");
+            assert_eq!(*done, 2);
+            assert!(matches!(steps[2], crate::alloc::Step::Files { .. }));
+        });
+    }
+
+    #[test]
+    fn c_folder_rules() {
+        for p in [
+            "Windows",
+            "Windows\\System32",
+            "Program Files",
+            "Program Files (x86)",
+            "ProgramData",
+            "Recovery",
+            "Users",
+            "Users\\x",
+            "Users\\x\\Desktop",
+            "Users\\x\\Documents",
+            "Users\\x\\AppData",
+            "users\\X\\appdata\\local",
+            "$Recycle.Bin",
+            "System Volume Information",
+        ] {
+            assert!(c_folder_refusal(p).is_some(), "{p}");
+        }
+        for p in ["Data", "Photos", "Users\\x\\Videos\\Archive", "Users\\x\\mydata", "PerfLogs", "Users\\x\\AppData2"] {
+            assert!(c_folder_refusal(p).is_none(), "{p}");
+        }
     }
 
     #[test]

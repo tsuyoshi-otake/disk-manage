@@ -174,7 +174,7 @@ fn ntfs_rec_len(boot: &[u8], cluster_size: u64) -> Option<u64> {
     match boot[0x40] as i8 {
         0 => None,
         v if v > 0 => cluster_size.checked_mul(v as u64),
-        v => 1u64.checked_shl((-v) as u32),
+        v => 1u64.checked_shl(v.unsigned_abs() as u32),
     }
 }
 

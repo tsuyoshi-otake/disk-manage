@@ -361,8 +361,26 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     offset (`preos_root`). In the replay a Delete target missing from the disk
     is accepted only at index <= done (`gone`), and no later step may name it;
     `alloc::delete_step` accepts gone-with-nothing-in-its-range as done.
-    Pending Files write both volumes whole (`write_ranges`). split --preos
-    (the host-side shrink + create before the queue) is a later phase.
+    Pending Files write both volumes whole (`write_ranges`). `split --preos`
+    (#86, same design) runs the donor shrink and Q's create/format on the host
+    while reserving — a `kind=split` journal whose last step is `Reserve`
+    (P's GUID + pre-shrink length, Q's GUID, the (src,dst) folder pairs) —
+    then writes the queue `preos_queue` translates: the run resize/create as a
+    done `Shrink`/`alloc::Step::Create` prefix and the folders as `Files`.
+    A pending `Create` is refused like a pending `Shrink` (host-only step —
+    `alloc::run` never executes it); its replay state is "absent -> (start,len)"
+    so the disk must show the partition exactly where the queue put it. The
+    reserve step's redo reuses a same-disk-GUID/steps/done queue already
+    written (`preos_reserve_or_reuse` -> `preos_rearm_queue`: re-validate,
+    refresh windows.txt, re-stage the image when missing, re-arm the BCD) —
+    a queue a run started or a different op's is the usual refusal. On the
+    running Windows' partition `split --preos` warns instead of refusing, and
+    `splitmerge::c_folder_refusal` rejects the folders Windows needs (Windows,
+    Program Files, ProgramData, Recovery, the Users container, profile roots,
+    AppData, known-folder roots); `preos_busy` shares the in-use-file Warn.
+    `preos::rearm_plan` also re-arms a failed run with nothing in flight, but
+    only while `Journal::validate` still passes on the live disk
+    (`queue_valid` from `preos_rearm`).
   - `media.rs`: `partmove media` (issue #14) — hand-booted WinPE media built from the same
     local winre.wim: the four-file UEFI tree (bootx64.efi, boot.sdi, boot.wim, generated
     BCD last), the --to/--dir/--iso refusal rules, and the bcdedit/oscdimg argument
@@ -571,7 +589,7 @@ pwsh -File tests\shrink-vhdx-test.ps1 [-SectorSize 4096]   # ntfs-shrink: packed
 pwsh -File tests\backup-vhdx-test.ps1         # backup --compress/raw -> image-info --verify -> restore --new/--part + NTFS extend, corrupt-image refusal; disk-0 dry run only
 pwsh -File tests\backup-incr-vhdx-test.ps1    # full -> incr1 -> incr2 chain restores, mid-chain corrupt/missing refusals, wrong-partition --base refusal
 pwsh -Command "& tests\vmware\schedule-test.ps1"   # VMware (~60 min, X:\Virtual Machines\preos-test): scheduled backups — Program Files exe gate, SYSTEM task, ACL refusals, full/incr/retention, restore, remove
-pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,hiber"   # VMware PreOS (same VM); stages queue-run,crash,bootlimit,cancel,calloc,cmove,cfall,cshrink,bde,bdemove,bdec,diag,hiber — every one after a change to what PreOS does at start. hiber (#99) uses fake HIBR images: the VM's firmware has no S4, so a real fast-startup shut down only runs where it has
+pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,hiber"   # VMware PreOS (same VM); stages queue-run,crash,bootlimit,cancel,calloc,cmove,cfall,cshrink,mpreos,spreos,bde,bdemove,bdec,diag,hiber — every one after a change to what PreOS does at start. hiber (#99) uses fake HIBR images: the VM's firmware has no S4, so a real fast-startup shut down only runs where it has
 pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
 ```
 The VMware test needs the Windows 11 eval ISO at `X:\Download\win11eval\` and VMware Workstation

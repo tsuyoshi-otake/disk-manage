@@ -560,11 +560,13 @@ impl Journal {
         if self.done > self.steps.len() {
             return Err("journal: done beyond steps".into());
         }
-        // A Shrink is never queued pending: `allocate --preos` runs it online
-        // while reserving and records it in the done prefix — the image has no
-        // NTFS shrink to run. A pending one is a stale or crafted queue.
-        if self.steps[self.done..].iter().any(|s| matches!(s, Step::Shrink { .. })) {
-            return Err("queue holds an unfinished shrink: a shrink runs on the host before the queue is written".into());
+        // A Shrink or a Create is never queued pending: `allocate --preos` runs
+        // the shrink online while reserving and records it in the done prefix,
+        // and `split --preos` makes the new partition the same way — the image
+        // has neither an NTFS shrink nor a create to run. A pending one is a
+        // stale or crafted queue.
+        if self.steps[self.done..].iter().any(|s| matches!(s, Step::Shrink { .. } | Step::Create { .. })) {
+            return Err("queue holds an unfinished shrink or create: those run on the host before the queue is written".into());
         }
         // Per partition, replay the steps into the sequence of (start, length)
         // states they put it through: entry 0 is the first step's recorded
@@ -632,6 +634,23 @@ impl Journal {
                     if at.1 != len || at.0.is_some_and(|s| s != start) || p.start != start || p.length != len {
                         return Err(format!("journal: delete #{num} expects partition #{num} at {start} ({len} bytes); refusing"));
                     }
+                    touched.entry(part).or_default().push(i);
+                }
+                Step::Create { num, part, start, len } => {
+                    // a create's pre-state is "no partition" — the (None, 0)
+                    // marker no live partition can match, so the recorded
+                    // place is the only state the replay lets it sit at. A
+                    // step before it naming the same GUID contradicts the
+                    // record; a gone partition is caught by `gone` above.
+                    if cur.contains_key(&part) {
+                        return Err(format!("journal: create #{num} names a partition an earlier step touched; refusing"));
+                    }
+                    let p = l.find_id(&part).ok_or_else(|| format!("journal: the partition create #{num} made is gone; refusing"))?;
+                    if p.start != start || p.length != len {
+                        return Err(format!("journal: create #{num} expects partition #{num} at {start} ({len} bytes); refusing"));
+                    }
+                    seqs.insert(part, vec![(None, 0), (Some(start), len)]);
+                    cur.insert(part, (Some(start), len));
                     touched.entry(part).or_default().push(i);
                 }
                 Step::Move { num, part, orig_type, from, to, length } => {
@@ -773,8 +792,9 @@ impl Journal {
                     }
                 }
                 // a delete writes only the GPT; what it frees the next
-                // extend writes, and names its range there
-                Step::Files { .. } | Step::Delete { .. } | Step::WinreDisable { .. } | Step::WinreEnable { .. } => {}
+                // extend writes, and names its range there. A create is the
+                // same, and can only be queued done anyway.
+                Step::Files { .. } | Step::Delete { .. } | Step::Create { .. } | Step::WinreDisable { .. } | Step::WinreEnable { .. } => {}
             }
         }
         if let Some(p) = l.parts.iter().find(|p| !seqs.contains_key(&p.id) && overlaps(&pending, p.start, p.length)) {
@@ -1001,12 +1021,18 @@ pub fn next_boot(saved: Option<&str>) -> (u32, bool) {
 /// Ok(true) = arm after removing result.txt — a failed run that left a move in
 /// flight must be finishable, since --cancel refuses it, and so must one whose
 /// pending step is a file move (a Files step carries no inner journal because
-/// the move itself converges on retry). A boot that refused a hibernated
-/// Windows (#99) wrote no result at all, so it re-arms as None.
-pub fn rearm_plan(result: Option<&Outcome>, journal: Option<&str>, shrink: Option<&str>) -> Result<bool, String> {
+/// the move itself converges on retry). Any other failed step is re-armed too,
+/// but only while the queue still validates against the disk — `queue_valid` is
+/// the host's `Journal::validate` on the live layout. A boot that refused a
+/// hibernated Windows (#99) wrote no result at all, so it re-arms as None.
+pub fn rearm_plan(result: Option<&Outcome>, journal: Option<&str>, shrink: Option<&str>, queue_valid: bool) -> Result<bool, String> {
     match result {
         None => Ok(false),
         Some(r) if !r.ok && (move_in_flight(journal, shrink) || files_pending(journal)) => Ok(true),
+        Some(r) if !r.ok && queue_valid => Ok(true),
+        Some(r) if !r.ok => {
+            Err("the run failed and the queue no longer matches the disk; `partmove preos --cancel` and run the command again".into())
+        }
         Some(_) => Err("the queued run already wrote a result; nothing to rearm".into()),
     }
 }
@@ -1116,11 +1142,11 @@ pub fn run<D: Dev, S: Store, O: alloc::Ops>(
     if j.steps.iter().any(|s| matches!(s, Step::WinreDisable { .. } | Step::WinreEnable { .. })) {
         return Err("journal: holds a step PreOS cannot run".into());
     }
-    // belt: validate refuses a pending shrink too — the host shrinks online
-    // while reserving and records the step done; a pending one here is a stale
-    // or crafted queue, never a step the image could run
-    if j.steps[j.done.min(j.steps.len())..].iter().any(|s| matches!(s, Step::Shrink { .. })) {
-        return Err("journal: holds a shrink the host never ran".into());
+    // belt: validate refuses a pending shrink or create too — the host runs
+    // them online while reserving and records the steps done; a pending one
+    // here is a stale or crafted queue, never a step the image could run
+    if j.steps[j.done.min(j.steps.len())..].iter().any(|s| matches!(s, Step::Shrink { .. } | Step::Create { .. })) {
+        return Err("journal: holds a shrink or create the host never ran".into());
     }
     let mut shim = StoreShim { store, id: j.id };
     alloc::run(d, &mut shim, ops, j.as_alloc(), crash, on_step, on_progress)
@@ -1972,6 +1998,53 @@ mod tests {
     }
 
     #[test]
+    fn validate_a_split_queue() {
+        // #86: split C [20,60): shrunk to 25 online while reserving, #4 made
+        // at [45,60); its folders move in PreOS — the queue records the host's
+        // half done and the image only ever sees the file steps
+        let before = layout(); // C at [20,60), no #4
+        let mut l = layout();
+        l.parts.truncate(3);
+        l.parts[2].length = 25;
+        l.parts.push(part(4, 45, 15, guid::BASIC_DATA));
+        let steps = vec![
+            Step::Shrink { num: 3, part: g(3), from_len: 40, new_len: 25 },
+            Step::Create { num: 4, part: g(4), start: 45, len: 15 },
+            Step::Files { num: 4, from: g(3), src: "Photos".into(), to: g(4), dst: "Photos".into() },
+        ];
+        let mut q = Journal::initial(0, g(0), g(9), steps);
+        q.done = 2;
+        let back = Journal::from_signed(&q.to_signed()).unwrap();
+        assert_eq!(back.steps, q.steps);
+        q.validate(&l).unwrap();
+        // the pending Files write both volumes' extents
+        assert_eq!(q.written_ranges(&l), vec![(20, 25), (45, 15)]);
+        // a disk where the host's half never ran: no #4, C unshrunk
+        assert!(q.validate(&before).is_err());
+        // #4 somewhere else is not the create the queue records
+        let mut moved = l.clone();
+        moved.parts[3].start = 46;
+        assert!(q.validate(&moved).unwrap_err().contains("create #4"));
+        // a pending create or shrink is never a queue
+        let at = |done: usize| Journal { done, ..q.clone() };
+        assert!(at(0).validate(&l).is_err());
+        assert!(at(1).validate(&l).unwrap_err().contains("unfinished"));
+        // a create that names a partition an earlier step touched contradicts
+        // the record (the GUID cannot have been "not there" before)
+        let mut bad = Journal::initial(
+            0,
+            g(0),
+            g(9),
+            vec![
+                Step::Shrink { num: 3, part: g(3), from_len: 40, new_len: 25 },
+                Step::Create { num: 4, part: g(3), start: 45, len: 15 },
+            ],
+        );
+        bad.done = 2;
+        assert!(bad.validate(&l).is_err());
+    }
+
+    #[test]
     fn iso8601_known_instants() {
         for (secs, want) in [
             (0, "1970-01-01T00:00:00Z"),
@@ -2062,7 +2135,7 @@ mod tests {
         assert!(move_in_flight(Some(&between), Some("kind=ntfs-shrink")));
         assert!(move_in_flight(None, Some("")));
         assert!(cancel_refusal(Some(&between), Some("kind=ntfs-shrink")).is_some());
-        assert_eq!(rearm_plan(Some(&failed), Some(&between), Some("kind=ntfs-shrink")), Ok(true));
+        assert_eq!(rearm_plan(Some(&failed), Some(&between), Some("kind=ntfs-shrink"), false), Ok(true));
         // a failed run whose pending step is a file move re-arms: the move
         // converges on retry and carries no inner journal (#86)
         let signed = |done: usize| {
@@ -2079,18 +2152,22 @@ mod tests {
             j.done = done;
             j.to_signed()
         };
-        assert_eq!(rearm_plan(Some(&failed), Some(&signed(0)), None), Ok(true));
-        // a failed delete behind the files step does not
-        assert!(rearm_plan(Some(&failed), Some(&signed(1)), None).is_err());
+        assert_eq!(rearm_plan(Some(&failed), Some(&signed(0)), None, false), Ok(true));
+        // a failed delete behind the files step does not re-arm on its own
+        assert!(rearm_plan(Some(&failed), Some(&signed(1)), None, false).is_err());
         assert!(cancel_refusal(None, None).is_none());
         assert!(cancel_refusal(Some(&between), None).is_none());
         assert!(cancel_refusal(Some(&flying), None).is_some());
-        assert_eq!(rearm_plan(None, Some(&flying), None), Ok(false));
-        assert_eq!(rearm_plan(None, None, None), Ok(false));
-        assert_eq!(rearm_plan(Some(&failed), Some(&flying), None), Ok(true));
-        assert!(rearm_plan(Some(&failed), Some(&between), None).is_err());
-        assert!(rearm_plan(Some(&failed), None, None).is_err());
-        assert!(rearm_plan(Some(&ok), Some(&flying), None).is_err());
+        assert_eq!(rearm_plan(None, Some(&flying), None, false), Ok(false));
+        assert_eq!(rearm_plan(None, None, None, false), Ok(false));
+        assert_eq!(rearm_plan(Some(&failed), Some(&flying), None, false), Ok(true));
+        // a failed run with nothing in flight re-arms only while the queue
+        // still validates on the live disk (#86)
+        assert_eq!(rearm_plan(Some(&failed), Some(&between), None, true), Ok(true));
+        assert_eq!(rearm_plan(Some(&failed), None, None, true), Ok(true));
+        assert!(rearm_plan(Some(&failed), Some(&between), None, false).is_err());
+        assert!(rearm_plan(Some(&failed), None, None, false).is_err());
+        assert!(rearm_plan(Some(&ok), Some(&flying), None, true).is_err());
     }
 
     #[test]

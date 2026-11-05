@@ -47,6 +47,11 @@ pub enum Step {
     /// anything but splitmerge::ROOT_SKIP is left on it. Gone with nothing
     /// else in its range is done.
     Delete { num: u32, part: Guid, start: u64, len: u64 },
+    /// `split --preos` only: the partition the host created while reserving,
+    /// recorded so queue validation pins its place like a pending step would.
+    /// Only ever sits at done — a pending create is a stale or crafted queue,
+    /// since the image never creates partitions.
+    Create { num: u32, part: Guid, start: u64, len: u64 },
 }
 
 impl Step {
@@ -60,6 +65,7 @@ impl Step {
             Step::NtfsShrink { .. } => "ntfs_shrink",
             Step::Files { .. } => "files",
             Step::Delete { .. } => "delete",
+            Step::Create { .. } => "create",
         }
     }
     pub fn num(&self) -> u32 {
@@ -71,7 +77,8 @@ impl Step {
             | Step::WinreEnable { num, .. }
             | Step::NtfsShrink { num, .. }
             | Step::Files { num, .. }
-            | Step::Delete { num, .. } => num,
+            | Step::Delete { num, .. }
+            | Step::Create { num, .. } => num,
         }
     }
     /// The partition GUID the step acts on (a Files step: the destination).
@@ -83,7 +90,8 @@ impl Step {
             | Step::Extend { part, .. }
             | Step::WinreEnable { part, .. }
             | Step::NtfsShrink { part, .. }
-            | Step::Delete { part, .. } => part,
+            | Step::Delete { part, .. }
+            | Step::Create { part, .. } => part,
             Step::Files { to, .. } => to,
         }
     }
@@ -544,6 +552,7 @@ pub(crate) fn step_text(s: &Step) -> String {
             format!("files:{num}:{from}:{to}:{}:{}", crate::splitmerge::hex(src), crate::splitmerge::hex(dst))
         }
         Step::Delete { num, part, start, len } => format!("delete:{num}:{part}:{start}:{len}"),
+        Step::Create { num, part, start, len } => format!("create:{num}:{part}:{start}:{len}"),
     }
 }
 
@@ -579,6 +588,7 @@ pub(crate) fn parse_step(s: &str) -> Option<Step> {
             Some(Step::Files { num, from, src, to, dst })
         }
         "delete" => Some(Step::Delete { num, part: g(&mut it)?, start: n(&mut it)?, len: n(&mut it)? }),
+        "create" => Some(Step::Create { num, part: g(&mut it)?, start: n(&mut it)?, len: n(&mut it)? }),
         _ => None,
     }
 }
@@ -683,6 +693,7 @@ pub fn run<D: Dev, S: AllocStore, O: Ops>(
             Step::NtfsShrink { part, from_len, new_len, .. } => ops.ntfs_shrink(part, *from_len, *new_len)?,
             Step::Files { from, src, to, dst, .. } => ops.files(from, src, to, dst)?,
             Step::Delete { part, start, len, .. } => delete_step(d, ops, part, *start, *len)?,
+            Step::Create { .. } => return Err("journal: a create only ever runs on the host while reserving".into()),
         }
         j.done += 1;
         j.inner = None;
