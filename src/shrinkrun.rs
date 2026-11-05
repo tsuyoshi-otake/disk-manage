@@ -807,9 +807,11 @@ pub fn keep_clusters(reserved: u64, cluster: u64, windows: bool) -> u64 {
     reserved + if windows { RESERVE_SLACK.div_ceil(cluster) } else { 0 }
 }
 
-/// Err when `new_clusters` holding `used` leaves fewer than `keep` free.
+/// Err when a partition of `new_clusters` holding `used` leaves fewer than
+/// `keep` free. The shrunk NTFS gets one cluster fewer than the partition:
+/// the last one holds the backup boot sector (`shrink::plan`'s tail).
 pub fn room_check(used: u64, new_clusters: u64, keep: u64, cluster: u64) -> Result<(), String> {
-    let free = new_clusters.saturating_sub(used);
+    let free = new_clusters.saturating_sub(1).saturating_sub(used);
     if free >= keep {
         return Ok(());
     }
@@ -1193,8 +1195,8 @@ mod tests {
         // the VM's C: after the first try: 5.53 M used, 1.64 M reserved, 7.09 M left
         let keep = keep_clusters(1_648_016, 4096, true);
         assert!(room_check(5_534_370, 7_094_015, keep, 4096).unwrap_err().contains("reserve"));
-        assert!(room_check(5_534_370, 5_534_370 + keep, keep, 4096).is_ok());
-        assert!(room_check(5_534_370, 5_534_370 + keep - 1, keep, 4096).is_err());
+        assert!(room_check(5_534_370, 5_534_370 + keep + 1, keep, 4096).is_ok());
+        assert!(room_check(5_534_370, 5_534_370 + keep, keep, 4096).is_err(), "the backup boot sector takes the last cluster");
         assert!(room_check(10, 5, 0, 4096).is_ok(), "nothing to keep: the planner decides the room");
     }
 }

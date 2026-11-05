@@ -9648,7 +9648,7 @@ fn preos_status() -> Result<(), String> {
     let log = mounted.as_ref().and_then(|(dir, _, _)| std::fs::read_to_string(dir.join(preos::LOG_FILE)).ok());
     let flying = preos::move_in_flight(
         mounted.as_ref().and_then(|(dir, _, _)| std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok()).as_deref(),
-        mounted.as_ref().and_then(|(dir, _, _)| std::fs::read_to_string(dir.join(preos::SHRINK_FILE)).ok()).as_deref(),
+        mounted.as_ref().and_then(|(dir, _, _)| preos_shrink_journal(&dir.join(preos::SHRINK_FILE))).as_deref(),
     );
     if let Some((_, d, p)) = &mounted {
         stage("unmounting the queue partition");
@@ -9720,7 +9720,7 @@ fn preos_cancel() -> Result<(), String> {
     };
     if let Ok((dir, d, p)) = mount_queue(&st) {
         let journal = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
-        let shrink = std::fs::read_to_string(dir.join(preos::SHRINK_FILE)).ok();
+        let shrink = preos_shrink_journal(&dir.join(preos::SHRINK_FILE));
         unmount_queue(d, p);
         if let Some(why) = preos::cancel_refusal(journal.as_deref(), shrink.as_deref()) {
             return Err(why.into());
@@ -9753,7 +9753,7 @@ fn preos_rearm() -> Result<(), String> {
     }
     let (queue, _j, result) = read_queue_dir(&dir);
     let journal = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
-    let shrink = std::fs::read_to_string(dir.join(preos::SHRINK_FILE)).ok();
+    let shrink = preos_shrink_journal(&dir.join(preos::SHRINK_FILE));
     // a failed run that left a move in flight is re-armed too (--cancel refuses
     // it): its result.txt goes, so the next run's result is the one reported
     let drop_result = match preos::rearm_plan(result.as_ref(), journal.as_deref(), shrink.as_deref()) {
@@ -10161,6 +10161,17 @@ fn preos_unpin(dir: &Path) {
             preos_log(dir, &format!("boot default back to {old}"));
         }
         Err(e) => preos_log(dir, &format!("could not restore the boot default {old}: {e}")),
+    }
+}
+
+/// shrink.txt as `move_in_flight` takes it: present but unreadable (or not
+/// UTF-8) is still a shrink in flight — only a missing file is none, so
+/// --cancel can never clean up the journal a MOVING partition needs.
+fn preos_shrink_journal(path: &Path) -> Option<String> {
+    match std::fs::read(path) {
+        Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("unreadable: {e}")),
     }
 }
 
