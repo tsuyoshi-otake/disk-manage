@@ -8628,6 +8628,10 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
     let d = Disk::open(disk, o.apply && !preos)?;
     let l = d.layout()?;
     let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?.clone();
+    // PreOS reads a partition already at new_len as a shrink that finished
+    if new_len >= p.length {
+        return Err(format!("--size {new_len} is not smaller than the partition ({} bytes)", p.length));
+    }
     let ss = Dev::sector_size(&d);
     let running_windows = match win::system_partition() {
         _ if preos => Some(false),

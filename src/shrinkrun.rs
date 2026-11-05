@@ -296,7 +296,9 @@ impl Job {
             bitmap_sizes: sizes(get("bitmap_sizes")?)?,
             steps,
             bad,
-            keep: num("keep")?,
+            // a plan written before keep= existed (an in-flight shrink across an
+            // upgrade) kept nothing: it must stay resumable
+            keep: if get("keep").is_ok() { num("keep")? } else { 0 },
         };
         let sane_geom = j.sector >= 512
             && j.sector.is_power_of_two()
@@ -1176,7 +1178,7 @@ mod tests {
         let off = job.to_text().replace("dst", "x").replace("50+1,60+2", "50+1,60+1");
         assert!(Job::from_text(&off).is_err(), "destinations not summing to the extent");
         let no_keep: String = job.to_text().lines().filter(|l| !l.starts_with("keep=")).map(|l| format!("{l}\n")).collect();
-        assert!(Job::from_text(&no_keep).is_err(), "a plan without keep");
+        assert_eq!(Job::from_text(&no_keep).unwrap().keep, 0, "a plan from before keep= still resumes");
     }
 
     #[test]
