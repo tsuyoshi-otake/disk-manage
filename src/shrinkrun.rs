@@ -753,7 +753,9 @@ pub fn rehide<D: Dev, S: Store>(d: &D, store: &mut S, mut st: State, plan_text: 
     match walked {
         Ok(job) => {
             let text = job.to_text();
-            if text != plan_text {
+            // a cut between the two saves leaves the new plan with the old
+            // sha: the state's sha, not the file, says whether to save
+            if plan_sha(&text) != st.plan_sha {
                 store.save_plan(&text)?;
                 st.plan_sha = plan_sha(&text);
                 store.save(&st)?;
@@ -770,6 +772,7 @@ pub fn rehide<D: Dev, S: Store>(d: &D, store: &mut S, mut st: State, plan_text: 
             d.flush()?;
             if p.ptype != st.orig_type {
                 d.set_part(&st.part_id, st.old_length, st.orig_type)?;
+                d.flush()?;
             }
             store.remove()?;
             Err(format!("the volume no longer fits the shrink's plan ({e}); nothing had moved, so it is restored as it was and the journal removed — check it and run ntfs-shrink again"))

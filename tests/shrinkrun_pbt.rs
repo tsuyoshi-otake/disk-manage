@@ -445,3 +445,38 @@ fn a_volume_changed_while_hidden_is_restored_not_shrunk() {
     assert!(tried >= 30, "only {tried} volumes reached the case");
 }
 
+/// rehide saves a new plan, then the state naming it: a cut between the two
+/// leaves the file new and the sha old. The rerun must save the state again
+/// rather than trust the file, or run refuses the plan forever.
+#[test]
+fn a_cut_between_plan_and_state_saves_is_redone() {
+    let mut tried = 0;
+    for i in 0..60u64 {
+        let s = i.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        let Some(Setup { disk, mut store, job, plan, ss, .. }) = setup(s, s.rotate_left(17)) else { continue };
+        if plan.steps.is_empty() {
+            continue;
+        }
+        let power = Rc::new(Power { budget: Cell::new(Some(1)), dead: Cell::new(false) });
+        let dev = MemDev { disk: disk.clone(), sector: ss, power: power.clone(), seed: Cell::new(s | 1) };
+        store.power = Some(power.clone());
+        let text = store.plan.clone().unwrap();
+        let st = State::from_text(store.state.as_ref().unwrap()).unwrap();
+        assert!(shrinkrun::run(&dev, &mut store, &job, &text, st, None, &mut |_, _| {}).is_err() && power.dead.get());
+        let power = Rc::new(Power::default());
+        let dev = MemDev { disk: disk.clone(), sector: ss, power: power.clone(), seed: Cell::new(1) };
+        store.power = Some(power);
+        let mut st = State::from_text(store.state.as_ref().unwrap()).unwrap();
+        assert_eq!(st.phase, shrinkrun::Phase::Hide, "seed {s}");
+        st.plan_sha = "0".repeat(64);
+        store.save(&st).unwrap();
+        let (job2, text2, st2) = shrinkrun::rehide(&dev, &mut store, st, &text).unwrap();
+        assert_eq!(st2.plan_sha, shrinkrun::plan_sha(&text2), "seed {s}");
+        assert_eq!(State::from_text(store.state.as_ref().unwrap()).unwrap().plan_sha, st2.plan_sha, "seed {s}: the state was not saved");
+        shrinkrun::run(&dev, &mut store, &job2, &text2, st2, None, &mut |_, _| {}).unwrap_or_else(|e| panic!("seed {s}: {e}"));
+        assert!(store.state.is_none(), "seed {s}");
+        tried += 1;
+    }
+    assert!(tried >= 10, "only {tried} volumes reached the case");
+}
+

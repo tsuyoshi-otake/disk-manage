@@ -778,6 +778,49 @@ fn cmd_journal(args: &[String]) -> Result<(), String> {
                 }
             }
         },
+        Some(t) if t.starts_with("kind=ntfs-shrink\n") || t.starts_with("kind=ntfs-shrink\r\n") => match shrinkrun::State::from_text(t) {
+            Ok(s) => {
+                let phase = match s.phase {
+                    shrinkrun::Phase::Hide => "hide",
+                    shrinkrun::Phase::Move => "move",
+                    shrinkrun::Phase::Finish => "finish",
+                };
+                if json::enabled() {
+                    let mut d = json::doc();
+                    d.bool("exists", true)
+                        .str("kind", "ntfs-shrink")
+                        .str("disk_guid", &s.disk_guid.to_string())
+                        .str("part_id", &s.part_id.to_string())
+                        .num("start", s.start)
+                        .num("old_length", s.old_length)
+                        .num("new_length", s.new_length)
+                        .str("phase", phase)
+                        .num("done", s.done as u64)
+                        .num("fin", s.fin as u64)
+                        .bool("wal", s.wal.is_some());
+                    json::emit(&d);
+                } else {
+                    println!(
+                        "journal {}: ntfs-shrink partition {} {} -> {}, phase={phase} done={} fin={}",
+                        o.journal.display(),
+                        s.part_id,
+                        mib(s.old_length),
+                        mib(s.new_length),
+                        s.done,
+                        s.fin
+                    );
+                }
+            }
+            Err(e) => {
+                if json::enabled() {
+                    let mut o = json::doc();
+                    o.bool("exists", true).str("error", &e);
+                    json::emit(&o);
+                } else {
+                    println!("journal {} does not parse: {e}", o.journal.display());
+                }
+            }
+        },
         Some(t) if t.starts_with("kind=alloc") => match AllocJournal::from_text(t) {
             Ok(j) => {
                 if json::enabled() {
@@ -8592,24 +8635,7 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
     plan.checks.extend(ntfsmap::host_checks(pnum, &ntfsmap::Host { boot, length: p.length, sector: ss, running_windows }));
     let vols = win::volumes()?;
     let vol = win::find_volume(&vols, disk, p.start).map(|v| v.dev.clone());
-    let shadow = match &vol {
-        None => alloc::Check::new("shadow", alloc::Status::Fail, "VSS", tl("パーティションにボリュームがなく、シャドウ コピーを確認できません", "the partition has no volume, so its shadow copies cannot be checked")),
-        Some(v) => match vss::shadow_ties(v) {
-            Ok((0, 0)) => alloc::Check::new("shadow", alloc::Status::Ok, "VSS", tl("シャドウ コピーなし", "no shadow copies")),
-            Ok((of, on)) => alloc::Check::new(
-                "shadow",
-                alloc::Status::Fail,
-                "VSS",
-                tr!(
-                    "このボリュームのシャドウ コピー {of} 個 / ここに差分データを置くシャドウ コピー {on} 個。オフライン縮小はクラスタを動かすので、どちらも壊れます",
-                    "{of} shadow copies of this volume / {on} shadow copies with their diff data on it: the offline shrink moves clusters, which breaks both"
-                ),
-            )
-            .fix(tl("partmove shadows --delete <ドライブ> で削除してから実行してください (復元ポイントは失われます)", "delete them first with partmove shadows --delete <drive> (the restore points are lost)")),
-            Err(e) => alloc::Check::new("shadow", alloc::Status::Fail, "VSS", tr!("シャドウ コピーを確認できませんでした ({e})", "could not check the shadow copies ({e})")),
-        },
-    };
-    plan.checks.push(shadow);
+    plan.checks.push(shrink_shadow_check(vol.as_deref()));
     if let Some(v) = &vol {
         shrink_journal_check(&o.journal, v)?;
     }
@@ -8684,6 +8710,37 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+/// volsnap tracks cluster offsets: moving clusters breaks snapshots of the
+/// volume and snapshots whose diff area lives on it alike.
+fn shrink_shadow_check(vol: Option<&str>) -> alloc::Check {
+    let Some(v) = vol else {
+        return alloc::Check::new("shadow", alloc::Status::Fail, "VSS", tl("パーティションにボリュームがなく、シャドウ コピーを確認できません", "the partition has no volume, so its shadow copies cannot be checked"));
+    };
+    match vss::shadow_ties(v) {
+        Ok((0, 0)) => alloc::Check::new("shadow", alloc::Status::Ok, "VSS", tl("シャドウ コピーなし", "no shadow copies")),
+        Ok((of, on)) => {
+            let mut fix = Vec::new();
+            if of > 0 {
+                fix.push(tl("このボリュームのスナップショットは vssadmin delete shadows /for=<ドライブ>: で削除", "delete the snapshots of this volume with vssadmin delete shadows /for=<drive>:"));
+            }
+            if on > 0 {
+                fix.push(tl("ここに差分データを置くスナップショットは partmove shadows --delete <ドライブ> で削除", "delete the snapshots storing diff data here with partmove shadows --delete <drive>"));
+            }
+            alloc::Check::new(
+                "shadow",
+                alloc::Status::Fail,
+                "VSS",
+                tr!(
+                    "このボリュームのシャドウ コピー {of} 個 / ここに差分データを置くシャドウ コピー {on} 個。オフライン縮小はクラスタを動かすので、どちらも壊れます",
+                    "{of} shadow copies of this volume / {on} shadow copies with their diff data on it: the offline shrink moves clusters, which breaks both"
+                ),
+            )
+            .fix(format!("{} {}", fix.join(tl("、", "; ")), tl("(復元ポイントは失われます)", "(the restore points are lost)")))
+        }
+        Err(e) => alloc::Check::new("shadow", alloc::Status::Fail, "VSS", tr!("シャドウ コピーを確認できませんでした ({e})", "could not check the shadow copies ({e})")),
+    }
+}
+
 /// `resume` on an ntfs-shrink journal: find the disk by its GUID, gate, run.
 fn resume_shrink(text: &str, o: &Opts) -> Result<(), String> {
     if json::enabled() {
@@ -8729,6 +8786,15 @@ fn resume_shrink(text: &str, o: &Opts) -> Result<(), String> {
     let vols = win::volumes()?;
     if let Some(v) = win::find_volume(&vols, disk, st.start) {
         shrink_journal_check(&o.journal, &v.dev)?;
+        // Hide re-plans from a volume that was mountable: a snapshot taken
+        // meanwhile would break once its clusters move
+        if st.phase == shrinkrun::Phase::Hide {
+            let c = [shrink_shadow_check(Some(&v.dev))];
+            if let Some(e) = first_fail(&c) {
+                print_checks(&c);
+                return Err(e);
+            }
+        }
     }
     Dev::lock_volume(&d, st.start, st.old_length)?;
     let new_len = st.new_length;
