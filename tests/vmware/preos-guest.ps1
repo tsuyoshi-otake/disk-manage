@@ -15,6 +15,9 @@
 # cmove-1     -> shrink C:, queue C: +256MiB -> restart -> [PreOS moves C:] -> cmove-2 -> off
 # cfall-1     -> as cmove-1 -> off -> [host powers on, then off on 3 PreOS boots mid-copy; the
 #                pinned boot default brings a 4th] -> cfall-2 (as cmove-2 + default given back) -> off
+# cshrink-1   -> tagged files on C:, shadows deleted, queue `ntfs-shrink --preos` of C: below
+#                Windows' own floor -> restart -> [PreOS shrinks C: offline] -> cshrink-2
+#                (size, files, scan, WinRE, BCD; extend back) -> off
 # bde-1       -> encrypt Data, refused moves, resize encrypted, locked refusal, decrypt -> off
 # bdemove-1   -> encrypt Data, online move refused, queue +256MiB --preos -> restart -> [PreOS] -> bdemove-2 -> off
 # bdec-1      -> encrypt C:, shrink it, move refused while protected, suspend, queue C: +256MiB -> restart
@@ -738,9 +741,113 @@ switch ($mode) {
             Set-Content -Encoding ascii "$dir\mode" 'cfall-1'
             Say 'PHASE cmove OK'
         } else {
-            Set-Content -Encoding ascii "$dir\mode" 'bde-1'
+            Set-Content -Encoding ascii "$dir\mode" 'cshrink-1'
             Say 'PHASE cfall OK'
         }
+        Off
+    }
+    'cshrink-1' {
+        # (#13) the offline NTFS shrink of the running Windows' own C:, below
+        # the floor Windows' shrink stops at (its unmovable files), run by PreOS
+        if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
+        # moving clusters breaks shadow copies: the reservation refuses them, so
+        # drop them and keep System Restore from making one before the restart
+        Say ((& vssadmin.exe delete shadows /for=C: /all /quiet 2>&1) | Out-String)
+        Disable-ComputerRestore -Drive 'C:\' -ErrorAction SilentlyContinue
+        $c = Get-Partition -DriveLetter C
+        New-Item -ItemType Directory -Force "$dir\sdata" | Out-Null
+        if (-not ('PreosData' -as [type])) { Add-Type -Path "$dir\preos-data.cs" }
+        foreach ($i in 111..114) { [IO.File]::WriteAllBytes("$dir\sdata\data$i.bin", [PreosData]::Make($i, 64MB)) }
+        Hashes "$dir\sdata" | Export-Csv -NoTypeInformation "$dir\shashes.csv"
+        $min = (Get-PartitionSupportedSize -DriveLetter C).SizeMin
+        Say "C: is $($c.Size) bytes; Windows' own shrink stops at $min"
+        # the deepest cut below that floor the live estimate accepts
+        $picked = $null
+        # Windows' reserved storage (~7 GB) must stay free: a cut into it is
+        # refused by the reserve check (the first run without it left C: with
+        # 0 bytes usable, and Windows could no longer write a file)
+        foreach ($below in @(4GB, 1GB, 512MB, 256MB, 128MB, 64MB)) {
+            $size = [int64]([math]::Floor(($min - $below) / 1MB) * 1MB)
+            if ($size -ge $c.Size -or $size -le 0) { continue }
+            $o = & $pm ntfs-shrink $c.DiskNumber $c.PartitionNumber --size $size --preos --allow-system-disk 2>&1
+            $rc = $LASTEXITCODE
+            $txt = ($o | Out-String -Width 160)
+            Say $txt
+            if ($rc -eq 0) { $picked = $size; break }
+            if ($below -eq 4GB -and $txt -notmatch 'reserved storage') { Fail "4 GB below Windows' minimum was refused, but not by the reserve check" }
+        }
+        if (-not $picked) { Fail "no size below Windows' minimum ($min) was accepted" }
+        # a rerun after a failed extend starts smaller: keep the first size
+        if (-not (Test-Path "$dir\c-size.txt")) { Set-Content "$dir\c-size.txt" $c.Size }
+        Set-Content "$dir\c-new.txt" $picked
+        Set-Content "$dir\c-min.txt" $min
+        Say "queueing: shrink C: from $($c.Size) to $picked ($([math]::Floor(($min - $picked) / 1MB)) MiB below Windows' minimum)"
+        Pm ntfs-shrink $c.DiskNumber $c.PartitionNumber --size $picked --preos --apply --yes --allow-system-disk | Out-Null
+        if ((Status) -notmatch 'queued') { Fail 'C: shrink not queued' }
+        Set-Content -Encoding ascii "$dir\mode" 'cshrink-2'
+        Restart
+    }
+    'cshrink-2' {
+        # this boot is the first check: Windows came up from the shrunk C:
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "status not done after the C: shrink: $st" }
+        CheckUnstaged $st
+        if ($st -notmatch 'shrink planned') { Fail 'run.log does not show the offline shrink' }
+        $want = [int64](Get-Content "$dir\c-new.txt")
+        $c = Get-Partition -DriveLetter C
+        if ($c.Size -ne $want) { Fail "C: is $($c.Size) bytes, expected $want" }
+        $v = Get-Volume -DriveLetter C
+        if ($v.Size -gt $c.Size) { Fail "the C: volume ($($v.Size)) is bigger than its partition ($($c.Size))" }
+        # the reserve check's slack: Windows can still write (Get-Volume counts
+        # the reserved storage as used)
+        Say "C: has $($v.SizeRemaining) bytes usable"
+        if ($v.SizeRemaining -lt 128MB) { Fail "C: was left with $($v.SizeRemaining) bytes usable" }
+        try { [IO.File]::WriteAllBytes("$dir\sdata\write.bin", (New-Object byte[] (64MB))); Remove-Item "$dir\sdata\write.bin" }
+        catch { Fail "C: takes no 64 MB file after the shrink: $($_.Exception.Message)" }
+        $a = (Hashes "$dir\sdata" | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        $b = (Import-Csv "$dir\shashes.csv" | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        if ($a -ne $b) {
+            Get-ChildItem "$dir\sdata" -File | ForEach-Object { Damage $_.FullName }
+            Fail 'files on C: changed'
+        }
+        $min = [int64](Get-Content "$dir\c-min.txt")
+        Say "C: is $($c.Size) bytes ($([math]::Floor(($min - $c.Size) / 1MB)) MiB below Windows' minimum), $((Get-ChildItem "$dir\sdata" -File).Count) files intact"
+        $scan = Repair-Volume -DriveLetter C -Scan
+        Say "Repair-Volume -Scan C: $scan"
+        if ("$scan" -ne 'NoErrorsFound') { Fail "C: scan: $scan" }
+        $re = (& reagentc.exe /info | Out-String)
+        Say $re
+        if ($re -notmatch 'Enabled') { Fail 'WinRE not enabled after the C: shrink' }
+        $bcd = (& bcdedit.exe /enum '{current}' | Out-String)
+        if ($bcd -notmatch 'partition=C:') { Fail 'the boot entry does not point at C:' }
+        # give the space back, as later phases expect the disk; a hang here once
+        # held the VM for an hour with nothing on COM1, so bound it and say why
+        $back = [int64](Get-Content "$dir\c-size.txt") - $c.Size
+        Say (& fsutil.exe fsinfo ntfsinfo C: | Out-String)
+        Say "extending C: back by $back bytes"
+        $job = Start-Job -ScriptBlock {
+            param($pm, $d, $n, $by)
+            $o = & $pm resize $d $n --by $by --apply --yes --allow-system-disk 2>&1
+            "exit=$LASTEXITCODE"; $o | Out-String -Width 160
+        } -ArgumentList $pm, $c.DiskNumber, $c.PartitionNumber, "+$([int64]($back / 1MB))M"
+        if (-not (Wait-Job $job -Timeout 900)) {
+            Say 'the extend has not returned after 15 minutes'
+            Show (Get-Process | Where-Object { $_.ProcessName -match 'partmove|powershell|vds|wmiprvse|chkdsk' } | Select-Object Id, ProcessName, CPU, StartTime)
+            Show (Get-WinEvent -LogName System -MaxEvents 40 -ErrorAction SilentlyContinue | Select-Object TimeCreated, ProviderName, Id, LevelDisplayName, Message)
+            Show (Get-Partition -DriveLetter C)
+            Show (Get-Volume -DriveLetter C)
+            Fail 'extending C: back hung'
+        }
+        $r = (Receive-Job $job | Out-String)
+        Say $r
+        if ($r -notmatch 'exit=0') { Fail 'extending C: back failed' }
+        Show (Get-Partition -DriveLetter C)
+        $scan = Repair-Volume -DriveLetter C -Scan
+        if ("$scan" -ne 'NoErrorsFound') { Fail "C: scan after extend: $scan" }
+        Remove-Item -Recurse -Force "$dir\sdata"
+        Remove-Item -Force "$dir\c-size.txt"
+        Set-Content -Encoding ascii "$dir\mode" 'bde-1'
+        Say 'PHASE cshrink OK'
         Off
     }
     'bde-1' {

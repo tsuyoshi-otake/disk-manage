@@ -1697,6 +1697,30 @@ fn ntfs_mounted_size(dev: &str) -> Option<u64> {
     Some(sectors * bps as u64)
 }
 
+/// A mounted NTFS's (total, free, reserved) clusters from
+/// FSCTL_GET_NTFS_VOLUME_DATA. `reserved` (TotalReserved) includes Windows'
+/// reserved storage, which NTFS keeps out of every other file's reach: a
+/// shrink that leaves less free than it fills the volume for everything else.
+pub fn ntfs_cluster_counts(dev: &str) -> Result<NtfsCounts, String> {
+    let h = Handle::open(dev, false, 0)?;
+    let mut buf = [0u8; 96];
+    h.ioctl(FSCTL_GET_NTFS_VOLUME_DATA, &[], &mut buf).map_err(|e| format!("FSCTL_GET_NTFS_VOLUME_DATA {dev}: {e}"))?;
+    let at = |o: usize| u64::from_le_bytes(buf[o..o + 8].try_into().unwrap());
+    // TotalClusters @16, FreeClusters @24, TotalReserved @32, BytesPerCluster @44
+    let cluster = u32::from_le_bytes(buf[44..48].try_into().unwrap()) as u64;
+    if cluster == 0 || at(24) > at(16) {
+        return Err(format!("FSCTL_GET_NTFS_VOLUME_DATA {dev}: implausible counts"));
+    }
+    Ok(NtfsCounts { total: at(16), free: at(24), reserved: at(32), cluster })
+}
+
+pub struct NtfsCounts {
+    pub total: u64,
+    pub free: u64,
+    pub reserved: u64,
+    pub cluster: u64,
+}
+
 /// FSCTL_EXTEND_VOLUME: grow a mounted NTFS to `sectors` (what diskpart's
 /// `extend filesystem` does). `restore --part` onto a bigger partition lands
 /// the filesystem at the image's size; this extends it in place once the

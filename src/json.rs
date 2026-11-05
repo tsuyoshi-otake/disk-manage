@@ -622,7 +622,7 @@ pub fn alloc_step_json(n: u64, s: &alloc::Step) -> Val {
     let mut o = Obj::new();
     o.num("n", n).str("kind", s.kind()).num("partition", s.num() as u64);
     match s {
-        alloc::Step::Shrink { from_len, new_len, .. } | alloc::Step::Extend { from_len, new_len, .. } => {
+        alloc::Step::Shrink { from_len, new_len, .. } | alloc::Step::Extend { from_len, new_len, .. } | alloc::Step::NtfsShrink { from_len, new_len, .. } => {
             o.num("from_length", *from_len).num("new_length", *new_len);
         }
         alloc::Step::Move { orig_type, from, to, length, .. } => {
