@@ -252,7 +252,8 @@ pub fn name_str(n: &[u16]) -> String {
 }
 
 /// Decode mapping pairs that start at `vcn`: (runs, the VCN one past the
-/// last). Lengths are unsigned and nonzero; LCN deltas are signed and relative
+/// last). Lengths are signed as Windows reads them, so
+/// one with its top bit set is refused, and nonzero; LCN deltas are signed and relative
 /// to the previous run that has an LCN (a sparse run carries none). A run with
 /// clusters must lie inside [0, clusters).
 pub fn decode_runs(b: &[u8], mut vcn: u64, clusters: u64) -> Result<(Vec<Run>, u64), String> {
@@ -268,6 +269,11 @@ pub fn decode_runs(b: &[u8], mut vcn: u64, clusters: u64) -> Result<(Vec<Run>, u
             return Err(format!("mapping pair header 0x{h:02x}"));
         }
         let len = le(b, pos + 1, ls).ok_or("mapping pairs run past the attribute")?;
+        // Windows reads the length signed: a top bit set is a negative length
+        // (chkdsk: the attribute record is corrupt), never 128+ clusters
+        if b[pos + ls] & 0x80 != 0 {
+            return Err(format!("mapping pair length 0x{len:x} has its sign bit set"));
+        }
         if len == 0 || len >= 1 << 48 {
             return Err(format!("mapping pair length {len}"));
         }
@@ -290,9 +296,10 @@ pub fn decode_runs(b: &[u8], mut vcn: u64, clusters: u64) -> Result<(Vec<Run>, u
 
 /// Mapping pairs for `runs` (contiguous VCNs; the first run's VCN is the
 /// segment's lowest VCN and is not encoded), terminator included. Each field
-/// takes the fewest bytes that hold it, as NTFS writes them.
+/// takes the fewest bytes that hold it as a signed number, as NTFS writes
+/// them: 128 clusters is `80 00`, since Windows reads `80` as -128.
 pub fn encode_runs(runs: &[Run]) -> Vec<u8> {
-    let ubytes = |v: u64| (64 - v.leading_zeros()).div_ceil(8).max(1) as usize;
+    let ubytes = |v: u64| (64 - v.leading_zeros() + 1).div_ceil(8).max(1) as usize;
     let sbytes = |v: i64| (1..8usize).find(|&n| (-(1i64 << (8 * n - 1))..1i64 << (8 * n - 1)).contains(&v)).unwrap_or(8);
     let mut out = Vec::new();
     let mut prev = 0i64;
@@ -1653,8 +1660,9 @@ pub mod testvol {
     /// segment lives in an extension record.
     pub fn random_vol(seed: u64) -> TVol {
         let mut s = seed;
-        let spc = [1u64, 2, 4, 8][rnd(&mut s, 4) as usize];
-        let cs = 512 * spc;
+        // a 4Kn disk now and then: 1 KiB records then share a sector
+        let (sector, spc) = if rnd(&mut s, 4) == 0 { (4096u64, 1u64) } else { (512, [1u64, 2, 4, 8][rnd(&mut s, 4) as usize]) };
+        let cs = sector * spc;
         let (boot, mirr, mft_len, log) = (8192u64.div_ceil(cs), (4 * 1024u64).div_ceil(cs), (64 * 1024u64).div_ceil(cs), 8192u64.div_ceil(cs));
         // the bitmap's real size (a byte per 8 clusters) never exceeds 2
         // clusters at these sizes; reserve 2 so the layout arithmetic stays simple
@@ -1714,7 +1722,7 @@ pub mod testvol {
             }
             files.push(TFile { name: format!("f{fi}"), parent: ROOT, attrs });
         }
-        TVol { sector: 512, spc, clusters, rec_size: 1024, mft, mft_split: frag, bitmap_at, log_at, files }
+        TVol { sector, spc, clusters, rec_size: 1024, mft, mft_split: frag, bitmap_at, log_at, files }
     }
 
     /// Every attribute's bytes through its runs (sparse as zeros), by (base,
@@ -1806,6 +1814,20 @@ mod tests {
         assert!(decode_runs(&[0x91, 1, 1, 0], 0, 1000).is_err(), "a 9-byte offset field");
         // a negative LCN: delta -1 from 0
         assert!(decode_runs(&[0x11, 1, 0xFF, 0], 0, 1000).is_err());
+        // a length with its sign bit set: Windows reads 0x80 as -128 (chkdsk
+        // calls the attribute corrupt), so it is never 128 clusters
+        assert!(decode_runs(&[0x11, 0x80, 0x10, 0], 0, 1000).is_err());
+    }
+
+    #[test]
+    fn lengths_are_encoded_as_signed_numbers() {
+        // 127 fits a byte; 128 and 0x8000 need a zero byte above them, as
+        // Windows writes them (seen on a real volume: `32 80 00 ...`)
+        for (len, bytes) in [(127u64, 1usize), (128, 2), (255, 2), (0x7FFF, 2), (0x8000, 3)] {
+            let enc = encode_runs(&runs_from(0, &[(Some(1), len)]));
+            assert_eq!((enc[0] & 0xF) as usize, bytes, "length {len}");
+            assert_eq!(decode_runs(&enc, 0, 1 << 20).unwrap().0, runs_from(0, &[(Some(1), len)]));
+        }
     }
 
     #[test]

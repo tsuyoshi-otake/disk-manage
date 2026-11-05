@@ -57,6 +57,16 @@ pub enum Phase {
     Finish,
 }
 
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::Hide => "hide",
+            Phase::Move => "move",
+            Phase::Finish => "finish",
+        }
+    }
+}
+
 /// Finishing sub-steps, in order; each is idempotent.
 pub mod fin {
     pub const BITMAP: u8 = 0;
@@ -124,7 +134,9 @@ impl Job {
     /// The plan file for `plan` on `map`. Err when v1 cannot replay it.
     pub fn new(map: &Map, plan: &Plan) -> Result<Job, String> {
         let g = &map.geom;
-        if g.sector > g.cluster || !g.rec_size.is_multiple_of(g.sector) || !g.cluster.is_multiple_of(g.sector) {
+        // a record smaller than a sector (1 KiB on 4Kn) shares it with
+        // others: record writes are a read-modify-write of the sector
+        if g.sector > g.cluster || !(g.rec_size.is_multiple_of(g.sector) || g.sector.is_multiple_of(g.rec_size)) || !g.cluster.is_multiple_of(g.sector) {
             return Err(format!("sector {}, cluster {}, record {}: unsupported geometry", g.sector, g.cluster, g.rec_size));
         }
         // record positions are what the WAL replays to: they must not move
@@ -283,7 +295,9 @@ impl Job {
         let sane_geom = j.sector >= 512
             && j.sector.is_power_of_two()
             && j.cluster.is_multiple_of(j.sector)
-            && j.rec_size.is_multiple_of(j.sector)
+            && j.rec_size >= 512
+            && j.rec_size.is_power_of_two()
+            && (j.rec_size.is_multiple_of(j.sector) || j.sector.is_multiple_of(j.rec_size))
             && j.new_clusters >= 2
             && j.tail == j.new_clusters - 1;
         let sane_steps = j.steps.iter().all(|s| {
@@ -307,11 +321,7 @@ impl State {
         let _ = writeln!(s, "old_length={}", self.old_length);
         let _ = writeln!(s, "new_length={}", self.new_length);
         let _ = writeln!(s, "plan_sha={}", self.plan_sha);
-        let _ = writeln!(s, "phase={}", match self.phase {
-            Phase::Hide => "hide",
-            Phase::Move => "move",
-            Phase::Finish => "finish",
-        });
+        let _ = writeln!(s, "phase={}", self.phase.as_str());
         let _ = writeln!(s, "done={}", self.done);
         let _ = writeln!(s, "fin={}", self.fin);
         if let Some(w) = &self.wal {
@@ -596,11 +606,45 @@ fn record_pieces(runs: &[Run], cs: u64, rs: u64, rec: u64) -> Result<Vec<(u64, u
     Ok(out)
 }
 
+/// The sectors covering [off, off + len): (first byte, byte count).
+fn span(off: u64, len: u64, ss: u64) -> (u64, u64) {
+    let lo = off / ss * ss;
+    (lo, (off + len).next_multiple_of(ss) - lo)
+}
+
+/// Bytes at any offset, read through their covering sectors.
+fn read_bytes<D: Dev>(d: &D, ss: u64, off: u64, buf: &mut [u8]) -> Result<(), String> {
+    let (lo, n) = span(off, buf.len() as u64, ss);
+    if (lo, n) == (off, buf.len() as u64) {
+        return d.read_at(off, buf);
+    }
+    let mut b = vec![0u8; n as usize];
+    d.read_at(lo, &mut b)?;
+    let s = (off - lo) as usize;
+    buf.copy_from_slice(&b[s..s + buf.len()]);
+    Ok(())
+}
+
+/// Bytes at any offset, written as a read-modify-write of their covering
+/// sectors: a 1 KiB record on a 4 KiB sector shares it with three others,
+/// which go back unchanged (the volume is locked; a sector lands whole).
+fn write_bytes<D: Dev>(d: &D, ss: u64, off: u64, data: &[u8]) -> Result<(), String> {
+    let (lo, n) = span(off, data.len() as u64, ss);
+    if (lo, n) == (off, data.len() as u64) {
+        return d.write_at(off, data);
+    }
+    let mut b = vec![0u8; n as usize];
+    d.read_at(lo, &mut b)?;
+    let s = (off - lo) as usize;
+    b[s..s + data.len()].copy_from_slice(data);
+    d.write_at(lo, &b)
+}
+
 fn get_record<D: Dev>(d: &D, job: &Job, start: u64, rec: u64) -> Result<Vec<u8>, String> {
     let mut r = vec![0u8; job.rec_size as usize];
     let mut o = 0usize;
     for (at, n) in record_pieces(&job.mft, job.cluster, job.rec_size, rec)? {
-        d.read_at(start + at, &mut r[o..o + n as usize])?;
+        read_bytes(d, job.sector, start + at, &mut r[o..o + n as usize])?;
         o += n as usize;
     }
     Ok(r)
@@ -617,7 +661,7 @@ fn put_record<D: Dev>(d: &D, job: &Job, st: &State, rec: u64, image: &[u8]) -> R
     for pieces in targets {
         let mut o = 0usize;
         for (at, n) in pieces {
-            d.write_at(st.start + at, &image[o..o + n as usize])?;
+            write_bytes(d, job.sector, st.start + at, &image[o..o + n as usize])?;
             o += n as usize;
         }
     }
@@ -660,6 +704,93 @@ fn mask<D: Dev>(d: &D, at: u64, ss: u64) -> Result<(), String> {
         d.write_at(at, &b)?;
     }
     Ok(())
+}
+
+/// A journal still in Hide has written at most the MOVING type and the
+/// masks, but the volume may have been mounted and changed since its plan was
+/// made (a crash before the masks landed). Walk it again through the masks:
+/// a clean, quiescent volume goes on with a plan made from it now (the saved
+/// one when nothing changed); anything else is put back as it was — boot
+/// sectors unmasked, the original type — and the journal removed, since no
+/// cluster has moved yet. Returns (job, plan text, state) to `run`.
+pub fn rehide<D: Dev, S: Store>(d: &D, store: &mut S, mut st: State, plan_text: &str) -> Result<(Job, String, State), String> {
+    if st.phase != Phase::Hide {
+        return Err("rehide is for a journal still in Hide".into());
+    }
+    let old = Job::from_text(plan_text)?;
+    let ss = old.sector;
+    let l = d.layout()?;
+    if l.disk_guid != st.disk_guid {
+        return Err(format!("journal belongs to a different disk ({}), refusing", l.disk_guid));
+    }
+    let p = l.find_id(&st.part_id).ok_or(format!("partition {} is not on this disk", st.part_id))?;
+    if p.start != st.start || p.length != st.old_length || !(p.ptype == st.orig_type || p.ptype == guid::MOVING) {
+        return Err(format!("the partition is {} bytes at {} of {}, not what the journal says", p.length, p.start, p.ptype));
+    }
+    let (start, len, backup) = (st.start, st.old_length, st.old_length - ss);
+    // a read that fails says nothing about the volume: keep the journal
+    let io_failed = std::cell::Cell::new(false);
+    let walked = (|| -> Result<Job, String> {
+        let mut rd = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+            if off + buf.len() as u64 > len {
+                return Err(format!("the walk reads past the partition (byte {off})"));
+            }
+            let (a, e) = (off / ss * ss, (off + buf.len() as u64).div_ceil(ss) * ss);
+            let mut tmp = vec![0u8; (e - a) as usize];
+            d.read_at(start + a, &mut tmp).inspect_err(|_| io_failed.set(true))?;
+            for b in [0, backup] {
+                if (a..e).contains(&b) {
+                    engine::unmask(&mut tmp[(b - a) as usize..(b - a + ss) as usize]);
+                }
+            }
+            buf.copy_from_slice(&tmp[(off - a) as usize..(off - a) as usize + buf.len()]);
+            Ok(())
+        };
+        let map = ntfsmap::read_map(&mut rd, ss)?;
+        // the backup boot sector the masks cover is the partition's last
+        if (map.geom.sectors + 1) * ss != len {
+            return Err(format!("the NTFS ({} sectors) does not fill the partition", map.geom.sectors));
+        }
+        let bm = ntfsmap::volume_bitmap(&mut rd, &map)?;
+        if let Some(e) = ntfsmap::check(&map, &bm).first() {
+            return Err(format!("the map is inconsistent: {e}"));
+        }
+        let h = ntfsmap::health(&mut rd, &map);
+        if let Some(e) = ntfsmap::health_problems(&h, crate::preos::hiber_image).first() {
+            return Err(format!("the volume is not quiescent: {e}"));
+        }
+        let plan = crate::shrink::plan(&map, &bm, old.new_clusters)?;
+        Job::new(&map, &plan)
+    })();
+    match walked {
+        Ok(job) => {
+            let text = job.to_text();
+            // a cut between the two saves leaves the new plan with the old
+            // sha: the state's sha, not the file, says whether to save
+            if plan_sha(&text) != st.plan_sha {
+                store.save_plan(&text)?;
+                st.plan_sha = plan_sha(&text);
+                store.save(&st)?;
+            }
+            Ok((job, text, st))
+        }
+        Err(e) if io_failed.get() => Err(format!("reading the volume failed ({e}); nothing was changed, run resume again")),
+        Err(e) => {
+            for at in [start, start + backup] {
+                let mut b = vec![0u8; ss as usize];
+                d.read_at(at, &mut b)?;
+                engine::unmask(&mut b);
+                d.write_at(at, &b)?;
+            }
+            d.flush()?;
+            if p.ptype != st.orig_type {
+                d.set_part(&st.part_id, st.old_length, st.orig_type)?;
+                d.flush()?;
+            }
+            store.remove()?;
+            Err(format!("the volume no longer fits the shrink's plan ({e}); nothing had moved, so it is restored as it was and the journal removed — check it and run ntfs-shrink again"))
+        }
+    }
 }
 
 /// The whole shrunk volume, walked and checked as ntfs-map would, through

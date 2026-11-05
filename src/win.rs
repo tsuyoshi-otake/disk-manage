@@ -379,6 +379,19 @@ impl Disk {
         )
     }
 
+    /// One GPT entry's byte length and type in a single layout write: the
+    /// offline shrink's last step (the volume locked and dismounted).
+    pub fn set_part_length_type(&self, id: &Guid, new_len: u64, ptype: Guid) -> Result<(), String> {
+        self.update_gpt_entry(
+            id,
+            |e| {
+                e.PartitionLength = new_len as i64;
+                e.Anonymous.Gpt.PartitionType = guid_to_win(ptype);
+            },
+            |e| e.PartitionLength as u64 == new_len && guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionType }) == ptype,
+        )
+    }
+
     /// One GPT entry's attribute bits, through the same layout-write path as `set_part`.
     pub fn set_attrs(&self, id: &Guid, attrs: u64) -> Result<(), String> {
         self.update_gpt_entry(

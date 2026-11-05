@@ -366,7 +366,8 @@ pub fn test_record(size: usize, attrs: &[Vec<u8>]) -> Vec<u8> {
 /// [test support] NTFS mapping pairs for absolute (lcn, clusters) runs.
 #[doc(hidden)]
 pub fn test_runlist(runs: &[(u64, u64)]) -> Vec<u8> {
-    let bytes = |v: u64| (64 - v.leading_zeros()).div_ceil(8).max(1) as usize;
+    // Windows reads a length as signed: 128 is `80 00`, never `80`
+    let bytes = |v: u64| (64 - v.leading_zeros() + 1).div_ceil(8).max(1) as usize;
     let sbytes = |v: i64| {
         for n in 1..8usize {
             let lo = -(1i64 << (8 * n - 1));
