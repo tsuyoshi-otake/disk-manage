@@ -24,7 +24,7 @@ use partmove::engine::{self, Dev, Journal, JournalStore};
 use partmove::lang::t as tl;
 use partmove::support::{self, PartType, Style};
 use partmove::tr;
-use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, image, json, media, ntfs, ntfsmap, pagefile, partops, preos, recluster, recover, resize, runlog, schedule, splitmerge, sysconvert, wipe};
+use partmove::{attr, bitlocker, blockers, check, confirm, convert, copy, fmove, fsconvert, guid, image, json, media, ntfs, ntfsmap, pagefile, partops, preos, recluster, recover, resize, runlog, schedule, shrink, shrinkrun, splitmerge, sysconvert, wipe};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::exit;
@@ -130,6 +130,7 @@ fn main() {
         Some("resize") => cmd_resize(&args[1..]),
         Some("check") => cmd_check(&args[1..]),
         Some("ntfs-map") => cmd_ntfs_map(&args[1..]),
+        Some("ntfs-shrink") => cmd_ntfs_shrink(&args[1..]),
         Some("fsconvert") => cmd_fsconvert(&args[1..]),
         Some("recluster") => cmd_recluster(&args[1..]),
         Some("backup") => cmd_backup(&args[1..]),
@@ -181,6 +182,7 @@ fn main() {
                  partmove check <disk#> <part#> [--surface] [--repair] \
                  [--allow-system-disk] [--apply] [--json] [--yes] [--log <file>]\n  \
                  partmove ntfs-map <disk#> <part#> [--json]   (read-only)\n  \
+                 partmove ntfs-shrink <disk#> <part#> --size <n> [--journal <file>] [--apply] [--allow-system-disk] [--yes] [--log <file>]\n  \
                  partmove fsconvert <disk#> <part#> --to ntfs|fat32 [--stage <X:\\dir>] [--accept-loss] [--force-system] \
                  [--journal <file>] [--apply] [--allow-system-disk] [--json] [--yes] [--log <file>]\n  \
                  partmove split <disk#> <part#> --dir <folder> [--dir <folder>]... [--label <L>] [--letter <X> | --no-letter] \
@@ -254,6 +256,10 @@ fn main() {
                  dismounted meanwhile; never the running Windows') and checks every attribute run \
                  against $Bitmap and the volume's health; exits 0 clean, 2 not quiescent \
                  (pending work, an unclean log, a hibernation image), 3 inconsistent.\n\
+                 ntfs-shrink shrinks a partition and its NTFS offline to --size, moving every allocated \
+                 cluster past the new end below it (files Windows cannot move included): the volume is \
+                 locked and dismounted throughout, must be clean and quiescent with no shadow copies, \
+                 and the journal (plus <journal>.plan) must be on another volume. A crash resumes via `resume`.\n\
                  fsconvert converts a FAT/FAT32 partition's volume to NTFS in place via \
                  Windows' own convert /fs:ntfs (needs a drive letter and free space for the \
                  NTFS metadata). That direction is one-way — there is no in-place path back.\n\
@@ -2150,6 +2156,9 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
     }
     if text.starts_with("kind=fsconvert") {
         return resume_fc(fsconvert::FcJournal::from_text(&text)?, &o);
+    }
+    if text.starts_with("kind=ntfs-shrink") {
+        return resume_shrink(&text, &o);
     }
     if text.starts_with("kind=alloc") {
         return resume_alloc(AllocJournal::from_text(&text)?, &o);
@@ -8450,6 +8459,278 @@ fn cmd_ntfs_map(args: &[String]) -> Result<(), String> {
         println!("{} ({}s)", tr!("判定: {} (終了コード {})", "verdict: {} (exit code {})", v.name(), v.code()), t0.elapsed().as_secs());
     }
     EXIT_CODE.store(v.code(), std::sync::atomic::Ordering::Relaxed);
+    Ok(())
+}
+
+// ---- ntfs-shrink: the offline NTFS shrink (#13 stage B) ----
+
+/// The raw disk as src/shrinkrun.rs writes it: the handle is unbuffered, so
+/// every transfer goes through a sector-aligned buffer.
+struct ShrinkDev<'a>(&'a Disk);
+
+impl shrinkrun::Dev for ShrinkDev<'_> {
+    fn sector_size(&self) -> u64 {
+        Dev::sector_size(self.0)
+    }
+    fn layout(&self) -> Result<engine::Layout, String> {
+        Dev::layout(self.0)
+    }
+    fn set_part(&self, id: &guid::Guid, length: u64, ptype: guid::Guid) -> Result<(), String> {
+        self.0.set_part_length_type(id, length, ptype)
+    }
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+        let mut b = win::AlignedBuf::new(buf.len());
+        Dev::read_at(self.0, off, b.as_mut())?;
+        buf.copy_from_slice(b.as_mut());
+        Ok(())
+    }
+    fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String> {
+        let mut b = win::AlignedBuf::new(buf.len());
+        b.as_mut().copy_from_slice(buf);
+        Dev::write_at(self.0, off, b.as_mut())
+    }
+    fn flush(&self) -> Result<(), String> {
+        Dev::flush(self.0)
+    }
+}
+
+/// The shrink's journal (`--journal`) and its plan file beside it
+/// (`<journal>.plan`): both durable renames, neither on the volume shrunk.
+struct FileShrinkStore {
+    state: PathBuf,
+    plan: PathBuf,
+}
+
+impl FileShrinkStore {
+    fn new(journal: &Path) -> FileShrinkStore {
+        let mut plan = journal.as_os_str().to_owned();
+        plan.push(".plan");
+        FileShrinkStore { state: journal.to_path_buf(), plan: PathBuf::from(plan) }
+    }
+}
+
+impl shrinkrun::Store for FileShrinkStore {
+    fn save_plan(&mut self, text: &str) -> Result<(), String> {
+        write_journal(&self.plan, text)
+    }
+    fn save(&mut self, st: &shrinkrun::State) -> Result<(), String> {
+        write_journal(&self.state, &st.to_text())
+    }
+    fn remove(&mut self) -> Result<(), String> {
+        // the state first: a plan file with no state is inert
+        std::fs::remove_file(&self.state).map_err(|e| format!("remove journal: {e}"))?;
+        std::fs::remove_file(&self.plan).map_err(|e| format!("remove plan file: {e}"))
+    }
+}
+
+/// The journal must outlive the volume's dismount: refuse it on the volume
+/// being shrunk (another volume of the same disk is fine — the shrink only
+/// writes inside its own partition).
+fn shrink_journal_check(journal: &Path, target_vol: &str) -> Result<(), String> {
+    let abs = std::path::absolute(journal).map_err(|e| format!("{}: {e}", journal.display()))?;
+    let dir = abs.parent().ok_or("the journal path has no folder")?;
+    let v = win::volume_of_path(dir)?;
+    if v.eq_ignore_ascii_case(target_vol.trim_end_matches('\\')) {
+        return Err(tr!(
+            "ジャーナル {} が縮小するボリューム上にあります。別のボリュームを --journal で指定してください",
+            "the journal {} is on the volume being shrunk; give --journal on another volume",
+            abs.display()
+        ));
+    }
+    Ok(())
+}
+
+fn shrink_progress() -> impl FnMut(usize, usize) {
+    let mut last = usize::MAX;
+    move |done, total| {
+        let pct = (done * 100).checked_div(total).unwrap_or(100);
+        if pct != last {
+            last = pct;
+            eprint!("\rshrink {pct:>3}%  extent {done}/{total}   ");
+        }
+    }
+}
+
+/// `ntfs-shrink <disk#> <part#> --size <n>`: shrink a partition's NTFS (and
+/// the partition) offline to `--size` bytes, moving every allocated cluster
+/// past the new end into free space below it — files Windows' own shrink
+/// cannot move included (#13). The volume is locked + dismounted for the
+/// whole run; the engine is src/shrinkrun.rs, the plan src/shrink.rs.
+fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
+    let (o, kv) = parse_opts(args)?;
+    let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
+    let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
+    if pos.len() != 2 || kv.iter().any(|(k, _)| !k.is_empty() && k != "--size") {
+        return Err("need <disk#> <part#> --size <n>".into());
+    }
+    if json::enabled() {
+        return Err("ntfs-shrink has no --json output yet".into());
+    }
+    let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
+    let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
+    let new_len = match get("--size").map(parse_size) {
+        Some(Some(s)) if s > 0 => s as u64,
+        Some(_) => return Err("bad --size".into()),
+        None => return Err("need --size <n> (the partition's new length)".into()),
+    };
+    if o.journal.exists() {
+        return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
+    }
+    check_system_disk(disk, &o)?;
+    let d = Disk::open(disk, o.apply)?;
+    let l = d.layout()?;
+    let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?.clone();
+    let ss = Dev::sector_size(&d);
+    let running_windows = match win::system_partition() {
+        Some((dsk, st)) => Some(dsk == disk && st == p.start),
+        None if win::system_disk().ok() == Some(disk) => None,
+        None => Some(false),
+    };
+    let mut boot = vec![0u8; ss as usize];
+    let boot = Dev::read_at(&d, p.start, &mut boot).map(|_| boot);
+    let mut plan = check::plan(&l, pnum);
+    plan.checks.extend(ntfsmap::host_checks(pnum, &ntfsmap::Host { boot, length: p.length, sector: ss, running_windows }));
+    let vols = win::volumes()?;
+    let vol = win::find_volume(&vols, disk, p.start).map(|v| v.dev.clone());
+    let shadow = match &vol {
+        None => alloc::Check::new("shadow", alloc::Status::Fail, "VSS", tl("パーティションにボリュームがなく、シャドウ コピーを確認できません", "the partition has no volume, so its shadow copies cannot be checked")),
+        Some(v) => match vss::shadow_ties(v) {
+            Ok((0, 0)) => alloc::Check::new("shadow", alloc::Status::Ok, "VSS", tl("シャドウ コピーなし", "no shadow copies")),
+            Ok((of, on)) => alloc::Check::new(
+                "shadow",
+                alloc::Status::Fail,
+                "VSS",
+                tr!(
+                    "このボリュームのシャドウ コピー {of} 個 / ここに置かれた差分領域 {on} 個。オフライン縮小はクラスタを動かすので、どちらも壊れます",
+                    "{of} shadow copies of this volume / {on} diff areas stored on it: the offline shrink moves clusters, which breaks both"
+                ),
+            )
+            .fix(tl("partmove shadows --delete <ドライブ> で削除してから実行してください (復元ポイントは失われます)", "delete them first with partmove shadows --delete <drive> (the restore points are lost)")),
+            Err(e) => alloc::Check::new("shadow", alloc::Status::Fail, "VSS", tr!("シャドウ コピーを確認できませんでした ({e})", "could not check the shadow copies ({e})")),
+        },
+    };
+    plan.checks.push(shadow);
+    if let Some(v) = &vol {
+        shrink_journal_check(&o.journal, v)?;
+    }
+    let id = d.identity();
+    println!(
+        "{}",
+        tr!(
+            "ntfs-shrink ディスク {disk}: パーティション #{pnum} を {} から {} へ (NTFS をオフラインで縮小。実行中はボリュームをロックしてマウント解除する)",
+            "ntfs-shrink disk {disk}: partition #{pnum} from {} to {} (the NTFS is shrunk offline; the volume is locked and dismounted throughout)",
+            mib(p.length),
+            mib(new_len)
+        )
+    );
+    print_checks(&plan.checks);
+    print!("{}", id.render("target"));
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    // locked + dismounted from the walk to the end: the map the plan is made
+    // from must still be the volume the engine rewrites
+    Dev::lock_volume(&d, p.start, p.length)?;
+    let (map, bitmap) = {
+        let mut rd = |off: u64, buf: &mut [u8]| {
+            if off.checked_add(buf.len() as u64).is_none_or(|end| end > p.length) {
+                return Err(format!("read at {off} runs past the partition's end"));
+            }
+            clone::ReadAt::read_at(&d, p.start + off, buf)
+        };
+        let map = ntfsmap::read_map(&mut rd, ss)?;
+        let bitmap = ntfsmap::volume_bitmap(&mut rd, &map)?;
+        let problems = ntfsmap::check(&map, &bitmap);
+        if let Some(e) = problems.first() {
+            return Err(tr!("NTFS のマップが不整合です ({} 件、最初: {e})。chkdsk で直してください", "the NTFS map is inconsistent ({} problems, the first: {e}); repair it with chkdsk", problems.len()));
+        }
+        let health = ntfsmap::health_problems(&ntfsmap::health(&mut rd, &map), preos::hiber_image);
+        if let Some(e) = health.first() {
+            return Err(tr!("ボリュームが静止していません: {e}", "the volume is not quiescent: {e}"));
+        }
+        (map, bitmap)
+    };
+    let cs = map.geom.cluster;
+    if !new_len.is_multiple_of(cs) {
+        return Err(tr!("--size はクラスタ サイズ ({cs} B) の倍数にしてください", "--size must be a multiple of the cluster size ({cs} B)"));
+    }
+    if !new_len.is_multiple_of(MIB) {
+        println!("{}", tl("  [!!] --size が 1 MiB 境界ではありません", "  [!!] --size is not 1 MiB aligned"));
+    }
+    let sp = shrink::plan(&map, &bitmap, new_len / cs)?;
+    let job = shrinkrun::Job::new(&map, &sp)?;
+    let moved: u64 = sp.steps.iter().map(|s| s.len).sum();
+    let line = format!(
+        "plan: disk {disk} partition #{pnum} {} -> {}, {} extents ({}) to move below the new end",
+        mib(p.length),
+        mib(new_len),
+        sp.steps.len(),
+        mib(moved * cs)
+    );
+    println!("{line}");
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], &[line])?;
+    let mut store = FileShrinkStore::new(&o.journal);
+    let st = shrinkrun::begin(&mut store, &l, &p.id, &job)?;
+    let t0 = std::time::Instant::now();
+    shrinkrun::run(&ShrinkDev(&d), &mut store, &job, &job.to_text(), st, o.crash_after, &mut shrink_progress())?;
+    drop(d);
+    eprintln!();
+    runlog::note(&[format!("shrank partition #{pnum} to {new_len} bytes ({} extents moved)", sp.steps.len())]);
+    println!("{}", tr!("完了: パーティションは {} ({}s)", "done: the partition is {} ({}s)", mib(new_len), t0.elapsed().as_secs()));
+    Ok(())
+}
+
+/// `resume` on an ntfs-shrink journal: find the disk by its GUID, gate, run.
+fn resume_shrink(text: &str, o: &Opts) -> Result<(), String> {
+    if json::enabled() {
+        return Err("ntfs-shrink has no --json output yet".into());
+    }
+    let st = shrinkrun::State::from_text(text)?;
+    let mut store = FileShrinkStore::new(&o.journal);
+    let plan_text = std::fs::read_to_string(&store.plan).map_err(|e| format!("{}: {e}", store.plan.display()))?;
+    let job = shrinkrun::Job::from_text(&plan_text)?;
+    let mut found = None;
+    for n in win::disk_numbers()? {
+        if let Some(d) = Disk::open_if_exists(n)?
+            && Dev::layout(&d).is_ok_and(|l| l.disk_guid == st.disk_guid)
+        {
+            found = Some(n);
+            break;
+        }
+    }
+    let disk = found.ok_or(format!("no disk has the journal's GUID {}", st.disk_guid))?;
+    check_system_disk(disk, o)?;
+    let d = Disk::open(disk, o.apply)?;
+    let id = d.identity();
+    let line = format!(
+        "resume: ntfs-shrink disk {disk} partition {} {} -> {}, phase {:?}, {}/{} extents, finish step {}",
+        st.part_id,
+        mib(st.old_length),
+        mib(st.new_length),
+        st.phase,
+        st.done,
+        job.steps.len(),
+        st.fin
+    );
+    println!("{line}");
+    print!("{}", id.render("target"));
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], &[line])?;
+    // whatever mounted the range since (a finished primary is NTFS again)
+    Dev::lock_volume(&d, st.start, st.old_length)?;
+    let new_len = st.new_length;
+    shrinkrun::run(&ShrinkDev(&d), &mut store, &job, &plan_text, st, o.crash_after, &mut shrink_progress())?;
+    drop(d);
+    eprintln!();
+    runlog::note(&[format!("resumed shrink finished: {new_len} bytes")]);
+    println!("{}", tr!("完了: パーティションは {}", "done: the partition is {}", mib(new_len)));
     Ok(())
 }
 

@@ -124,7 +124,9 @@ impl Job {
     /// The plan file for `plan` on `map`. Err when v1 cannot replay it.
     pub fn new(map: &Map, plan: &Plan) -> Result<Job, String> {
         let g = &map.geom;
-        if g.sector > g.cluster || !g.rec_size.is_multiple_of(g.sector) || !g.cluster.is_multiple_of(g.sector) {
+        // a record smaller than a sector (1 KiB on 4Kn) shares it with
+        // others: record writes are a read-modify-write of the sector
+        if g.sector > g.cluster || !(g.rec_size.is_multiple_of(g.sector) || g.sector.is_multiple_of(g.rec_size)) || !g.cluster.is_multiple_of(g.sector) {
             return Err(format!("sector {}, cluster {}, record {}: unsupported geometry", g.sector, g.cluster, g.rec_size));
         }
         // record positions are what the WAL replays to: they must not move
@@ -283,7 +285,9 @@ impl Job {
         let sane_geom = j.sector >= 512
             && j.sector.is_power_of_two()
             && j.cluster.is_multiple_of(j.sector)
-            && j.rec_size.is_multiple_of(j.sector)
+            && j.rec_size >= 512
+            && j.rec_size.is_power_of_two()
+            && (j.rec_size.is_multiple_of(j.sector) || j.sector.is_multiple_of(j.rec_size))
             && j.new_clusters >= 2
             && j.tail == j.new_clusters - 1;
         let sane_steps = j.steps.iter().all(|s| {
@@ -596,11 +600,45 @@ fn record_pieces(runs: &[Run], cs: u64, rs: u64, rec: u64) -> Result<Vec<(u64, u
     Ok(out)
 }
 
+/// The sectors covering [off, off + len): (first byte, byte count).
+fn span(off: u64, len: u64, ss: u64) -> (u64, u64) {
+    let lo = off / ss * ss;
+    (lo, (off + len).next_multiple_of(ss) - lo)
+}
+
+/// Bytes at any offset, read through their covering sectors.
+fn read_bytes<D: Dev>(d: &D, ss: u64, off: u64, buf: &mut [u8]) -> Result<(), String> {
+    let (lo, n) = span(off, buf.len() as u64, ss);
+    if (lo, n) == (off, buf.len() as u64) {
+        return d.read_at(off, buf);
+    }
+    let mut b = vec![0u8; n as usize];
+    d.read_at(lo, &mut b)?;
+    let s = (off - lo) as usize;
+    buf.copy_from_slice(&b[s..s + buf.len()]);
+    Ok(())
+}
+
+/// Bytes at any offset, written as a read-modify-write of their covering
+/// sectors: a 1 KiB record on a 4 KiB sector shares it with three others,
+/// which go back unchanged (the volume is locked; a sector lands whole).
+fn write_bytes<D: Dev>(d: &D, ss: u64, off: u64, data: &[u8]) -> Result<(), String> {
+    let (lo, n) = span(off, data.len() as u64, ss);
+    if (lo, n) == (off, data.len() as u64) {
+        return d.write_at(off, data);
+    }
+    let mut b = vec![0u8; n as usize];
+    d.read_at(lo, &mut b)?;
+    let s = (off - lo) as usize;
+    b[s..s + data.len()].copy_from_slice(data);
+    d.write_at(lo, &b)
+}
+
 fn get_record<D: Dev>(d: &D, job: &Job, start: u64, rec: u64) -> Result<Vec<u8>, String> {
     let mut r = vec![0u8; job.rec_size as usize];
     let mut o = 0usize;
     for (at, n) in record_pieces(&job.mft, job.cluster, job.rec_size, rec)? {
-        d.read_at(start + at, &mut r[o..o + n as usize])?;
+        read_bytes(d, job.sector, start + at, &mut r[o..o + n as usize])?;
         o += n as usize;
     }
     Ok(r)
@@ -617,7 +655,7 @@ fn put_record<D: Dev>(d: &D, job: &Job, st: &State, rec: u64, image: &[u8]) -> R
     for pieces in targets {
         let mut o = 0usize;
         for (at, n) in pieces {
-            d.write_at(st.start + at, &image[o..o + n as usize])?;
+            write_bytes(d, job.sector, st.start + at, &image[o..o + n as usize])?;
             o += n as usize;
         }
     }

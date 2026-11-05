@@ -621,6 +621,14 @@ fn shadows_on(sm: &Com, dm: &Com, volume: &str) -> Result<Vec<Guid>, String> {
     Ok(out)
 }
 
+/// (shadow copies of `volume`, wherever their diff data lives; diff areas
+/// hosted on `volume`). volsnap tracks both by the volume's cluster offsets,
+/// so an offline rewrite of its clusters silently breaks either.
+pub fn shadow_ties(volume: &str) -> Result<(usize, usize), String> {
+    let (sm, dm) = mgmt()?;
+    Ok((snapshots_of(&sm, volume)?.len(), diff_areas_on(&dm, volume)?.len()))
+}
+
 /// The shadow storage physically hosted on `volume` (a drive letter or a
 /// \\?\Volume{guid} path): the restore points it holds and the diff-area byte
 /// counts — the shrink-blocker diagnosis. `maximum` is u64::MAX when a diff

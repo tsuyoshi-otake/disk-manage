@@ -239,7 +239,22 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     prefix) and checks MountableIsWhole after every cut, then the GPT, the
     sizes, the backup, $MFTMirr, the $Bitmap tail and every file's bytes;
     testvol's `random_vol` puts $LogFile at the end now and then so mirrored
-    records move.
+    records move. main.rs `ntfs-shrink` (+ `resume` on `kind=ntfs-shrink`,
+    the disk found by GUID): the ntfs-map host checks, a VSS refusal
+    (`vss::shadow_ties`: snapshots of the volume or diff areas on it — volsnap
+    tracks cluster offsets), the journal refused on the target volume, then
+    lock + dismount for the whole run (walk, clean + quiescent gate, plan,
+    gate, engine); `ShrinkDev` copies through aligned buffers and its
+    set_part is `Disk::set_part_length_type` (one layout write). A 1 KiB
+    record on a 4Kn disk shares its sector: record I/O goes through
+    `read_bytes`/`write_bytes` (read-modify-write of the covering sectors;
+    the volume is locked and a sector lands whole); random_vol makes 4Kn
+    volumes a quarter of the time.
+    Mapping-pair lengths are signed to Windows: `80` reads as -128 and chkdsk
+    calls the attribute corrupt, so `encode_runs` sizes lengths with a sign
+    bit and `decode_runs` refuses a length with its top bit set (a PBT that
+    encodes and decodes with the same code cannot see this — only the VHDX
+    test did).
   - `support.rs`: which disks are accepted (basic GPT only; no MBR, LDM, Storage Spaces; same
     logical sector size on both sides of a clone).
   - `bitlocker.rs`: the `-FVE-FS-` check and the guidance printed when ssdclone refuses.
@@ -517,6 +532,7 @@ pwsh -File tests\mbr-attr-vhdx-test.ps1       # MBR set-type (type bytes) + set-
 pwsh -File tests\splitmerge-vhdx-test.ps1     # split 2 folders off (open-file refusal, --crash-after 4, resume) -> merge back (--crash-after 2, resume); hashes, ADS, junction, chkdsk
 pwsh -File tests\wipe-recover-vhdx-test.ps1   # 2 NTFS parts + files -> delete one -> recover --apply --pick -> hashes+chkdsk; wipe --verify the other + whole-disk wipe
 pwsh -File tests\ntfs-map-vhdx-test.ps1 [-SectorSize 4096]   # ntfs-map: ~1000-fragment file, 300 hard links, sparse/compressed/ADS, sparse + compressed files split over extension records -> clean, owned == used clusters, hashes; dirty / HIBR hiberfil -> exit 2; open file, FAT32, C: refused
+pwsh -File tests\shrink-vhdx-test.ps1 [-SectorSize 4096]   # ntfs-shrink: packed split files low, fill + free; dry run writes nothing; refusals (journal on the target, open file, FAT32, off-cluster size, C:); --crash-after 3 -> MOVING + masked, resume --crash-after 2, resume; a second shrink; Windows' extend back; chkdsk (first) + ntfs-map + hashes each time
 pwsh -File tests\backup-vhdx-test.ps1         # backup --compress/raw -> image-info --verify -> restore --new/--part + NTFS extend, corrupt-image refusal; disk-0 dry run only
 pwsh -File tests\backup-incr-vhdx-test.ps1    # full -> incr1 -> incr2 chain restores, mid-chain corrupt/missing refusals, wrong-partition --base refusal
 pwsh -Command "& tests\vmware\schedule-test.ps1"   # VMware (~60 min, X:\Virtual Machines\preos-test): scheduled backups — Program Files exe gate, SYSTEM task, ACL refusals, full/incr/retention, restore, remove
