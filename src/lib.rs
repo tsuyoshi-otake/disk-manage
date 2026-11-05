@@ -18,6 +18,9 @@ pub mod guid;
 pub mod ntfs;
 /// the whole-volume NTFS map and its consistency check under the offline shrink (#13)
 pub mod ntfsmap;
+/// the offline NTFS shrink planner (#13): which allocated clusters past the
+/// new end move into the free space below it, and each rewritten runlist
+pub mod shrink;
 /// PagingFiles entries: which drives hold a pagefile, and moving it off a drive
 pub mod pagefile;
 pub mod support;

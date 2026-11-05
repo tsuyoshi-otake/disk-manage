@@ -213,6 +213,14 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     main.rs locks + dismounts the volume for the walk. A lock refused because
     files are open fails the run, and nothing is dismounted. `testvol` builds
     the synthetic volumes the unit tests walk.
+  - `shrink.rs`: the offline NTFS shrink planner (#13 B-2b), pure. `plan(map,
+    bitmap, new)` picks which allocated clusters at or past the new end move
+    into free space below it, and each touched segment's whole new runlist,
+    one record's steps adjacent (spec/NtfsShrink.tla). Refusals: the boot
+    area, $MFT's first run, $MFTMirr, $BadClus, no room, a runlist that would
+    outgrow its record. `apply` replays a plan on an in-memory map + bitmap;
+    `tests/shrink_pbt.rs` proves every plan either refuses rightly or leaves
+    a map that checks clean below `tail` with every file's bytes intact.
   - `support.rs`: which disks are accepted (basic GPT only; no MBR, LDM, Storage Spaces; same
     logical sector size on both sides of a clone).
   - `bitlocker.rs`: the `-FVE-FS-` check and the guidance printed when ssdclone refuses.
@@ -489,7 +497,7 @@ pwsh -Command "& tests\vmware\mbr2gpt-test.ps1"   # VMware (~90 min, X:\Virtual 
 pwsh -File tests\mbr-attr-vhdx-test.ps1       # MBR set-type (type bytes) + set-attr --active (primary exclusivity) + the refusal matrix
 pwsh -File tests\splitmerge-vhdx-test.ps1     # split 2 folders off (open-file refusal, --crash-after 4, resume) -> merge back (--crash-after 2, resume); hashes, ADS, junction, chkdsk
 pwsh -File tests\wipe-recover-vhdx-test.ps1   # 2 NTFS parts + files -> delete one -> recover --apply --pick -> hashes+chkdsk; wipe --verify the other + whole-disk wipe
-pwsh -File tests\ntfs-map-vhdx-test.ps1 [-SectorSize 4096]   # ntfs-map: ~1000-fragment file, 300 hard links, sparse/compressed/ADS -> clean, owned == used clusters, hashes; dirty / HIBR hiberfil -> exit 2; open file, FAT32, C: refused
+pwsh -File tests\ntfs-map-vhdx-test.ps1 [-SectorSize 4096]   # ntfs-map: ~1000-fragment file, 300 hard links, sparse/compressed/ADS, sparse + compressed files split over extension records -> clean, owned == used clusters, hashes; dirty / HIBR hiberfil -> exit 2; open file, FAT32, C: refused
 pwsh -File tests\backup-vhdx-test.ps1         # backup --compress/raw -> image-info --verify -> restore --new/--part + NTFS extend, corrupt-image refusal; disk-0 dry run only
 pwsh -File tests\backup-incr-vhdx-test.ps1    # full -> incr1 -> incr2 chain restores, mid-chain corrupt/missing refusals, wrong-partition --base refusal
 pwsh -Command "& tests\vmware\schedule-test.ps1"   # VMware (~60 min, X:\Virtual Machines\preos-test): scheduled backups — Program Files exe gate, SYSTEM task, ACL refusals, full/incr/retention, restore, remove
