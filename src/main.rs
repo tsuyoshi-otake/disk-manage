@@ -1651,6 +1651,9 @@ fn step_desc(s: &alloc::Step, preos: bool) -> String {
             let via = if preos { "GPT entry + FSCTL_EXTEND_VOLUME in the image" } else { "NTFS resize" };
             format!("extend #{num}: {} -> {}   ({via})", gib(*from_len), gib(*new_len))
         }
+        alloc::Step::NtfsShrink { num, from_len, new_len, .. } => {
+            format!("offline NTFS shrink #{num}: {} -> {}   (clusters moved below the new end)", gib(*from_len), gib(*new_len))
+        }
     }
 }
 
@@ -8602,8 +8605,8 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
     let (o, kv) = parse_opts(args)?;
     let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
     let get = |k: &str| kv.iter().find(|(key, _)| key == k).map(|(_, v)| v.as_str());
-    if pos.len() != 2 || kv.iter().any(|(k, _)| !k.is_empty() && k != "--size") {
-        return Err("need <disk#> <part#> --size <n>".into());
+    if pos.len() != 2 || kv.iter().any(|(k, _)| !k.is_empty() && k != "--size" && k != "--preos") {
+        return Err("need <disk#> <part#> --size <n> [--preos]".into());
     }
     if json::enabled() {
         return Err("ntfs-shrink has no --json output yet".into());
@@ -8615,15 +8618,23 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
         Some(_) => return Err("bad --size".into()),
         None => return Err("need --size <n> (the partition's new length)".into()),
     };
-    if o.journal.exists() {
+    // --preos: the shrink runs in the staged image, where nothing has the
+    // volume open — C: included. Its journal lives next to the queue
+    let preos = kv.iter().any(|(k, _)| k == "--preos");
+    if !preos && o.journal.exists() {
         return Err(format!("journal {} exists: an earlier operation is unfinished, use `resume`", o.journal.display()));
     }
     check_system_disk(disk, &o)?;
-    let d = Disk::open(disk, o.apply)?;
+    let d = Disk::open(disk, o.apply && !preos)?;
     let l = d.layout()?;
     let p = l.find_num(pnum).ok_or(format!("partition {pnum} not found"))?.clone();
+    // PreOS reads a partition already at new_len as a shrink that finished
+    if new_len >= p.length {
+        return Err(format!("--size {new_len} is not smaller than the partition ({} bytes)", p.length));
+    }
     let ss = Dev::sector_size(&d);
     let running_windows = match win::system_partition() {
+        _ if preos => Some(false),
         Some((dsk, st)) => Some(dsk == disk && st == p.start),
         None if win::system_disk().ok() == Some(disk) => None,
         None => Some(false),
@@ -8635,8 +8646,13 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
     let vols = win::volumes()?;
     let vol = win::find_volume(&vols, disk, p.start).map(|v| v.dev.clone());
     plan.checks.push(shrink_shadow_check(vol.as_deref()));
-    if let Some(v) = &vol {
+    let (reserve, keep) = shrink_reserve_check(vol.as_deref(), new_len);
+    plan.checks.push(reserve);
+    if !preos && let Some(v) = &vol {
         shrink_journal_check(&o.journal, v)?;
+    }
+    if preos {
+        plan.checks.extend(preos_hiber_checks());
     }
     let id = d.identity();
     println!(
@@ -8653,6 +8669,46 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
     if let Some(e) = first_fail(&plan.checks) {
         return Err(e);
     }
+    if preos {
+        // the live volume cannot be locked (C: never can): estimate from a
+        // racy read. PreOS plans again from the quiescent volume and refuses
+        // there with nothing written
+        match shrink_estimate(&d, p.start, p.length, new_len) {
+            Ok(Ok((n, bytes))) => println!(
+                "{}",
+                tr!(
+                    "見積もり (稼働中の読み取り): {n} 個のエクステント ({}) を新しい末尾の手前へ移動",
+                    "estimate (live read): {n} extents ({}) to move below the new end",
+                    mib(bytes)
+                )
+            ),
+            Ok(Err(e)) => return Err(e),
+            Err(e) => println!(
+                "{}",
+                tr!(
+                    "  [!!] 稼働中のボリュームから見積もれませんでした ({e})。PreOS が静止したボリュームで計画し、無理なら何も書かずに拒否します",
+                    "  [!!] could not estimate from the live volume ({e}); PreOS plans from the quiescent volume and refuses there without writing"
+                )
+            ),
+        }
+        let line = format!("plan: disk {disk} partition #{pnum} {} -> {}, offline NTFS shrink at the next restart (PreOS)", mib(p.length), mib(new_len));
+        println!("{line}");
+        if !o.apply {
+            dry_run();
+            return Ok(());
+        }
+        confirm::gate("partmove", &[("target", &id)], &[line])?;
+        drop(d);
+        let q = preos::Journal::initial(
+            disk,
+            l.disk_guid,
+            win::new_guid()?,
+            vec![alloc::Step::NtfsShrink { num: pnum, part: p.id, from_len: p.length, new_len }],
+        );
+        // C: cannot boot while it is shrunk: the boot default pins to the image (#63)
+        let system = (win::system_partition() == Some((disk, p.start))).then_some(&p.id);
+        return preos_reserve_plan(&q, &l, system);
+    }
     // locked + dismounted from the walk to the end: the map the plan is made
     // from must still be the volume the engine rewrites
     // a snapshot taken between the check and the lock would break too, so
@@ -8661,45 +8717,11 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
     // keeps any new snapshot out
     shrink_shadow_recheck(vol.as_deref())?;
     Dev::lock_volume(&d, p.start, p.length)?;
-    let (map, bitmap) = {
-        let mut rd = |off: u64, buf: &mut [u8]| {
-            if off.checked_add(buf.len() as u64).is_none_or(|end| end > p.length) {
-                return Err(format!("read at {off} runs past the partition's end"));
-            }
-            clone::ReadAt::read_at(&d, p.start + off, buf)
-        };
-        let map = ntfsmap::read_map(&mut rd, ss)?;
-        let bitmap = ntfsmap::volume_bitmap(&mut rd, &map)?;
-        let problems = ntfsmap::check(&map, &bitmap);
-        if let Some(e) = problems.first() {
-            return Err(tr!("NTFS のマップが不整合です ({} 件、最初: {e})。chkdsk で直してください", "the NTFS map is inconsistent ({} problems, the first: {e}); repair it with chkdsk", problems.len()));
-        }
-        let health = ntfsmap::health_problems(&ntfsmap::health(&mut rd, &map), preos::hiber_image);
-        if let Some(e) = health.first() {
-            return Err(tr!("ボリュームが静止していません: {e}", "the volume is not quiescent: {e}"));
-        }
-        (map, bitmap)
-    };
-    // the engine masks the backup boot sector at the partition's last sector:
-    // a shorter NTFS keeps its real backup elsewhere, visible to a recovery
-    // mount while clusters move
-    if (map.geom.sectors + 1) * ss != p.length {
-        return Err(tr!(
-            "NTFS ({} セクタ) がパーティション ({}) を埋めていません。先に Windows で拡張してください",
-            "the NTFS ({} sectors) does not fill the partition ({}); extend it with Windows first",
-            map.geom.sectors,
-            mib(p.length)
-        ));
-    }
-    let cs = map.geom.cluster;
-    if !new_len.is_multiple_of(cs) {
-        return Err(tr!("--size はクラスタ サイズ ({cs} B) の倍数にしてください", "--size must be a multiple of the cluster size ({cs} B)"));
-    }
+    let (sp, job) = shrink_walk_plan(&d, p.start, p.length, new_len, keep)?;
+    let cs = job.cluster;
     if !new_len.is_multiple_of(MIB) {
         println!("{}", tl("  [!!] --size が 1 MiB 境界ではありません", "  [!!] --size is not 1 MiB aligned"));
     }
-    let sp = shrink::plan(&map, &bitmap, new_len / cs)?;
-    let job = shrinkrun::Job::new(&map, &sp)?;
     let moved: u64 = sp.steps.iter().map(|s| s.len).sum();
     let line = format!(
         "plan: disk {disk} partition #{pnum} {} -> {}, {} extents ({}) to move below the new end",
@@ -8723,6 +8745,79 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
     runlog::note(&[format!("shrank partition #{pnum} to {new_len} bytes ({} extents moved)", sp.steps.len())]);
     println!("{}", tr!("完了: パーティションは {} ({}s)", "done: the partition is {} ({}s)", mib(new_len), t0.elapsed().as_secs()));
     Ok(())
+}
+
+/// The `--preos` estimate: the map and $Bitmap read off the live volume, no
+/// consistency or quiescence checks (a mounted volume passes neither), then
+/// the plan. Err: the read itself failed (the estimate is skipped); Ok(Err):
+/// the planner refuses (no room, $MFT in the way) — PreOS would too.
+fn shrink_estimate(d: &Disk, start: u64, len: u64, new_len: u64) -> Result<Result<(usize, u64), String>, String> {
+    let mut rd = |off: u64, buf: &mut [u8]| {
+        if off.checked_add(buf.len() as u64).is_none_or(|end| end > len) {
+            return Err(format!("read at {off} runs past the partition's end"));
+        }
+        clone::ReadAt::read_at(d, start + off, buf)
+    };
+    let map = ntfsmap::read_map(&mut rd, Dev::sector_size(d))?;
+    let bm = ntfsmap::volume_bitmap(&mut rd, &map)?;
+    // a live volume changes under the read: an inconsistency is the race,
+    // not the volume (plan() would refuse it)
+    if let Some(p) = ntfsmap::check(&map, &bm).first() {
+        return Err(format!("the live read is inconsistent: {p}"));
+    }
+    let cs = map.geom.cluster;
+    if !new_len.is_multiple_of(cs) {
+        return Ok(Err(format!("the new size must be a multiple of the cluster size ({cs} B)")));
+    }
+    Ok(shrink::plan(&map, &bm, new_len / cs).map(|p| (p.steps.len(), p.steps.iter().map(|s| s.len).sum::<u64>() * cs)))
+}
+
+/// `shrinkrun::walk_plan` over the partition at `start` (raw reads, bounded by
+/// its `len` bytes).
+fn shrink_walk_plan(d: &Disk, start: u64, len: u64, new_len: u64, keep: u64) -> Result<(shrink::Plan, shrinkrun::Job), String> {
+    let mut rd = |off: u64, buf: &mut [u8]| {
+        if off.checked_add(buf.len() as u64).is_none_or(|end| end > len) {
+            return Err(format!("read at {off} runs past the partition's end"));
+        }
+        clone::ReadAt::read_at(d, start + off, buf)
+    };
+    shrinkrun::walk_plan(&mut rd, Dev::sector_size(d), len, new_len, keep)
+}
+
+/// The clusters the shrunk volume must keep free, from the mounted volume
+/// (NTFS's TotalReserved: Windows' reserved storage). Unknown fails closed.
+fn shrink_keep(vol: Option<&str>) -> Result<(win::NtfsCounts, u64), String> {
+    let v = vol.ok_or("the partition has no volume, so its reserved clusters cannot be read")?;
+    let c = win::ntfs_cluster_counts(v)?;
+    // a Windows on it must still be able to write once it boots
+    let windows = Path::new(&format!("{}\\Windows\\System32\\ntoskrnl.exe", v.trim_end_matches('\\'))).exists();
+    let keep = shrinkrun::keep_clusters(c.reserved, c.cluster, windows);
+    Ok((c, keep))
+}
+
+/// The reserve check on the live volume (its used count is live too: PreOS
+/// checks again on the quiescent map), and the keep that the plan carries.
+fn shrink_reserve_check(vol: Option<&str>, new_len: u64) -> (alloc::Check, u64) {
+    let (c, keep) = match shrink_keep(vol) {
+        Ok(x) => x,
+        Err(e) => return (alloc::Check::new("reserve", alloc::Status::Fail, tl("予約領域", "reserve"), tr!("予約済みクラスタを読めませんでした ({e})", "could not read the reserved clusters ({e})")), 0),
+    };
+    let what = tl("予約領域", "reserve");
+    let check = match shrinkrun::room_check(c.total - c.free, new_len / c.cluster, keep, c.cluster) {
+        Ok(()) => alloc::Check::new(
+            "reserve",
+            alloc::Status::Ok,
+            what,
+            tr!(
+                "縮小後も {} (NTFS の予約 {} を含む) が空きとして残ります",
+                "{} stays free after the shrink (NTFS's reserve, {}, included)",
+                mib(keep * c.cluster),
+                mib(c.reserved * c.cluster)
+            ),
+        ),
+        Err(e) => alloc::Check::new("reserve", alloc::Status::Fail, what, e),
+    };
+    (check, keep)
 }
 
 /// volsnap tracks cluster offsets: moving clusters breaks snapshots of the
@@ -9553,6 +9648,7 @@ fn preos_status() -> Result<(), String> {
     let log = mounted.as_ref().and_then(|(dir, _, _)| std::fs::read_to_string(dir.join(preos::LOG_FILE)).ok());
     let flying = preos::move_in_flight(
         mounted.as_ref().and_then(|(dir, _, _)| std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok()).as_deref(),
+        mounted.as_ref().and_then(|(dir, _, _)| preos_shrink_journal(&dir.join(preos::SHRINK_FILE))).as_deref(),
     );
     if let Some((_, d, p)) = &mounted {
         stage("unmounting the queue partition");
@@ -9624,8 +9720,9 @@ fn preos_cancel() -> Result<(), String> {
     };
     if let Ok((dir, d, p)) = mount_queue(&st) {
         let journal = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
+        let shrink = preos_shrink_journal(&dir.join(preos::SHRINK_FILE));
         unmount_queue(d, p);
-        if let Some(why) = preos::cancel_refusal(journal.as_deref()) {
+        if let Some(why) = preos::cancel_refusal(journal.as_deref(), shrink.as_deref()) {
             return Err(why.into());
         }
     }
@@ -9656,9 +9753,10 @@ fn preos_rearm() -> Result<(), String> {
     }
     let (queue, _j, result) = read_queue_dir(&dir);
     let journal = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
+    let shrink = preos_shrink_journal(&dir.join(preos::SHRINK_FILE));
     // a failed run that left a move in flight is re-armed too (--cancel refuses
     // it): its result.txt goes, so the next run's result is the one reported
-    let drop_result = match preos::rearm_plan(result.as_ref(), journal.as_deref()) {
+    let drop_result = match preos::rearm_plan(result.as_ref(), journal.as_deref(), shrink.as_deref()) {
         Ok(true) if queue.is_some() => std::fs::remove_file(dir.join(preos::RESULT_FILE))
             .map(|()| true)
             .map_err(|e| format!("{}: {e}", preos::RESULT_FILE)),
@@ -10066,6 +10164,17 @@ fn preos_unpin(dir: &Path) {
     }
 }
 
+/// shrink.txt as `move_in_flight` takes it: present but unreadable (or not
+/// UTF-8) is still a shrink in flight — only a missing file is none, so
+/// --cancel can never clean up the journal a MOVING partition needs.
+fn preos_shrink_journal(path: &Path) -> Option<String> {
+    match std::fs::read(path) {
+        Ok(b) => Some(String::from_utf8_lossy(&b).into_owned()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => Some(format!("unreadable: {e}")),
+    }
+}
+
 /// The resize ops available inside the staged WinRE-derived image: no
 /// PowerShell, and diskpart's NTFS shrink was seen to fail there with no
 /// diagnosable output — so PreOS never resizes through diskpart (#86). The
@@ -10078,6 +10187,8 @@ fn preos_unpin(dir: &Path) {
 /// WinRE steps never reach this (a queue carrying one is refused at parse).
 struct PreosOps<'a> {
     d: &'a Disk,
+    /// the queue directory: an `NtfsShrink` step keeps its journal there
+    dir: &'a Path,
 }
 
 impl alloc::Ops for PreosOps<'_> {
@@ -10114,6 +10225,56 @@ impl alloc::Ops for PreosOps<'_> {
     }
     fn winre(&mut self, _: bool, _: u32) -> Result<(), String> {
         Err("reagentc is not available in PreOS".into())
+    }
+    /// The offline shrink of a volume nothing in PreOS has open (C: included).
+    /// shrink.txt is its journal: present, the run resumes it; absent, a
+    /// partition at `new_len` already finished (the journal goes only after the
+    /// GPT write), at `from_len` is planned now — from the locked volume, so a
+    /// refusal (no room, $MFT in the way, a VSS store) writes nothing.
+    fn ntfs_shrink(&mut self, part: &guid::Guid, from_len: u64, new_len: u64) -> Result<(), String> {
+        let mut store = FileShrinkStore::new(&self.dir.join(preos::SHRINK_FILE));
+        let dev = ShrinkDev(self.d);
+        let dir = self.dir;
+        let mut progress = |done: usize, total: usize| {
+            if done == total || done.is_multiple_of(64) {
+                preos_log(dir, &format!("shrink extent {done}/{total}"));
+            }
+        };
+        if let Ok(text) = std::fs::read_to_string(&store.state) {
+            let st = shrinkrun::State::from_text(&text)?;
+            if st.part_id != *part || st.old_length != from_len || st.new_length != new_len {
+                return Err("shrink.txt belongs to another shrink than the queued step; refusing".into());
+            }
+            let plan_text = std::fs::read_to_string(&store.plan).map_err(|e| format!("{}: {e}", store.plan.display()))?;
+            let job = shrinkrun::Job::from_text(&plan_text)?;
+            let landed = st.phase == shrinkrun::Phase::Finish
+                && Dev::layout(self.d)?.find_id(part).is_some_and(|p| p.length == new_len && p.ptype == st.orig_type);
+            if !landed {
+                Dev::lock_volume(self.d, st.start, st.old_length)?;
+            }
+            preos_log(dir, &format!("shrink resumes: phase {}, {}/{} extents, finish step {}", st.phase.as_str(), st.done, job.steps.len(), st.fin));
+            let (job, plan_text, st) =
+                if st.phase == shrinkrun::Phase::Hide { shrinkrun::rehide(&dev, &mut store, st, &plan_text)? } else { (job, plan_text, st) };
+            return shrinkrun::run(&dev, &mut store, &job, &plan_text, st, None, &mut progress);
+        }
+        let l = Dev::layout(self.d)?;
+        let p = l.find_id(part).ok_or("ntfs shrink: partition gone")?.clone();
+        if p.length == new_len {
+            return Ok(());
+        }
+        if p.length != from_len {
+            return Err(format!("the partition is {} bytes, neither the queued {from_len} nor {new_len}; refusing", p.length));
+        }
+        // the reserve (Windows' reserved storage) is only known to the
+        // mounted NTFS: read it before the lock, and refuse when it cannot be
+        let vols = win::volumes()?;
+        let vol = win::find_volume(&vols, self.d.number, p.start).map(|v| v.dev.clone());
+        let (_, keep) = shrink_keep(vol.as_deref()).map_err(|e| format!("ntfs shrink: {e}"))?;
+        Dev::lock_volume(self.d, p.start, p.length)?;
+        let (sp, job) = shrink_walk_plan(self.d, p.start, p.length, new_len, keep)?;
+        preos_log(dir, &format!("shrink planned: {} extents to move below the new end, {} MiB kept free", sp.steps.len(), (keep * job.cluster) >> 20));
+        let st = shrinkrun::begin(&mut store, &l, part, &job)?;
+        shrinkrun::run(&dev, &mut store, &job, &job.to_text(), st, None, &mut progress)
     }
 }
 
@@ -10194,7 +10355,7 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path, pin: O
             }
         }
     };
-    let mut ops = PreosOps { d: &d };
+    let mut ops = PreosOps { d: &d, dir };
     preos::run(&d, &mut FilePreosJournal(&dir.join(preos::JOURNAL_FILE)), &mut ops, &j, alloc::Crash { step: None, chunks: None }, &mut on_step, &mut on_progress)
 }
 

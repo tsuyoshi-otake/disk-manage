@@ -255,6 +255,27 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     when clean + quiescent; otherwise the hide is undone (unmask, original
     type, journal removed — nothing has moved yet). `resume` re-checks the
     journal is off the target volume before locking it.
+    `walk_plan` is the one walk every shrink plans from (host run, rehide,
+    PreOS): map, consistent, quiescent, NTFS filling the partition, no VSS
+    store file (`vss_stores`: `{guid}{3808876b-...}` in System Volume
+    Information; the bare catalog is fine), `room_check` (the new size keeps
+    `keep` clusters free), then the plan. `keep` = `keep_clusters`: NTFS's
+    TotalReserved (FSCTL_GET_NTFS_VOLUME_DATA via `win::ntfs_cluster_counts`
+    — Windows' reserved storage, ~7 GB on C:; a few MiB on a data volume) +
+    `RESERVE_SLACK` 256 MiB when the volume holds
+    `\Windows\System32\ntoskrnl.exe`. Only the mounted NTFS knows it: the host reads
+    it before the lock (a `reserve` Check), PreOS before its lock (unreadable
+    fails), and the plan file's `keep=` carries it to rehide. Without it a
+    VM C: was shrunk to 0 usable bytes and Windows could write nothing
+    (Search, State Repository and scripts failed — no fs damage). `--preos` queues
+    an `alloc::Step::NtfsShrink` (pending allowed; replayed like a resize,
+    MOVING tolerated at its from_len): the host estimates from a racy live
+    read (a planner refusal fails, a read error only warns), PreOS's
+    `PreosOps::ntfs_shrink` keeps shrinkrun's journal as `shrink.txt` (+
+    `.plan`) next to the queue — present: resume (rehide in Hide); absent:
+    at new_len is done, at from_len lock + walk_plan + begin + run.
+    `move_in_flight`/`cancel_refusal`/`rearm_plan` count shrink.txt as in
+    flight.
     Mapping-pair lengths are signed to Windows: `80` reads as -128 and chkdsk
     calls the attribute corrupt, so `encode_runs` sizes lengths with a sign
     bit and `decode_runs` refuses a length with its top bit set (a PBT that
@@ -268,7 +289,7 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     SHA-256 trailer), where it may live (ESP → recovery → data → another disk, disjoint
     from every range the op writes, verified at queue time and again at PreOS start),
     `result.txt`, and the composite runner over `alloc::run` — steps may be Move,
-    done Shrink, or Extend (issue #86; `allocate --preos` shrinks the donor online
+    done Shrink, Extend, or NtfsShrink (#13, the offline shrink) (issue #86; `allocate --preos` shrinks the donor online
     on the host while reserving — the image's diskpart was seen to fail an NTFS
     shrink with no diagnosable output — and records the step done=1 in the queue;
     a queue whose shrink is still pending is refused as stale by
@@ -541,7 +562,7 @@ pwsh -File tests\shrink-vhdx-test.ps1 [-SectorSize 4096]   # ntfs-shrink: packed
 pwsh -File tests\backup-vhdx-test.ps1         # backup --compress/raw -> image-info --verify -> restore --new/--part + NTFS extend, corrupt-image refusal; disk-0 dry run only
 pwsh -File tests\backup-incr-vhdx-test.ps1    # full -> incr1 -> incr2 chain restores, mid-chain corrupt/missing refusals, wrong-partition --base refusal
 pwsh -Command "& tests\vmware\schedule-test.ps1"   # VMware (~60 min, X:\Virtual Machines\preos-test): scheduled backups — Program Files exe gate, SYSTEM task, ACL refusals, full/incr/retention, restore, remove
-pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,hiber"   # VMware PreOS (same VM); stages queue-run,crash,bootlimit,cancel,calloc,cmove,cfall,bde,bdemove,bdec,diag,hiber — every one after a change to what PreOS does at start. hiber (#99) uses fake HIBR images: the VM's firmware has no S4, so a real fast-startup shut down only runs where it has
+pwsh -Command "& tests\vmware\preos-test.ps1 -Stage payload,hiber"   # VMware PreOS (same VM); stages queue-run,crash,bootlimit,cancel,calloc,cmove,cfall,cshrink,bde,bdemove,bdec,diag,hiber — every one after a change to what PreOS does at start. hiber (#99) uses fake HIBR images: the VM's firmware has no S4, so a real fast-startup shut down only runs where it has
 pwsh -Command "& tests\vmware\boot-test.ps1 -Stage payload,clone,boot"   # ~30 min; full build: no -Stage
 ```
 The VMware test needs the Windows 11 eval ISO at `X:\Download\win11eval\` and VMware Workstation

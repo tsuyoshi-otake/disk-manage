@@ -124,6 +124,9 @@ pub struct Job {
     pub bitmap_sizes: (u64, u64, u64),
     pub steps: Vec<Step>,
     pub bad: Option<Trim>,
+    /// clusters the shrunk volume must keep free (Windows' reserved
+    /// storage): a Hide-phase replan holds the new map to it again
+    pub keep: u64,
 }
 
 pub const SIMULATED_CRASH: &str = engine::SIMULATED_CRASH;
@@ -171,6 +174,7 @@ impl Job {
             bitmap_sizes: bm.sizes,
             steps: plan.steps.clone(),
             bad: plan.bad_trim.clone(),
+            keep: 0,
         })
     }
 
@@ -197,6 +201,7 @@ impl Job {
         let _ = writeln!(s, "bitmap={}", runs_text(&self.bitmap));
         let (a, b, c) = self.bitmap_sizes;
         let _ = writeln!(s, "bitmap_sizes={a},{b},{c}");
+        let _ = writeln!(s, "keep={}", self.keep);
         for st in &self.steps {
             let dst: Vec<String> = st.dst.iter().map(|(d, n)| format!("{d}+{n}")).collect();
             let _ = writeln!(
@@ -291,6 +296,9 @@ impl Job {
             bitmap_sizes: sizes(get("bitmap_sizes")?)?,
             steps,
             bad,
+            // a plan written before keep= existed (an in-flight shrink across an
+            // upgrade) kept nothing: it must stay resumable
+            keep: if get("keep").is_ok() { num("keep")? } else { 0 },
         };
         let sane_geom = j.sector >= 512
             && j.sector.is_power_of_two()
@@ -730,38 +738,22 @@ pub fn rehide<D: Dev, S: Store>(d: &D, store: &mut S, mut st: State, plan_text: 
     let (start, len, backup) = (st.start, st.old_length, st.old_length - ss);
     // a read that fails says nothing about the volume: keep the journal
     let io_failed = std::cell::Cell::new(false);
-    let walked = (|| -> Result<Job, String> {
-        let mut rd = |off: u64, buf: &mut [u8]| -> Result<(), String> {
-            if off + buf.len() as u64 > len {
-                return Err(format!("the walk reads past the partition (byte {off})"));
+    let mut rd = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+        if off + buf.len() as u64 > len {
+            return Err(format!("the walk reads past the partition (byte {off})"));
+        }
+        let (a, e) = (off / ss * ss, (off + buf.len() as u64).div_ceil(ss) * ss);
+        let mut tmp = vec![0u8; (e - a) as usize];
+        d.read_at(start + a, &mut tmp).inspect_err(|_| io_failed.set(true))?;
+        for b in [0, backup] {
+            if (a..e).contains(&b) {
+                engine::unmask(&mut tmp[(b - a) as usize..(b - a + ss) as usize]);
             }
-            let (a, e) = (off / ss * ss, (off + buf.len() as u64).div_ceil(ss) * ss);
-            let mut tmp = vec![0u8; (e - a) as usize];
-            d.read_at(start + a, &mut tmp).inspect_err(|_| io_failed.set(true))?;
-            for b in [0, backup] {
-                if (a..e).contains(&b) {
-                    engine::unmask(&mut tmp[(b - a) as usize..(b - a + ss) as usize]);
-                }
-            }
-            buf.copy_from_slice(&tmp[(off - a) as usize..(off - a) as usize + buf.len()]);
-            Ok(())
-        };
-        let map = ntfsmap::read_map(&mut rd, ss)?;
-        // the backup boot sector the masks cover is the partition's last
-        if (map.geom.sectors + 1) * ss != len {
-            return Err(format!("the NTFS ({} sectors) does not fill the partition", map.geom.sectors));
         }
-        let bm = ntfsmap::volume_bitmap(&mut rd, &map)?;
-        if let Some(e) = ntfsmap::check(&map, &bm).first() {
-            return Err(format!("the map is inconsistent: {e}"));
-        }
-        let h = ntfsmap::health(&mut rd, &map);
-        if let Some(e) = ntfsmap::health_problems(&h, crate::preos::hiber_image).first() {
-            return Err(format!("the volume is not quiescent: {e}"));
-        }
-        let plan = crate::shrink::plan(&map, &bm, old.new_clusters)?;
-        Job::new(&map, &plan)
-    })();
+        buf.copy_from_slice(&tmp[(off - a) as usize..(off - a) as usize + buf.len()]);
+        Ok(())
+    };
+    let walked = walk_plan(&mut rd, ss, len, old.new_clusters * old.cluster, old.keep).map(|(_, job)| job);
     match walked {
         Ok(job) => {
             let text = job.to_text();
@@ -791,6 +783,112 @@ pub fn rehide<D: Dev, S: Store>(d: &D, store: &mut S, mut st: State, plan_text: 
             Err(format!("the volume no longer fits the shrink's plan ({e}); nothing had moved, so it is restored as it was and the journal removed — check it and run ntfs-shrink again"))
         }
     }
+}
+
+/// The walk every shrink plans from — the host run, rehide and PreOS: the
+/// whole map, consistent with $Bitmap, quiescent, filling the `len`-byte
+/// partition (the backup boot sector the masks cover is its last sector), no
+/// VSS store on it (volsnap tracks cluster offsets), then the plan for
+/// `new_len` bytes. `rd` reads the volume from its first byte.
+/// A reader of a volume from its first byte.
+pub type ReadFn<'a> = dyn FnMut(u64, &mut [u8]) -> Result<(), String> + 'a;
+
+/// What a volume holding Windows keeps free on top of NTFS's reserve: NTFS
+/// keeps reserved clusters from every other file, so a shrink down to the
+/// reserve leaves Windows unable to write a byte (seen on a shrunk C::
+/// Windows Search and the State Repository fail, scripts die).
+pub const RESERVE_SLACK: u64 = 256 << 20;
+
+/// The clusters a shrink must leave free: NTFS's `reserved` clusters
+/// (FSCTL_GET_NTFS_VOLUME_DATA's TotalReserved — Windows' reserved storage on
+/// a system volume, a few MiB elsewhere), plus RESERVE_SLACK when the volume
+/// holds a Windows (`windows`).
+pub fn keep_clusters(reserved: u64, cluster: u64, windows: bool) -> u64 {
+    reserved + if windows { RESERVE_SLACK.div_ceil(cluster) } else { 0 }
+}
+
+/// Err when a partition of `new_clusters` holding `used` leaves fewer than
+/// `keep` free. The shrunk NTFS gets one cluster fewer than the partition:
+/// the last one holds the backup boot sector (`shrink::plan`'s tail).
+pub fn room_check(used: u64, new_clusters: u64, keep: u64, cluster: u64) -> Result<(), String> {
+    let free = new_clusters.saturating_sub(1).saturating_sub(used);
+    if free >= keep {
+        return Ok(());
+    }
+    let mib = |c: u64| (c * cluster) >> 20;
+    Err(format!(
+        "the new size leaves {} MiB free, but {} MiB must stay free (NTFS's reserved clusters — Windows' reserved storage — plus \
+         {} MiB to write in on a Windows volume): a shrink below {} MiB fills the volume for every other file. Pick a larger size, \
+         or turn reserved storage off first (DISM /Online /Set-ReservedStorageState /State:Disabled)",
+        mib(free),
+        mib(keep),
+        RESERVE_SLACK >> 20,
+        mib(used + keep)
+    ))
+}
+
+/// Set bits of `bm` below `clusters`: the clusters in use.
+pub fn used_clusters(bm: &[u8], clusters: u64) -> u64 {
+    let full = (clusters / 8) as usize;
+    let mut n: u64 = bm[..full.min(bm.len())].iter().map(|b| b.count_ones() as u64).sum();
+    let rest = clusters % 8;
+    if rest > 0 && let Some(b) = bm.get(full) {
+        n += (b & ((1u8 << rest) - 1)).count_ones() as u64;
+    }
+    n
+}
+
+/// `keep`: the clusters the shrunk volume must leave free (`keep_clusters`).
+pub fn walk_plan(rd: &mut ReadFn<'_>, ss: u64, len: u64, new_len: u64, keep: u64) -> Result<(Plan, Job), String> {
+    let map = ntfsmap::read_map(rd, ss)?;
+    if (map.geom.sectors + 1) * ss != len {
+        return Err(format!("the NTFS ({} sectors) does not fill the partition ({len} bytes); extend it with Windows first", map.geom.sectors));
+    }
+    let bm = ntfsmap::volume_bitmap(rd, &map)?;
+    let problems = ntfsmap::check(&map, &bm);
+    if let Some(e) = problems.first() {
+        return Err(format!("the NTFS map is inconsistent ({} problems, the first: {e}); repair it with chkdsk", problems.len()));
+    }
+    let h = ntfsmap::health(rd, &map);
+    if let Some(e) = ntfsmap::health_problems(&h, crate::preos::hiber_image).first() {
+        return Err(format!("the volume is not quiescent: {e}"));
+    }
+    let n = vss_stores(&map);
+    if n > 0 {
+        return Err(format!("the volume holds {n} shadow-copy store file(s) in System Volume Information: moving clusters would break them; delete the shadow copies first"));
+    }
+    let cs = map.geom.cluster;
+    if !new_len.is_multiple_of(cs) {
+        return Err(format!("the new size must be a multiple of the cluster size ({cs} B)"));
+    }
+    room_check(used_clusters(&bm, map.geom.clusters), new_len / cs, keep, cs)?;
+    let plan = crate::shrink::plan(&map, &bm, new_len / cs)?;
+    let mut job = Job::new(&map, &plan)?;
+    job.keep = keep;
+    Ok((plan, job))
+}
+
+/// The VSS diff-area store files in `\System Volume Information`:
+/// `{<snapshot guid>}{3808876b-c176-4e48-b7ae-04046e6cc752}`. The catalog,
+/// named by the bare suffix GUID, outlives the snapshots and is not counted.
+pub fn vss_stores(map: &Map) -> usize {
+    const SUFFIX: &str = "{3808876b-c176-4e48-b7ae-04046e6cc752}";
+    let name = |n: &[u16]| String::from_utf16_lossy(n).to_ascii_lowercase();
+    let svi: Vec<u64> = map
+        .records
+        .iter()
+        .filter(|r| r.names.iter().any(|f| f.parent == 5 && name(&f.name) == "system volume information"))
+        .map(|r| r.num)
+        .collect();
+    map.records
+        .iter()
+        .filter(|r| {
+            r.names.iter().any(|f| {
+                let n = name(&f.name);
+                svi.contains(&f.parent) && n.len() == 2 * SUFFIX.len() && n.ends_with(SUFFIX) && n.starts_with('{')
+            })
+        })
+        .count()
 }
 
 /// The whole shrunk volume, walked and checked as ntfs-map would, through
@@ -962,6 +1060,37 @@ mod tests {
     use crate::ntfsmap::REC_IN_USE;
 
     #[test]
+    fn walk_plan_refuses_a_vss_store_but_not_the_catalog() {
+        use crate::ntfsmap::testvol::{TAttr, TFile, TVol};
+        use crate::ntfsmap::ROOT;
+        let data = |lcn: u64| vec![TAttr { ty: AT_DATA, name: vec![], runs: vec![(Some(lcn), 4)], split: vec![] }];
+        // files take records 24 onwards: System Volume Information is 24
+        let mut v = TVol { sector: 512, spc: 1, clusters: 2048, rec_size: 1024, mft: vec![(64, 128)], mft_split: false, bitmap_at: 40, log_at: 48, files: Vec::new() };
+        v.files = vec![
+            TFile { name: "System Volume Information".into(), parent: ROOT, attrs: vec![] },
+            TFile { name: "{3808876b-c176-4e48-b7ae-04046e6cc752}".into(), parent: 24, attrs: data(300) },
+            TFile { name: "a.bin".into(), parent: ROOT, attrs: data(1900) },
+        ];
+        let walk = |v: &TVol| {
+            let (img, _) = v.build();
+            let len = img.len() as u64;
+            let mut rd = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+                buf.copy_from_slice(&img[off as usize..off as usize + buf.len()]);
+                Ok(())
+            };
+            walk_plan(&mut rd, 512, len, 1800 * 512, 0).map(|_| ())
+        };
+        // the catalog alone outlives every snapshot: no store
+        walk(&v).unwrap();
+        let store = "{0e5a1a5c-6c0d-11ef-9d3e-000c29b0f1a2}{3808876b-c176-4e48-b7ae-04046e6cc752}";
+        v.files.push(TFile { name: store.into(), parent: 24, attrs: data(400) });
+        assert!(walk(&v).unwrap_err().contains("shadow-copy store"));
+        // the same name anywhere else is just a file
+        v.files.last_mut().unwrap().parent = ROOT;
+        walk(&v).unwrap();
+    }
+
+    #[test]
     fn splice_rewrites_the_pairs_and_moves_what_follows() {
         let runs = vec![Run { vcn: 0, lcn: Some(100), len: 4 }];
         let a = nonresident(AT_DATA, &[], 0, &runs, (2048, 2048, 2048));
@@ -1045,9 +1174,29 @@ mod tests {
                 new_runs: vec![Run { vcn: 0, lcn: Some(20), len: 2 }, Run { vcn: 2, lcn: Some(50), len: 1 }, Run { vcn: 3, lcn: Some(60), len: 2 }, Run { vcn: 5, lcn: None, len: 3 }],
             }],
             bad: Some(Trim { rec: 8, ty: AT_DATA, name: ntfsmap::bad_name(), lowest_vcn: 0, new_runs: vec![Run { vcn: 0, lcn: None, len: 99 }], end_vcn: 99, sizes: (99 * 4096, 99 * 4096, 99 * 4096) }),
+            keep: 70000,
         };
         assert_eq!(Job::from_text(&job.to_text()).unwrap(), job);
         let off = job.to_text().replace("dst", "x").replace("50+1,60+2", "50+1,60+1");
         assert!(Job::from_text(&off).is_err(), "destinations not summing to the extent");
+        let no_keep: String = job.to_text().lines().filter(|l| !l.starts_with("keep=")).map(|l| format!("{l}\n")).collect();
+        assert_eq!(Job::from_text(&no_keep).unwrap().keep, 0, "a plan from before keep= still resumes");
+    }
+
+    #[test]
+    fn reserved_storage_stays_free() {
+        assert_eq!(keep_clusters(0, 4096, false), 0, "no reserve, no slack");
+        assert_eq!(keep_clusters(1000, 4096, false), 1000, "a data volume keeps its reserve only");
+        assert_eq!(keep_clusters(1000, 4096, true), 1000 + (256 << 20) / 4096);
+        assert_eq!(keep_clusters(0, 4096, true), (256 << 20) / 4096, "a Windows volume with its reserve off");
+        assert_eq!(used_clusters(&[0xff, 0x0f, 0xff], 12), 12);
+        assert_eq!(used_clusters(&[0xff, 0xff], 10), 10, "padding bits past the end do not count");
+        assert_eq!(used_clusters(&[0x01], 0), 0);
+        // the VM's C: after the first try: 5.53 M used, 1.64 M reserved, 7.09 M left
+        let keep = keep_clusters(1_648_016, 4096, true);
+        assert!(room_check(5_534_370, 7_094_015, keep, 4096).unwrap_err().contains("reserve"));
+        assert!(room_check(5_534_370, 5_534_370 + keep + 1, keep, 4096).is_ok());
+        assert!(room_check(5_534_370, 5_534_370 + keep, keep, 4096).is_err(), "the backup boot sector takes the last cluster");
+        assert!(room_check(10, 5, 0, 4096).is_ok(), "nothing to keep: the planner decides the room");
     }
 }

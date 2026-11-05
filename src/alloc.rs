@@ -35,6 +35,10 @@ pub enum Step {
     /// reagentc /enable after the WinRE partition reached its new place, then
     /// reagentc /info must show it Enabled at the new location.
     WinreEnable { num: u32, part: Guid },
+    /// The offline NTFS shrink (shrinkrun) of `part` from `from_len` to
+    /// `new_len` bytes, start fixed: PreOS only, planned there from the
+    /// quiescent volume (issue #13).
+    NtfsShrink { num: u32, part: Guid, from_len: u64, new_len: u64 },
 }
 
 impl Step {
@@ -45,6 +49,7 @@ impl Step {
             Step::Move { .. } => "move",
             Step::Extend { .. } => "extend",
             Step::WinreEnable { .. } => "winre_enable",
+            Step::NtfsShrink { .. } => "ntfs_shrink",
         }
     }
     pub fn num(&self) -> u32 {
@@ -53,7 +58,8 @@ impl Step {
             | Step::Shrink { num, .. }
             | Step::Move { num, .. }
             | Step::Extend { num, .. }
-            | Step::WinreEnable { num, .. } => num,
+            | Step::WinreEnable { num, .. }
+            | Step::NtfsShrink { num, .. } => num,
         }
     }
     /// The partition GUID the step acts on.
@@ -63,7 +69,8 @@ impl Step {
             | Step::Shrink { part, .. }
             | Step::Move { part, .. }
             | Step::Extend { part, .. }
-            | Step::WinreEnable { part, .. } => part,
+            | Step::WinreEnable { part, .. }
+            | Step::NtfsShrink { part, .. } => part,
         }
     }
 }
@@ -509,6 +516,7 @@ pub(crate) fn step_text(s: &Step) -> String {
         }
         Step::Extend { num, part, from_len, new_len } => format!("extend:{num}:{part}:{from_len}:{new_len}"),
         Step::WinreEnable { num, part } => format!("winre_enable:{num}:{part}"),
+        Step::NtfsShrink { num, part, from_len, new_len } => format!("ntfs_shrink:{num}:{part}:{from_len}:{new_len}"),
     }
 }
 
@@ -523,6 +531,7 @@ pub(crate) fn parse_step(s: &str) -> Option<Step> {
         "winre_enable" => Some(Step::WinreEnable { num, part: g(&mut it)? }),
         "shrink" => Some(Step::Shrink { num, part: g(&mut it)?, from_len: n(&mut it)?, new_len: n(&mut it)? }),
         "extend" => Some(Step::Extend { num, part: g(&mut it)?, from_len: n(&mut it)?, new_len: n(&mut it)? }),
+        "ntfs_shrink" => Some(Step::NtfsShrink { num, part: g(&mut it)?, from_len: n(&mut it)?, new_len: n(&mut it)? }),
         "move" => Some(Step::Move {
             num,
             part: g(&mut it)?,
@@ -552,6 +561,12 @@ pub trait Ops {
     /// `false`: reagentc /disable. `true`: /enable (with the image re-registered
     /// at partition `num`'s new location) and verify it reports Enabled.
     fn winre(&mut self, enable: bool, num: u32) -> Result<(), String>;
+    /// The offline NTFS shrink, idempotent: an inner shrinkrun journal is
+    /// resumed, a partition already at `new_len` with none is done. Only the
+    /// PreOS image runs it.
+    fn ntfs_shrink(&mut self, _part: &Guid, _from_len: u64, _new_len: u64) -> Result<(), String> {
+        Err("the offline NTFS shrink runs only in PreOS".into())
+    }
 }
 
 /// JournalStore the engine sees while running one move step: every save rewrites
@@ -615,6 +630,7 @@ pub fn run<D: Dev, S: AllocStore, O: Ops>(
             Step::Shrink { part, from_len, new_len, .. }
             | Step::Extend { part, from_len, new_len, .. } => resize_step(d, ops, part, *from_len, *new_len)?,
             Step::Move { .. } => move_step(d, store, &mut j, &step, crash.chunks, i as u64 + 1, on_progress)?,
+            Step::NtfsShrink { part, from_len, new_len, .. } => ops.ntfs_shrink(part, *from_len, *new_len)?,
         }
         j.done += 1;
         j.inner = None;

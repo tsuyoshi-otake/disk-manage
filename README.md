@@ -944,6 +944,42 @@ partmove resume [--journal <file>] [--apply] [--yes]     # 中断した縮小の
   - Windows の拡張で元の大きさに戻す
   - 各段階で `chkdsk` と `ntfs-map` がクリーンで、全ファイルのハッシュが一致する
 
+### `--preos`: C: を起動時に縮める
+
+```
+partmove ntfs-shrink <disk#> <part#> --size <n> --preos [--allow-system-disk] [--apply] [--yes]
+```
+
+C: は Windows が動いている間はロックできないので、`--preos` で次の再起動時の
+PreOS (起動時実行) に縮小を予約します。予約と実行の流れは `move --preos` と同じです
+(`preos --status` / `--cancel` / `--rearm`、C: の間は既定の起動先を固定)。
+
+- 予約時 (ホスト):
+  - `ntfs-shrink` と同じ拒否 (BitLocker、NTFS 以外、シャドウ コピー) に加え、
+    休止状態の確認をします
+  - 稼働中のボリュームを読んで見積もります。`$MFT` が邪魔になるなど計画が立たない
+    ときは拒否します。読み取りが揺れて見積もれないときは警告だけです
+  - **予約済み記憶域**: Windows は C: に数 GB の予約済み記憶域を持ち、NTFS はその分を
+    ほかのファイルに使わせません。縮小後の空きが「NTFS の予約分 + 256 MiB」を下回るサイズは
+    拒否します (256 MiB は Windows の入ったボリュームのときだけ) (縮めすぎると使える空きが 0 になり、Windows が一切書き込めなくなります。
+    VMware の検証で、この確認がない版は Windows Search などが起動に失敗しました)。
+    もっと縮めたいときは先に `DISM /Online /Set-ReservedStorageState /State:Disabled`
+    で予約済み記憶域を無効にします (VMware の検証では、無効にして Windows の最小サイズより
+    4 GiB 小さく縮め、384 MiB のデータを移動して起動・ファイル・スキャンとも問題なし)。
+    Windows の入っていないボリュームは NTFS の予約分 (数 MiB) だけを残して縮められます
+- PreOS で:
+  - 予約済みクラスタ数をマウント中のボリュームから読み直し (読めなければ拒否)、
+    ボリュームをロックし、静止したボリュームを走査してから計画します。計画が
+    立たなければ何も書かずに失敗します
+  - 予約後にできたシャドウ コピー (`System Volume Information` の VSS ストア
+    ファイル) があれば拒否します。PreOS には VSS サービスがないためです
+  - 縮小のジャーナル (`shrink.txt`、計画は `shrink.txt.plan`) はキューの隣に置きます。
+    電源が切れても次の PreOS 起動で続きから実行します。縮小の途中では `--cancel` を
+    拒否します
+- 制限: 別のボリュームに差分領域を置いた C: のスナップショットが、予約後に
+  作られた場合は PreOS からは見えません。予約から再起動までの間は
+  システムの復元ポイントを作らないでください
+
 ## fsconvert (ファイルシステム変換: FAT/FAT32 ↔ NTFS)
 
 `fsconvert` は 2 方向の変換を持つ (CLI のみ、issue #82):

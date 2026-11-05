@@ -38,6 +38,9 @@ use std::fmt::Write as _;
 pub const DIR: &str = r"disk-manage\preos";
 pub const QUEUE_FILE: &str = "queue.txt";
 pub const JOURNAL_FILE: &str = "journal.txt";
+/// An `NtfsShrink` step's shrinkrun journal (its plan beside it, `.plan`):
+/// separate from journal.txt, which records the step done only once it is.
+pub const SHRINK_FILE: &str = "shrink.txt";
 pub const RESULT_FILE: &str = "result.txt";
 /// PreOS's own trail (start/resume point, progress, result) — nothing else
 /// records where an interrupted run stood; `preos --status` prints it.
@@ -630,7 +633,7 @@ impl Journal {
                     seqs.get_mut(&part).unwrap().push((Some(to), length));
                     touched.entry(part).or_default().push(i);
                 }
-                Step::Shrink { num, part, from_len, new_len } | Step::Extend { num, part, from_len, new_len } => {
+                Step::Shrink { num, part, from_len, new_len } | Step::Extend { num, part, from_len, new_len } | Step::NtfsShrink { num, part, from_len, new_len } => {
                     l.find_id(&part).ok_or_else(|| format!("queued partition #{num} is gone; refusing"))?;
                     let at = *cur.entry(part).or_insert_with(|| {
                         seqs.insert(part, vec![(None, from_len)]);
@@ -673,8 +676,13 @@ impl Journal {
             // the queue itself carries no inner journal to check it against, the
             // resume journal does (and the engine re-validates it). Anywhere
             // else, or any other type, is a change the queue did not make.
+            // an offline shrink in flight is MOVING at its full length (the
+            // GPT write that shortens it restores the type in the same write)
+            let shrinking = self.steps[self.done..]
+                .iter()
+                .any(|s| matches!(s, Step::NtfsShrink { part: q, from_len, .. } if q == part && *from_len == p.length));
             if p.ptype == guid::MOVING {
-                if !move_pre.get(part).is_some_and(|v| v.contains(&(p.start, p.length))) {
+                if !shrinking && !move_pre.get(part).is_some_and(|v| v.contains(&(p.start, p.length))) {
                     return Err(format!("partition #{} is MOVING with no pending move there; refusing", p.number));
                 }
             } else if let Some(t) = orig.get(part)
@@ -705,7 +713,7 @@ impl Journal {
                     }
                     start_of.insert(part, Some(to));
                 }
-                Step::Shrink { num, part, from_len, new_len } | Step::Extend { num, part, from_len, new_len } => {
+                Step::Shrink { num, part, from_len, new_len } | Step::Extend { num, part, from_len, new_len } | Step::NtfsShrink { num, part, from_len, new_len } => {
                     let start = start_of
                         .get(&part)
                         .copied()
@@ -769,7 +777,7 @@ pub fn write_ranges(steps: &[Step], l: &Layout) -> Vec<(u64, u64)> {
                 let lo = (*from).min(*to);
                 Some((lo, from.max(to) + length - lo))
             }
-            Step::Shrink { part, from_len, new_len, .. } | Step::Extend { part, from_len, new_len, .. } => {
+            Step::Shrink { part, from_len, new_len, .. } | Step::Extend { part, from_len, new_len, .. } | Step::NtfsShrink { part, from_len, new_len, .. } => {
                 l.find_id(part).map(|p| (p.start, (*from_len).max(*new_len)))
             }
             _ => None,
@@ -905,17 +913,19 @@ impl Outcome {
 /// Whether journal.txt (its text, if the file exists) has a move in flight: a
 /// partition then sits MOVING with masked boot sectors, and only that embedded
 /// engine journal knows where its copy stands. A journal that does not verify
-/// counts as in flight — never guess that deleting it is harmless.
-pub fn move_in_flight(journal: Option<&str>) -> bool {
-    journal.is_some_and(|t| Journal::from_signed(t).map_or(true, |j| j.inner.is_some()))
+/// counts as in flight — never guess that deleting it is harmless. `shrink`
+/// is shrink.txt, the offline shrink's own journal: while it exists the
+/// partition may sit MOVING, masked, with clusters half moved.
+pub fn move_in_flight(journal: Option<&str>, shrink: Option<&str>) -> bool {
+    shrink.is_some() || journal.is_some_and(|t| Journal::from_signed(t).map_or(true, |j| j.inner.is_some()))
 }
 
 /// `preos --cancel` removes the whole queue directory, journal included: refused
 /// while a move is in flight (that would strand the partition; spec/PreOS.tla
 /// NoOrphanMove). Re-arming and finishing the run is the way out.
-pub fn cancel_refusal(journal: Option<&str>) -> Option<&'static str> {
-    move_in_flight(journal).then_some(
-        "a queued move is half done: its partition stays hidden until the PreOS run finishes it, and \
+pub fn cancel_refusal(journal: Option<&str>, shrink: Option<&str>) -> Option<&'static str> {
+    move_in_flight(journal, shrink).then_some(
+        "a queued move or shrink is half done: its partition stays hidden until the PreOS run finishes it, and \
          cancelling would delete the journal that knows where the copy stands. `partmove preos --rearm` and \
          restart to finish it",
     )
@@ -939,10 +949,10 @@ pub fn next_boot(saved: Option<&str>) -> (u32, bool) {
 /// Ok(true) = arm after removing result.txt — a failed run that left a move in
 /// flight must be finishable, since --cancel refuses it. A boot that refused a
 /// hibernated Windows (#99) wrote no result at all, so it re-arms as None.
-pub fn rearm_plan(result: Option<&Outcome>, journal: Option<&str>) -> Result<bool, String> {
+pub fn rearm_plan(result: Option<&Outcome>, journal: Option<&str>, shrink: Option<&str>) -> Result<bool, String> {
     match result {
         None => Ok(false),
-        Some(r) if !r.ok && move_in_flight(journal) => Ok(true),
+        Some(r) if !r.ok && move_in_flight(journal, shrink) => Ok(true),
         Some(_) => Err("the queued run already wrote a result; nothing to rearm".into()),
     }
 }
@@ -1812,6 +1822,42 @@ mod tests {
     }
 
     #[test]
+    fn validate_an_offline_shrink_queue() {
+        // C [20,60) shrinks to 30 units in PreOS (#13)
+        let q = Journal::initial(0, g(0), g(9), vec![Step::NtfsShrink { num: 3, part: g(3), from_len: 40, new_len: 30 }]);
+        let back = Journal::from_signed(&q.to_signed()).unwrap();
+        assert_eq!(back.steps, q.steps);
+        let l = layout();
+        q.validate(&l).unwrap();
+        // in flight: MOVING at the full length (shrink.txt carries the rest)
+        let mut moving = l.clone();
+        moving.parts[2].ptype = guid::MOVING;
+        q.validate(&moving).unwrap();
+        // finished behind the record's back: shorter, its type back
+        let mut short = l.clone();
+        short.parts[2].length = 30;
+        q.validate(&short).unwrap();
+        // ...but MOVING at the new length is no state the shrink leaves
+        let mut odd = short.clone();
+        odd.parts[2].ptype = guid::MOVING;
+        assert!(q.validate(&odd).unwrap_err().contains("MOVING"));
+        // any other length is a disk the queue does not know
+        let mut other = l.clone();
+        other.parts[2].length = 35;
+        assert!(q.validate(&other).is_err());
+        // done: the length must be the new one
+        let mut done = q.clone();
+        done.done = 1;
+        done.validate(&short).unwrap();
+        assert!(done.validate(&l).unwrap_err().contains("before a step recorded done"));
+        // and once done, a leftover MOVING is not the shrink's any more
+        assert!(done.validate(&odd).is_err());
+        // the whole partition is its write range
+        assert_eq!(q.written_ranges(&l), vec![(20, 40)]);
+        assert!(move_in_flight(None, Some("kind=ntfs-shrink")));
+    }
+
+    #[test]
     fn iso8601_known_instants() {
         for (secs, want) in [
             (0, "1970-01-01T00:00:00Z"),
@@ -1892,21 +1938,26 @@ mod tests {
         };
         let failed = Outcome { id: g(9), ok: false, time: "t".into(), steps_done: 0, steps_total: 1, message: "x".into() };
         let ok = Outcome { ok: true, ..failed.clone() };
-        assert!(!move_in_flight(None));
-        assert!(!move_in_flight(Some(&between)));
-        assert!(move_in_flight(Some(&flying)));
+        assert!(!move_in_flight(None, None));
+        assert!(!move_in_flight(Some(&between), None));
+        assert!(move_in_flight(Some(&flying), None));
         // unverifiable = assume the worst
-        assert!(move_in_flight(Some("garbage")));
-        assert!(move_in_flight(Some(&flying.replace("done=0", "done=1"))));
-        assert!(cancel_refusal(None).is_none());
-        assert!(cancel_refusal(Some(&between)).is_none());
-        assert!(cancel_refusal(Some(&flying)).is_some());
-        assert_eq!(rearm_plan(None, Some(&flying)), Ok(false));
-        assert_eq!(rearm_plan(None, None), Ok(false));
-        assert_eq!(rearm_plan(Some(&failed), Some(&flying)), Ok(true));
-        assert!(rearm_plan(Some(&failed), Some(&between)).is_err());
-        assert!(rearm_plan(Some(&failed), None).is_err());
-        assert!(rearm_plan(Some(&ok), Some(&flying)).is_err());
+        assert!(move_in_flight(Some("garbage"), None));
+        assert!(move_in_flight(Some(&flying.replace("done=0", "done=1")), None));
+        // an offline shrink in flight keeps its own journal next to the queue
+        assert!(move_in_flight(Some(&between), Some("kind=ntfs-shrink")));
+        assert!(move_in_flight(None, Some("")));
+        assert!(cancel_refusal(Some(&between), Some("kind=ntfs-shrink")).is_some());
+        assert_eq!(rearm_plan(Some(&failed), Some(&between), Some("kind=ntfs-shrink")), Ok(true));
+        assert!(cancel_refusal(None, None).is_none());
+        assert!(cancel_refusal(Some(&between), None).is_none());
+        assert!(cancel_refusal(Some(&flying), None).is_some());
+        assert_eq!(rearm_plan(None, Some(&flying), None), Ok(false));
+        assert_eq!(rearm_plan(None, None, None), Ok(false));
+        assert_eq!(rearm_plan(Some(&failed), Some(&flying), None), Ok(true));
+        assert!(rearm_plan(Some(&failed), Some(&between), None).is_err());
+        assert!(rearm_plan(Some(&failed), None, None).is_err());
+        assert!(rearm_plan(Some(&ok), Some(&flying), None).is_err());
     }
 
     #[test]
