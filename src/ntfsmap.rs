@@ -55,6 +55,7 @@ pub const LOG_NO_CLIENT: u16 = 0xFFFF;
 /// Attribute header flags: the compression unit mask and sparse.
 pub const ATTR_COMPRESSED: u16 = 0x00FF;
 pub const ATTR_SPARSE: u16 = 0x8000;
+pub const ATTR_ENCRYPTED: u16 = 0x4000;
 /// How many problems the walk and `check` list before they stop adding more.
 pub const PROBLEM_LIMIT: usize = 50;
 
@@ -347,6 +348,11 @@ fn parse_attrs(rec: &[u8], num: u64, clusters: u64) -> Result<Vec<Attr<'_>>, Str
         let body = match a[8] {
             0 => {
                 let (vlen, voff) = (le(a, 0x10, 4).unwrap() as usize, le(a, 0x14, 2).unwrap() as usize);
+                // the value follows the 24-byte header and the name: one that
+                // overlaps either would read header bytes as the value
+                if !voff.is_multiple_of(8) || voff < 0x18 || (nlen > 0 && voff < noff + 2 * nlen) {
+                    return Err(bad(&format!("attribute 0x{ty:x}'s value offset {voff}")));
+                }
                 Body::Resident(
                     voff.checked_add(vlen)
                         .and_then(|e| a.get(voff..e))
@@ -475,6 +481,19 @@ fn attr_value(read: &mut Read<'_>, g: &Geom, a: &Attr<'_>, max: u64) -> Result<V
     }
 }
 
+/// The attribute's entire value, refused past `max` bytes: for a value read
+/// whole (an attribute list), a prefix would leave the rest unchecked.
+fn whole_value(read: &mut Read<'_>, g: &Geom, a: &Attr<'_>, max: u64) -> Result<Vec<u8>, String> {
+    let size = match &a.body {
+        Body::Resident(v) => v.len() as u64,
+        Body::NonResident { sizes, .. } => sizes.1,
+    };
+    if size > max {
+        return Err(format!("attribute 0x{:x} holds {size} bytes, more than the {max} it may", a.ty));
+    }
+    attr_value(read, g, a, max)
+}
+
 fn bit(b: &[u8], i: u64) -> bool {
     b.get((i / 8) as usize).is_some_and(|x| x >> (i % 8) & 1 == 1)
 }
@@ -511,7 +530,7 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
     }
     let (mut mft_runs, mut mft_end, mft_sizes) = (runs.clone(), *end_vcn, *sizes);
     let list0 = match a0.iter().find(|a| unnamed(a, AT_ATTRIBUTE_LIST)) {
-        Some(a) => list_entries(&attr_value(read, &geom, a, 1 << 24)?, MFT)?,
+        Some(a) => list_entries(&whole_value(read, &geom, a, 1 << 24)?, MFT)?,
         None => Vec::new(),
     };
     let mut ext: Vec<&ListEntry> = list0.iter().filter(|e| e.ty == AT_DATA && e.name.is_empty() && e.rec != MFT).collect();
@@ -556,6 +575,10 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
     let readable = init / rs;
     // $MFT:$BITMAP may be split too: its later segments sit in the extension
     // records the list names, readable now that $DATA is whole
+    // exactly one: which of two would say what is in use is a guess
+    if a0.iter().filter(|a| unnamed(a, AT_BITMAP)).count() > 1 {
+        return Err("$MFT's first record holds two $BITMAP attributes".into());
+    }
     let mft_bitmap = match a0.iter().find(|a| unnamed(a, AT_BITMAP)) {
         Some(Attr { body: Body::NonResident { lowest_vcn: 0, end_vcn, sizes, runs, .. }, .. }) => {
             let (mut bruns, mut bend) = (runs.clone(), *end_vcn);
@@ -680,7 +703,7 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
                     if r.attrs.iter().any(|k| k.ty == AT_ATTRIBUTE_LIST && k.name.is_empty()) {
                         return Err(format!("record {num} holds two attribute lists"));
                     }
-                    r.list = list_entries(&attr_value(read, &geom, &a, 1 << 24)?, num)?;
+                    r.list = list_entries(&whole_value(read, &geom, &a, 1 << 24)?, num)?;
                 }
                 let lowest = match &a.body {
                     Body::NonResident { lowest_vcn, .. } => *lowest_vcn,
@@ -816,9 +839,19 @@ pub fn root_files(map: &Map, name: &str) -> Vec<u64> {
     v
 }
 
+/// Record 5 is the root folder: in use, a directory, a base record.
+fn root_ok(map: &Map) -> bool {
+    map.records.binary_search_by_key(&ROOT, |r| r.num).is_ok_and(|i| {
+        let r = &map.records[i];
+        r.base == ROOT && r.flags & REC_DIRECTORY != 0
+    })
+}
+
 pub fn health(read: &mut Read<'_>, map: &Map) -> Health {
     let files = root_files(map, "hiberfil.sys");
     let hiberfil = match files.as_slice() {
+        // no root, no answer: "no hiberfil.sys" needs a root that lacks one
+        _ if !root_ok(map) => Some(Err("record 5 (the root folder) is not an in-use directory".into())),
         [] => None,
         // which one Windows would resume from is not ours to guess
         [_, _, ..] => Some(Err(format!("{} files in the root are named hiberfil.sys (records {files:?})", files.len()))),
@@ -899,11 +932,15 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
         }
     }
     // $Bitmap marks exactly the owned clusters
+    // (sorted by start, each cluster is filled once: many attributes mapping
+    // the same long run cost no more than one)
     let mut want = vec![0u8; bitmap.len()];
+    let mut filled = 0u64;
     for &(lcn, len, _) in &owned {
-        for c in lcn..lcn + len {
+        for c in lcn.max(filled)..lcn + len {
             want[(c / 8) as usize] |= 1 << (c % 8);
         }
+        filled = filled.max(lcn + len);
     }
     let mut c = 0u64;
     while c < clusters && p.len() < PROBLEM_LIMIT {
@@ -948,6 +985,13 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
                 p.push(format!("{what}: total allocated {total} bytes, its runs hold {real:?}"));
             }
         }
+        // one attribute has one form: a sparse first segment must not lend
+        // its holes to an ordinary continuation (the low byte is the
+        // compression format)
+        let form = |s: &Segment| s.flags & (ATTR_SPARSE | ATTR_COMPRESSED | ATTR_ENCRYPTED);
+        if let Some(s) = segs.iter().find(|s| form(s) != form(segs[0])).filter(|_| p.len() < PROBLEM_LIMIT) {
+            p.push(format!("{what}: the segment at VCN {} has flags 0x{:04x}, the first 0x{:04x}", s.lowest_vcn, s.flags, segs[0].flags));
+        }
         // only a sparse or compressed attribute has holes; $BadClus:$Bad is
         // one hole over the volume by design. Elsewhere a hole is lost data
         let holey = segs[0].flags & (ATTR_SPARSE | ATTR_COMPRESSED) != 0 || (base == BAD_CLUS && ty == AT_DATA && name_str(name) == "$Bad");
@@ -971,6 +1015,9 @@ pub fn check(map: &Map, bitmap: &[u8]) -> Vec<String> {
     }
     // attribute lists and extension records point at each other
     let by_num = |n: u64| map.records.binary_search_by_key(&n, |r| r.num).ok().map(|i| &map.records[i]);
+    if !root_ok(map) {
+        p.push("record 5 (the root folder) is not an in-use directory".into());
+    }
     for r in &map.records {
         if p.len() >= PROBLEM_LIMIT {
             break;
@@ -1706,6 +1753,41 @@ mod tests {
         let mut stale = m.clone();
         stale.records[ext].base_seq = 2;
         assert!(check(&stale, &bm).iter().any(|s| s.contains("not listed by its base record 24")), "{:?}", check(&stale, &bm));
+        // a sparse first segment does not make an ordinary continuation holey
+        let mut mixed = m.clone();
+        mixed.segments.iter_mut().filter(|s| s.base == 24 && s.lowest_vcn == 15).for_each(|s| s.flags = 0);
+        assert!(check(&mixed, &bm).iter().any(|s| s.contains("the segment at VCN 15 has flags")), "{:?}", check(&mixed, &bm));
+        // many attributes mapping one long run: still reported, and the
+        // bitmap pass fills each cluster once
+        let mut many = m.clone();
+        let one = many.segments.iter().find(|s| s.base == 24 && s.lowest_vcn == 0).unwrap().clone();
+        many.segments.extend(std::iter::repeat_n(one, 10_000));
+        assert!(check(&many, &bm).iter().any(|s| s.contains("belong to record 24")));
+        // an attribute list past the read limit is refused, not cut short
+        let big = Attr { ty: AT_ATTRIBUTE_LIST, name: Vec::new(), flags: 0, instance: 0, body: Body::NonResident { lowest_vcn: 0, end_vcn: 1, sizes: (512, (1 << 24) + 8, 0), total: None, runs: Vec::new() } };
+        let mut never = |_: u64, _: &mut [u8]| -> Result<(), String> { unreachable!() };
+        assert!(whole_value(&mut never, &m.geom, &big, 1 << 24).is_err_and(|e| e.contains("more than")));
+    }
+
+    #[test]
+    fn a_resident_value_must_follow_its_header_and_name() {
+        let rec = |value_at: Option<u16>| {
+            let mut r = vec![0u8; 1024];
+            r[0x14..0x16].copy_from_slice(&0x38u16.to_le_bytes());
+            let mut a = resident(AT_VOLUME_INFORMATION, &"n".encode_utf16().collect::<Vec<_>>(), &[0; 12]);
+            if let Some(v) = value_at {
+                a[0x14..0x16].copy_from_slice(&v.to_le_bytes());
+            }
+            let end = 0x38 + a.len();
+            r[0x38..end].copy_from_slice(&a);
+            r[end..end + 4].copy_from_slice(&AT_END.to_le_bytes());
+            r[0x18..0x1C].copy_from_slice(&((end + 8) as u32).to_le_bytes());
+            r
+        };
+        assert!(parse_attrs(&rec(None), 3, 100).is_ok());
+        for bad in [0x10, 0x18, 0x19] {
+            assert!(parse_attrs(&rec(Some(bad)), 3, 100).is_err_and(|e| e.contains("value offset")), "offset {bad:#x}");
+        }
     }
 
     #[test]
@@ -1766,6 +1848,11 @@ mod tests {
         moved.records.push(twin);
         let ht = health(&mut rd, &moved);
         assert!(matches!(ht.hiberfil, Some(Err(_))), "{:?}", ht.hiberfil);
+        // no root folder: "no hiberfil.sys" proves nothing
+        let mut rootless = m.clone();
+        rootless.records.retain(|r| r.num != ROOT && r.num != hib);
+        assert!(matches!(health(&mut rd, &rootless).hiberfil, Some(Err(_))));
+        assert!(check(&rootless, &volume_bitmap(&mut rd, &m).unwrap()).iter().any(|s| s.contains("record 5")));
         assert_eq!(h.log.as_ref().map(|l| (l.flags, l.clients, l.lsn)), Ok((LOG_CLEAN, LOG_NO_CLIENT, 2)));
         // a restart page of an LFS version this does not know fails closed
         let mut hl = h.clone();

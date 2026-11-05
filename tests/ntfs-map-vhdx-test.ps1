@@ -4,7 +4,9 @@
 #     (a non-resident $INDEX_ALLOCATION), a file in ~1000 fragments (its runs
 #     overflow the base record into extension records via an attribute list),
 #     300 hard links to one file ($FILE_NAMEs in extension records), a sparse
-#     file, a compressed file and a 2 MB alternate data stream;
+#     file, a sparse file of ~1500 islands (its $DATA split over extension
+#     records, every segment flagged sparse), a compressed file and a 2 MB
+#     alternate data stream;
 #   - `ntfs-map` exits 0: no inconsistency, nothing pending, and the clusters
 #     it finds data in are exactly the clusters Windows counts as used.
 #     It met extension records and sparse runs;
@@ -181,6 +183,18 @@ assign letter=$lf
     if ($LASTEXITCODE) { throw "fsutil sparse setflag failed" }
     $fs = [IO.File]::Open($sp, 'Open', 'ReadWrite')
     try { $fs.SetLength(256MB); $fs.Write($buf, 0, $buf.Length); $fs.Position = 200MB; $fs.Write($buf, 0, $buf.Length) } finally { $fs.Close() }
+    # ~3000 runs of mapping pairs cannot fit one record: the sparse $DATA is
+    # split into extension records, whose segments must carry its sparse flag
+    $sps = "${lt}:\sparse-split.bin"
+    [IO.File]::WriteAllBytes($sps, [byte[]]@())
+    fsutil sparse setflag $sps | Out-Null
+    if ($LASTEXITCODE) { throw "fsutil sparse setflag failed" }
+    $fs = [IO.File]::Open($sps, 'Open', 'ReadWrite')
+    try { $fs.SetLength(1500MB); foreach ($i in 0..1499) { $fs.Position = $i * 1MB; $fs.Write($buf, 0, 4096) }; $fs.Flush($true) } finally { $fs.Close() }
+    # (queryextents shows the cached writes as one hole until the lazy writer
+    # allocates them; queryrange counts the data ranges)
+    $nsps = @(fsutil sparse queryrange $sps).Count
+    if ($nsps -lt 1000) { throw "sparse-split.bin has only $nsps data ranges; its attribute would not be split" }
     $cz = "${lt}:\compressed.txt"
     [IO.File]::WriteAllText($cz, (('compressible line ' * 16) + "`n") * 40000)
     compact /c /q $cz | Out-Null
