@@ -369,7 +369,8 @@ fn parse_attrs(rec: &[u8], num: u64, clusters: u64) -> Result<Vec<Attr<'_>>, Str
                 let lowest = le(a, 0x10, 8).unwrap();
                 let highest = le(a, 0x18, 8).unwrap() as i64;
                 let moff = le(a, 0x20, 2).unwrap() as usize;
-                if moff < 0x40 || moff >= len {
+                // NTFS aligns the pairs to 8 bytes; shrink's record-room arithmetic relies on it
+                if moff < 0x40 || moff >= len || !moff.is_multiple_of(8) {
                     return Err(bad(&format!("attribute 0x{ty:x}'s mapping pairs offset {moff}")));
                 }
                 let (runs, end) = decode_runs(&a[moff..], lowest, clusters).map_err(|e| bad(&format!("attribute 0x{ty:x}: {e}")))?;
@@ -1499,7 +1500,11 @@ pub mod testvol {
             let bsize = self.clusters.div_ceil(8);
             recs[6] = Some(record(rs, 6, 6, REC_IN_USE, &[file_name(ROOT, "$Bitmap"), nonresident(AT_DATA, &[], 0, &one(bmr.0, bmr.1), (bmr.1 * cs, bsize, bsize))]));
             recs[7] = Some(record(rs, 7, 7, REC_IN_USE, &[file_name(ROOT, "$Boot"), nonresident(AT_DATA, &[], 0, &one(boot.0, boot.1), (boot.1 * cs, 8192, 8192))]));
-            for n in 8..12u64 {
+            // $BadClus:$Bad: one hole over the whole volume, as NTFS formats it
+            let bad: Vec<u16> = "$Bad".encode_utf16().collect();
+            let vsize = self.clusters * cs;
+            recs[8] = Some(record(rs, 8, 8, REC_IN_USE, &[file_name(ROOT, "$BadClus"), nonresident(AT_DATA, &bad, 0, &[Run { vcn: 0, lcn: None, len: self.clusters }], (vsize, vsize, vsize))]));
+            for n in 9..12u64 {
                 recs[n as usize] = Some(record(rs, n, n, REC_IN_USE, &[]));
             }
             // files
@@ -1687,7 +1692,7 @@ mod tests {
             let (m, bm, _) = walk(&v);
             assert_eq!(check(&m, &bm), Vec::<String>::new(), "sector {sector} spc {spc}");
             let s = summary(&m);
-            assert_eq!(s.sparse_runs, 1);
+            assert_eq!(s.sparse_runs, 2, "b's hole and $BadClus:$Bad");
             let b = m.records.iter().find(|r| r.names.iter().any(|n| name_str(&n.name) == "b")).unwrap();
             let ads = attr_segments(&m, b.num, AT_DATA, &"ads".encode_utf16().collect::<Vec<_>>());
             assert_eq!(ads.len(), 1);

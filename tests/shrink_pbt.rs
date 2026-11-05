@@ -117,7 +117,8 @@ fn bit(b: &[u8], i: u64) -> bool {
 /// be checked to preserve file contents
 fn contents(m: &Map, img: &[u8], cs: u64) -> BTreeMap<(u64, u32, Vec<u16>), Vec<u8>> {
     let mut out: BTreeMap<(u64, u32, Vec<u16>), Vec<u8>> = BTreeMap::new();
-    for s in &m.segments {
+    // $BadClus:$Bad is a hole the shrink cuts, not data
+    for s in m.segments.iter().filter(|s| s.base != BAD_CLUS) {
         let buf = out.entry((s.base, s.ty, s.name.clone())).or_default();
         for r in &s.runs {
             match r.lcn {
@@ -134,7 +135,7 @@ fn contents(m: &Map, img: &[u8], cs: u64) -> BTreeMap<(u64, u32, Vec<u16>), Vec<
 /// never fire
 fn refusal(m: &Map, bm: &[u8], new: u64) -> bool {
     let g = &m.geom;
-    if new >= g.clusters || new <= 8192u64.div_ceil(g.cluster) {
+    if new > g.clusters || new <= 8192u64.div_ceil(g.cluster) {
         return true;
     }
     if !ntfsmap::check(m, bm).is_empty() {
@@ -173,7 +174,9 @@ proptest! {
         let m = ntfsmap::read_map(&mut rd, v.sector).unwrap();
         let bm = ntfsmap::volume_bitmap(&mut rd, &m).unwrap();
         prop_assert_eq!(ntfsmap::check(&m, &bm), Vec::<String>::new(), "the generator must map clean");
-        let new = 1 + new_seed % (v.clusters - 1);
+        // up to the volume's own cluster count: a one-cluster shrink of a
+        // cluster-aligned partition
+        let new = 1 + new_seed % v.clusters;
         match shrink::plan(&m, &bm, new) {
             Err(e) => prop_assert!(refusal(&m, &bm, new), "{e}"),
             Ok(p) => {
@@ -219,6 +222,12 @@ proptest! {
                 for c in p.tail..v.clusters {
                     prop_assert!(!bit(&bm2, c), "cluster {c} past the end is still marked");
                 }
+                // the geometry and $BadClus:$Bad name the new volume
+                prop_assert_eq!(m2.geom.sectors / (cs / v.sector), p.tail);
+                let bad: Vec<u16> = "$Bad".encode_utf16().collect();
+                let b = ntfsmap::attr_segments(&m2, BAD_CLUS, AT_DATA, &bad);
+                prop_assert_eq!(b.len(), 1);
+                prop_assert_eq!((b[0].end_vcn, b[0].sizes.1), (p.tail, p.tail * cs));
                 prop_assert_eq!(contents(&m, &img, cs), contents(&m2, &img2, cs));
             }
         }

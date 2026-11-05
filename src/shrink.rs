@@ -59,6 +59,22 @@ pub struct Plan {
     /// the moves, in journal order; every step of one record is adjacent to
     /// the next
     pub steps: Vec<Step>,
+    /// $BadClus:$Bad cut to `tail`, written in the finishing phase with the
+    /// $Bitmap truncation: its hole spans the old volume and owns no
+    /// cluster, so no step touches it, yet its size must name the new one
+    pub bad_trim: Option<Trim>,
+}
+
+/// A segment's runlist and sizes cut at the new cluster count.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Trim {
+    pub rec: u64,
+    pub lowest_vcn: u64,
+    pub new_runs: Vec<Run>,
+    /// one past the last VCN: the new cluster count
+    pub end_vcn: u64,
+    /// (allocated, data, initialized) bytes
+    pub sizes: (u64, u64, u64),
 }
 
 impl Plan {
@@ -188,8 +204,12 @@ fn alloc(free: &mut Vec<(u64, u64)>, len: u64) -> Option<Vec<(u64, u64)>> {
 /// no room below, or a runlist would outgrow its record.
 pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
     let g = &map.geom;
-    if new >= g.clusters {
-        return Err(format!("a shrink to {new} clusters is not smaller than the volume ({} clusters)", g.clusters));
+    // `new` is the partition's length; the NTFS on it gets new - 1 clusters
+    // (its last sector is the backup boot sector's). A cluster-aligned
+    // partition already holds g.clusters + 1, so new == g.clusters is a
+    // one-cluster shrink
+    if new.saturating_sub(1) >= g.clusters {
+        return Err(format!("a partition of {new} clusters holds no fewer than the volume's {} clusters", g.clusters));
     }
     // the primary boot sector and the 16-sector stub $Boot describes must
     // stay inside the volume; the new backup boot sector goes in the last
@@ -224,11 +244,25 @@ pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
     // $BadClus's $Bad stream: its real runs are the bad clusters themselves —
     // a bad cluster can neither move nor host the backup boot sector
     let bad: Vec<u16> = "$Bad".encode_utf16().collect();
-    for s in map.segments.iter().filter(|s| s.base == BAD_CLUS && s.ty == AT_DATA && s.name == bad) {
+    let bad_segs: Vec<&Segment> = map.segments.iter().filter(|s| s.base == BAD_CLUS && s.ty == AT_DATA && s.name == bad).collect();
+    for s in &bad_segs {
         if s.runs.iter().any(covers_end) {
             return Err(format!("$BadClus has a bad cluster at or past the reserved cluster {tail}; bad clusters cannot move"));
         }
     }
+    // cut $Bad at `tail`; past it the stream holds only its hole
+    let bad_trim = match bad_segs.as_slice() {
+        [] => None,
+        [s] if s.lowest_vcn == 0 => {
+            let mut runs: Vec<Run> = s.runs.iter().filter(|r| r.vcn < tail).copied().collect();
+            if let Some(r) = runs.last_mut() {
+                r.len = r.len.min(tail - r.vcn);
+            }
+            let size = tail * g.cluster;
+            Some(Trim { rec: s.rec, lowest_vcn: 0, new_runs: runs, end_vcn: tail, sizes: (size, size, s.sizes.2.min(size)) })
+        }
+        _ => return Err("$BadClus:$Bad is split over several segments; v1 trims only a single one".into()),
+    };
 
     // cut every segment's runs at the two boundaries. What stays: every
     // cluster below `tail` and every sparse run (sparse or compressed data
@@ -338,7 +372,7 @@ pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
             new_runs,
         });
     }
-    Ok(Plan { new_clusters: new, tail, steps })
+    Ok(Plan { new_clusters: new, tail, steps, bad_trim })
 }
 
 /// Replay a plan on an in-memory map + bitmap — the simulation the tests use
@@ -389,6 +423,15 @@ pub fn apply(map: &mut Map, bitmap: &mut [u8], plan: &Plan, mut mv: impl FnMut(u
             r.used += after.next_multiple_of(8).saturating_sub(before.next_multiple_of(8));
         }
     }
+    if let Some(t) = &plan.bad_trim {
+        let Some(seg) = map.segments.iter_mut().find(|x| x.rec == t.rec && x.base == BAD_CLUS && x.ty == AT_DATA && x.lowest_vcn == t.lowest_vcn) else {
+            return Err(format!("record {} has no $Bad segment to trim", t.rec));
+        };
+        (seg.runs, seg.end_vcn, seg.sizes) = (t.new_runs.clone(), t.end_vcn, t.sizes);
+    }
+    // the boot sector's total sectors: the partition's, less the backup's
+    let spc = map.geom.cluster / map.geom.sector;
+    map.geom.sectors = plan.new_clusters * spc - 1;
     map.geom.clusters = plan.tail;
     let mut mft: Vec<&Segment> = map.segments.iter().filter(|s| s.base == MFT && s.ty == AT_DATA && s.name.is_empty()).collect();
     mft.sort_by_key(|s| s.lowest_vcn);
@@ -483,7 +526,8 @@ mod tests {
     /// before/after comparison
     fn contents(m: &Map, img: &[u8], cs: u64) -> BTreeMap<(u64, u32, Vec<u16>), Vec<u8>> {
         let mut out: BTreeMap<(u64, u32, Vec<u16>), Vec<u8>> = BTreeMap::new();
-        for s in &m.segments {
+        // $BadClus:$Bad is a hole the shrink cuts, not data
+        for s in m.segments.iter().filter(|s| s.base != BAD_CLUS) {
             let buf = out.entry((s.base, s.ty, s.name.clone())).or_default();
             for r in &s.runs {
                 match r.lcn {
@@ -498,8 +542,32 @@ mod tests {
     #[test]
     fn refuses_when_the_target_is_not_smaller() {
         let (m, bm) = hmap(512, base_segs(), 200);
-        assert!(plan(&m, &bm, 512).unwrap_err().contains("not smaller"));
-        assert!(plan(&m, &bm, 600).unwrap_err().contains("not smaller"));
+        // a 512-cluster volume sits on a partition of 513: 512 is a
+        // one-cluster shrink, 513 none
+        let p = plan(&m, &bm, 512).unwrap();
+        assert_eq!(p.tail, 511);
+        assert!(plan(&m, &bm, 513).unwrap_err().contains("no fewer"));
+        assert!(plan(&m, &bm, 600).unwrap_err().contains("no fewer"));
+    }
+
+    #[test]
+    fn trims_badclus_and_the_geometry() {
+        let bad: Vec<u16> = "$Bad".encode_utf16().collect();
+        let mut segs = base_segs();
+        // a hole over the volume, one bad cluster at 300
+        let mut b = seg(BAD_CLUS, AT_DATA, "$Bad", &[]);
+        b.runs = vec![Run { vcn: 0, lcn: None, len: 300 }, Run { vcn: 300, lcn: Some(300), len: 1 }, Run { vcn: 301, lcn: None, len: 211 }];
+        (b.end_vcn, b.sizes) = (512, (512 * 512, 512 * 512, 512 * 512));
+        segs.push(b);
+        let (mut m, mut bm) = hmap(512, segs, 200);
+        let p = plan(&m, &bm, 400).unwrap();
+        let t = p.bad_trim.clone().unwrap();
+        assert_eq!(t.new_runs, vec![Run { vcn: 0, lcn: None, len: 300 }, Run { vcn: 300, lcn: Some(300), len: 1 }, Run { vcn: 301, lcn: None, len: 98 }]);
+        assert_eq!((t.end_vcn, t.sizes), (399, (399 * 512, 399 * 512, 399 * 512)));
+        apply(&mut m, &mut bm, &p, |_, _, _| {}).unwrap();
+        assert_eq!((m.geom.sectors, m.geom.clusters), (399, 399));
+        assert_eq!(attr_segments(&m, BAD_CLUS, AT_DATA, &bad)[0].end_vcn, 399);
+        assert_eq!(check(&m, &bm), Vec::<String>::new());
     }
 
     #[test]
