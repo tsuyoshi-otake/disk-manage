@@ -8722,13 +8722,15 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
     if !new_len.is_multiple_of(MIB) {
         println!("{}", tl("  [!!] --size が 1 MiB 境界ではありません", "  [!!] --size is not 1 MiB aligned"));
     }
-    let moved: u64 = sp.steps.iter().map(|s| s.len).sum();
+    // the count names $MFT/$MFTMirr's moves too — their clusters move like
+    // any extent's, the boot sector's pointers just follow them
+    let moves = sp.steps.len() + sp.mirr_move.is_some() as usize + sp.mft_move.is_some() as usize;
     let line = format!(
         "plan: disk {disk} partition #{pnum} {} -> {}, {} extents ({}) to move below the new end",
         mib(p.length),
         mib(new_len),
-        sp.steps.len(),
-        mib(moved * cs)
+        moves,
+        mib(sp.moved() * cs)
     );
     println!("{line}");
     if !o.apply {
@@ -8742,7 +8744,7 @@ fn cmd_ntfs_shrink(args: &[String]) -> Result<(), String> {
     shrinkrun::run(&ShrinkDev(&d), &mut store, &job, &job.to_text(), st, o.crash_after, &mut shrink_progress())?;
     drop(d);
     eprintln!();
-    runlog::note(&[format!("shrank partition #{pnum} to {new_len} bytes ({} extents moved)", sp.steps.len())]);
+    runlog::note(&[format!("shrank partition #{pnum} to {new_len} bytes ({moves} extents moved)")]);
     println!("{}", tr!("完了: パーティションは {} ({}s)", "done: the partition is {} ({}s)", mib(new_len), t0.elapsed().as_secs()));
     Ok(())
 }
@@ -8769,7 +8771,7 @@ fn shrink_estimate(d: &Disk, start: u64, len: u64, new_len: u64) -> Result<Resul
     if !new_len.is_multiple_of(cs) {
         return Ok(Err(format!("the new size must be a multiple of the cluster size ({cs} B)")));
     }
-    Ok(shrink::plan(&map, &bm, new_len / cs).map(|p| (p.steps.len(), p.steps.iter().map(|s| s.len).sum::<u64>() * cs)))
+    Ok(shrink::plan(&map, &bm, new_len / cs).map(|p| (p.steps.len() + p.mirr_move.is_some() as usize + p.mft_move.is_some() as usize, p.moved() * cs)))
 }
 
 /// `shrinkrun::walk_plan` over the partition at `start` (raw reads, bounded by
@@ -10272,7 +10274,7 @@ impl alloc::Ops for PreosOps<'_> {
         let (_, keep) = shrink_keep(vol.as_deref()).map_err(|e| format!("ntfs shrink: {e}"))?;
         Dev::lock_volume(self.d, p.start, p.length)?;
         let (sp, job) = shrink_walk_plan(self.d, p.start, p.length, new_len, keep)?;
-        preos_log(dir, &format!("shrink planned: {} extents to move below the new end, {} MiB kept free", sp.steps.len(), (keep * job.cluster) >> 20));
+        preos_log(dir, &format!("shrink planned: {} extents to move below the new end, {} MiB kept free", sp.steps.len() + sp.mirr_move.is_some() as usize + sp.mft_move.is_some() as usize, (keep * job.cluster) >> 20));
         let st = shrinkrun::begin(&mut store, &l, part, &job)?;
         shrinkrun::run(&dev, &mut store, &job, &job.to_text(), st, None, &mut progress)
     }

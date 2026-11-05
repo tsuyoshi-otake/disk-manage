@@ -14,10 +14,12 @@
    - an MFT extent m that holds record r itself. Moving m moves r, so every
      later write of r must land at m's new place;
    - record z ($MFT's base record; records 1-3 are mirrored the same way)
-     maps m. It sits at a fixed place and has a copy in $MFTMirr that must
-     match it. v1 moves neither $MFT's first run nor $MFTMirr (Windows
-     formats put $MFTMirr at cluster 2): the planner refuses an N that would
-     need either moved, so both copies of z stay where they are;
+     maps m. m is $MFT's first run, so z lives inside it: moving m moves
+     z's home, and the boot sector's MFT LCN (bootM) must follow once z's
+     new image stands at both the old and the new place;
+   - extent w, $MFTMirr's run: its move is the mirror's. w's own record y
+     lives inside m (with a copy inside w), and the boot sector's mirror
+     LCN (bootW) follows the same way;
    - $Bitmap's record, whose data size the finish cuts to N's clusters (its
      allocation stays, so this is one record write);
    - the sector of the new backup boot sector, one past the new end. It lies
@@ -63,26 +65,35 @@ CONSTANTS MaxCrashes,
           Verify       \* TRUE: the finish re-walks the volume and will not unhide a bad one
 
 Plain == {"a", "b"}
-Ext   == Plain \cup {"m"}
+Ext   == Plain \cup {"m", "w"}
 Locs  == {"src", "dst"}
-\* A record as a function over Ext: r uses a and b, z uses m, "-" elsewhere.
-\* Every value has this one shape, so TLC can compare any two.
+\* A record as a function over Ext: r uses a and b, z uses m, w's record y
+\* uses w, "-" elsewhere. Every value has this one shape, so TLC can
+\* compare any two.
 Vals == Locs \cup {"-", "torn", "junk"}
 TORN == [e \in Ext |-> "torn"]
 JUNK == [e \in Ext |-> "junk"]
-R0 == [a |-> "src", b |-> "src", m |-> "-"]
-Z0 == [a |-> "-", b |-> "-", m |-> "src"]
+R0 == [a |-> "src", b |-> "src", m |-> "-", w |-> "-"]
+Z0 == [a |-> "-", b |-> "-", m |-> "src", w |-> "-"]
+W0 == [a |-> "-", b |-> "-", m |-> "-", w |-> "src"]
 OkR(x) == x["a"] \in Locs /\ x["b"] \in Locs
 OkZ(x) == x["m"] \in Locs
+OkW(x) == x["w"] \in Locs
 NOWAL == [ext |-> "none", img |-> JUNK]
-Orders == {o \in [1..3 -> Ext] : o[1] # o[2] /\ o[1] # o[3] /\ o[2] # o[3]}
+\* the plan's order: the file extents first, then the mirror, then $MFT's
+\* first run — the pointer moves always come last
+Orders == {<<"a", "b", "w", "m">>, <<"b", "a", "w", "m">>}
 
 VARIABLES dat,      \* [Plain -> [Locs -> {"D", "P", "X"}]]: data, half copied, junk
           recR,     \* [Locs -> records]: record r where m's source / destination holds it
-          recZ,     \* record z
-          recZm,    \* its copy in $MFTMirr
+          recZ,     \* [Locs -> record z]: where m's run holds it, read via bootM
+          recZm,    \* [Locs -> z's copy]: where w's run holds it, read via bootW
+          recW,     \* [Locs -> w's record y]: inside m
+          recWm,    \* [Locs -> y's copy]: inside w
           recB,     \* $Bitmap's record: "C" | "N" (the size its data covers) | "torn"
           bm,       \* [Ext -> [Locs -> BOOLEAN]]: $Bitmap's bits for each place
+          bootM,    \* the boot sector's MFT LCN: where z (and m's run) is read
+          bootW,    \* its $MFTMirr LCN: where w's run is read
           mask,     \* the primary boot sector is masked
           bkOld,    \* "ntfs" | "masked": the backup boot sector at the old end
           bkNew,    \* "none" | "masked" | "ntfs": the one at the new end (in b's source)
@@ -93,8 +104,8 @@ VARIABLES dat,      \* [Plain -> [Locs -> {"D", "P", "X"}]]: data, half copied, 
           pc, cur, img,                        \* process memory
           crashes
 
-recs == <<recR, recZ, recZm, recB>>
-boot == <<mask, bkOld, bkNew, bkTot, total>>
+recs == <<recR, recZ, recZm, recW, recWm, recB>>
+boot == <<mask, bkOld, bkNew, bkTot, total, bootM, bootW>>
 gpt  == <<ptType, ptLen>>
 jrnl == <<jPhase, jOrder, jDone, jWal, jWalB>>
 vars == <<dat, recs, bm, boot, gpt, jrnl, pc, cur, img, crashes>>
@@ -102,14 +113,16 @@ vars == <<dat, recs, bm, boot, gpt, jrnl, pc, cur, img, crashes>>
 TypeOK ==
     /\ dat \in [Plain -> [Locs -> {"D", "P", "X"}]]
     /\ recR \in [Locs -> [Ext -> Vals]]
-    /\ recZ \in [Ext -> Vals] /\ recZm \in [Ext -> Vals]
+    /\ recZ \in [Locs -> [Ext -> Vals]] /\ recZm \in [Locs -> [Ext -> Vals]]
+    /\ recW \in [Locs -> [Ext -> Vals]] /\ recWm \in [Locs -> [Ext -> Vals]]
     /\ recB \in {"C", "N", "torn"}
     /\ bm \in [Ext -> [Locs -> BOOLEAN]]
+    /\ bootM \in Locs /\ bootW \in Locs
     /\ mask \in BOOLEAN /\ bkOld \in {"ntfs", "masked"} /\ bkNew \in {"none", "masked", "ntfs"}
     /\ bkTot \in {"none", "C", "N"}
     /\ total \in {"C", "N"} /\ ptType \in {"orig", "moving"} /\ ptLen \in {"C", "N"}
     /\ jPhase \in {"none", "hide", "move", "finish", "removed"}
-    /\ jOrder \in Orders \cup {<<>>} /\ jDone \in 0..3
+    /\ jOrder \in Orders \cup {<<>>} /\ jDone \in 0..4
     /\ jWal \in [ext : Ext \cup {"none"}, img : [Ext -> Vals]]
     /\ jWalB \in {"none", "N"}
     /\ cur \in Ext \cup {"none"} /\ img \in [Ext -> Vals]
@@ -118,25 +131,37 @@ TypeOK ==
 Init ==
     /\ dat = [e \in Plain |-> [l \in Locs |-> IF l = "src" THEN "D" ELSE "X"]]
     /\ recR = [l \in Locs |-> IF l = "src" THEN R0 ELSE JUNK]
-    /\ recZ = Z0 /\ recZm = Z0 /\ recB = "C"
+    /\ recZ = [l \in Locs |-> IF l = "src" THEN Z0 ELSE JUNK]
+    /\ recZm = [l \in Locs |-> IF l = "src" THEN Z0 ELSE JUNK]
+    /\ recW = [l \in Locs |-> IF l = "src" THEN W0 ELSE JUNK]
+    /\ recWm = [l \in Locs |-> IF l = "src" THEN W0 ELSE JUNK]
+    /\ recB = "C"
     /\ bm = [e \in Ext |-> [l \in Locs |-> l = "src"]]
+    /\ bootM = "src" /\ bootW = "src"
     /\ mask = FALSE /\ bkOld = "ntfs" /\ bkNew = "none" /\ bkTot = "none" /\ total = "C"
     /\ ptType = "orig" /\ ptLen = "C"
     /\ jPhase = "none" /\ jOrder = <<>> /\ jDone = 0 /\ jWal = NOWAL /\ jWalB = "none"
     /\ pc = "start" /\ cur = "none" /\ img = JUNK /\ crashes = 0
 
-\* Where things are, read off the disk the way a mount would: record z says
-\* where m (and with it record r) is, record r says where a and b are.
-MLoc == IF OkZ(recZ) THEN recZ["m"] ELSE "none"
+\* Where things are, read off the disk the way a mount would: the boot
+\* sector's MFT LCN names the run z lives in; z says where m (and with it
+\* record r) is, and w's record says where w is — the mirror's own pointer
+\* must agree.
+ZNow == recZ[bootM]
+WNow == recW[bootM]
+MLoc == IF OkZ(ZNow) THEN ZNow["m"] ELSE "none"
+WLoc == IF OkW(WNow) THEN WNow["w"] ELSE "none"
 RNow == IF MLoc \in Locs THEN recR[MLoc] ELSE TORN
-Loc(e) == IF e = "m" THEN MLoc ELSE IF OkR(RNow) THEN RNow[e] ELSE "none"
+Loc(e) == IF e = "m" THEN MLoc ELSE IF e = "w" THEN WLoc
+         ELSE IF OkR(RNow) THEN RNow[e] ELSE "none"
 
 \* The volume a mount (or chkdsk) would find, if it states size t: readable,
 \* mirrored records, every run on its data, $Bitmap exactly the runs and
 \* sized for t, and at size N nothing past the end and a backup boot sector
 \* at the new end that states N too.
 Whole(t) ==
-    /\ OkZ(recZ) /\ recZm = recZ
+    /\ OkZ(ZNow) /\ recZm[bootW] = ZNow
+    /\ OkW(WNow) /\ recWm[bootW] = WNow /\ WLoc = bootW
     /\ OkR(RNow)
     /\ recB = t
     /\ \A e \in Plain : dat[e][Loc(e)] = "D"
@@ -144,11 +169,14 @@ Whole(t) ==
     /\ (t = "N") => ((\A e \in Ext : Loc(e) = "dst") /\ bkNew # "none" /\ bkTot = "N")
 
 \* The records a rerun will act on: a journaled image replaces the one on disk.
-EffZ == IF jWal.ext = "m" THEN jWal.img ELSE recZ
+EffZ == IF jWal.ext = "m" THEN jWal.img ELSE ZNow
+EffW == IF jWal.ext = "w" THEN jWal.img ELSE WNow
 EffMLoc == IF OkZ(EffZ) THEN EffZ["m"] ELSE "none"
+EffWLoc == IF OkW(EffW) THEN EffW["w"] ELSE "none"
 EffR == IF jWal.ext \in Plain THEN jWal.img
         ELSE IF EffMLoc \in Locs THEN recR[EffMLoc] ELSE TORN
-EffLoc(e) == IF e = "m" THEN EffMLoc ELSE IF OkR(EffR) THEN EffR[e] ELSE "none"
+EffLoc(e) == IF e = "m" THEN EffMLoc ELSE IF e = "w" THEN EffWLoc
+            ELSE IF OkR(EffR) THEN EffR[e] ELSE "none"
 EffB == IF jWalB = "N" THEN "N" ELSE recB
 
 -----------------------------------------------------------------------------
@@ -174,9 +202,9 @@ Retype == /\ pc = "hide" /\ ptType' = "moving"
 
 \* mask_ntfs_boot: both boot sectors, in either order; idempotent
 MaskPrimary == /\ pc = "mask" /\ ~mask /\ mask' = TRUE
-               /\ UNCHANGED <<dat, recs, bm, bkOld, bkNew, bkTot, total, gpt, jrnl, pc, cur, img, crashes>>
+               /\ UNCHANGED <<dat, recs, bm, bkOld, bkNew, bkTot, total, bootM, bootW, gpt, jrnl, pc, cur, img, crashes>>
 MaskBackup == /\ pc = "mask" /\ bkOld = "ntfs" /\ bkOld' = "masked"
-              /\ UNCHANGED <<dat, recs, bm, mask, bkNew, bkTot, total, gpt, jrnl, pc, cur, img, crashes>>
+              /\ UNCHANGED <<dat, recs, bm, mask, bkNew, bkTot, total, bootM, bootW, gpt, jrnl, pc, cur, img, crashes>>
 MaskDone == /\ pc = "mask" /\ mask /\ bkOld = "masked" /\ pc' = "hidden"
             /\ UNCHANGED <<dat, recs, bm, boot, gpt, jrnl, cur, img, crashes>>
 
@@ -184,37 +212,57 @@ HideDone == /\ pc = "hidden" /\ jPhase' = "move"
             /\ pc' = IF BackupLast THEN "next" ELSE "early"
             /\ UNCHANGED <<dat, recs, bm, boot, gpt, jOrder, jDone, jWal, jWalB, cur, img, crashes>>
 
-Pick == /\ pc = "next" /\ jDone < 3
+Pick == /\ pc = "next" /\ jDone < 4
         /\ cur' = jOrder[jDone + 1] /\ pc' = "copy0"
         /\ UNCHANGED <<dat, recs, bm, boot, gpt, jrnl, img, crashes>>
 
-MovesDone == /\ pc = "next" /\ jDone = 3
+MovesDone == /\ pc = "next" /\ jDone = 4
              /\ jPhase' = "finish" /\ pc' = "finish"
              /\ UNCHANGED <<dat, recs, bm, boot, gpt, jOrder, jDone, jWal, jWalB, cur, img, crashes>>
 
 \* copy the extent to its destination: half of it, then the rest (moving m
-\* copies record r with it)
+\* carries every record the run holds — r, z and w's own record y; moving w
+\* carries the mirror's copies)
 CopyHalf == /\ pc = "copy0"
             /\ IF cur \in Plain
-               THEN dat' = [dat EXCEPT ![cur]["dst"] = "P"] /\ recR' = recR
-               ELSE recR' = [recR EXCEPT !["dst"] = JUNK] /\ dat' = dat
+               THEN dat' = [dat EXCEPT ![cur]["dst"] = "P"]
+                    /\ UNCHANGED <<recR, recZ, recW, recZm, recWm>>
+               ELSE IF cur = "m"
+                    THEN /\ recR' = [recR EXCEPT !["dst"] = JUNK]
+                         /\ recZ' = [recZ EXCEPT !["dst"] = JUNK]
+                         /\ recW' = [recW EXCEPT !["dst"] = JUNK]
+                         /\ UNCHANGED <<dat, recZm, recWm>>
+                    ELSE /\ recZm' = [recZm EXCEPT !["dst"] = JUNK]
+                         /\ recWm' = [recWm EXCEPT !["dst"] = JUNK]
+                         /\ UNCHANGED <<dat, recR, recZ, recW>>
             /\ pc' = "copy1"
-            /\ UNCHANGED <<recZ, recZm, recB, bm, boot, gpt, jrnl, cur, img, crashes>>
+            /\ UNCHANGED <<recB, bm, boot, gpt, jrnl, cur, img, crashes>>
 CopyRest == /\ pc = "copy1"
             /\ IF cur \in Plain
-               THEN dat' = [dat EXCEPT ![cur]["dst"] = dat[cur]["src"]] /\ recR' = recR
-               ELSE recR' = [recR EXCEPT !["dst"] = recR["src"]] /\ dat' = dat
+               THEN dat' = [dat EXCEPT ![cur]["dst"] = dat[cur]["src"]]
+                    /\ UNCHANGED <<recR, recZ, recW, recZm, recWm>>
+               ELSE IF cur = "m"
+                    THEN /\ recR' = [recR EXCEPT !["dst"] = recR["src"]]
+                         /\ recZ' = [recZ EXCEPT !["dst"] = recZ["src"]]
+                         /\ recW' = [recW EXCEPT !["dst"] = recW["src"]]
+                         /\ UNCHANGED <<dat, recZm, recWm>>
+                    ELSE /\ recZm' = [recZm EXCEPT !["dst"] = recZm["src"]]
+                         /\ recWm' = [recWm EXCEPT !["dst"] = recWm["src"]]
+                         /\ UNCHANGED <<dat, recR, recZ, recW>>
             /\ pc' = "image"
-            /\ UNCHANGED <<recZ, recZm, recB, bm, boot, gpt, jrnl, cur, img, crashes>>
+            /\ UNCHANGED <<recB, bm, boot, gpt, jrnl, cur, img, crashes>>
 
 \* the extent's record with its run at the destination, built from the record
 \* as it stands (FreshImage) or as the plan read it; a torn record has no image
 Image == /\ pc = "image"
-         /\ LET base == CASE cur = "m" /\ FreshImage -> recZ
+         /\ LET base == CASE cur = "m" /\ FreshImage -> ZNow
                           [] cur = "m" -> Z0
+                          [] cur = "w" /\ FreshImage -> WNow
+                          [] cur = "w" -> W0
                           [] FreshImage -> RNow
                           [] OTHER -> R0
-            IN /\ IF cur = "m" THEN OkZ(base) ELSE OkR(base)
+            IN /\ IF cur = "m" THEN OkZ(base)
+                  ELSE IF cur = "w" THEN OkW(base) ELSE OkR(base)
                /\ img' = [base EXCEPT ![cur] = "dst"]
          /\ pc' = IF Wal THEN "wal" ELSE "write"
          /\ UNCHANGED <<dat, recs, bm, boot, gpt, jrnl, cur, crashes>>
@@ -222,35 +270,74 @@ Image == /\ pc = "image"
 WalWrite == /\ pc = "wal" /\ jWal' = [ext |-> cur, img |-> img] /\ pc' = "write"
             /\ UNCHANGED <<dat, recs, bm, boot, gpt, jPhase, jOrder, jDone, jWalB, cur, img, crashes>>
 
-\* write the record where it lives now: z at its fixed place, r inside m;
-\* the write may tear (TORN) before it lands
+\* write the record where it lives now — and everywhere it can be read
+\* from: z and y land at both their run's spots at once, so whichever spot
+\* a resume or a mount lands on, the newest image is there. The write may
+\* tear (TORN) the live copy before it lands.
 WriteTorn == /\ pc = "write"
-             /\ IF cur = "m"
-                THEN recZ' = TORN /\ recR' = recR
-                ELSE MLoc \in Locs /\ recR' = [recR EXCEPT ![MLoc] = TORN] /\ recZ' = recZ
+             /\ CASE cur = "m" -> /\ recZ' = [recZ EXCEPT ![bootM] = TORN]
+                                  /\ UNCHANGED <<recR, recW>>
+                   [] cur = "w" -> /\ recW' = [recW EXCEPT ![bootM] = TORN]
+                                   /\ UNCHANGED <<recR, recZ>>
+                   [] OTHER -> /\ MLoc \in Locs
+                              /\ recR' = [recR EXCEPT ![MLoc] = TORN]
+                              /\ UNCHANGED <<recZ, recW>>
              /\ pc' = "write1"
-             /\ UNCHANGED <<dat, recZm, recB, bm, boot, gpt, jrnl, cur, img, crashes>>
+             /\ UNCHANGED <<dat, recZm, recWm, recB, bm, boot, gpt, jrnl, cur, img, crashes>>
 WriteLand == /\ pc = "write1"
-             /\ IF cur = "m"
-                THEN recZ' = img /\ recR' = recR
-                ELSE recR' = [recR EXCEPT ![MLoc] = img] /\ recZ' = recZ
-             /\ pc' = CASE cur = "m" /\ Mirror -> "mirror" [] DoneLast -> "bitmap" [] OTHER -> "jdone"
-             /\ UNCHANGED <<dat, recZm, recB, bm, boot, gpt, jrnl, cur, img, crashes>>
+             /\ CASE cur = "m" -> /\ recZ' = [l \in Locs |-> img]
+                                  /\ UNCHANGED <<recR, recW>>
+                   [] cur = "w" -> /\ recW' = [l \in Locs |-> img]
+                                   /\ UNCHANGED <<recR, recZ>>
+                   [] OTHER -> /\ MLoc \in Locs
+                              /\ recR' = [recR EXCEPT ![MLoc] = img]
+                              /\ UNCHANGED <<recZ, recW>>
+             /\ pc' = CASE cur \in {"m", "w"} /\ Mirror -> "mirror"
+                        [] DoneLast -> "bitmap"
+                        [] OTHER -> "jdone"
+             /\ UNCHANGED <<dat, recZm, recWm, recB, bm, boot, gpt, jrnl, cur, img, crashes>>
 
-MirrorTorn == /\ pc = "mirror" /\ recZm' = TORN /\ pc' = "mirror1"
-              /\ UNCHANGED <<dat, recR, recZ, recB, bm, boot, gpt, jrnl, cur, img, crashes>>
-MirrorLand == /\ pc = "mirror1" /\ recZm' = img
+\* the mirrored copy too: z's lives inside w, y's inside w as well — both
+\* land at every spot w's run can be read from
+MirrorTorn == /\ pc = "mirror"
+              /\ IF cur = "m" THEN recZm' = [recZm EXCEPT ![bootW] = TORN] /\ recWm' = recWm
+                 ELSE recWm' = [recWm EXCEPT ![bootW] = TORN] /\ recZm' = recZm
+              /\ pc' = "mirror1"
+              /\ UNCHANGED <<dat, recR, recZ, recW, recB, bm, boot, gpt, jrnl, cur, img, crashes>>
+MirrorLand == /\ pc = "mirror1"
+              /\ IF cur = "m" THEN recZm' = [l \in Locs |-> img] /\ recWm' = recWm
+                 ELSE recWm' = [l \in Locs |-> img] /\ recZm' = recZm
               /\ pc' = IF DoneLast THEN "bitmap" ELSE "jdone"
-              /\ UNCHANGED <<dat, recR, recZ, recB, bm, boot, gpt, jrnl, cur, img, crashes>>
+              /\ UNCHANGED <<dat, recR, recZ, recW, recB, bm, boot, gpt, jrnl, cur, img, crashes>>
 
-\* $Bitmap: set the destination's bits, clear the source's, in either order
-BmSet == /\ pc = "bitmap" /\ ~bm[cur]["dst"] /\ bm' = [bm EXCEPT ![cur]["dst"] = TRUE]
+\* $Bitmap for a plain extent: set the destination's bits, clear the
+\* source's, in either order
+BmSet == /\ pc = "bitmap" /\ cur \in Plain /\ ~bm[cur]["dst"]
+         /\ bm' = [bm EXCEPT ![cur]["dst"] = TRUE]
          /\ UNCHANGED <<dat, recs, boot, gpt, jrnl, pc, cur, img, crashes>>
-BmClear == /\ pc = "bitmap" /\ bm[cur]["src"] /\ bm' = [bm EXCEPT ![cur]["src"] = FALSE]
+BmClear == /\ pc = "bitmap" /\ cur \in Plain /\ bm[cur]["src"]
+           /\ bm' = [bm EXCEPT ![cur]["src"] = FALSE]
            /\ UNCHANGED <<dat, recs, boot, gpt, jrnl, pc, cur, img, crashes>>
-BmDone == /\ pc = "bitmap" /\ bm[cur]["dst"] /\ ~bm[cur]["src"]
+BmDone == /\ pc = "bitmap" /\ cur \in Plain /\ bm[cur]["dst"] /\ ~bm[cur]["src"]
           /\ pc' = IF DoneLast THEN "jdone" ELSE "next"
           /\ UNCHANGED <<dat, recs, bm, boot, gpt, jrnl, cur, img, crashes>>
+
+\* a pointer move ends its bitmap work around the flip: destination marked,
+\* the boot sector's pointer follows, the source freed — every write is
+\* idempotent, so a rerun lands the same state wherever the crash hit
+PmSet == /\ pc = "bitmap" /\ cur \in {"m", "w"}
+         /\ bm' = [bm EXCEPT ![cur]["dst"] = TRUE]
+         /\ pc' = "flip"
+         /\ UNCHANGED <<dat, recs, boot, gpt, jrnl, cur, img, crashes>>
+Flip == /\ pc = "flip"
+        /\ IF cur = "m" THEN bootM' = "dst" /\ bootW' = bootW
+           ELSE bootW' = "dst" /\ bootM' = bootM
+        /\ pc' = "pmclear"
+        /\ UNCHANGED <<dat, recs, bm, mask, bkOld, bkNew, bkTot, total, gpt, jrnl, cur, img, crashes>>
+PmClear == /\ pc = "pmclear"
+           /\ bm' = [bm EXCEPT ![cur]["src"] = FALSE]
+           /\ pc' = IF DoneLast THEN "jdone" ELSE "next"
+           /\ UNCHANGED <<dat, recs, boot, gpt, jrnl, cur, img, crashes>>
 
 JDone == /\ pc = "jdone" /\ jDone' = jDone + 1 /\ jWal' = NOWAL
          /\ pc' = IF DoneLast THEN "next" ELSE "bitmap"
@@ -270,15 +357,15 @@ TruncImage == /\ pc = "trunc"
               /\ pc' = "trunc1"
               /\ UNCHANGED <<dat, recs, bm, boot, gpt, jPhase, jOrder, jDone, jWal, cur, img, crashes>>
 TruncTorn == /\ pc = "trunc1" /\ recB' = "torn" /\ pc' = "trunc2"
-             /\ UNCHANGED <<dat, recR, recZ, recZm, bm, boot, gpt, jrnl, cur, img, crashes>>
+             /\ UNCHANGED <<dat, recR, recZ, recZm, recW, recWm, bm, boot, gpt, jrnl, cur, img, crashes>>
 TruncLand == /\ pc = "trunc2" /\ recB' = "N"
              /\ pc' = IF TotalFirst THEN "total" ELSE "newbackup"
-             /\ UNCHANGED <<dat, recR, recZ, recZm, bm, boot, gpt, jrnl, cur, img, crashes>>
+             /\ UNCHANGED <<dat, recR, recZ, recZm, recW, recWm, bm, boot, gpt, jrnl, cur, img, crashes>>
 
 \* the primary boot sector states the new size (still masked)
 SetTotal == /\ pc = "total" /\ total' = "N"
             /\ pc' = IF TotalFirst THEN "newbackup" ELSE "verify"
-            /\ UNCHANGED <<dat, recs, bm, mask, bkOld, bkNew, bkTot, gpt, jrnl, cur, img, crashes>>
+            /\ UNCHANGED <<dat, recs, bm, mask, bkOld, bkNew, bkTot, bootM, bootW, gpt, jrnl, cur, img, crashes>>
 
 \* the new backup boot sector, one past the new end (a sector of b's source),
 \* written as a copy of the primary: masked, and stating the primary's size
@@ -287,7 +374,7 @@ NewBackup == /\ pc \in {"newbackup", "early"}
              /\ bkTot' = total
              /\ dat' = [dat EXCEPT !["b"]["src"] = "X"]
              /\ pc' = CASE pc = "early" -> "next" [] TotalFirst -> "verify" [] OTHER -> "total"
-             /\ UNCHANGED <<recs, bm, mask, bkOld, total, gpt, jrnl, cur, img, crashes>>
+             /\ UNCHANGED <<recs, bm, mask, bkOld, total, bootM, bootW, gpt, jrnl, cur, img, crashes>>
 
 \* the self-check: re-walk the whole volume at the new size; a bad one stays
 \* hidden with its journal, for a human to look at
@@ -296,9 +383,9 @@ VerifyStep == /\ pc = "verify"
               /\ UNCHANGED <<dat, recs, bm, boot, gpt, jrnl, cur, img, crashes>>
 
 UnmaskBackup == /\ pc = "unmask" /\ bkNew' = "ntfs" /\ pc' = "unmask1"
-                /\ UNCHANGED <<dat, recs, bm, mask, bkOld, bkTot, total, gpt, jrnl, cur, img, crashes>>
+                /\ UNCHANGED <<dat, recs, bm, mask, bkOld, bkTot, total, bootM, bootW, gpt, jrnl, cur, img, crashes>>
 UnmaskPrimary == /\ pc = "unmask1" /\ mask' = FALSE /\ pc' = "settable"
-                 /\ UNCHANGED <<dat, recs, bm, bkOld, bkNew, bkTot, total, gpt, jrnl, cur, img, crashes>>
+                 /\ UNCHANGED <<dat, recs, bm, bkOld, bkNew, bkTot, total, bootM, bootW, gpt, jrnl, cur, img, crashes>>
 
 \* one IOCTL_DISK_SET_DRIVE_LAYOUT_EX: the new length and the type together
 SetTable == /\ pc = "settable" /\ ptLen' = "N" /\ ptType' = "orig" /\ pc' = "cleanup"
@@ -313,7 +400,8 @@ Crash == /\ pc \notin {"start", "done", "failed"} /\ crashes < MaxCrashes
 
 Step == Begin \/ Resume \/ Retype \/ MaskPrimary \/ MaskBackup \/ MaskDone \/ HideDone
         \/ Pick \/ MovesDone \/ CopyHalf \/ CopyRest \/ Image \/ WalWrite \/ WriteTorn
-        \/ WriteLand \/ MirrorTorn \/ MirrorLand \/ BmSet \/ BmClear \/ BmDone \/ JDone
+        \/ WriteLand \/ MirrorTorn \/ MirrorLand \/ BmSet \/ BmClear \/ BmDone
+        \/ PmSet \/ Flip \/ PmClear \/ JDone
         \/ FinishEnter \/ TruncImage \/ TruncTorn \/ TruncLand \/ SetTotal \/ NewBackup
         \/ VerifyStep \/ UnmaskBackup \/ UnmaskPrimary \/ SetTable \/ RemoveJournal
 
@@ -326,7 +414,7 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Step)
 
 \* Every record a rerun acts on is readable, and every file's data is where
 \* those records say it is.
-NoLoss == /\ OkZ(EffZ) /\ OkR(EffR) /\ EffB # "torn"
+NoLoss == /\ OkZ(EffZ) /\ OkW(EffW) /\ OkR(EffR) /\ EffB # "torn"
           /\ \A e \in Plain : dat[e][EffR[e]] = "D"
 
 \* An extent the journal calls done is wholly at its destination: data,

@@ -1283,6 +1283,8 @@ pub mod testvol {
         pub rec_size: u64,
         pub mft: Vec<(u64, u64)>,
         pub mft_split: bool,
+        /// $MFTMirr's home; `None` puts it right behind the boot area
+        pub mirr_at: Option<u64>,
         pub bitmap_at: u64,
         pub log_at: u64,
         pub files: Vec<TFile>,
@@ -1436,7 +1438,7 @@ pub mod testvol {
             let bm = self.clusters.div_ceil(8).div_ceil(cs);
             let mut v = vec![(0, boot)];
             v.extend(self.mft.iter().copied());
-            v.push((boot, mirr));
+            v.push((self.mirr_at.unwrap_or(boot), mirr));
             v.push((self.log_at, 8192u64.div_ceil(cs)));
             v.push((self.bitmap_at, bm));
             v
@@ -1691,6 +1693,30 @@ pub mod testvol {
         } else {
             log_slot
         };
+        // now and then the mirror or $MFT itself sits at the top of the
+        // volume, so a shrink must move them; the low slots they leave join
+        // the free space
+        let mirr_at = if free[0].1 >= mirr + 8 && rnd(&mut s, 100) < 12 {
+            let at = free[0].0 + free[0].1 - mirr;
+            free[0].1 -= mirr;
+            free.push((boot, mirr));
+            Some(at)
+        } else {
+            None
+        };
+        let mft = if free[0].1 >= mft_len + 8 && rnd(&mut s, 100) < 12 {
+            let at = free[0].0 + free[0].1 - mft_len;
+            free[0].1 -= mft_len;
+            free.push((mft_at, mft0));
+            if frag {
+                free.push((mft1_at, mft_len - mft0));
+                vec![(at, mft0), (at + mft0, mft_len - mft0)]
+            } else {
+                vec![(at, mft_len)]
+            }
+        } else {
+            mft
+        };
         let mut files = Vec::new();
         for fi in 0..1 + rnd(&mut s, 5) {
             let mut attrs = Vec::new();
@@ -1722,7 +1748,7 @@ pub mod testvol {
             }
             files.push(TFile { name: format!("f{fi}"), parent: ROOT, attrs });
         }
-        TVol { sector, spc, clusters, rec_size: 1024, mft, mft_split: frag, bitmap_at, log_at, files }
+        TVol { sector, spc, clusters, rec_size: 1024, mft, mft_split: frag, mirr_at, bitmap_at, log_at, files }
     }
 
     /// Every attribute's bytes through its runs (sparse as zeros), by (base,
@@ -1775,6 +1801,7 @@ mod tests {
             rec_size: 1024,
             mft: vec![(64, (64 * 1024u64).div_ceil(sector * spc))],
             mft_split: false,
+            mirr_at: None,
             bitmap_at: 40,
             log_at: 48,
             files: Vec::new(),

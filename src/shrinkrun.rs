@@ -14,9 +14,11 @@
 //!    and set the GPT length and type in one table update.
 //!
 //! The plan is pinned in an immutable plan file whose SHA-256 the small,
-//! often-rewritten state file names. v1 never moves $MFT's own data, so
-//! every record stays where the plan file says: a torn record is rewritten
-//! from the WAL before anything reads it.
+//! often-rewritten state file names. $MFT's own runs — its first run and
+//! $MFTMirr — move only as the last, dedicated steps of the plan: a record
+//! image is written to every spot a reader could land on before the boot
+//! sector's pointer flips, and a torn record is rewritten from the WAL
+//! before anything reads it.
 //!
 //! Win32-free: tests/shrinkrun_pbt.rs runs it against an in-memory disk with
 //! power cuts injected at every write.
@@ -24,7 +26,7 @@
 use crate::engine::{self, Layout, MASKS, NTFS_OEM};
 use crate::guid::{self, Guid};
 use crate::ntfsmap::{self, Map, Run, AT_DATA, BITMAP, MFT, MFT_MIRR};
-use crate::shrink::{Plan, Step, Trim};
+use crate::shrink::{BootMove, Plan, Step, Trim};
 use std::fmt::Write as _;
 
 /// The raw disk the engine writes through.
@@ -114,7 +116,8 @@ pub struct Job {
     pub rec_size: u64,
     pub new_clusters: u64,
     pub tail: u64,
-    /// $MFT's data runs: v1 never moves them, so every record stays put
+    /// $MFT's data runs at plan time; steps and the pointer move may
+    /// relocate them, so `mft_runs_at(done)` tracks where records live
     pub mft: Vec<Run>,
     /// $MFTMirr's data runs, and how many records it copies
     pub mirr: Vec<Run>,
@@ -123,6 +126,10 @@ pub struct Job {
     pub bitmap: Vec<Run>,
     pub bitmap_sizes: (u64, u64, u64),
     pub steps: Vec<Step>,
+    /// $MFTMirr's whole-run move, journaled after `steps`
+    pub mirr_move: Option<BootMove>,
+    /// $MFT's first run's move, journaled last
+    pub mft_move: Option<BootMove>,
     pub bad: Option<Trim>,
     /// clusters the shrunk volume must keep free (Windows' reserved
     /// storage): a Hide-phase replan holds the new map to it again
@@ -142,10 +149,6 @@ impl Job {
         if g.sector > g.cluster || !(g.rec_size.is_multiple_of(g.sector) || g.sector.is_multiple_of(g.rec_size)) || !g.cluster.is_multiple_of(g.sector) {
             return Err(format!("sector {}, cluster {}, record {}: unsupported geometry", g.sector, g.cluster, g.rec_size));
         }
-        // record positions are what the WAL replays to: they must not move
-        if let Some(s) = plan.steps.iter().find(|s| s.base == MFT && s.ty == AT_DATA && s.name.is_empty()) {
-            return Err(format!("the plan moves $MFT's own data (clusters {}..{}); v1 never does", s.lcn, s.lcn + s.len));
-        }
         if map.mft_runs.iter().any(|r| r.lcn.is_none()) {
             return Err("$MFT's runs have a hole".into());
         }
@@ -161,6 +164,9 @@ impl Job {
         if mirr_records == 0 || mirr.runs.iter().any(|r| r.lcn.is_none()) {
             return Err("$MFTMirr holds no record".into());
         }
+        if plan.mirr_move.is_some() && mirr.runs.len() != 1 {
+            return Err("the plan moves a multi-run $MFTMirr".into());
+        }
         Ok(Job {
             sector: g.sector,
             cluster: g.cluster,
@@ -173,18 +179,50 @@ impl Job {
             bitmap: bm.runs.clone(),
             bitmap_sizes: bm.sizes,
             steps: plan.steps.clone(),
+            mirr_move: plan.mirr_move.clone(),
+            mft_move: plan.mft_move.clone(),
             bad: plan.bad_trim.clone(),
             keep: 0,
         })
+    }
+
+    /// The moves' share of the journal's `done` counter: mirror, then $MFT.
+    pub fn total(&self) -> usize {
+        self.steps.len() + self.mirr_move.is_some() as usize + self.mft_move.is_some() as usize
+    }
+
+    /// $MFT's $DATA runs once `done` steps have run: every done step on it
+    /// splices its new runlist in, and the pointer move's is last.
+    fn mft_runs_at(&self, done: usize) -> Vec<Run> {
+        if let Some(m) = self.mft_move.as_ref().filter(|_| done >= self.total()) {
+            return m.new_runs.clone();
+        }
+        let mut runs = self.mft.clone();
+        for s in self.steps[..done.min(self.steps.len())].iter().filter(|s| s.base == MFT && s.ty == AT_DATA && s.name.is_empty()) {
+            let span: u64 = s.new_runs.iter().map(|r| r.len).sum();
+            runs.retain(|r| r.vcn + r.len <= s.lowest_vcn || r.vcn >= s.lowest_vcn + span);
+            let at = runs.iter().position(|r| r.vcn >= s.lowest_vcn + span).unwrap_or(runs.len());
+            runs.splice(at..at, s.new_runs.iter().copied());
+        }
+        runs
+    }
+
+    /// $MFTMirr's runs once `done` steps have run.
+    fn mirr_runs_at(&self, done: usize) -> &[Run] {
+        match &self.mirr_move {
+            Some(m) if done > self.steps.len() => &m.new_runs,
+            _ => &self.mirr,
+        }
     }
 
     pub fn new_length(&self) -> u64 {
         self.new_clusters * self.cluster
     }
 
-    /// $Bitmap's runs once `done` steps have run.
+    /// $Bitmap's runs once `done` steps have run (the pointer moves do not
+    /// touch it, so `done` may run past `steps`).
     fn bitmap_runs(&self, done: usize) -> &[Run] {
-        self.steps[..done].iter().rev().find(|s| s.base == BITMAP && s.ty == AT_DATA && s.name.is_empty()).map_or(&self.bitmap, |s| &s.new_runs)
+        self.steps[..done.min(self.steps.len())].iter().rev().find(|s| s.base == BITMAP && s.ty == AT_DATA && s.name.is_empty()).map_or(&self.bitmap, |s| &s.new_runs)
     }
 
     pub fn to_text(&self) -> String {
@@ -202,6 +240,12 @@ impl Job {
         let (a, b, c) = self.bitmap_sizes;
         let _ = writeln!(s, "bitmap_sizes={a},{b},{c}");
         let _ = writeln!(s, "keep={}", self.keep);
+        for (k, m) in [("mirrmove", &self.mirr_move), ("mftmove", &self.mft_move)] {
+            if let Some(m) = m {
+                let dst: Vec<String> = m.dst.iter().map(|(d, n)| format!("{d}+{n}")).collect();
+                let _ = writeln!(s, "{k}={};{}", dst.join(","), runs_text(&m.new_runs));
+            }
+        }
         for st in &self.steps {
             let dst: Vec<String> = st.dst.iter().map(|(d, n)| format!("{d}+{n}")).collect();
             let _ = writeln!(
@@ -242,6 +286,16 @@ impl Job {
         };
         let mut steps = Vec::new();
         let mut bad = None;
+        let mut moves: Vec<(String, BootMove)> = Vec::new();
+        let dst_runs = |v: &str| -> Result<BootMove, String> {
+            let (d, r) = v.split_once(';').ok_or(format!("plan file: bad move {v}"))?;
+            let mut dst = Vec::new();
+            for p in d.split(',').filter(|x| !x.is_empty()) {
+                let (a, b) = p.split_once('+').ok_or(format!("plan file: bad move {v}"))?;
+                dst.push((a.parse().map_err(|_| format!("plan file: bad move {v}"))?, b.parse().map_err(|_| format!("plan file: bad move {v}"))?));
+            }
+            Ok(BootMove { dst, new_runs: parse_runs(r)? })
+        };
         for l in text.lines() {
             if let Some(v) = l.strip_prefix("step=") {
                 let f: Vec<&str> = v.split(';').collect();
@@ -266,6 +320,8 @@ impl Job {
                     dst,
                     new_runs: parse_runs(f[9])?,
                 });
+            } else if let Some(v) = l.strip_prefix("mirrmove=").or_else(|| l.strip_prefix("mftmove=")) {
+                moves.push((l.split('=').next().unwrap().to_string(), dst_runs(v)?));
             } else if let Some(v) = l.strip_prefix("bad=") {
                 let f: Vec<&str> = v.split(';').collect();
                 if f.len() != 7 {
@@ -295,6 +351,8 @@ impl Job {
             bitmap: parse_runs(get("bitmap")?)?,
             bitmap_sizes: sizes(get("bitmap_sizes")?)?,
             steps,
+            mirr_move: moves.iter().find(|(k, _)| k == "mirrmove").map(|(_, m)| m.clone()),
+            mft_move: moves.iter().find(|(k, _)| k == "mftmove").map(|(_, m)| m.clone()),
             bad,
             // a plan written before keep= existed (an in-flight shrink across an
             // upgrade) kept nothing: it must stay resumable
@@ -311,7 +369,39 @@ impl Job {
         let sane_steps = j.steps.iter().all(|s| {
             s.len > 0 && s.dst.iter().map(|d| d.1).sum::<u64>() == s.len && s.dst.iter().all(|&(d, n)| n > 0 && d + n <= j.tail) && s.lcn + s.len > j.tail && !s.new_runs.is_empty()
         });
-        if !sane_geom || !sane_steps || j.mft.is_empty() || j.mirr.is_empty() || j.mirr_records == 0 {
+        // a pointer move: its destinations cover the source run below
+        // `tail` and its new runlist is a hole-free tiling whose first run
+        // starts where the first destination landed
+        let sane_move = |m: &Option<BootMove>, dst_span: u64, runs_span: u64| -> bool {
+            match m {
+                None => true,
+                Some(m) => {
+                    let tiling = !m.new_runs.is_empty()
+                        && m.new_runs[0].vcn == 0
+                        && m.new_runs.windows(2).all(|w| w[0].vcn + w[0].len == w[1].vcn)
+                        && m.new_runs.iter().all(|r| r.lcn.is_some())
+                        && m.new_runs.iter().map(|r| r.len).sum::<u64>() == runs_span;
+                    !m.dst.is_empty()
+                        && m.dst.iter().all(|&(d, n)| n > 0 && d + n <= j.tail)
+                        && m.dst.iter().map(|d| d.1).sum::<u64>() == dst_span
+                        && m.new_runs[0].lcn == Some(m.dst[0].0)
+                        && tiling
+                }
+            }
+        };
+        let mirr_span = j.mirr.iter().map(|r| r.len).sum::<u64>();
+        let mft_span = j.mft.iter().map(|r| r.len).sum::<u64>();
+        let no_holes = j.mft.iter().chain(&j.mirr).all(|r| r.lcn.is_some());
+        if !sane_geom
+            || !sane_steps
+            || j.mft.is_empty()
+            || j.mirr.is_empty()
+            || j.mirr_records == 0
+            || !no_holes
+            || moves.len() != j.mirr_move.is_some() as usize + j.mft_move.is_some() as usize
+            || !sane_move(&j.mirr_move, mirr_span, mirr_span)
+            || !sane_move(&j.mft_move, j.mft.first().map_or(0, |r| r.len), mft_span)
+        {
             return Err("plan file values out of range".into());
         }
         Ok(j)
@@ -430,7 +520,7 @@ pub fn run<D: Dev, S: Store>(d: &D, store: &mut S, job: &Job, plan_text: &str, m
     if d.sector_size() != job.sector {
         return Err(format!("the disk has {}-byte sectors, the plan {}", d.sector_size(), job.sector));
     }
-    if st.done > job.steps.len() {
+    if st.done > job.total() {
         return Err("journal's done is past the plan's steps".into());
     }
     let l = d.layout()?;
@@ -476,10 +566,18 @@ pub fn run<D: Dev, S: Store>(d: &D, store: &mut S, job: &Job, plan_text: &str, m
     }
 
     if st.phase == Phase::Move {
+        let total = job.total();
         let mut n = 0u64;
-        while st.done < job.steps.len() {
-            step(d, store, job, &mut st)?;
-            progress(st.done, job.steps.len());
+        while st.done < total {
+            if st.done < job.steps.len() {
+                step(d, store, job, &mut st)?;
+            } else if let Some(m) = job.mirr_move.clone().filter(|_| st.done == job.steps.len()) {
+                boot_move(d, store, job, &mut st, &PointerMove { m: &m, rec: MFT_MIRR, src: job.mirr[0].lcn.unwrap(), boot_off: 0x38 })?;
+            } else {
+                let m = job.mft_move.clone().ok_or("journal's done does not fit the plan's moves")?;
+                boot_move(d, store, job, &mut st, &PointerMove { m: &m, rec: MFT, src: job.mft[0].lcn.unwrap(), boot_off: 0x30 })?;
+            }
+            progress(st.done, total);
             n += 1;
             if crash_after == Some(n) {
                 return Err(SIMULATED_CRASH.into());
@@ -584,10 +682,60 @@ fn step<D: Dev, S: Store>(d: &D, store: &mut S, job: &Job, st: &mut State) -> Re
     store.save(st)
 }
 
+/// One pointer move's work items: the plan's move plus the record whose
+/// runlist it writes and the boot-sector field the run's new home takes.
+struct PointerMove<'a> {
+    m: &'a BootMove,
+    rec: u64,
+    src: u64,
+    boot_off: usize,
+}
+
+/// A pointer move, in the step's order plus the boot-sector write: copy the
+/// whole run, rebuild its record at every place it can be read from, mark
+/// the destination in $Bitmap, flip the boot sector's pointer, free the
+/// source — then journal done. Reading `rec` mid-move still reaches the
+/// newest image: it went to the old spot, the new spot and the mirror's.
+fn boot_move<D: Dev, S: Store>(d: &D, store: &mut S, job: &Job, st: &mut State, pm: &PointerMove) -> Result<(), String> {
+    let PointerMove { m, rec, src, boot_off } = *pm;
+    let cs = job.cluster;
+    let mut off = 0u64;
+    let mut buf = vec![0u8; COPY_CHUNK.max(cs) as usize];
+    for &(dst, n) in &m.dst {
+        let (mut from, mut to, mut left) = ((src + off) * cs, dst * cs, n * cs);
+        while left > 0 {
+            let k = left.min(buf.len() as u64);
+            let b = &mut buf[..k as usize];
+            d.read_at(st.start + from, b)?;
+            d.write_at(st.start + to, b)?;
+            (from, to, left) = (from + k, to + k, left - k);
+        }
+        off += n;
+    }
+    d.flush()?;
+    write_record(d, store, job, st, rec, |r| splice(r, AT_DATA, &[], 0, &m.new_runs, None))?;
+    let runs = job.bitmap_runs(st.done).to_vec();
+    for &(dst, n) in &m.dst {
+        set_bits(d, job, st.start, &runs, dst, n, true)?;
+    }
+    d.flush()?;
+    // the flip: the primary stays masked until the finish phase, so a torn
+    // write here is replayed, never mounted
+    let mut b = vec![0u8; job.sector as usize];
+    d.read_at(st.start, &mut b)?;
+    b[boot_off..boot_off + 8].copy_from_slice(&m.new_runs[0].lcn.unwrap().to_le_bytes());
+    d.write_at(st.start, &b)?;
+    set_bits(d, job, st.start, &runs, src, off, false)?;
+    d.flush()?;
+    st.done += 1;
+    st.wal = None;
+    store.save(st)
+}
+
 /// Rebuild record `rec` from its current contents with `edit`, journal the
 /// image, then write it (and its mirror copy).
 fn write_record<D: Dev, S: Store>(d: &D, store: &mut S, job: &Job, st: &mut State, rec: u64, edit: impl FnOnce(&mut Vec<u8>) -> Result<(), String>) -> Result<(), String> {
-    let mut r = get_record(d, job, st.start, rec)?;
+    let mut r = get_record(d, job, st, rec)?;
     if !ntfsmap::fixup(&mut r, b"FILE").map_err(|e| format!("record {rec}: {e}"))? {
         return Err(format!("record {rec} is not a FILE record"));
     }
@@ -648,27 +796,41 @@ fn write_bytes<D: Dev>(d: &D, ss: u64, off: u64, data: &[u8]) -> Result<(), Stri
     d.write_at(lo, &b)
 }
 
-fn get_record<D: Dev>(d: &D, job: &Job, start: u64, rec: u64) -> Result<Vec<u8>, String> {
+/// Record `rec`'s image, read where `done` steps leave it.
+fn get_record<D: Dev>(d: &D, job: &Job, st: &State, rec: u64) -> Result<Vec<u8>, String> {
+    let runs = job.mft_runs_at(st.done);
     let mut r = vec![0u8; job.rec_size as usize];
     let mut o = 0usize;
-    for (at, n) in record_pieces(&job.mft, job.cluster, job.rec_size, rec)? {
-        read_bytes(d, job.sector, start + at, &mut r[o..o + n as usize])?;
+    for (at, n) in record_pieces(&runs, job.cluster, job.rec_size, rec)? {
+        read_bytes(d, job.sector, st.start + at, &mut r[o..o + n as usize])?;
         o += n as usize;
     }
     Ok(r)
 }
 
+/// Write `rec`'s image at every place it can be read from: where the plan
+/// found it, where `done` steps leave it, and — while a pointer move is
+/// queued or half done — its destination, plus the mirror's copies. A torn
+/// write replays the WAL to all of them, so whichever spot a reader lands
+/// on, it finds one consistent image.
 fn put_record<D: Dev>(d: &D, job: &Job, st: &State, rec: u64, image: &[u8]) -> Result<(), String> {
     if image.len() as u64 != job.rec_size {
         return Err(format!("record {rec}'s image is {} bytes, records are {}", image.len(), job.rec_size));
     }
-    let mut targets = vec![record_pieces(&job.mft, job.cluster, job.rec_size, rec)?];
-    if rec < job.mirr_records {
-        targets.push(record_pieces(&job.mirr, job.cluster, job.rec_size, rec)?);
+    let mut runlists = vec![job.mft_runs_at(st.done), job.mft.clone()];
+    if let Some(m) = &job.mft_move {
+        runlists.push(m.new_runs.clone());
     }
-    for pieces in targets {
+    if rec < job.mirr_records {
+        runlists.push(job.mirr_runs_at(st.done).to_vec());
+        runlists.push(job.mirr.clone());
+        if let Some(m) = &job.mirr_move {
+            runlists.push(m.new_runs.clone());
+        }
+    }
+    for runs in runlists {
         let mut o = 0usize;
-        for (at, n) in pieces {
+        for (at, n) in record_pieces(&runs, job.cluster, job.rec_size, rec)? {
             write_bytes(d, job.sector, st.start + at, &image[o..o + n as usize])?;
             o += n as usize;
         }
@@ -1065,7 +1227,7 @@ mod tests {
         use crate::ntfsmap::ROOT;
         let data = |lcn: u64| vec![TAttr { ty: AT_DATA, name: vec![], runs: vec![(Some(lcn), 4)], split: vec![] }];
         // files take records 24 onwards: System Volume Information is 24
-        let mut v = TVol { sector: 512, spc: 1, clusters: 2048, rec_size: 1024, mft: vec![(64, 128)], mft_split: false, bitmap_at: 40, log_at: 48, files: Vec::new() };
+        let mut v = TVol { sector: 512, spc: 1, clusters: 2048, rec_size: 1024, mft: vec![(64, 128)], mft_split: false, mirr_at: None, bitmap_at: 40, log_at: 48, files: Vec::new() };
         v.files = vec![
             TFile { name: "System Volume Information".into(), parent: ROOT, attrs: vec![] },
             TFile { name: "{3808876b-c176-4e48-b7ae-04046e6cc752}".into(), parent: 24, attrs: data(300) },
@@ -1173,6 +1335,11 @@ mod tests {
                 dst: vec![(50, 1), (60, 2)],
                 new_runs: vec![Run { vcn: 0, lcn: Some(20), len: 2 }, Run { vcn: 2, lcn: Some(50), len: 1 }, Run { vcn: 3, lcn: Some(60), len: 2 }, Run { vcn: 5, lcn: None, len: 3 }],
             }],
+            mirr_move: Some(BootMove { dst: vec![(40, 1)], new_runs: vec![Run { vcn: 0, lcn: Some(40), len: 1 }] }),
+            mft_move: Some(BootMove {
+                dst: vec![(44, 16)],
+                new_runs: vec![Run { vcn: 0, lcn: Some(44), len: 16 }],
+            }),
             bad: Some(Trim { rec: 8, ty: AT_DATA, name: ntfsmap::bad_name(), lowest_vcn: 0, new_runs: vec![Run { vcn: 0, lcn: None, len: 99 }], end_vcn: 99, sizes: (99 * 4096, 99 * 4096, 99 * 4096) }),
             keep: 70000,
         };
@@ -1181,6 +1348,146 @@ mod tests {
         assert!(Job::from_text(&off).is_err(), "destinations not summing to the extent");
         let no_keep: String = job.to_text().lines().filter(|l| !l.starts_with("keep=")).map(|l| format!("{l}\n")).collect();
         assert_eq!(Job::from_text(&no_keep).unwrap().keep, 0, "a plan from before keep= still resumes");
+    }
+
+    /// A disk over a byte vector with one partition, and a journal in
+    /// memory: what `run` needs to be driven end to end in a unit test.
+    struct TD {
+        img: std::cell::RefCell<Vec<u8>>,
+        part: std::cell::RefCell<engine::Part>,
+    }
+    impl Dev for TD {
+        fn sector_size(&self) -> u64 {
+            512
+        }
+        fn layout(&self) -> Result<Layout, String> {
+            Ok(Layout { disk_guid: Guid([7; 16]), usable_start: 0, usable_end: 0, parts: vec![self.part.borrow().clone()] })
+        }
+        fn set_part(&self, id: &Guid, length: u64, ptype: Guid) -> Result<(), String> {
+            assert_eq!(*id, self.part.borrow().id);
+            (self.part.borrow_mut().length, self.part.borrow_mut().ptype) = (length, ptype);
+            Ok(())
+        }
+        fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String> {
+            buf.copy_from_slice(&self.img.borrow()[off as usize..off as usize + buf.len()]);
+            Ok(())
+        }
+        fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String> {
+            self.img.borrow_mut()[off as usize..off as usize + buf.len()].copy_from_slice(buf);
+            Ok(())
+        }
+        fn flush(&self) -> Result<(), String> {
+            Ok(())
+        }
+    }
+
+    #[derive(Default)]
+    struct TS {
+        plan: std::cell::RefCell<String>,
+        st: std::cell::RefCell<Option<State>>,
+    }
+    impl Store for TS {
+        fn save_plan(&mut self, text: &str) -> Result<(), String> {
+            *self.plan.borrow_mut() = text.to_string();
+            Ok(())
+        }
+        fn save(&mut self, st: &State) -> Result<(), String> {
+            *self.st.borrow_mut() = Some(st.clone());
+            Ok(())
+        }
+        fn remove(&mut self) -> Result<(), String> {
+            *self.st.borrow_mut() = None;
+            Ok(())
+        }
+    }
+
+    /// A volume whose $MFT, $MFTMirr and one file all sit past the end the
+    /// shrink wants: both pointer moves must run.
+    fn mft_at_the_end() -> (Vec<u8>, Job, crate::shrink::Plan) {
+        use crate::ntfsmap::testvol::{TAttr, TFile, TVol};
+        use crate::ntfsmap::ROOT;
+        let mut v = TVol { sector: 512, spc: 1, clusters: 4096, rec_size: 1024, mft: vec![(3900, 128)], mft_split: false, mirr_at: Some(3888), bitmap_at: 40, log_at: 48, files: Vec::new() };
+        v.files = vec![TFile { name: "a".into(), parent: ROOT, attrs: vec![TAttr { ty: AT_DATA, name: vec![], runs: vec![(Some(3000), 200)], split: vec![] }] }];
+        let (img, _) = v.build();
+        let mut rd = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+            buf.copy_from_slice(&img[off as usize..off as usize + buf.len()]);
+            Ok(())
+        };
+        let m = ntfsmap::read_map(&mut rd, 512).unwrap();
+        let bm = ntfsmap::volume_bitmap(&mut rd, &m).unwrap();
+        let plan = crate::shrink::plan(&m, &bm, 2048).unwrap();
+        assert!(plan.mirr_move.is_some() && plan.mft_move.is_some(), "both pointer moves");
+        let job = Job::new(&m, &plan).unwrap();
+        (img, job, plan)
+    }
+
+    fn rig(img: &[u8]) -> (TD, Layout, Guid) {
+        let start = 2048 * 512u64;
+        let mut dimg = vec![0u8; start as usize];
+        dimg.extend_from_slice(img);
+        dimg.extend(std::iter::repeat_n(0, 1 << 13));
+        let part = engine::Part { number: 1, start, length: img.len() as u64, ptype: guid::BASIC_DATA, id: Guid([9; 16]) };
+        let dev = TD { img: std::cell::RefCell::new(dimg), part: std::cell::RefCell::new(part) };
+        let l = dev.layout().unwrap();
+        let id = l.parts[0].id;
+        (dev, l, id)
+    }
+
+    /// The shrunk volume must still walk clean, at its moved pointers.
+    fn clean_at(img: &[u8], start: u64) {
+        let vol = &img[start as usize..];
+        let mut rd = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+            buf.copy_from_slice(&vol[off as usize..off as usize + buf.len()]);
+            Ok(())
+        };
+        let m = ntfsmap::read_map(&mut rd, 512).unwrap();
+        let bm = ntfsmap::volume_bitmap(&mut rd, &m).unwrap();
+        assert_eq!(ntfsmap::check(&m, &bm), Vec::<String>::new());
+        assert_eq!(m.mft_runs[0].lcn, Some(m.geom.mft_lcn));
+        let mirr = ntfsmap::attr_segments(&m, MFT_MIRR, AT_DATA, &[])[0].runs[0].lcn;
+        assert_eq!(mirr, Some(m.geom.mft_mirr_lcn));
+    }
+
+    #[test]
+    fn a_shrink_moves_the_mft_and_its_mirror() {
+        let (img, job, _plan) = mft_at_the_end();
+        let (dev, l, id) = rig(&img);
+        let mut store = TS::default();
+        let st = begin(&mut store, &l, &id, &job).unwrap();
+        run(&dev, &mut store, &job, &job.to_text(), st, None, &mut |_, _| {}).unwrap();
+        let p = dev.part.borrow().clone();
+        assert_eq!((p.length, p.ptype), (job.new_length(), guid::BASIC_DATA));
+        let d = dev.img.borrow();
+        clean_at(&d[p.start as usize..], 0);
+        // the mirror followed the records it copies
+        let (mft, mirr) = (job.mft_move.as_ref().unwrap(), job.mirr_move.as_ref().unwrap());
+        let rs = job.rec_size as usize;
+        assert_eq!(
+            &d[(p.start + mirr.new_runs[0].lcn.unwrap() * job.cluster) as usize..][..4 * rs],
+            &d[(p.start + mft.new_runs[0].lcn.unwrap() * job.cluster) as usize..][..4 * rs]
+        );
+    }
+
+    #[test]
+    fn a_cut_at_every_move_boundary_resumes() {
+        // crash_after counts whole steps: cut before the mirror's move,
+        // between the two moves, and after the first run's
+        let (img, job, _plan) = mft_at_the_end();
+        let total = job.total();
+        for cut in [job.steps.len(), job.steps.len() + 1, total] {
+            let (dev, l, id) = rig(&img);
+            let mut store = TS::default();
+            let st = begin(&mut store, &l, &id, &job).unwrap();
+            let text = job.to_text();
+            let e = run(&dev, &mut store, &job, &text, st, Some(cut as u64), &mut |_, _| {}).unwrap_err();
+            assert_eq!(e, SIMULATED_CRASH);
+            let st2 = store.st.borrow().clone().unwrap();
+            let st2 = State::from_text(&st2.to_text()).unwrap();
+            run(&dev, &mut store, &job, &text, st2, None, &mut |_, _| {}).unwrap();
+            let d = dev.img.borrow();
+            let p = dev.part.borrow();
+            clean_at(&d[p.start as usize..], 0);
+        }
     }
 
     #[test]
