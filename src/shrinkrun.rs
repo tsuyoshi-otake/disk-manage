@@ -791,16 +791,18 @@ pub fn rehide<D: Dev, S: Store>(d: &D, store: &mut S, mut st: State, plan_text: 
 /// A reader of a volume from its first byte.
 pub type ReadFn<'a> = dyn FnMut(u64, &mut [u8]) -> Result<(), String> + 'a;
 
-/// What a volume with Windows' reserved storage keeps free on top of the
-/// reserve: NTFS keeps reserved clusters from every other file, so a shrink
-/// down to the reserve leaves Windows unable to write a byte (seen on a
-/// shrunk C:: Windows Search and the State Repository fail, scripts die).
+/// What a volume holding Windows keeps free on top of NTFS's reserve: NTFS
+/// keeps reserved clusters from every other file, so a shrink down to the
+/// reserve leaves Windows unable to write a byte (seen on a shrunk C::
+/// Windows Search and the State Repository fail, scripts die).
 pub const RESERVE_SLACK: u64 = 256 << 20;
 
-/// The clusters a shrink must leave free on a volume NTFS reports `reserved`
-/// clusters for (FSCTL_GET_NTFS_VOLUME_DATA's TotalReserved).
-pub fn keep_clusters(reserved: u64, cluster: u64) -> u64 {
-    if reserved == 0 { 0 } else { reserved + RESERVE_SLACK.div_ceil(cluster) }
+/// The clusters a shrink must leave free: NTFS's `reserved` clusters
+/// (FSCTL_GET_NTFS_VOLUME_DATA's TotalReserved — Windows' reserved storage on
+/// a system volume, a few MiB elsewhere), plus RESERVE_SLACK when the volume
+/// holds a Windows (`windows`).
+pub fn keep_clusters(reserved: u64, cluster: u64, windows: bool) -> u64 {
+    reserved + if windows { RESERVE_SLACK.div_ceil(cluster) } else { 0 }
 }
 
 /// Err when `new_clusters` holding `used` leaves fewer than `keep` free.
@@ -811,11 +813,11 @@ pub fn room_check(used: u64, new_clusters: u64, keep: u64, cluster: u64) -> Resu
     }
     let mib = |c: u64| (c * cluster) >> 20;
     Err(format!(
-        "the new size leaves {} MiB free, but NTFS holds {} MiB in reserve (Windows' reserved storage, plus {} MiB to write in): \
-         a shrink below {} MiB fills the volume for every other file. Pick a larger size, or turn reserved storage off first \
-         (DISM /Online /Set-ReservedStorageState /State:Disabled)",
+        "the new size leaves {} MiB free, but {} MiB must stay free (NTFS's reserved clusters — Windows' reserved storage — plus \
+         {} MiB to write in on a Windows volume): a shrink below {} MiB fills the volume for every other file. Pick a larger size, \
+         or turn reserved storage off first (DISM /Online /Set-ReservedStorageState /State:Disabled)",
         mib(free),
-        mib(keep.saturating_sub(RESERVE_SLACK.div_ceil(cluster))),
+        mib(keep),
         RESERVE_SLACK >> 20,
         mib(used + keep)
     ))
@@ -1179,13 +1181,15 @@ mod tests {
 
     #[test]
     fn reserved_storage_stays_free() {
-        assert_eq!(keep_clusters(0, 4096), 0, "no reserve, no slack");
-        assert_eq!(keep_clusters(1000, 4096), 1000 + (256 << 20) / 4096);
+        assert_eq!(keep_clusters(0, 4096, false), 0, "no reserve, no slack");
+        assert_eq!(keep_clusters(1000, 4096, false), 1000, "a data volume keeps its reserve only");
+        assert_eq!(keep_clusters(1000, 4096, true), 1000 + (256 << 20) / 4096);
+        assert_eq!(keep_clusters(0, 4096, true), (256 << 20) / 4096, "a Windows volume with its reserve off");
         assert_eq!(used_clusters(&[0xff, 0x0f, 0xff], 12), 12);
         assert_eq!(used_clusters(&[0xff, 0xff], 10), 10, "padding bits past the end do not count");
         assert_eq!(used_clusters(&[0x01], 0), 0);
         // the VM's C: after the first try: 5.53 M used, 1.64 M reserved, 7.09 M left
-        let keep = keep_clusters(1_648_016, 4096);
+        let keep = keep_clusters(1_648_016, 4096, true);
         assert!(room_check(5_534_370, 7_094_015, keep, 4096).unwrap_err().contains("reserve"));
         assert!(room_check(5_534_370, 5_534_370 + keep, keep, 4096).is_ok());
         assert!(room_check(5_534_370, 5_534_370 + keep - 1, keep, 4096).is_err());

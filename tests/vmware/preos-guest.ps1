@@ -761,20 +761,29 @@ switch ($mode) {
         Hashes "$dir\sdata" | Export-Csv -NoTypeInformation "$dir\shashes.csv"
         $min = (Get-PartitionSupportedSize -DriveLetter C).SizeMin
         Say "C: is $($c.Size) bytes; Windows' own shrink stops at $min"
-        # the deepest cut below that floor the live estimate accepts
+        # Windows' reserved storage (~6 GB here) must stay free: a cut into it
+        # is refused by the reserve check (the first run without it left C:
+        # with 0 bytes usable, and Windows could no longer write a file).
+        # Windows' own floor sits right at that reserve on this VM, so turn the
+        # reserve off (cshrink-2 turns it back on) to cut below the floor
+        $size = [int64]([math]::Floor(($min - 1GB) / 1MB) * 1MB)
+        $o = & $pm ntfs-shrink $c.DiskNumber $c.PartitionNumber --size $size --preos --allow-system-disk 2>&1
+        $txt = ($o | Out-String -Width 160)
+        Say $txt
+        if ($LASTEXITCODE -eq 0 -or $txt -notmatch 'reserved storage') { Fail "1 GB below Windows' minimum was not refused by the reserve check" }
+        Say ((& dism.exe /Online /Set-ReservedStorageState /State:Disabled 2>&1) | Out-String)
+        if ($LASTEXITCODE -ne 0) { Fail "DISM could not turn reserved storage off (exit $LASTEXITCODE)" }
+        Set-Content "$dir\reserve-off.txt" 1
+        Say ((& dism.exe /Online /Get-ReservedStorageState 2>&1) | Out-String)
+        # the deepest cut below Windows' floor the live estimate accepts
         $picked = $null
-        # Windows' reserved storage (~7 GB) must stay free: a cut into it is
-        # refused by the reserve check (the first run without it left C: with
-        # 0 bytes usable, and Windows could no longer write a file)
-        foreach ($below in @(4GB, 1GB, 512MB, 256MB, 128MB, 64MB)) {
+        foreach ($below in @(4GB, 2GB, 1GB, 512MB, 256MB, 64MB)) {
             $size = [int64]([math]::Floor(($min - $below) / 1MB) * 1MB)
             if ($size -ge $c.Size -or $size -le 0) { continue }
             $o = & $pm ntfs-shrink $c.DiskNumber $c.PartitionNumber --size $size --preos --allow-system-disk 2>&1
             $rc = $LASTEXITCODE
-            $txt = ($o | Out-String -Width 160)
-            Say $txt
+            Say ($o | Out-String -Width 160)
             if ($rc -eq 0) { $picked = $size; break }
-            if ($below -eq 4GB -and $txt -notmatch 'reserved storage') { Fail "4 GB below Windows' minimum was refused, but not by the reserve check" }
         }
         if (-not $picked) { Fail "no size below Windows' minimum ($min) was accepted" }
         # a rerun after a failed extend starts smaller: keep the first size
@@ -846,6 +855,10 @@ switch ($mode) {
         if ("$scan" -ne 'NoErrorsFound') { Fail "C: scan after extend: $scan" }
         Remove-Item -Recurse -Force "$dir\sdata"
         Remove-Item -Force "$dir\c-size.txt"
+        if (Test-Path "$dir\reserve-off.txt") {
+            Say ((& dism.exe /Online /Set-ReservedStorageState /State:Enabled 2>&1) | Out-String)
+            Remove-Item -Force "$dir\reserve-off.txt"
+        }
         Set-Content -Encoding ascii "$dir\mode" 'bde-1'
         Say 'PHASE cshrink OK'
         Off

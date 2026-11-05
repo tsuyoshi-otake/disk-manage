@@ -8785,7 +8785,9 @@ fn shrink_walk_plan(d: &Disk, start: u64, len: u64, new_len: u64, keep: u64) -> 
 fn shrink_keep(vol: Option<&str>) -> Result<(win::NtfsCounts, u64), String> {
     let v = vol.ok_or("the partition has no volume, so its reserved clusters cannot be read")?;
     let c = win::ntfs_cluster_counts(v)?;
-    let keep = shrinkrun::keep_clusters(c.reserved, c.cluster);
+    // a Windows on it must still be able to write once it boots
+    let windows = Path::new(&format!("{}\\Windows\\System32\\ntoskrnl.exe", v.trim_end_matches('\\'))).exists();
+    let keep = shrinkrun::keep_clusters(c.reserved, c.cluster, windows);
     Ok((c, keep))
 }
 
@@ -8798,16 +8800,15 @@ fn shrink_reserve_check(vol: Option<&str>, new_len: u64) -> (alloc::Check, u64) 
     };
     let what = tl("予約領域", "reserve");
     let check = match shrinkrun::room_check(c.total - c.free, new_len / c.cluster, keep, c.cluster) {
-        Ok(()) if keep == 0 => alloc::Check::new("reserve", alloc::Status::Ok, what, tl("予約済み記憶域なし", "no reserved storage")),
         Ok(()) => alloc::Check::new(
             "reserve",
             alloc::Status::Ok,
             what,
             tr!(
-                "縮小後も予約済み記憶域 {} + {} MiB が空きとして残ります",
-                "the reserved storage ({}) and {} MiB more stay free after the shrink",
-                mib(c.reserved * c.cluster),
-                shrinkrun::RESERVE_SLACK >> 20
+                "縮小後も {} (NTFS の予約 {} を含む) が空きとして残ります",
+                "{} stays free after the shrink (NTFS's reserve, {}, included)",
+                mib(keep * c.cluster),
+                mib(c.reserved * c.cluster)
             ),
         ),
         Err(e) => alloc::Check::new("reserve", alloc::Status::Fail, what, e),

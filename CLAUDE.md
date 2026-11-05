@@ -261,8 +261,9 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     Information; the bare catalog is fine), `room_check` (the new size keeps
     `keep` clusters free), then the plan. `keep` = `keep_clusters`: NTFS's
     TotalReserved (FSCTL_GET_NTFS_VOLUME_DATA via `win::ntfs_cluster_counts`
-    — Windows' reserved storage, ~7 GB on C:) + `RESERVE_SLACK` 256 MiB, 0
-    when nothing is reserved. Only the mounted NTFS knows it: the host reads
+    — Windows' reserved storage, ~7 GB on C:; a few MiB on a data volume) +
+    `RESERVE_SLACK` 256 MiB when the volume holds
+    `\Windows\System32\ntoskrnl.exe`. Only the mounted NTFS knows it: the host reads
     it before the lock (a `reserve` Check), PreOS before its lock (unreadable
     fails), and the plan file's `keep=` carries it to rehide. Without it a
     VM C: was shrunk to 0 usable bytes and Windows could write nothing
