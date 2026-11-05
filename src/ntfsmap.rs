@@ -221,7 +221,7 @@ enum Body<'a> {
 /// place. Ok(false) when the buffer does not start with `magic`; Err when it
 /// does but its update sequence array is malformed or a 512-byte stride does
 /// not end in the sequence number — a torn write.
-fn fixup(rec: &mut [u8], magic: &[u8; 4]) -> Result<bool, String> {
+pub fn fixup(rec: &mut [u8], magic: &[u8; 4]) -> Result<bool, String> {
     if rec.len() < 512 || &rec[..4] != magic {
         return Ok(false);
     }
@@ -1612,6 +1612,137 @@ pub mod testvol {
         protect(&mut page, 0x1E);
         page
     }
+
+    fn xorshift(s: &mut u64) -> u64 {
+        let mut x = *s | 1;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *s = x;
+        x
+    }
+
+    pub fn rnd(s: &mut u64, n: u64) -> u64 {
+        xorshift(s) % n.max(1)
+    }
+
+    /// pull a run of up to 5 clusters out of a random free range, splitting it
+    fn take(free: &mut Vec<(u64, u64)>, s: &mut u64) -> Option<(u64, u64)> {
+        if free.is_empty() {
+            return None;
+        }
+        let i = rnd(s, free.len() as u64) as usize;
+        let (l, n) = free[i];
+        let take = 1 + rnd(s, n.min(5));
+        let off = rnd(s, n - take + 1);
+        let at = l + off;
+        let mut rem = Vec::new();
+        if off > 0 {
+            rem.push((l, off));
+        }
+        if off + take < n {
+            rem.push((at + take, n - off - take));
+        }
+        free.splice(i..i + 1, rem);
+        Some((at, take))
+    }
+
+    /// A small random volume (the shrink PBTs'): metadata packed low, then
+    /// files of fragmented runs over the rest — sparse runs, named streams,
+    /// attribute-list splits and, sometimes, a two-run $MFT whose later
+    /// segment lives in an extension record.
+    pub fn random_vol(seed: u64) -> TVol {
+        let mut s = seed;
+        let spc = [1u64, 2, 4, 8][rnd(&mut s, 4) as usize];
+        let cs = 512 * spc;
+        let (boot, mirr, mft_len, log) = (8192u64.div_ceil(cs), (4 * 1024u64).div_ceil(cs), (64 * 1024u64).div_ceil(cs), 8192u64.div_ceil(cs));
+        // the bitmap's real size (a byte per 8 clusters) never exceeds 2
+        // clusters at these sizes; reserve 2 so the layout arithmetic stays simple
+        let bm = 2u64;
+        let mft_at = boot + mirr;
+        let frag = rnd(&mut s, 100) < 25 && mft_len >= 4;
+        let mft0 = if frag { mft_len / 2 } else { mft_len };
+        let log_slot = mft_at + mft0;
+        let bitmap_at = log_slot + log;
+        let gap = if frag { rnd(&mut s, 6) } else { 0 };
+        let mft1_at = bitmap_at + bm + gap;
+        let mft = if frag { vec![(mft_at, mft0), (mft1_at, mft_len - mft0)] } else { vec![(mft_at, mft_len)] };
+        let meta_end = if frag { mft1_at + (mft_len - mft0) } else { bitmap_at + bm };
+        let files_area = 24 + rnd(&mut s, 280);
+        let clusters = meta_end + files_area;
+        let mut free = vec![(meta_end, files_area)];
+        if gap > 0 {
+            free.push((bitmap_at + bm, gap));
+        }
+        // Windows puts $LogFile mid-volume: now and then it sits at the end,
+        // so a shrink moves a record $MFTMirr mirrors
+        let log_at = if rnd(&mut s, 100) < 30 {
+            free[0].1 -= log;
+            free.push((log_slot, log));
+            clusters - log
+        } else {
+            log_slot
+        };
+        let mut files = Vec::new();
+        for fi in 0..1 + rnd(&mut s, 5) {
+            let mut attrs = Vec::new();
+            for ai in 0..1 + rnd(&mut s, 2) {
+                let (ty, name) = if ai == 0 {
+                    (AT_DATA, String::new())
+                } else if rnd(&mut s, 100) < 40 {
+                    (AT_INDEX_ALLOCATION, "$I30".to_string())
+                } else {
+                    (AT_DATA, "ads".to_string())
+                };
+                let mut runs = Vec::new();
+                for _ in 0..1 + rnd(&mut s, 6) {
+                    if rnd(&mut s, 100) < 15 {
+                        runs.push((None, 1 + rnd(&mut s, 4)));
+                    } else if let Some((l, n)) = take(&mut free, &mut s) {
+                        runs.push((Some(l), n));
+                    }
+                }
+                if runs.is_empty() {
+                    break;
+                }
+                // bounded so the generated files always fit the 64-record MFT
+                let split: Vec<usize> = (1..runs.len()).filter(|_| rnd(&mut s, 100) < 20).take(2).collect();
+                attrs.push(TAttr { ty, name: name.encode_utf16().collect(), runs, split });
+            }
+            if attrs.is_empty() {
+                attrs.push(TAttr { ty: AT_DATA, name: vec![], runs: vec![(None, 1)], split: vec![] });
+            }
+            files.push(TFile { name: format!("f{fi}"), parent: ROOT, attrs });
+        }
+        TVol { sector: 512, spc, clusters, rec_size: 1024, mft, mft_split: frag, bitmap_at, log_at, files }
+    }
+
+    /// Every attribute's bytes through its runs (sparse as zeros), by (base,
+    /// type, name) — what a shrink must keep. $BadClus:$Bad is a hole a
+    /// shrink cuts, not data.
+    pub fn contents(m: &Map, img: &[u8], cs: u64) -> std::collections::BTreeMap<(u64, u32, Vec<u16>), Vec<u8>> {
+        let mut out: std::collections::BTreeMap<(u64, u32, Vec<u16>), Vec<u8>> = Default::default();
+        for s in m.segments.iter().filter(|s| s.base != BAD_CLUS) {
+            let buf = out.entry((s.base, s.ty, s.name.clone())).or_default();
+            for r in &s.runs {
+                match r.lcn {
+                    Some(l) => buf.extend_from_slice(&img[(l * cs) as usize..((l + r.len) * cs) as usize]),
+                    None => buf.extend(std::iter::repeat_n(0, (r.len * cs) as usize)),
+                }
+            }
+        }
+        out
+    }
+}
+
+/// The first non-resident attribute's runs and the first resident value in
+/// a fixed-up record: what a record edit's test inspects.
+#[cfg(test)]
+pub(crate) fn parse_attrs_for_test(rec: &[u8], num: u64) -> (Vec<Run>, Vec<u8>) {
+    let attrs = parse_attrs(rec, num, u64::MAX >> 16).unwrap();
+    let runs = attrs.iter().find_map(|a| if let Body::NonResident { runs, .. } = &a.body { Some(runs.clone()) } else { None }).unwrap();
+    let value = attrs.iter().find_map(|a| if let Body::Resident(v) = a.body { Some(v.to_vec()) } else { None }).unwrap();
+    (runs, value)
 }
 
 #[cfg(test)]

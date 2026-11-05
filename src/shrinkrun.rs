@@ -1,0 +1,922 @@
+//! The offline NTFS shrink engine (#13 stage B-2c, design
+//! docs/design/13-offline-ntfs-shrink.md section B): replays a `shrink::Plan`
+//! on the raw partition of a locked, dismounted volume, in the order
+//! spec/NtfsShrink.tla checks (ShrinkSafe):
+//!
+//! 1. hide: the partition type becomes MOVING and both boot sectors are
+//!    masked, so no half-shrunk volume is ever mounted;
+//! 2. move, per step: copy the extent, rebuild its record's image from the
+//!    record as it is now, write the image to the journal (WAL), write the
+//!    record (and its $MFTMirr copy), move the $Bitmap bits, journal `done`;
+//! 3. finish: truncate $Bitmap and $BadClus:$Bad (records, through the WAL),
+//!    rewrite the primary boot sector's size, copy it to the new backup
+//!    sector, verify the whole volume with ntfsmap, unmask (backup first),
+//!    and set the GPT length and type in one table update.
+//!
+//! The plan is pinned in an immutable plan file whose SHA-256 the small,
+//! often-rewritten state file names. v1 never moves $MFT's own data, so
+//! every record stays where the plan file says: a torn record is rewritten
+//! from the WAL before anything reads it.
+//!
+//! Win32-free: tests/shrinkrun_pbt.rs runs it against an in-memory disk with
+//! power cuts injected at every write.
+
+use crate::engine::{self, Layout, MASKS, NTFS_OEM};
+use crate::guid::{self, Guid};
+use crate::ntfsmap::{self, Map, Run, AT_DATA, BITMAP, MFT, MFT_MIRR};
+use crate::shrink::{Plan, Step, Trim};
+use std::fmt::Write as _;
+
+/// The raw disk the engine writes through.
+pub trait Dev {
+    fn sector_size(&self) -> u64;
+    fn layout(&self) -> Result<Layout, String>;
+    /// One GPT entry's length and type in a single table update.
+    fn set_part(&self, id: &Guid, length: u64, ptype: Guid) -> Result<(), String>;
+    /// Whole sectors only.
+    fn read_at(&self, off: u64, buf: &mut [u8]) -> Result<(), String>;
+    /// Whole sectors only.
+    fn write_at(&self, off: u64, buf: &[u8]) -> Result<(), String>;
+    /// Every write so far durable.
+    fn flush(&self) -> Result<(), String>;
+}
+
+/// Where the plan and the state live: never the disk being shrunk.
+pub trait Store {
+    /// Written once, before the first state.
+    fn save_plan(&mut self, text: &str) -> Result<(), String>;
+    /// Durable when it returns (fsync + write-through rename).
+    fn save(&mut self, st: &State) -> Result<(), String>;
+    fn remove(&mut self) -> Result<(), String>;
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Phase {
+    Hide,
+    Move,
+    Finish,
+}
+
+/// Finishing sub-steps, in order; each is idempotent.
+pub mod fin {
+    pub const BITMAP: u8 = 0;
+    pub const BAD: u8 = 1;
+    pub const PRIMARY: u8 = 2;
+    pub const BACKUP: u8 = 3;
+    pub const VERIFY: u8 = 4;
+    pub const UNMASK: u8 = 5;
+    pub const GPT: u8 = 6;
+}
+
+/// A record image on its way to the disk: rewritten first on a resume.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Wal {
+    pub rec: u64,
+    /// the protected (fixup-applied) record as it is written
+    pub image: Vec<u8>,
+}
+
+/// The state file: where a run is.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct State {
+    pub disk_guid: Guid,
+    pub part_id: Guid,
+    pub orig_type: Guid,
+    pub start: u64,
+    pub old_length: u64,
+    pub new_length: u64,
+    /// SHA-256 of the plan file's text
+    pub plan_sha: String,
+    pub phase: Phase,
+    /// steps whose `done` is journaled
+    pub done: usize,
+    /// the finishing sub-step to run next
+    pub fin: u8,
+    pub wal: Option<Wal>,
+}
+
+/// The plan file: everything a resume needs that the half-shrunk disk can no
+/// longer be asked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Job {
+    pub sector: u64,
+    pub cluster: u64,
+    pub rec_size: u64,
+    pub new_clusters: u64,
+    pub tail: u64,
+    /// $MFT's data runs: v1 never moves them, so every record stays put
+    pub mft: Vec<Run>,
+    /// $MFTMirr's data runs, and how many records it copies
+    pub mirr: Vec<Run>,
+    pub mirr_records: u64,
+    /// $Bitmap's data runs at plan time (a step may move them) and sizes
+    pub bitmap: Vec<Run>,
+    pub bitmap_sizes: (u64, u64, u64),
+    pub steps: Vec<Step>,
+    pub bad: Option<Trim>,
+}
+
+pub const SIMULATED_CRASH: &str = engine::SIMULATED_CRASH;
+
+const COPY_CHUNK: u64 = 1 << 20;
+
+impl Job {
+    /// The plan file for `plan` on `map`. Err when v1 cannot replay it.
+    pub fn new(map: &Map, plan: &Plan) -> Result<Job, String> {
+        let g = &map.geom;
+        if g.sector > g.cluster || !g.rec_size.is_multiple_of(g.sector) || !g.cluster.is_multiple_of(g.sector) {
+            return Err(format!("sector {}, cluster {}, record {}: unsupported geometry", g.sector, g.cluster, g.rec_size));
+        }
+        // record positions are what the WAL replays to: they must not move
+        if let Some(s) = plan.steps.iter().find(|s| s.base == MFT && s.ty == AT_DATA && s.name.is_empty()) {
+            return Err(format!("the plan moves $MFT's own data (clusters {}..{}); v1 never does", s.lcn, s.lcn + s.len));
+        }
+        if map.mft_runs.iter().any(|r| r.lcn.is_none()) {
+            return Err("$MFT's runs have a hole".into());
+        }
+        let one = |base: u64, what: &str| -> Result<&ntfsmap::Segment, String> {
+            match ntfsmap::attr_segments(map, base, AT_DATA, &[]).as_slice() {
+                [s] if s.lowest_vcn == 0 => Ok(s),
+                _ => Err(format!("{what}'s $DATA is not one segment; v1 needs it to be")),
+            }
+        };
+        let mirr = one(MFT_MIRR, "$MFTMirr")?;
+        let bm = one(BITMAP, "$Bitmap")?;
+        let mirr_records = mirr.sizes.1 / g.rec_size;
+        if mirr_records == 0 || mirr.runs.iter().any(|r| r.lcn.is_none()) {
+            return Err("$MFTMirr holds no record".into());
+        }
+        Ok(Job {
+            sector: g.sector,
+            cluster: g.cluster,
+            rec_size: g.rec_size,
+            new_clusters: plan.new_clusters,
+            tail: plan.tail,
+            mft: map.mft_runs.clone(),
+            mirr: mirr.runs.clone(),
+            mirr_records,
+            bitmap: bm.runs.clone(),
+            bitmap_sizes: bm.sizes,
+            steps: plan.steps.clone(),
+            bad: plan.bad_trim.clone(),
+        })
+    }
+
+    pub fn new_length(&self) -> u64 {
+        self.new_clusters * self.cluster
+    }
+
+    /// $Bitmap's runs once `done` steps have run.
+    fn bitmap_runs(&self, done: usize) -> &[Run] {
+        self.steps[..done].iter().rev().find(|s| s.base == BITMAP && s.ty == AT_DATA && s.name.is_empty()).map_or(&self.bitmap, |s| &s.new_runs)
+    }
+
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "kind=ntfs-shrink-plan");
+        let _ = writeln!(s, "sector={}", self.sector);
+        let _ = writeln!(s, "cluster={}", self.cluster);
+        let _ = writeln!(s, "rec_size={}", self.rec_size);
+        let _ = writeln!(s, "new_clusters={}", self.new_clusters);
+        let _ = writeln!(s, "tail={}", self.tail);
+        let _ = writeln!(s, "mft={}", runs_text(&self.mft));
+        let _ = writeln!(s, "mirr={}", runs_text(&self.mirr));
+        let _ = writeln!(s, "mirr_records={}", self.mirr_records);
+        let _ = writeln!(s, "bitmap={}", runs_text(&self.bitmap));
+        let (a, b, c) = self.bitmap_sizes;
+        let _ = writeln!(s, "bitmap_sizes={a},{b},{c}");
+        for st in &self.steps {
+            let dst: Vec<String> = st.dst.iter().map(|(d, n)| format!("{d}+{n}")).collect();
+            let _ = writeln!(
+                s,
+                "step={};{};{};{};{};{};{};{};{};{}",
+                st.rec,
+                st.base,
+                st.ty,
+                hex(&name_bytes(&st.name)),
+                st.lowest_vcn,
+                st.vcn,
+                st.lcn,
+                st.len,
+                dst.join(","),
+                runs_text(&st.new_runs)
+            );
+        }
+        if let Some(t) = &self.bad {
+            let (a, b, c) = t.sizes;
+            let _ = writeln!(s, "bad={};{};{};{};{};{a},{b},{c};{}", t.rec, t.ty, hex(&name_bytes(&t.name)), t.lowest_vcn, t.end_vcn, runs_text(&t.new_runs));
+        }
+        s
+    }
+
+    /// Parse a plan file; anything malformed is refused, never repaired.
+    pub fn from_text(text: &str) -> Result<Job, String> {
+        let get = |k: &str| -> Result<&str, String> { text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).ok_or(format!("plan file missing {k}")) };
+        let num = |k: &str| -> Result<u64, String> { get(k)?.parse().map_err(|_| format!("plan file: bad {k}")) };
+        if get("kind")? != "ntfs-shrink-plan" {
+            return Err("not an ntfs-shrink plan file".into());
+        }
+        let sizes = |v: &str| -> Result<(u64, u64, u64), String> {
+            let p: Vec<u64> = v.split(',').map(|x| x.parse::<u64>()).collect::<Result<_, _>>().map_err(|_| format!("plan file: bad sizes {v}"))?;
+            match p.as_slice() {
+                &[a, b, c] => Ok((a, b, c)),
+                _ => Err(format!("plan file: bad sizes {v}")),
+            }
+        };
+        let mut steps = Vec::new();
+        let mut bad = None;
+        for l in text.lines() {
+            if let Some(v) = l.strip_prefix("step=") {
+                let f: Vec<&str> = v.split(';').collect();
+                if f.len() != 10 {
+                    return Err(format!("plan file: bad step {v}"));
+                }
+                let n = |i: usize| f[i].parse::<u64>().map_err(|_| format!("plan file: bad step {v}"));
+                let mut dst = Vec::new();
+                for d in f[8].split(',').filter(|x| !x.is_empty()) {
+                    let (a, b) = d.split_once('+').ok_or(format!("plan file: bad step {v}"))?;
+                    dst.push((a.parse().map_err(|_| format!("plan file: bad step {v}"))?, b.parse().map_err(|_| format!("plan file: bad step {v}"))?));
+                }
+                steps.push(Step {
+                    rec: n(0)?,
+                    base: n(1)?,
+                    ty: u32::try_from(n(2)?).map_err(|_| format!("plan file: bad step {v}"))?,
+                    name: name_of(&unhex(f[3])?)?,
+                    lowest_vcn: n(4)?,
+                    vcn: n(5)?,
+                    lcn: n(6)?,
+                    len: n(7)?,
+                    dst,
+                    new_runs: parse_runs(f[9])?,
+                });
+            } else if let Some(v) = l.strip_prefix("bad=") {
+                let f: Vec<&str> = v.split(';').collect();
+                if f.len() != 7 {
+                    return Err(format!("plan file: bad trim {v}"));
+                }
+                let n = |i: usize| f[i].parse::<u64>().map_err(|_| format!("plan file: bad trim {v}"));
+                bad = Some(Trim {
+                    rec: n(0)?,
+                    ty: u32::try_from(n(1)?).map_err(|_| format!("plan file: bad trim {v}"))?,
+                    name: name_of(&unhex(f[2])?)?,
+                    lowest_vcn: n(3)?,
+                    end_vcn: n(4)?,
+                    sizes: sizes(f[5])?,
+                    new_runs: parse_runs(f[6])?,
+                });
+            }
+        }
+        let j = Job {
+            sector: num("sector")?,
+            cluster: num("cluster")?,
+            rec_size: num("rec_size")?,
+            new_clusters: num("new_clusters")?,
+            tail: num("tail")?,
+            mft: parse_runs(get("mft")?)?,
+            mirr: parse_runs(get("mirr")?)?,
+            mirr_records: num("mirr_records")?,
+            bitmap: parse_runs(get("bitmap")?)?,
+            bitmap_sizes: sizes(get("bitmap_sizes")?)?,
+            steps,
+            bad,
+        };
+        let sane_geom = j.sector >= 512
+            && j.sector.is_power_of_two()
+            && j.cluster.is_multiple_of(j.sector)
+            && j.rec_size.is_multiple_of(j.sector)
+            && j.new_clusters >= 2
+            && j.tail == j.new_clusters - 1;
+        let sane_steps = j.steps.iter().all(|s| {
+            s.len > 0 && s.dst.iter().map(|d| d.1).sum::<u64>() == s.len && s.dst.iter().all(|&(d, n)| n > 0 && d + n <= j.tail) && s.lcn + s.len > j.tail && !s.new_runs.is_empty()
+        });
+        if !sane_geom || !sane_steps || j.mft.is_empty() || j.mirr.is_empty() || j.mirr_records == 0 {
+            return Err("plan file values out of range".into());
+        }
+        Ok(j)
+    }
+}
+
+impl State {
+    pub fn to_text(&self) -> String {
+        let mut s = String::new();
+        let _ = writeln!(s, "kind=ntfs-shrink");
+        let _ = writeln!(s, "disk_guid={}", self.disk_guid);
+        let _ = writeln!(s, "part_id={}", self.part_id);
+        let _ = writeln!(s, "orig_type={}", self.orig_type);
+        let _ = writeln!(s, "start={}", self.start);
+        let _ = writeln!(s, "old_length={}", self.old_length);
+        let _ = writeln!(s, "new_length={}", self.new_length);
+        let _ = writeln!(s, "plan_sha={}", self.plan_sha);
+        let _ = writeln!(s, "phase={}", match self.phase {
+            Phase::Hide => "hide",
+            Phase::Move => "move",
+            Phase::Finish => "finish",
+        });
+        let _ = writeln!(s, "done={}", self.done);
+        let _ = writeln!(s, "fin={}", self.fin);
+        if let Some(w) = &self.wal {
+            let _ = writeln!(s, "wal={};{};{}", w.rec, hex(&crate::preos::sha256(&w.image)), hex(&w.image));
+        }
+        s
+    }
+
+    pub fn from_text(text: &str) -> Result<State, String> {
+        let get = |k: &str| -> Result<&str, String> { text.lines().find_map(|l| l.strip_prefix(k).and_then(|r| r.strip_prefix('='))).ok_or(format!("journal missing {k}")) };
+        let num = |k: &str| -> Result<u64, String> { get(k)?.parse().map_err(|_| format!("journal: bad {k}")) };
+        let guid = |k: &str| -> Result<Guid, String> { Guid::parse(get(k)?).ok_or(format!("journal: bad {k}")) };
+        if get("kind")? != "ntfs-shrink" {
+            return Err("not an ntfs-shrink journal".into());
+        }
+        let phase = match get("phase")? {
+            "hide" => Phase::Hide,
+            "move" => Phase::Move,
+            "finish" => Phase::Finish,
+            p => return Err(format!("unknown journal phase {p}")),
+        };
+        // the image carries its own hash: a torn journal line must not be
+        // written over a record
+        let wal = match get("wal").ok() {
+            None => None,
+            Some(v) => {
+                let f: Vec<&str> = v.split(';').collect();
+                let [rec, sha, img] = f.as_slice() else {
+                    return Err("journal: bad wal".into());
+                };
+                let image = unhex(img)?;
+                if hex(&crate::preos::sha256(&image)) != *sha || image.is_empty() {
+                    return Err("journal: the WAL image does not match its hash".into());
+                }
+                Some(Wal { rec: rec.parse().map_err(|_| "journal: bad wal")?, image })
+            }
+        };
+        let st = State {
+            disk_guid: guid("disk_guid")?,
+            part_id: guid("part_id")?,
+            orig_type: guid("orig_type")?,
+            start: num("start")?,
+            old_length: num("old_length")?,
+            new_length: num("new_length")?,
+            plan_sha: get("plan_sha")?.to_string(),
+            phase,
+            done: num("done")? as usize,
+            fin: u8::try_from(num("fin")?).map_err(|_| "journal: bad fin")?,
+            wal,
+        };
+        if st.new_length == 0 || st.new_length >= st.old_length || st.fin > fin::GPT || (st.phase == Phase::Hide && (st.done > 0 || st.wal.is_some())) {
+            return Err("journal values out of range".into());
+        }
+        Ok(st)
+    }
+}
+
+pub fn plan_sha(plan_text: &str) -> String {
+    hex(&crate::preos::sha256(plan_text.as_bytes()))
+}
+
+/// The first state for `job` on the partition `part` of the disk `l`, after
+/// both files are saved.
+pub fn begin<S: Store>(store: &mut S, l: &Layout, part_id: &Guid, job: &Job) -> Result<State, String> {
+    let p = l.find_id(part_id).ok_or("the partition is not on the disk")?;
+    if p.ptype == guid::MOVING {
+        return Err("the partition is already MOVING (an unfinished operation?)".into());
+    }
+    if job.new_length() >= p.length {
+        return Err(format!("the new length {} is not below the partition's {}", job.new_length(), p.length));
+    }
+    let text = job.to_text();
+    store.save_plan(&text)?;
+    let st = State {
+        disk_guid: l.disk_guid,
+        part_id: *part_id,
+        orig_type: p.ptype,
+        start: p.start,
+        old_length: p.length,
+        new_length: job.new_length(),
+        plan_sha: plan_sha(&text),
+        phase: Phase::Hide,
+        done: 0,
+        fin: fin::BITMAP,
+        wal: None,
+    };
+    store.save(&st)?;
+    Ok(st)
+}
+
+/// Run (or resume) the shrink to the end. `crash_after` stops with
+/// SIMULATED_CRASH after that many steps (the CLI's crash test);
+/// `progress(done, total)` follows the steps.
+pub fn run<D: Dev, S: Store>(d: &D, store: &mut S, job: &Job, plan_text: &str, mut st: State, crash_after: Option<u64>, progress: &mut dyn FnMut(usize, usize)) -> Result<(), String> {
+    if plan_sha(plan_text) != st.plan_sha {
+        return Err("the plan file does not match the journal's hash".into());
+    }
+    if d.sector_size() != job.sector {
+        return Err(format!("the disk has {}-byte sectors, the plan {}", d.sector_size(), job.sector));
+    }
+    if st.done > job.steps.len() {
+        return Err("journal's done is past the plan's steps".into());
+    }
+    let l = d.layout()?;
+    if l.disk_guid != st.disk_guid {
+        return Err(format!("journal belongs to a different disk ({}), refusing", l.disk_guid));
+    }
+    let p = l.find_id(&st.part_id).ok_or(format!("partition {} is not on this disk", st.part_id))?;
+    if p.start != st.start {
+        return Err(format!("the partition starts at {}, the journal says {}", p.start, st.start));
+    }
+    // the GPT update is the last write: past it only the journal is left
+    if st.phase == Phase::Finish && p.length == st.new_length && p.ptype == st.orig_type {
+        return store.remove();
+    }
+    if p.length != st.old_length {
+        return Err(format!("the partition is {} bytes long, the journal says {}", p.length, st.old_length));
+    }
+    let typed_ok = match st.phase {
+        Phase::Hide => p.ptype == st.orig_type || p.ptype == guid::MOVING,
+        _ => p.ptype == guid::MOVING,
+    };
+    if !typed_ok {
+        return Err(format!("the partition's type {} does not fit the journal's phase", p.ptype));
+    }
+    let ss = job.sector;
+
+    if st.phase == Phase::Hide {
+        if p.ptype != guid::MOVING {
+            d.set_part(&st.part_id, st.old_length, guid::MOVING)?;
+        }
+        // the type alone does not stop Windows mounting an NTFS boot sector
+        for at in [st.start, st.start + st.old_length - ss] {
+            mask(d, at, ss)?;
+        }
+        d.flush()?;
+        st.phase = Phase::Move;
+        store.save(&st)?;
+    }
+
+    if let Some(w) = st.wal.clone() {
+        put_record(d, job, &st, w.rec, &w.image)?;
+        d.flush()?;
+    }
+
+    if st.phase == Phase::Move {
+        let mut n = 0u64;
+        while st.done < job.steps.len() {
+            step(d, store, job, &mut st)?;
+            progress(st.done, job.steps.len());
+            n += 1;
+            if crash_after == Some(n) {
+                return Err(SIMULATED_CRASH.into());
+            }
+        }
+        st.phase = Phase::Finish;
+        st.fin = fin::BITMAP;
+        st.wal = None;
+        store.save(&st)?;
+    }
+
+    // a primary unmasked already: the volume may be mounted — write nothing
+    // into it, only the GPT is left
+    let mut b0 = vec![0u8; ss as usize];
+    d.read_at(st.start, &mut b0)?;
+    if &b0[3..11] == NTFS_OEM {
+        st.fin = fin::GPT;
+    }
+    while st.fin < fin::GPT {
+        match st.fin {
+            fin::BITMAP => {
+                let size = job.tail.div_ceil(8).next_multiple_of(8);
+                let runs = job.bitmap_runs(job.steps.len()).to_vec();
+                let alloc = job.bitmap_sizes.0;
+                write_record(d, store, job, &mut st, BITMAP, |r| splice(r, AT_DATA, &[], 0, &runs, Some((alloc, size, size))))?;
+                // Windows' format marks every bit past the last cluster in
+                // use, up to the stream's end (seen on 4K/8K/64K volumes)
+                set_bits(d, job, st.start, &runs, job.tail, size * 8 - job.tail, true)?;
+                d.flush()?;
+            }
+            fin::BAD => {
+                if let Some(t) = &job.bad {
+                    write_record(d, store, job, &mut st, t.rec, |r| splice(r, t.ty, &t.name, t.lowest_vcn, &t.new_runs, Some(t.sizes)))?;
+                }
+            }
+            fin::PRIMARY => {
+                d.read_at(st.start, &mut b0)?;
+                b0[0x28..0x30].copy_from_slice(&(st.new_length / ss - 1).to_le_bytes());
+                d.write_at(st.start, &b0)?;
+                d.flush()?;
+            }
+            fin::BACKUP => {
+                // a copy of the primary as it is now: its new size (written
+                // after every extent moved — the sector may have held data)
+                d.read_at(st.start, &mut b0)?;
+                d.write_at(st.start + st.new_length - ss, &b0)?;
+                d.flush()?;
+            }
+            fin::VERIFY => verify(d, job, &st)?,
+            fin::UNMASK => {
+                for at in [st.start + st.new_length - ss, st.start] {
+                    d.read_at(at, &mut b0)?;
+                    engine::unmask(&mut b0);
+                    d.write_at(at, &b0)?;
+                    d.flush()?;
+                }
+            }
+            _ => unreachable!(),
+        }
+        st.fin += 1;
+        st.wal = None;
+        store.save(&st)?;
+    }
+    d.set_part(&st.part_id, st.new_length, st.orig_type)?;
+    d.flush()?;
+    store.remove()
+}
+
+/// One step, in the spec's order.
+fn step<D: Dev, S: Store>(d: &D, store: &mut S, job: &Job, st: &mut State) -> Result<(), String> {
+    let s = &job.steps[st.done];
+    let cs = job.cluster;
+    // 1. the data: the destination is free and disjoint from every source,
+    // so copying it again after a crash is harmless
+    let mut off = 0u64;
+    let mut buf = vec![0u8; COPY_CHUNK.max(cs) as usize];
+    for &(dst, n) in &s.dst {
+        let (mut from, mut to, mut left) = ((s.lcn + off) * cs, dst * cs, n * cs);
+        while left > 0 {
+            let k = left.min(buf.len() as u64);
+            let b = &mut buf[..k as usize];
+            d.read_at(st.start + from, b)?;
+            d.write_at(st.start + to, b)?;
+            (from, to, left) = (from + k, to + k, left - k);
+        }
+        off += n;
+    }
+    d.flush()?;
+    // 2-4. the record, rebuilt from what it holds now (the segment's whole
+    // runlist after this step), through the WAL
+    write_record(d, store, job, st, s.rec, |r| splice(r, s.ty, &s.name, s.lowest_vcn, &s.new_runs, None))?;
+    // 5. $Bitmap, through its runs as this step leaves them
+    let runs = job.bitmap_runs(st.done + 1).to_vec();
+    for &(dst, n) in &s.dst {
+        set_bits(d, job, st.start, &runs, dst, n, true)?;
+    }
+    set_bits(d, job, st.start, &runs, s.lcn, s.len, false)?;
+    d.flush()?;
+    // 6. done
+    st.done += 1;
+    st.wal = None;
+    store.save(st)
+}
+
+/// Rebuild record `rec` from its current contents with `edit`, journal the
+/// image, then write it (and its mirror copy).
+fn write_record<D: Dev, S: Store>(d: &D, store: &mut S, job: &Job, st: &mut State, rec: u64, edit: impl FnOnce(&mut Vec<u8>) -> Result<(), String>) -> Result<(), String> {
+    let mut r = get_record(d, job, st.start, rec)?;
+    if !ntfsmap::fixup(&mut r, b"FILE").map_err(|e| format!("record {rec}: {e}"))? {
+        return Err(format!("record {rec} is not a FILE record"));
+    }
+    edit(&mut r).map_err(|e| format!("record {rec}: {e}"))?;
+    protect(&mut r).map_err(|e| format!("record {rec}: {e}"))?;
+    st.wal = Some(Wal { rec, image: r.clone() });
+    store.save(st)?;
+    put_record(d, job, st, rec, &r)?;
+    d.flush()
+}
+
+/// The volume byte ranges record `rec` occupies, through `runs`.
+fn record_pieces(runs: &[Run], cs: u64, rs: u64, rec: u64) -> Result<Vec<(u64, u64)>, String> {
+    let mut out = Vec::new();
+    let (mut at, end) = (rec * rs, (rec + 1) * rs);
+    while at < end {
+        let vcn = at / cs;
+        let r = runs.iter().find(|r| r.vcn <= vcn && vcn < r.vcn + r.len).ok_or(format!("record {rec} lies past the runs"))?;
+        let lcn = r.lcn.ok_or(format!("record {rec} lies in a hole"))?;
+        let stop = ((r.vcn + r.len) * cs).min(end);
+        out.push((lcn * cs + (at - r.vcn * cs), stop - at));
+        at = stop;
+    }
+    Ok(out)
+}
+
+fn get_record<D: Dev>(d: &D, job: &Job, start: u64, rec: u64) -> Result<Vec<u8>, String> {
+    let mut r = vec![0u8; job.rec_size as usize];
+    let mut o = 0usize;
+    for (at, n) in record_pieces(&job.mft, job.cluster, job.rec_size, rec)? {
+        d.read_at(start + at, &mut r[o..o + n as usize])?;
+        o += n as usize;
+    }
+    Ok(r)
+}
+
+fn put_record<D: Dev>(d: &D, job: &Job, st: &State, rec: u64, image: &[u8]) -> Result<(), String> {
+    if image.len() as u64 != job.rec_size {
+        return Err(format!("record {rec}'s image is {} bytes, records are {}", image.len(), job.rec_size));
+    }
+    let mut targets = vec![record_pieces(&job.mft, job.cluster, job.rec_size, rec)?];
+    if rec < job.mirr_records {
+        targets.push(record_pieces(&job.mirr, job.cluster, job.rec_size, rec)?);
+    }
+    for pieces in targets {
+        let mut o = 0usize;
+        for (at, n) in pieces {
+            d.write_at(st.start + at, &image[o..o + n as usize])?;
+            o += n as usize;
+        }
+    }
+    Ok(())
+}
+
+/// Set (or clear) the $Bitmap bits of clusters [from, from + n): a
+/// read-modify-write of each sector of the stream they fall in.
+fn set_bits<D: Dev>(d: &D, job: &Job, start: u64, runs: &[Run], from: u64, n: u64, val: bool) -> Result<(), String> {
+    let ss = job.sector;
+    let per = ss * 8; // clusters a sector of the bitmap covers
+    let mut buf = vec![0u8; ss as usize];
+    let mut c = from;
+    while c < from + n {
+        let sector = c / per;
+        let stop = ((sector + 1) * per).min(from + n);
+        let byte = sector * ss;
+        let vcn = byte / job.cluster;
+        let r = runs.iter().find(|r| r.vcn <= vcn && vcn < r.vcn + r.len).ok_or(format!("$Bitmap does not map cluster {c}'s bit"))?;
+        let lcn = r.lcn.ok_or("$Bitmap has a hole")?;
+        let at = start + lcn * job.cluster + (byte - r.vcn * job.cluster);
+        d.read_at(at, &mut buf)?;
+        for k in c..stop {
+            let i = (k - sector * per) as usize;
+            let m = 1u8 << (i % 8);
+            buf[i / 8] = if val { buf[i / 8] | m } else { buf[i / 8] & !m };
+        }
+        d.write_at(at, &buf)?;
+        c = stop;
+    }
+    Ok(())
+}
+
+/// Mask the NTFS (or BitLocker) boot sector at `at`; idempotent.
+fn mask<D: Dev>(d: &D, at: u64, ss: u64) -> Result<(), String> {
+    let mut b = vec![0u8; ss as usize];
+    d.read_at(at, &mut b)?;
+    if let Some((_, m)) = MASKS.iter().find(|(s, _)| &b[3..11] == *s) {
+        b[3..11].copy_from_slice(*m);
+        d.write_at(at, &b)?;
+    }
+    Ok(())
+}
+
+/// The whole shrunk volume, walked and checked as ntfs-map would, through
+/// its masked boot sector: what unmasking would publish.
+fn verify<D: Dev>(d: &D, job: &Job, st: &State) -> Result<(), String> {
+    let ss = job.sector;
+    let len = st.new_length;
+    let mut rd = |off: u64, buf: &mut [u8]| -> Result<(), String> {
+        if off + buf.len() as u64 > len {
+            return Err(format!("the walk reads past the new end (byte {off})"));
+        }
+        // whole sectors for the device; a short read takes its covering ones
+        let (a, e) = (off / ss * ss, (off + buf.len() as u64).div_ceil(ss) * ss);
+        let mut tmp = vec![0u8; (e - a) as usize];
+        d.read_at(st.start + a, &mut tmp)?;
+        if a == 0 {
+            engine::unmask(&mut tmp);
+        }
+        buf.copy_from_slice(&tmp[(off - a) as usize..(off - a) as usize + buf.len()]);
+        Ok(())
+    };
+    let map = ntfsmap::read_map(&mut rd, ss).map_err(|e| format!("self-check: {e}"))?;
+    if map.geom.clusters != job.tail || (map.geom.sectors + 1) * ss != len {
+        return Err(format!("self-check: the boot sector says {} clusters, the shrink makes {}", map.geom.clusters, job.tail));
+    }
+    let bm = ntfsmap::volume_bitmap(&mut rd, &map).map_err(|e| format!("self-check: {e}"))?;
+    match ntfsmap::check(&map, &bm).first() {
+        Some(p) => Err(format!("self-check: {p}")),
+        None => Ok(()),
+    }
+}
+
+/// Replace the mapping pairs of the non-resident attribute (`ty`, `name`,
+/// `lowest_vcn`) in a fixed-up record with `runs` (and its highest VCN and,
+/// for a VCN-0 header, `sizes`), moving what follows it. Idempotent.
+pub fn splice(rec: &mut [u8], ty: u32, name: &[u16], lowest_vcn: u64, runs: &[Run], sizes: Option<(u64, u64, u64)>) -> Result<(), String> {
+    let le = |b: &[u8], at: usize, n: usize| -> u64 { b[at..at + n].iter().rev().fold(0u64, |a, &x| (a << 8) | x as u64) };
+    let used = le(rec, 0x18, 4) as usize;
+    let alloc = le(rec, 0x1C, 4) as usize;
+    if used > rec.len() || alloc > rec.len() || used > alloc {
+        return Err("bytes in use exceed the record".into());
+    }
+    let mut pos = le(rec, 0x14, 2) as usize;
+    let (at, len) = loop {
+        if pos + 8 > used {
+            return Err(format!("no non-resident 0x{ty:x} at VCN {lowest_vcn}"));
+        }
+        let t = le(rec, pos, 4) as u32;
+        if t == ntfsmap::AT_END {
+            return Err(format!("no non-resident 0x{ty:x} at VCN {lowest_vcn}"));
+        }
+        let l = le(rec, pos + 4, 4) as usize;
+        if l < 0x18 || !l.is_multiple_of(8) || pos + l > used {
+            return Err(format!("attribute 0x{t:x} has a malformed length {l}"));
+        }
+        let (nlen, noff) = (rec[pos + 9] as usize, le(rec, pos + 0x0A, 2) as usize);
+        let nm: Vec<u16> = rec.get(pos + noff..pos + noff + 2 * nlen).ok_or("an attribute name runs past it")?.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        if t == ty && nm == name && rec[pos + 8] == 1 && l >= 0x40 && le(rec, pos + 0x10, 8) == lowest_vcn {
+            break (pos, l);
+        }
+        pos += l;
+    };
+    let moff = le(rec, at + 0x20, 2) as usize;
+    if moff < 0x40 || moff >= len || !moff.is_multiple_of(8) {
+        return Err(format!("mapping pairs offset {moff}"));
+    }
+    if runs.first().map(|r| r.vcn) != Some(lowest_vcn) || runs.windows(2).any(|w| w[0].vcn + w[0].len != w[1].vcn) {
+        return Err("the new runs do not tile the segment's VCNs".into());
+    }
+    let pairs = ntfsmap::encode_runs(runs);
+    let new_len = (moff + pairs.len()).next_multiple_of(8);
+    let new_used = used - len + new_len;
+    if new_used > alloc {
+        return Err(format!("the new runlist needs {} bytes, the record has {}", new_used, alloc));
+    }
+    rec.copy_within(at + len..used, at + new_len);
+    if new_used < used {
+        rec[new_used..used].fill(0);
+    }
+    rec[at + moff..at + new_len].fill(0);
+    rec[at + moff..at + moff + pairs.len()].copy_from_slice(&pairs);
+    rec[at + 4..at + 8].copy_from_slice(&(new_len as u32).to_le_bytes());
+    let last = runs.last().unwrap();
+    let highest = (last.vcn + last.len) as i64 - 1;
+    rec[at + 0x18..at + 0x20].copy_from_slice(&highest.to_le_bytes());
+    if let Some((a, b, c)) = sizes {
+        if lowest_vcn != 0 {
+            return Err("sizes live in the VCN-0 header".into());
+        }
+        rec[at + 0x28..at + 0x30].copy_from_slice(&a.to_le_bytes());
+        rec[at + 0x30..at + 0x38].copy_from_slice(&b.to_le_bytes());
+        rec[at + 0x38..at + 0x40].copy_from_slice(&c.to_le_bytes());
+    }
+    rec[0x18..0x1C].copy_from_slice(&(new_used as u32).to_le_bytes());
+    Ok(())
+}
+
+/// Apply the multi-sector protection to a fixed-up record with the next
+/// update sequence number (0 is never used).
+pub fn protect(rec: &mut [u8]) -> Result<(), String> {
+    let off = u16::from_le_bytes([rec[4], rec[5]]) as usize;
+    let cnt = u16::from_le_bytes([rec[6], rec[7]]) as usize;
+    if !rec.len().is_multiple_of(512) || cnt < 2 || cnt - 1 != rec.len() / 512 || off < 8 || off + 2 * cnt > 510 {
+        return Err("malformed update sequence array".into());
+    }
+    let mut usn = u16::from_le_bytes([rec[off], rec[off + 1]]).wrapping_add(1);
+    if usn == 0 {
+        usn = 1;
+    }
+    rec[off..off + 2].copy_from_slice(&usn.to_le_bytes());
+    for i in 1..cnt {
+        let end = i * 512;
+        let saved = [rec[end - 2], rec[end - 1]];
+        rec[off + 2 * i..off + 2 * i + 2].copy_from_slice(&saved);
+        rec[end - 2..end].copy_from_slice(&usn.to_le_bytes());
+    }
+    Ok(())
+}
+
+fn runs_text(runs: &[Run]) -> String {
+    runs.iter().map(|r| format!("{}:{}:{}", r.vcn, r.lcn.map_or("-".to_string(), |l| l.to_string()), r.len)).collect::<Vec<_>>().join(",")
+}
+
+fn parse_runs(s: &str) -> Result<Vec<Run>, String> {
+    let bad = || format!("plan file: bad runs {s}");
+    let mut out: Vec<Run> = Vec::new();
+    for r in s.split(',').filter(|x| !x.is_empty()) {
+        let f: Vec<&str> = r.split(':').collect();
+        let [v, l, n] = f.as_slice() else { return Err(bad()) };
+        let run = Run {
+            vcn: v.parse().map_err(|_| bad())?,
+            lcn: if *l == "-" { None } else { Some(l.parse().map_err(|_| bad())?) },
+            len: n.parse().map_err(|_| bad())?,
+        };
+        if run.len == 0 || out.last().is_some_and(|p| p.vcn + p.len != run.vcn) {
+            return Err(bad());
+        }
+        out.push(run);
+    }
+    Ok(out)
+}
+
+fn name_bytes(n: &[u16]) -> Vec<u8> {
+    n.iter().flat_map(|c| c.to_le_bytes()).collect()
+}
+
+fn name_of(b: &[u8]) -> Result<Vec<u16>, String> {
+    if !b.len().is_multiple_of(2) {
+        return Err("plan file: bad name".into());
+    }
+    Ok(b.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+fn unhex(s: &str) -> Result<Vec<u8>, String> {
+    if !s.len().is_multiple_of(2) {
+        return Err("bad hex".into());
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).map_err(|_| "bad hex".to_string())).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ntfsmap::testvol::{nonresident, record, resident, USN};
+    use crate::ntfsmap::REC_IN_USE;
+
+    #[test]
+    fn splice_rewrites_the_pairs_and_moves_what_follows() {
+        let runs = vec![Run { vcn: 0, lcn: Some(100), len: 4 }];
+        let a = nonresident(AT_DATA, &[], 0, &runs, (2048, 2048, 2048));
+        let b = resident(0x100, &[], &[7; 16]);
+        let mut r = record(1024, 30, 30, REC_IN_USE, &[a, b]);
+        assert!(ntfsmap::fixup(&mut r, b"FILE").unwrap());
+        let grown = vec![Run { vcn: 0, lcn: Some(100), len: 1 }, Run { vcn: 1, lcn: Some(70_000), len: 1 }, Run { vcn: 2, lcn: None, len: 1 }, Run { vcn: 3, lcn: Some(5), len: 1 }];
+        splice(&mut r, AT_DATA, &[], 0, &grown, None).unwrap();
+        let attrs = ntfsmap::parse_attrs_for_test(&r, 30);
+        assert_eq!(attrs.0, grown);
+        assert_eq!(attrs.1, vec![7; 16], "the attribute after it moved whole");
+        let once = r.clone();
+        splice(&mut r, AT_DATA, &[], 0, &grown, None).unwrap();
+        assert_eq!(r, once, "idempotent");
+        // and back: shrinking the pairs clears what it gives up
+        splice(&mut r, AT_DATA, &[], 0, &runs, None).unwrap();
+        assert_eq!(ntfsmap::parse_attrs_for_test(&r, 30).0, runs);
+        protect(&mut r).unwrap();
+        assert!(ntfsmap::fixup(&mut r, b"FILE").unwrap());
+        // a runlist the record cannot hold is refused untouched
+        let huge: Vec<Run> = (0..400).map(|i| Run { vcn: i, lcn: Some(1000 + 3 * i), len: 1 }).collect();
+        let before = r.clone();
+        assert!(splice(&mut r, AT_DATA, &[], 0, &huge, None).unwrap_err().contains("needs"));
+        assert_eq!(r, before);
+    }
+
+    #[test]
+    fn protect_bumps_the_sequence_number() {
+        let mut r = record(1024, 30, 30, REC_IN_USE, &[]);
+        assert!(ntfsmap::fixup(&mut r, b"FILE").unwrap());
+        let plain = r.clone();
+        protect(&mut r).unwrap();
+        assert_eq!(u16::from_le_bytes([r[0x30], r[0x31]]), USN + 1);
+        assert!(ntfsmap::fixup(&mut r, b"FILE").unwrap());
+        assert_eq!(r, {
+            let mut p = plain.clone();
+            p[0x30..0x32].copy_from_slice(&(USN + 1).to_le_bytes());
+            p
+        });
+    }
+
+    #[test]
+    fn the_files_round_trip_and_refuse_damage() {
+        let st = State {
+            disk_guid: Guid::parse("11111111-2222-3333-4444-555555555555").unwrap(),
+            part_id: Guid::parse("aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee").unwrap(),
+            orig_type: guid::BASIC_DATA,
+            start: 1 << 20,
+            old_length: 1 << 30,
+            new_length: 1 << 29,
+            plan_sha: "ab".repeat(32),
+            phase: Phase::Move,
+            done: 3,
+            fin: 0,
+            wal: Some(Wal { rec: 30, image: vec![1, 2, 3, 4] }),
+        };
+        assert_eq!(State::from_text(&st.to_text()).unwrap(), st);
+        let torn = st.to_text().replace("01020304", "01020305");
+        assert!(State::from_text(&torn).unwrap_err().contains("hash"));
+        let job = Job {
+            sector: 512,
+            cluster: 4096,
+            rec_size: 1024,
+            new_clusters: 100,
+            tail: 99,
+            mft: vec![Run { vcn: 0, lcn: Some(4), len: 16 }],
+            mirr: vec![Run { vcn: 0, lcn: Some(2), len: 1 }],
+            mirr_records: 4,
+            bitmap: vec![Run { vcn: 0, lcn: Some(30), len: 1 }],
+            bitmap_sizes: (4096, 16, 16),
+            steps: vec![Step {
+                rec: 40,
+                base: 40,
+                ty: AT_DATA,
+                name: "ads".encode_utf16().collect(),
+                lowest_vcn: 0,
+                vcn: 2,
+                lcn: 150,
+                len: 3,
+                dst: vec![(50, 1), (60, 2)],
+                new_runs: vec![Run { vcn: 0, lcn: Some(20), len: 2 }, Run { vcn: 2, lcn: Some(50), len: 1 }, Run { vcn: 3, lcn: Some(60), len: 2 }, Run { vcn: 5, lcn: None, len: 3 }],
+            }],
+            bad: Some(Trim { rec: 8, ty: AT_DATA, name: ntfsmap::bad_name(), lowest_vcn: 0, new_runs: vec![Run { vcn: 0, lcn: None, len: 99 }], end_vcn: 99, sizes: (99 * 4096, 99 * 4096, 99 * 4096) }),
+        };
+        assert_eq!(Job::from_text(&job.to_text()).unwrap(), job);
+        let off = job.to_text().replace("dst", "x").replace("50+1,60+2", "50+1,60+1");
+        assert!(Job::from_text(&off).is_err(), "destinations not summing to the extent");
+    }
+}

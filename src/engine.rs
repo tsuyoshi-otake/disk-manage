@@ -536,7 +536,7 @@ fn finish_boot_sector<D: Dev>(d: &D, j: &Journal, at: u64) -> Result<(), String>
     Ok(())
 }
 
-const NTFS_OEM: &[u8; 8] = b"NTFS    ";
+pub(crate) const NTFS_OEM: &[u8; 8] = b"NTFS    ";
 /// Stands in for "NTFS    " in a moving partition's boot sectors: no file system
 /// recognizes it, so Windows cannot mount (and "repair") the half-moved source.
 pub const MASKED_OEM: &[u8; 8] = b"PARTMOVE";
@@ -544,7 +544,7 @@ pub const MASKED_OEM: &[u8; 8] = b"PARTMOVE";
 /// open the half-moved volume (and could auto-unlock and repair it).
 pub const MASKED_FVE: &[u8; 8] = b"PARTMVFV";
 /// (signature, its mask) for every volume header a move disguises
-const MASKS: [(&[u8; 8], &[u8; 8]); 2] = [(NTFS_OEM, MASKED_OEM), (crate::bitlocker::FVE_SIGNATURE, MASKED_FVE)];
+pub(crate) const MASKS: [(&[u8; 8], &[u8; 8]); 2] = [(NTFS_OEM, MASKED_OEM), (crate::bitlocker::FVE_SIGNATURE, MASKED_FVE)];
 
 /// Replace the OEM ID of the NTFS or BitLocker boot sectors at the start and end of
 /// the partition at `start` with its mask (other sectors are left alone);
@@ -564,7 +564,7 @@ fn mask_boot<D: Dev>(d: &D, start: u64, length: u64) -> Result<(), String> {
 }
 
 /// A boot sector read back while it may be masked: what it says unmasked.
-fn unmask(b: &mut [u8]) {
+pub(crate) fn unmask(b: &mut [u8]) {
     if b.len() >= 11
         && let Some((s, _)) = MASKS.iter().find(|(_, m)| &b[3..11] == *m)
     {

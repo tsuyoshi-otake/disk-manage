@@ -221,6 +221,25 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     outgrow its record. `apply` replays a plan on an in-memory map + bitmap;
     `tests/shrink_pbt.rs` proves every plan either refuses rightly or leaves
     a map that checks clean below `tail` with every file's bytes intact.
+  - `shrinkrun.rs`: the offline shrink engine (#13 B-2c) over a `Dev` (whole-
+    sector reads/writes, the layout, one set_part for length + type) and a
+    `Store` (the plan file + the journal). The plan is an immutable `Job` text
+    (`kind=ntfs-shrink-plan`); the `kind=ntfs-shrink` journal names its
+    SHA-256 and holds the phase (hide/move/finish), `done`, the finish
+    sub-step and a WAL record image (with its own SHA). v1 refuses a plan that
+    moves `$MFT`'s data or a split `$MFTMirr`/`$Bitmap`. Order per
+    spec/NtfsShrink.tla: MOVING + mask both boot sectors; per step copy,
+    record image from the record as it is now -> WAL -> record (+ mirror for
+    records < `mirr_records`), $Bitmap bits, done; finish: $Bitmap cut (data
+    size rounded to 8 bytes, every bit past the last cluster set — what
+    Windows' format leaves), `$Bad` trim, primary total sectors, backup copied
+    from it, re-walk + check at the new size, unmask backup then primary, one
+    set_part. A primary found unmasked leaves only the GPT. `tests/shrinkrun_pbt.rs`
+    cuts power after random writes/saves (a torn write lands as a sector
+    prefix) and checks MountableIsWhole after every cut, then the GPT, the
+    sizes, the backup, $MFTMirr, the $Bitmap tail and every file's bytes;
+    testvol's `random_vol` puts $LogFile at the end now and then so mirrored
+    records move.
   - `support.rs`: which disks are accepted (basic GPT only; no MBR, LDM, Storage Spaces; same
     logical sector size on both sides of a clone).
   - `bitlocker.rs`: the `-FVE-FS-` check and the guidance printed when ssdclone refuses.
