@@ -109,9 +109,7 @@ fn build(seed: u64) -> TVol {
     TVol { sector: 512, spc, clusters, rec_size: 1024, mft, mft_split: frag, bitmap_at, log_at, files }
 }
 
-fn bit(b: &[u8], i: u64) -> bool {
-    b.get((i / 8) as usize).is_some_and(|x| x >> (i % 8) & 1 == 1)
-}
+use ntfsmap::bit;
 
 /// every attribute's bytes through its runs (sparse as zeros), so a plan can
 /// be checked to preserve file contents
@@ -147,9 +145,8 @@ fn refusal(m: &Map, bm: &[u8], new: u64) -> bool {
         Some(r) if r.lcn.is_some() && !hits(std::slice::from_ref(r)) => {}
         _ => return true,
     }
-    let bad: Vec<u16> = "$Bad".encode_utf16().collect();
     for s in &m.segments {
-        let protected = (s.base == MFT_MIRR && s.ty == AT_DATA && s.name.is_empty()) || (s.base == BAD_CLUS && s.ty == AT_DATA && s.name == bad);
+        let protected = (s.base == MFT_MIRR && s.ty == AT_DATA && s.name.is_empty()) || ntfsmap::is_bad(s);
         if protected && hits(&s.runs) {
             return true;
         }
@@ -191,6 +188,8 @@ proptest! {
                         seen.push(s.rec);
                     }
                     prop_assert!(s.lcn + s.len > p.tail);
+                    // testvol's $MFTMirr holds 4 records
+                    prop_assert_eq!(s.in_mirror(&m), s.rec < 4);
                     for c in s.lcn..s.lcn + s.len {
                         prop_assert!(bit(&bm, c), "source cluster {c} is not allocated");
                     }
@@ -224,10 +223,17 @@ proptest! {
                 }
                 // the geometry and $BadClus:$Bad name the new volume
                 prop_assert_eq!(m2.geom.sectors / (cs / v.sector), p.tail);
-                let bad: Vec<u16> = "$Bad".encode_utf16().collect();
-                let b = ntfsmap::attr_segments(&m2, BAD_CLUS, AT_DATA, &bad);
+                let b = ntfsmap::attr_segments(&m2, BAD_CLUS, AT_DATA, &ntfsmap::bad_name());
                 prop_assert_eq!(b.len(), 1);
                 prop_assert_eq!((b[0].end_vcn, b[0].sizes.1), (p.tail, p.tail * cs));
+                // a replayed plan is stale and refused before it changes anything
+                if !p.steps.is_empty() {
+                    let (m3, bm3) = (m2.clone(), bm2.clone());
+                    let again = shrink::apply(&mut m2, &mut bm2, &p, |_, _, _| ());
+                    prop_assert!(again.is_err(), "a replayed plan was accepted");
+                    prop_assert_eq!(&m2.segments, &m3.segments);
+                    prop_assert_eq!(&bm2, &bm3);
+                }
                 prop_assert_eq!(contents(&m, &img, cs), contents(&m2, &img2, cs));
             }
         }

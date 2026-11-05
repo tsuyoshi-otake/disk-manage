@@ -42,8 +42,25 @@ pub struct Step {
     pub len: u64,
     /// destination ranges in VCN order, summing to len, every one < Plan::tail
     pub dst: Vec<(u64, u64)>,
-    /// the segment's runlist after this step
+    /// the segment's runlist after this step (the whole of it: a segment's
+    /// runlist fits one record, so this is bounded by the record size)
     pub new_runs: Vec<Run>,
+}
+
+impl Step {
+    /// The record is one $MFTMirr copies ($MFT, $MFTMirr, $LogFile, $Volume
+    /// on a usual volume): the engine must write the mirror's copy with it
+    /// (spec BugShrinkNoMirror).
+    pub fn in_mirror(&self, map: &Map) -> bool {
+        mirrored(map, self.rec)
+    }
+}
+
+/// Whether $MFTMirr holds a copy of record `rec`: the records its data size
+/// covers.
+pub fn mirrored(map: &Map, rec: u64) -> bool {
+    let mirr = ntfsmap::attr_segments(map, MFT_MIRR, AT_DATA, &[]);
+    mirr.first().is_some_and(|s| rec < s.sizes.1 / map.geom.rec_size)
 }
 
 /// What `plan` decided: a move list the engine replays, in order.
@@ -69,6 +86,9 @@ pub struct Plan {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Trim {
     pub rec: u64,
+    /// the attribute the write targets: $DATA named $Bad
+    pub ty: u32,
+    pub name: Vec<u16>,
     pub lowest_vcn: u64,
     pub new_runs: Vec<Run>,
     /// one past the last VCN: the new cluster count
@@ -84,8 +104,25 @@ impl Plan {
     }
 }
 
-fn bit(b: &[u8], i: u64) -> bool {
-    b.get((i / 8) as usize).is_some_and(|x| x >> (i % 8) & 1 == 1)
+use ntfsmap::bit;
+
+/// Set bits of `b` in [from, to), a byte at a time where it can.
+fn count_set(b: &[u8], from: u64, to: u64) -> u64 {
+    let mut n = 0u64;
+    let mut c = from;
+    while c < to && !c.is_multiple_of(8) {
+        n += bit(b, c) as u64;
+        c += 1;
+    }
+    while c + 8 <= to {
+        n += b.get((c / 8) as usize).map_or(0, |x| x.count_ones() as u64);
+        c += 8;
+    }
+    while c < to {
+        n += bit(b, c) as u64;
+        c += 1;
+    }
+    n
 }
 
 fn set(b: &mut [u8], i: u64, v: bool) {
@@ -243,8 +280,7 @@ pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
     }
     // $BadClus's $Bad stream: its real runs are the bad clusters themselves —
     // a bad cluster can neither move nor host the backup boot sector
-    let bad: Vec<u16> = "$Bad".encode_utf16().collect();
-    let bad_segs: Vec<&Segment> = map.segments.iter().filter(|s| s.base == BAD_CLUS && s.ty == AT_DATA && s.name == bad).collect();
+    let bad_segs: Vec<&Segment> = map.segments.iter().filter(|s| ntfsmap::is_bad(s)).collect();
     for s in &bad_segs {
         if s.runs.iter().any(covers_end) {
             return Err(format!("$BadClus has a bad cluster at or past the reserved cluster {tail}; bad clusters cannot move"));
@@ -259,8 +295,9 @@ pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
                 r.len = r.len.min(tail - r.vcn);
             }
             let size = tail * g.cluster;
-            Some(Trim { rec: s.rec, lowest_vcn: 0, new_runs: runs, end_vcn: tail, sizes: (size, size, s.sizes.2.min(size)) })
+            Some(Trim { rec: s.rec, ty: s.ty, name: s.name.clone(), lowest_vcn: 0, new_runs: runs, end_vcn: tail, sizes: (size, size, s.sizes.2.min(size)) })
         }
+        [s] => return Err(format!("$BadClus:$Bad's only segment starts at VCN {}, not 0", s.lowest_vcn)),
         _ => return Err("$BadClus:$Bad is split over several segments; v1 trims only a single one".into()),
     };
 
@@ -297,8 +334,8 @@ pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
     // the new backup boot sector takes, must fit below the end (when `tail`
     // is free it is the one; when it is allocated it moves and takes a free
     // slot — either way the bill is `above + 1`)
-    let above = (new..g.clusters).filter(|&c| bit(bitmap, c)).count() as u64;
-    let free_below = (0..new).filter(|&c| !bit(bitmap, c)).count() as u64;
+    let above = count_set(bitmap, new, g.clusters);
+    let free_below = new - count_set(bitmap, 0, new);
     if free_below < above + 1 {
         return Err(format!(
             "the volume cannot shrink to {new} clusters: {above} allocated clusters at or past it must move and the new backup boot sector takes one more, but only {free_below} clusters below it are free"
@@ -306,14 +343,16 @@ pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
     }
     let mut free: Vec<(u64, u64)> = Vec::new();
     let mut c = 0u64;
+    // whole bytes of one kind are stepped over at once
+    let byte = |c: u64| bitmap.get((c / 8) as usize).copied();
     while c < tail {
         if bit(bitmap, c) {
-            c += 1;
+            c += if c.is_multiple_of(8) && c + 8 <= tail && byte(c) == Some(0xFF) { 8 } else { 1 };
             continue;
         }
         let s = c;
         while c < tail && !bit(bitmap, c) {
-            c += 1;
+            c += if c.is_multiple_of(8) && c + 8 <= tail && byte(c) == Some(0) { 8 } else { 1 };
         }
         free.push((s, c - s));
     }
@@ -384,21 +423,48 @@ pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
 /// shrunk volume.
 pub fn apply(map: &mut Map, bitmap: &mut [u8], plan: &Plan, mut mv: impl FnMut(u64, u64, u64)) -> Result<(), String> {
     for s in &plan.steps {
+        // every check before any change: a refused step leaves the map and
+        // bitmap as they were
+        let Some(si) = map.segments.iter().position(|x| x.rec == s.rec && x.ty == s.ty && x.name == s.name && x.lowest_vcn == s.lowest_vcn) else {
+            return Err(format!("record {} has no 0x{:x} segment at VCN {}", s.rec, s.ty, s.lowest_vcn));
+        };
+        // the segment maps the step's VCNs to its source right now — a stale
+        // or replayed step (BugShrinkStaleImage) would copy someone else's
+        // clusters
+        let mut v = s.vcn;
+        for r in map.segments[si].runs.iter().filter(|r| r.vcn < s.vcn + s.len && s.vcn < r.vcn + r.len) {
+            let at = s.vcn.max(r.vcn);
+            if at != v || r.lcn.map(|l| l + (at - r.vcn)) != Some(s.lcn + (at - s.vcn)) {
+                return Err(format!("record {} does not map VCN {at} to cluster {}: the step is stale", s.rec, s.lcn + (at - s.vcn)));
+            }
+            v = (r.vcn + r.len).min(s.vcn + s.len);
+        }
+        if v != s.vcn + s.len {
+            return Err(format!("record {} does not map VCNs {v}..{} of the step", s.rec, s.vcn + s.len));
+        }
+        let mut dsts = s.dst.clone();
+        dsts.sort_unstable();
+        if dsts.windows(2).any(|w| w[0].0 + w[0].1 > w[1].0) {
+            return Err("the step's destinations overlap".into());
+        }
         let mut off = 0u64;
         for &(d, n) in &s.dst {
             if d + n > plan.tail {
                 return Err(format!("a destination reaches cluster {}, past the reserved {}", d + n, plan.tail));
             }
-            for c in d..d + n {
-                if bit(bitmap, c) {
-                    return Err(format!("destination cluster {c} is not free"));
-                }
+            if let Some(c) = (d..d + n).find(|&c| bit(bitmap, c)) {
+                return Err(format!("destination cluster {c} is not free"));
             }
-            for c in s.lcn + off..s.lcn + off + n {
-                if !bit(bitmap, c) {
-                    return Err(format!("source cluster {c} is not allocated"));
-                }
+            if let Some(c) = (s.lcn + off..s.lcn + off + n).find(|&c| !bit(bitmap, c)) {
+                return Err(format!("source cluster {c} is not allocated"));
             }
+            off += n;
+        }
+        if off != s.len {
+            return Err(format!("the step's destinations cover {off} of its {} clusters", s.len));
+        }
+        let mut off = 0u64;
+        for &(d, n) in &s.dst {
             mv(s.lcn + off, d, n);
             for c in s.lcn + off..s.lcn + off + n {
                 set(bitmap, c, false);
@@ -408,12 +474,7 @@ pub fn apply(map: &mut Map, bitmap: &mut [u8], plan: &Plan, mut mv: impl FnMut(u
             }
             off += n;
         }
-        if off != s.len {
-            return Err(format!("the step's destinations cover {off} of its {} clusters", s.len));
-        }
-        let Some(seg) = map.segments.iter_mut().find(|x| x.rec == s.rec && x.ty == s.ty && x.name == s.name && x.lowest_vcn == s.lowest_vcn) else {
-            return Err(format!("record {} has no 0x{:x} segment at VCN {}", s.rec, s.ty, s.lowest_vcn));
-        };
+        let seg = &mut map.segments[si];
         let before = ntfsmap::encode_runs(&seg.runs).len() as u64;
         seg.runs = s.new_runs.clone();
         // keep the record's byte count honest: the pairs area grew into the
@@ -424,7 +485,7 @@ pub fn apply(map: &mut Map, bitmap: &mut [u8], plan: &Plan, mut mv: impl FnMut(u
         }
     }
     if let Some(t) = &plan.bad_trim {
-        let Some(seg) = map.segments.iter_mut().find(|x| x.rec == t.rec && x.base == BAD_CLUS && x.ty == AT_DATA && x.lowest_vcn == t.lowest_vcn) else {
+        let Some(seg) = map.segments.iter_mut().find(|x| x.rec == t.rec && x.base == BAD_CLUS && x.ty == t.ty && x.name == t.name && x.lowest_vcn == t.lowest_vcn) else {
             return Err(format!("record {} has no $Bad segment to trim", t.rec));
         };
         (seg.runs, seg.end_vcn, seg.sizes) = (t.new_runs.clone(), t.end_vcn, t.sizes);
@@ -552,7 +613,7 @@ mod tests {
 
     #[test]
     fn trims_badclus_and_the_geometry() {
-        let bad: Vec<u16> = "$Bad".encode_utf16().collect();
+        let bad = bad_name();
         let mut segs = base_segs();
         // a hole over the volume, one bad cluster at 300
         let mut b = seg(BAD_CLUS, AT_DATA, "$Bad", &[]);

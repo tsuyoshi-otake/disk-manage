@@ -503,7 +503,7 @@ fn whole_value(read: &mut Read<'_>, g: &Geom, a: &Attr<'_>, max: u64) -> Result<
     attr_value(read, g, a, max)
 }
 
-fn bit(b: &[u8], i: u64) -> bool {
+pub fn bit(b: &[u8], i: u64) -> bool {
     b.get((i / 8) as usize).is_some_and(|x| x >> (i % 8) & 1 == 1)
 }
 
@@ -732,6 +732,16 @@ pub fn read_map(read: &mut Read<'_>, sector: u64) -> Result<Map, String> {
         n += cnt;
     }
     Ok(Map { geom, mft_records, records, segments, mft_runs, volume_info, problems })
+}
+
+/// `$Bad`, $BadClus's stream of bad clusters (one hole over the volume).
+pub fn bad_name() -> Vec<u16> {
+    "$Bad".encode_utf16().collect()
+}
+
+/// A segment of $BadClus:$Bad.
+pub fn is_bad(s: &Segment) -> bool {
+    s.base == BAD_CLUS && s.ty == AT_DATA && s.name == bad_name()
 }
 
 /// One attribute's segments in VCN order (`base`, `ty`, `name`).
