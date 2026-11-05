@@ -780,11 +780,7 @@ fn cmd_journal(args: &[String]) -> Result<(), String> {
         },
         Some(t) if t.starts_with("kind=ntfs-shrink\n") || t.starts_with("kind=ntfs-shrink\r\n") => match shrinkrun::State::from_text(t) {
             Ok(s) => {
-                let phase = match s.phase {
-                    shrinkrun::Phase::Hide => "hide",
-                    shrinkrun::Phase::Move => "move",
-                    shrinkrun::Phase::Finish => "finish",
-                };
+                let phase = s.phase.as_str();
                 if json::enabled() {
                     let mut d = json::doc();
                     d.bool("exists", true)
@@ -2199,6 +2195,9 @@ fn cmd_resume(args: &[String]) -> Result<(), String> {
     }
     if text.starts_with("kind=fsconvert") {
         return resume_fc(fsconvert::FcJournal::from_text(&text)?, &o);
+    }
+    if text.starts_with("kind=ntfs-shrink-plan") {
+        return Err(format!("{} is an ntfs-shrink plan; resume takes the journal next to it", o.journal.display()));
     }
     if text.starts_with("kind=ntfs-shrink") {
         return resume_shrink(&text, &o);
@@ -8791,11 +8790,11 @@ fn resume_shrink(text: &str, o: &Opts) -> Result<(), String> {
     let d = Disk::open(disk, o.apply)?;
     let id = d.identity();
     let line = format!(
-        "resume: ntfs-shrink disk {disk} partition {} {} -> {}, phase {:?}, {}/{} extents, finish step {}",
+        "resume: ntfs-shrink disk {disk} partition {} {} -> {}, phase {}, {}/{} extents, finish step {}",
         st.part_id,
         mib(st.old_length),
         mib(st.new_length),
-        st.phase,
+        st.phase.as_str(),
         st.done,
         job.steps.len(),
         st.fin
@@ -8821,7 +8820,13 @@ fn resume_shrink(text: &str, o: &Opts) -> Result<(), String> {
     if hide_vol.is_some() {
         shrink_shadow_recheck(hide_vol)?;
     }
-    Dev::lock_volume(&d, st.start, st.old_length)?;
+    // past the GPT write only the journal is left, and Windows may have the
+    // shrunk volume mounted with files open: no lock for that
+    let gpt_landed = st.phase == shrinkrun::Phase::Finish
+        && Dev::layout(&d)?.find_id(&st.part_id).is_some_and(|p| p.start == st.start && p.length == st.new_length && p.ptype == st.orig_type);
+    if !gpt_landed {
+        Dev::lock_volume(&d, st.start, st.old_length)?;
+    }
     let new_len = st.new_length;
     let dev = ShrinkDev(&d);
     let (job, plan_text, st) = if st.phase == shrinkrun::Phase::Hide {

@@ -57,6 +57,16 @@ pub enum Phase {
     Finish,
 }
 
+impl Phase {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Phase::Hide => "hide",
+            Phase::Move => "move",
+            Phase::Finish => "finish",
+        }
+    }
+}
+
 /// Finishing sub-steps, in order; each is idempotent.
 pub mod fin {
     pub const BITMAP: u8 = 0;
@@ -311,11 +321,7 @@ impl State {
         let _ = writeln!(s, "old_length={}", self.old_length);
         let _ = writeln!(s, "new_length={}", self.new_length);
         let _ = writeln!(s, "plan_sha={}", self.plan_sha);
-        let _ = writeln!(s, "phase={}", match self.phase {
-            Phase::Hide => "hide",
-            Phase::Move => "move",
-            Phase::Finish => "finish",
-        });
+        let _ = writeln!(s, "phase={}", self.phase.as_str());
         let _ = writeln!(s, "done={}", self.done);
         let _ = writeln!(s, "fin={}", self.fin);
         if let Some(w) = &self.wal {
@@ -722,6 +728,8 @@ pub fn rehide<D: Dev, S: Store>(d: &D, store: &mut S, mut st: State, plan_text: 
         return Err(format!("the partition is {} bytes at {} of {}, not what the journal says", p.length, p.start, p.ptype));
     }
     let (start, len, backup) = (st.start, st.old_length, st.old_length - ss);
+    // a read that fails says nothing about the volume: keep the journal
+    let io_failed = std::cell::Cell::new(false);
     let walked = (|| -> Result<Job, String> {
         let mut rd = |off: u64, buf: &mut [u8]| -> Result<(), String> {
             if off + buf.len() as u64 > len {
@@ -729,7 +737,7 @@ pub fn rehide<D: Dev, S: Store>(d: &D, store: &mut S, mut st: State, plan_text: 
             }
             let (a, e) = (off / ss * ss, (off + buf.len() as u64).div_ceil(ss) * ss);
             let mut tmp = vec![0u8; (e - a) as usize];
-            d.read_at(start + a, &mut tmp)?;
+            d.read_at(start + a, &mut tmp).inspect_err(|_| io_failed.set(true))?;
             for b in [0, backup] {
                 if (a..e).contains(&b) {
                     engine::unmask(&mut tmp[(b - a) as usize..(b - a + ss) as usize]);
@@ -766,6 +774,7 @@ pub fn rehide<D: Dev, S: Store>(d: &D, store: &mut S, mut st: State, plan_text: 
             }
             Ok((job, text, st))
         }
+        Err(e) if io_failed.get() => Err(format!("reading the volume failed ({e}); nothing was changed, run resume again")),
         Err(e) => {
             for at in [start, start + backup] {
                 let mut b = vec![0u8; ss as usize];

@@ -252,7 +252,8 @@ pub fn name_str(n: &[u16]) -> String {
 }
 
 /// Decode mapping pairs that start at `vcn`: (runs, the VCN one past the
-/// last). Lengths are unsigned and nonzero; LCN deltas are signed and relative
+/// last). Lengths are signed as Windows reads them, so
+/// one with its top bit set is refused, and nonzero; LCN deltas are signed and relative
 /// to the previous run that has an LCN (a sparse run carries none). A run with
 /// clusters must lie inside [0, clusters).
 pub fn decode_runs(b: &[u8], mut vcn: u64, clusters: u64) -> Result<(Vec<Run>, u64), String> {
