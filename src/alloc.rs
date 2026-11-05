@@ -39,6 +39,14 @@ pub enum Step {
     /// `new_len` bytes, start fixed: PreOS only, planned there from the
     /// quiescent volume (issue #13).
     NtfsShrink { num: u32, part: Guid, from_len: u64, new_len: u64 },
+    /// fmove `src` (relative to `from`'s root; "" = the whole volume but
+    /// splitmerge::ROOT_SKIP) into `dst` (relative to `to`'s root): PreOS only
+    /// (issue #86), where no file is open. `num` is `to`'s number.
+    Files { num: u32, from: Guid, src: String, to: Guid, dst: String },
+    /// remove `part`'s GPT entry, [start, start+len): PreOS only, refused while
+    /// anything but splitmerge::ROOT_SKIP is left on it. Gone with nothing
+    /// else in its range is done.
+    Delete { num: u32, part: Guid, start: u64, len: u64 },
 }
 
 impl Step {
@@ -50,6 +58,8 @@ impl Step {
             Step::Extend { .. } => "extend",
             Step::WinreEnable { .. } => "winre_enable",
             Step::NtfsShrink { .. } => "ntfs_shrink",
+            Step::Files { .. } => "files",
+            Step::Delete { .. } => "delete",
         }
     }
     pub fn num(&self) -> u32 {
@@ -59,10 +69,12 @@ impl Step {
             | Step::Move { num, .. }
             | Step::Extend { num, .. }
             | Step::WinreEnable { num, .. }
-            | Step::NtfsShrink { num, .. } => num,
+            | Step::NtfsShrink { num, .. }
+            | Step::Files { num, .. }
+            | Step::Delete { num, .. } => num,
         }
     }
-    /// The partition GUID the step acts on.
+    /// The partition GUID the step acts on (a Files step: the destination).
     pub fn part_guid(&self) -> &Guid {
         match self {
             Step::WinreDisable { part, .. }
@@ -70,7 +82,18 @@ impl Step {
             | Step::Move { part, .. }
             | Step::Extend { part, .. }
             | Step::WinreEnable { part, .. }
-            | Step::NtfsShrink { part, .. } => part,
+            | Step::NtfsShrink { part, .. }
+            | Step::Delete { part, .. } => part,
+            Step::Files { to, .. } => to,
+        }
+    }
+    /// Every partition a pending step needs present (a Delete may already
+    /// have run before its done was journaled: none).
+    pub fn needs(&self) -> Vec<&Guid> {
+        match self {
+            Step::Files { from, to, .. } => vec![from, to],
+            Step::Delete { .. } => vec![],
+            s => vec![s.part_guid()],
         }
     }
 }
@@ -517,6 +540,10 @@ pub(crate) fn step_text(s: &Step) -> String {
         Step::Extend { num, part, from_len, new_len } => format!("extend:{num}:{part}:{from_len}:{new_len}"),
         Step::WinreEnable { num, part } => format!("winre_enable:{num}:{part}"),
         Step::NtfsShrink { num, part, from_len, new_len } => format!("ntfs_shrink:{num}:{part}:{from_len}:{new_len}"),
+        Step::Files { num, from, src, to, dst } => {
+            format!("files:{num}:{from}:{to}:{}:{}", crate::splitmerge::hex(src), crate::splitmerge::hex(dst))
+        }
+        Step::Delete { num, part, start, len } => format!("delete:{num}:{part}:{start}:{len}"),
     }
 }
 
@@ -540,6 +567,18 @@ pub(crate) fn parse_step(s: &str) -> Option<Step> {
             length: n(&mut it)?,
             orig_type: g(&mut it)?,
         }),
+        "files" => {
+            let (from, to) = (g(&mut it)?, g(&mut it)?);
+            let src = crate::splitmerge::unhex(it.next()?).ok()?;
+            let dst = crate::splitmerge::unhex(it.next()?).ok()?;
+            // a path never climbs out of its volume root
+            let sane = |p: &str| !p.starts_with('\\') && !p.contains(':') && !p.split('\\').any(|c| c == ".." || c == ".");
+            if dst.is_empty() || !sane(&src) || !sane(&dst) || from == to {
+                return None;
+            }
+            Some(Step::Files { num, from, src, to, dst })
+        }
+        "delete" => Some(Step::Delete { num, part: g(&mut it)?, start: n(&mut it)?, len: n(&mut it)? }),
         _ => None,
     }
 }
@@ -566,6 +605,16 @@ pub trait Ops {
     /// PreOS image runs it.
     fn ntfs_shrink(&mut self, _part: &Guid, _from_len: u64, _new_len: u64) -> Result<(), String> {
         Err("the offline NTFS shrink runs only in PreOS".into())
+    }
+    /// fmove `src` on `from` into `dst` on `to` (redo converges: a move
+    /// re-walks what is left). Only the PreOS image runs it.
+    fn files(&mut self, _from: &Guid, _src: &str, _to: &Guid, _dst: &str) -> Result<(), String> {
+        Err("a queued file move runs only in PreOS".into())
+    }
+    /// Remove `part`'s entry, refused while it holds anything but
+    /// splitmerge::ROOT_SKIP. Only the PreOS image runs it.
+    fn delete(&mut self, _part: &Guid) -> Result<(), String> {
+        Err("a queued delete runs only in PreOS".into())
     }
 }
 
@@ -610,7 +659,8 @@ pub fn run<D: Dev, S: AllocStore, O: Ops>(
     }
     // every partition the journal names must still exist — checked before any op,
     // so a crafted journal cannot run real work and only then fail
-    if j.steps.iter().any(|s| l.find_id(s.part_guid()).is_none()) {
+    // (a done step may name one a later Delete removed)
+    if j.steps[j.done..].iter().any(|s| s.needs().iter().any(|g| l.find_id(g).is_none())) {
         return Err("journal's partition is gone".into());
     }
     // the durable record exists before the first step's mutation
@@ -631,6 +681,8 @@ pub fn run<D: Dev, S: AllocStore, O: Ops>(
             | Step::Extend { part, from_len, new_len, .. } => resize_step(d, ops, part, *from_len, *new_len)?,
             Step::Move { .. } => move_step(d, store, &mut j, &step, crash.chunks, i as u64 + 1, on_progress)?,
             Step::NtfsShrink { part, from_len, new_len, .. } => ops.ntfs_shrink(part, *from_len, *new_len)?,
+            Step::Files { from, src, to, dst, .. } => ops.files(from, src, to, dst)?,
+            Step::Delete { part, start, len, .. } => delete_step(d, ops, part, *start, *len)?,
         }
         j.done += 1;
         j.inner = None;
@@ -638,6 +690,20 @@ pub fn run<D: Dev, S: AllocStore, O: Ops>(
         on_step(i as u32 + 1, &step, true);
     }
     store.remove()
+}
+
+/// Idempotent delete: gone with nothing else in its range is a delete a crash
+/// cut off before its done; another partition there means the disk changed.
+fn delete_step<D: Dev, O: Ops>(d: &D, ops: &mut O, part: &Guid, start: u64, len: u64) -> Result<(), String> {
+    let l = d.layout()?;
+    match l.find_id(part) {
+        Some(p) if p.start == start && p.length == len => ops.delete(part),
+        Some(p) => Err(format!("the partition to delete is at {} ({} bytes), not where the journal says; refusing", p.start, p.length)),
+        None if l.parts.iter().any(|p| p.start < start + len && start < p.start + p.length) => {
+            Err("the deleted partition's range holds another partition: the disk changed; refusing".into())
+        }
+        None => Ok(()),
+    }
 }
 
 /// Idempotent resize: a crash can strand a resize between doing it and recording

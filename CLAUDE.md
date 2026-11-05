@@ -352,8 +352,17 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
     goes unseen (README's limit). `partmove move --preos`
     / `allocate --preos` reserve on the host; `partmove preos-run` in the staged
     WinRE-derived image runs it and `wpeutil reboot`s; `preos
-    --status/--cancel/--rearm` manage the reservation. split/merge/create/delete/
-    format PreOS support is a later phase.
+    --status/--cancel/--rearm` manage the reservation. `merge --preos` (#86,
+    docs/design/86-preos-ops.md) queues `Files` (fmove B's root into
+    `A:\_merged_<label>`), `Delete` and `Extend`: the host scan passes files
+    only `Problem::in_use` refused (a Warn), PreOS's `PreosOps::files` scans
+    again and checks A's room before the first file (refusing moves nothing),
+    `delete` refuses anything but ROOT_SKIP left. Roots resolve by disk +
+    offset (`preos_root`). In the replay a Delete target missing from the disk
+    is accepted only at index <= done (`gone`), and no later step may name it;
+    `alloc::delete_step` accepts gone-with-nothing-in-its-range as done.
+    Pending Files write both volumes whole (`write_ranges`). split --preos
+    (the host-side shrink + create before the queue) is a later phase.
   - `media.rs`: `partmove media` (issue #14) — hand-booted WinPE media built from the same
     local winre.wim: the four-file UEFI tree (bootx64.efi, boot.sdi, boot.wim, generated
     BCD last), the --to/--dir/--iso refusal rules, and the bcdedit/oscdimg argument

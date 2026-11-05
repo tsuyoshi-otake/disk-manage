@@ -614,6 +614,16 @@ pub struct Problem {
     pub why: String,
 }
 
+impl Problem {
+    /// Only an open handle stops it (a PreOS run, where nothing runs, can move it).
+    pub fn in_use(&self) -> bool {
+        self.why == IN_USE_FILE || self.why == IN_USE_DIR
+    }
+}
+
+const IN_USE_FILE: &str = "open in another process";
+const IN_USE_DIR: &str = "folder is in use by another process";
+
 /// `Fs::walk`, plus every entry the move cannot carry faithfully: EFS-encrypted
 /// files, hard-linked files (each name would become its own copy), reparse points
 /// other than symlinks and junctions (cloud placeholders, dedup, WOF: their data
@@ -639,7 +649,7 @@ pub fn scan(root: &str, skip: &[&str]) -> Result<(Vec<Entry>, Vec<Problem>), Str
             // process's current directory is; change watchers share delete
             match open_raw(&path, DELETE | FILE_READ_ATTRIBUTES, SHARE_ALL, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT) {
                 Ok(_) => {}
-                Err(ERROR_SHARING_VIOLATION) => why("folder is in use by another process".into()),
+                Err(ERROR_SHARING_VIOLATION) => why(IN_USE_DIR.into()),
                 Err(e) => why(format!("cannot be opened (Win32 error {e})")),
             }
             continue;
@@ -653,7 +663,7 @@ pub fn scan(root: &str, skip: &[&str]) -> Result<(Vec<Entry>, Vec<Problem>), Str
                     why(format!("has {} hard links", info.nNumberOfLinks));
                 }
             }
-            Err(ERROR_SHARING_VIOLATION) => why("open in another process".into()),
+            Err(ERROR_SHARING_VIOLATION) => why(IN_USE_FILE.into()),
             Err(e) => why(format!("cannot be opened exclusively (Win32 error {e})")),
         }
     }

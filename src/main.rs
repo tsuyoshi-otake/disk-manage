@@ -1654,6 +1654,11 @@ fn step_desc(s: &alloc::Step, preos: bool) -> String {
         alloc::Step::NtfsShrink { num, from_len, new_len, .. } => {
             format!("offline NTFS shrink #{num}: {} -> {}   (clusters moved below the new end)", gib(*from_len), gib(*new_len))
         }
+        alloc::Step::Files { num, src, dst, .. } => {
+            let src = if src.is_empty() { "(whole volume)".to_string() } else { format!("\\{src}") };
+            format!("move files {src} -> #{num} \\{dst}   (copy, SHA-256 compare, then delete the source)")
+        }
+        alloc::Step::Delete { num, len, .. } => format!("delete #{num} ({})", gib(*len)),
     }
 }
 
@@ -2483,11 +2488,28 @@ fn cmd_merge(args: &[String]) -> Result<(), String> {
     checks.extend(partops::protect_checks(partops::Op::Delete, &pb.ptype, &st_b, false));
     let ra = ntfs_root(&d, &pa, &vols, "fs_a", &mut checks);
     let rb = ntfs_root(&d, &pb, &vols, "fs_b", &mut checks);
+    let preos = kv.iter().any(|(k, _)| k == "--preos");
     let (mut used, mut problems) = (fmove::Tally::default(), Vec::new());
     if let Some(r) = &rb {
         let (entries, probs) = winfs::scan(r, splitmerge::ROOT_SKIP)?;
         used = fmove::tally(&entries);
         problems = probs;
+    }
+    // --preos (#86): what only an open handle stops moves in PreOS, where
+    // nothing runs; it scans again there and refuses before the first file
+    if preos {
+        let (busy, rest): (Vec<_>, Vec<_>) = problems.into_iter().partition(winfs::Problem::in_use);
+        if !busy.is_empty() {
+            let head: Vec<&str> = busy.iter().take(5).map(|p| p.path.as_str()).collect();
+            checks.push(Check::new(
+                "busy",
+                Status::Warn,
+                tl("使用中のファイル", "Files in use"),
+                tr!("{} 個は使用中です。PreOS で移します: {}", "{} are in use: PreOS moves them: {}", busy.len(), head.join("; ")),
+            ));
+        }
+        problems = rest;
+        checks.extend(preos_hiber_checks());
     }
     let list = problem_check(&problems, &mut checks);
     let (a_free, cluster) = match &ra {
@@ -2509,7 +2531,52 @@ fn cmd_merge(args: &[String]) -> Result<(), String> {
     }
     let mut plan = splitmerge::plan_merge(&l, a, b, &folder, a_free, used, cluster);
     plan.checks.splice(0..0, checks);
+    if preos {
+        return merge_preos(disk, &d, &l, &pa, &pb, &folder, plan, &o);
+    }
     sm_finish(disk, &d, &l, plan, &list, &o, &format!("merge disk {disk}: #{b} into #{a} (\\{folder})"))
+}
+
+/// `merge --preos` (#86): the same plan queued as Files, Delete, Extend for
+/// the next restart's PreOS. A stays bootable throughout (files land on it,
+/// it only grows), so no boot pin.
+#[allow(clippy::too_many_arguments)]
+fn merge_preos(disk: u32, d: &Disk, l: &engine::Layout, pa: &engine::Part, pb: &engine::Part, folder: &str, plan: splitmerge::Plan, o: &Opts) -> Result<(), String> {
+    if json::enabled() {
+        return Err("merge --preos has no --json output yet".into());
+    }
+    let new_len = plan
+        .steps
+        .iter()
+        .find_map(|s| match s {
+            splitmerge::Step::Resize { part, new_len } if *part == pa.id => Some(*new_len),
+            _ => None,
+        })
+        .ok_or("merge plan has no extend")?;
+    let steps = vec![
+        alloc::Step::Files { num: pa.number, from: pb.id, src: String::new(), to: pa.id, dst: folder.to_string() },
+        alloc::Step::Delete { num: pb.number, part: pb.id, start: pb.start, len: pb.length },
+        alloc::Step::Extend { num: pa.number, part: pa.id, from_len: pa.length, new_len },
+    ];
+    let line = format!("plan: disk {disk}: #{} into #{} (\\{folder}) at the next restart (PreOS)", pb.number, pa.number);
+    println!("{line}");
+    for (i, s) in steps.iter().enumerate() {
+        println!("  {}. {}", i + 1, step_desc(s, true));
+    }
+    println!("  {} files, {}", plan.total.files, mib(plan.total.bytes));
+    print_checks(&plan.checks);
+    let id = d.identity();
+    print!("{}", id.render("target"));
+    if let Some(e) = first_fail(&plan.checks) {
+        return Err(e);
+    }
+    if !o.apply {
+        dry_run();
+        return Ok(());
+    }
+    confirm::gate("partmove", &[("target", &id)], &[line])?;
+    let q = preos::Journal::initial(disk, l.disk_guid, win::new_guid()?, steps);
+    preos_reserve_plan(&q, l, None)
 }
 
 fn sm_num(l: &engine::Layout) -> impl Fn(&guid::Guid) -> Option<u32> + '_ {
@@ -10185,6 +10252,16 @@ fn preos_shrink_journal(path: &Path) -> Option<String> {
 /// volume is down, then `FSCTL_EXTEND_VOLUME` once it resurfaces — the flow
 /// restore --part proved on VHDX.
 /// WinRE steps never reach this (a queue carrying one is refused at parse).
+/// A partition's volume root in the image, resolved by disk + offset (WinPE's
+/// volume GUIDs are not the host's).
+fn preos_root(d: &Disk, part: &guid::Guid) -> Result<String, String> {
+    let l = Dev::layout(d)?;
+    let p = l.find_id(part).ok_or(format!("partition {part} is gone"))?;
+    let vols = win::volumes()?;
+    let v = win::find_volume(&vols, d.number, p.start).ok_or(format!("partition #{} has no volume in PreOS", p.number))?;
+    Ok(v.dev.trim_end_matches('\\').to_string())
+}
+
 struct PreosOps<'a> {
     d: &'a Disk,
     /// the queue directory: an `NtfsShrink` step keeps its journal there
@@ -10225,6 +10302,56 @@ impl alloc::Ops for PreosOps<'_> {
     }
     fn winre(&mut self, _: bool, _: u32) -> Result<(), String> {
         Err("reagentc is not available in PreOS".into())
+    }
+    /// splitmerge's Move step in the image (#86): scan again first — a hard
+    /// link, EFS file or odd reparse point that appeared after the
+    /// reservation refuses before a single file moves — and check the room.
+    fn files(&mut self, from: &guid::Guid, src: &str, to: &guid::Guid, dst: &str) -> Result<(), String> {
+        let (sr, dr) = (preos_root(self.d, from)?, preos_root(self.d, to)?);
+        let s = fmove::join(&sr, src);
+        let d = fmove::join(&dr, dst);
+        let (skip, remove_root) = if src.is_empty() { (splitmerge::ROOT_SKIP, false) } else { (&[][..], true) };
+        let mut fs = winfs::WinFs::new()?;
+        if !fmove::Fs::exists(&fs, &s)? {
+            // a split folder an earlier boot finished moving
+            return if remove_root && fmove::Fs::exists(&fs, &d)? { Ok(()) } else { Err(format!("{s} is gone")) };
+        }
+        let (entries, problems) = winfs::scan(&s, skip)?;
+        if let Some(p) = problems.first() {
+            return Err(format!("{} files cannot be moved, nothing was moved (the first: {} — {})", problems.len(), p.path, p.why));
+        }
+        let total = fmove::tally(&entries);
+        let (free, cluster) = winfs::space(&dr)?;
+        let need = total.bytes + total.files * (cluster + 1024);
+        if need > free {
+            return Err(format!("the files need about {} but the destination has {} free; nothing was moved", mib(need), mib(free)));
+        }
+        preos_log(self.dir, &format!("moving {} files ({}) from {s} to {d}", total.files, mib(total.bytes)));
+        let dir = self.dir;
+        let mut last = 0u64;
+        fmove::move_tree(&mut fs, &s, &d, skip, remove_root, &mut |t| {
+            if t.files >= last + 1000 || t.files == total.files {
+                last = t.files;
+                preos_log(dir, &format!("moved {}/{} files ({})", t.files, total.files, mib(t.bytes)));
+            }
+        })?;
+        Ok(())
+    }
+    /// delete_step calls this with the partition where the queue says: it
+    /// must hold nothing but splitmerge::ROOT_SKIP.
+    fn delete(&mut self, part: &guid::Guid) -> Result<(), String> {
+        let root = preos_root(self.d, part)?;
+        let fs = winfs::WinFs::new()?;
+        let left = fmove::Fs::walk(&fs, &root, splitmerge::ROOT_SKIP)?;
+        if let Some(e) = left.first() {
+            return Err(format!("refusing to delete: {} is still on it ({} entries left)", fmove::join(&root, &e.rel), left.len()));
+        }
+        let l = Dev::layout(self.d)?;
+        let p = l.find_id(part).ok_or("delete: partition gone")?.clone();
+        self.d.lock_volume(p.start, p.length)?;
+        self.d.delete_partition(&p.id)?;
+        preos_log(self.dir, &format!("deleted partition #{}", p.number));
+        Ok(())
     }
     /// The offline shrink of a volume nothing in PreOS has open (C: included).
     /// shrink.txt is its journal: present, the run resumes it; absent, a

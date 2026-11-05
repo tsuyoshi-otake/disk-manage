@@ -252,7 +252,7 @@ pub trait SmStore {
     fn remove(&mut self) -> Result<(), String>;
 }
 
-fn hex(s: &str) -> String {
+pub(crate) fn hex(s: &str) -> String {
     let mut o = String::new();
     for b in s.as_bytes() {
         let _ = write!(o, "{b:02x}");
@@ -260,7 +260,7 @@ fn hex(s: &str) -> String {
     o
 }
 
-fn unhex(s: &str) -> Result<String, String> {
+pub(crate) fn unhex(s: &str) -> Result<String, String> {
     if !s.len().is_multiple_of(2) {
         return Err("journal: bad text field".into());
     }

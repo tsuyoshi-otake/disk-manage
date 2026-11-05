@@ -632,6 +632,12 @@ pub fn alloc_step_json(n: u64, s: &alloc::Step) -> Val {
                 .num("to", *to)
                 .num("length", *length);
         }
+        alloc::Step::Files { src, dst, .. } => {
+            o.str("src", src).str("dst", dst);
+        }
+        alloc::Step::Delete { start, len, .. } => {
+            o.num("from", *start).num("length", *len);
+        }
         alloc::Step::WinreDisable { .. } | alloc::Step::WinreEnable { .. } => {}
     }
     Val::Obj(o.0)
