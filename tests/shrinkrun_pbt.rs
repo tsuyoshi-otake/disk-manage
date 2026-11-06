@@ -209,10 +209,11 @@ fn fill(img: &mut [u8], m: &ntfsmap::Map) {
 fn kept(m: &ntfsmap::Map, vol: &[u8]) -> std::collections::BTreeMap<(u64, u32, Vec<u16>), Vec<u8>> {
     let mut c = contents(m, vol, m.geom.cluster);
     c.retain(|k, _| ![MFT, MFT_MIRR, BITMAP, BAD_CLUS].contains(&k.0));
-    // $Boot keeps everything but the volume's size
+    // $Boot keeps everything but what the run rewrites: the volume's size
+    // and, when the move lifts them, the $MFT/$MFTMirr pointers
     for (k, v) in c.iter_mut() {
-        if k.0 == 7 && v.len() >= 0x30 {
-            v[0x28..0x30].fill(0);
+        if k.0 == 7 && v.len() >= 0x40 {
+            v[0x28..0x40].fill(0);
         }
     }
     c

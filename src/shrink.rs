@@ -63,6 +63,19 @@ pub fn mirrored(map: &Map, rec: u64) -> bool {
     mirr.first().is_some_and(|s| rec < s.sizes.1 / map.geom.rec_size)
 }
 
+/// A whole-run move a boot-sector pointer must follow: $MFT's first run
+/// (the boot sector's MFT LCN is its start) or $MFTMirr (its mirror LCN).
+/// `dst` covers the run's whole length below the new end; `new_runs` is the
+/// attribute's runlist afterwards — the record's write splices it in, and
+/// its first run's LCN is what the boot sector's pointer takes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BootMove {
+    /// destination ranges in VCN order, summing to the run's length
+    pub dst: Vec<(u64, u64)>,
+    /// the $DATA runlist after the move
+    pub new_runs: Vec<Run>,
+}
+
 /// What `plan` decided: a move list the engine replays, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Plan {
@@ -76,6 +89,15 @@ pub struct Plan {
     /// the moves, in journal order; every step of one record is adjacent to
     /// the next
     pub steps: Vec<Step>,
+    /// $MFTMirr's move, when its run reaches `tail`: journaled after
+    /// `steps`, so its copy of records 0-3 already holds their final images
+    /// when the pointer flips
+    pub mirr_move: Option<BootMove>,
+    /// $MFT's first run's move, when its start sits at or past `tail`:
+    /// journaled last — record 0 is written at every place it can be read
+    /// from (old slot, new slot, the mirror) before the boot sector's MFT
+    /// LCN flips
+    pub mft_move: Option<BootMove>,
     /// $BadClus:$Bad cut to `tail`, written in the finishing phase with the
     /// $Bitmap truncation: its hole spans the old volume and owns no
     /// cluster, so no step touches it, yet its size must name the new one
@@ -100,7 +122,8 @@ pub struct Trim {
 impl Plan {
     /// total clusters the plan moves
     pub fn moved(&self) -> u64 {
-        self.steps.iter().map(|s| s.len).sum()
+        self.steps.iter().map(|s| s.len).sum::<u64>()
+            + self.mirr_move.iter().chain(&self.mft_move).flat_map(|m| m.dst.iter().map(|d| d.1)).sum::<u64>()
     }
 }
 
@@ -234,10 +257,44 @@ fn alloc(free: &mut Vec<(u64, u64)>, len: u64) -> Option<Vec<(u64, u64)>> {
     Some(out)
 }
 
+/// First-fit where the first range must hold `head` clusters: a boot-sector
+/// pointer reads that much of what it names contiguously, before any
+/// runlist can be consulted — record 0 of $MFT, and for $MFTMirr the whole
+/// stream, so it is called with `head` = the run's length. A single range
+/// still wins (the shortest runlist); else the head is the lowest range
+/// that can hold it and the rest splits lowest-first.
+fn alloc_head(free: &mut Vec<(u64, u64)>, len: u64, head: u64) -> Option<Vec<(u64, u64)>> {
+    if let Some(i) = free.iter().position(|&(_, n)| n >= len) {
+        let (l, n) = free[i];
+        if n == len {
+            free.remove(i);
+        } else {
+            free[i] = (l + len, n - len);
+        }
+        return Some(vec![(l, len)]);
+    }
+    let (l, n) = free.remove(free.iter().position(|&(_, n)| n >= head.min(len))?);
+    let mut out = vec![(l, n)];
+    let mut need = len - n;
+    while need > 0 {
+        let &(l, n) = free.first()?;
+        let take = n.min(need);
+        out.push((l, take));
+        need -= take;
+        if take == n {
+            free.remove(0);
+        } else {
+            free[0] = (l + take, n - take);
+        }
+    }
+    Some(out)
+}
+
 /// Plan the moves an offline shrink to `new` clusters takes. Err — nothing
 /// planned, nothing written — when the target cannot work: the boot stub or
-/// the new backup boot sector's cluster would be cut, a run v1 never moves
-/// ($MFT's first run, $MFTMirr, a $BadClus bad cluster) reaches it, there is
+/// the new backup boot sector's cluster would be cut, a run that cannot move
+/// (a multi-run or sparse $MFTMirr, an $MFT first run whose $DATA is split
+/// over several records, a $BadClus bad cluster) reaches it, there is
 /// no room below, or a runlist would outgrow its record.
 pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
     let g = &map.geom;
@@ -259,23 +316,34 @@ pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
     if let Some(p) = ntfsmap::check(map, bitmap).first() {
         return Err(format!("the volume map is inconsistent: {p}"));
     }
-    // what v1 never moves must lie whole below `tail`: past the new end it
-    // would be left outside the volume, and covering `tail` it would sit on
-    // the sector the new backup boot sector takes
+    // the two moves a boot-sector pointer follows: $MFT's first run (the
+    // pointer is its start, so only a whole-run move can lift it) and
+    // $MFTMirr (moved whole — a mirror's place is not worth splitting).
+    // Either move is planned when the run reaches `tail`; anything else of
+    // $MFT's data moves as ordinary extents
     let covers_end = |r: &Run| r.lcn.is_some_and(|l| l + r.len > tail);
     let Some(first) = map.mft_runs.first() else {
         return Err("$MFT has no first run".into());
     };
-    match first.lcn {
-        None => return Err("$MFT's first run is sparse".into()),
-        Some(l) if covers_end(first) => {
-            return Err(format!("$MFT's first run reaches cluster {}, at or past the reserved cluster {tail}; v1 never moves it", l + first.len));
+    let Some(first_lcn) = first.lcn else {
+        return Err("$MFT's first run is sparse".into());
+    };
+    let mft_moves = first_lcn >= tail;
+    let mirr_segs: Vec<&Segment> = map.segments.iter().filter(|s| s.base == MFT_MIRR && s.ty == AT_DATA && s.name.is_empty()).collect();
+    let mirr_moves = mirr_segs.iter().any(|s| s.runs.iter().any(covers_end));
+    if mirr_moves {
+        // one segment, one run, no hole: what the mirror's single write and
+        // the pointer flip can cover atomically
+        let runs: Vec<&Run> = mirr_segs.iter().flat_map(|s| s.runs.iter()).collect();
+        if mirr_segs.len() != 1 || mirr_segs[0].lowest_vcn != 0 || runs.len() != 1 || runs[0].lcn.is_none() {
+            return Err("$MFTMirr is not a single run; it cannot be moved".into());
         }
-        _ => {}
     }
-    for s in map.segments.iter().filter(|s| s.base == MFT_MIRR && s.ty == AT_DATA && s.name.is_empty()) {
-        if let Some(end) = s.runs.iter().filter_map(|r| r.lcn.map(|l| l + r.len)).find(|&e| e > tail) {
-            return Err(format!("$MFTMirr reaches cluster {end}, at or past the reserved cluster {tail}; v1 never moves it"));
+    if mft_moves {
+        // record 0's $DATA must carry the whole runlist: $MFT split over
+        // extension records keeps its own first run fixed
+        if map.segments.iter().filter(|s| s.base == MFT && s.ty == AT_DATA && s.name.is_empty()).count() != 1 {
+            return Err("$MFT's $DATA spans several records; its first run cannot be moved".into());
         }
     }
     // $BadClus's $Bad stream: its real runs are the bad clusters themselves —
@@ -309,11 +377,19 @@ pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
     let mut segs: Vec<(Vec<Piece>, Vec<Extent>)> = Vec::with_capacity(map.segments.len());
     for s in &map.segments {
         let (mut pieces, mut exts) = (Vec::new(), Vec::new());
-        for r in &s.runs {
+        // $MFTMirr moves whole or not at all; $MFT's first run joins the
+        // ordinary cuts only while its start stays put
+        let skip = (s.base == MFT_MIRR && s.ty == AT_DATA && s.name.is_empty() && mirr_moves)
+            || (mft_moves && s.base == MFT && s.ty == AT_DATA && s.name.is_empty() && s.lowest_vcn == 0);
+        for (ri, r) in s.runs.iter().enumerate() {
             let Some(l) = r.lcn else {
                 pieces.push(Piece::Keep(*r));
                 continue;
             };
+            if skip && (s.base == MFT_MIRR || ri == 0) {
+                pieces.push(Piece::Keep(*r));
+                continue;
+            }
             let end = l + r.len;
             let below = tail.min(end).saturating_sub(l);
             if below > 0 {
@@ -411,7 +487,74 @@ pub fn plan(map: &Map, bitmap: &[u8], new: u64) -> Result<Plan, String> {
             new_runs,
         });
     }
-    Ok(Plan { new_clusters: new, tail, steps, bad_trim })
+
+    // the pointer moves run last, mirror first: record 0's write then lands
+    // in the mirror's new home, and the first run's copy carries record 1's
+    // final image
+    let fits = |used: &mut std::collections::HashMap<u64, u64>, rec: u64, before: &[Run], now: &[Run]| -> Result<(), String> {
+        let (b, n) = (ntfsmap::encode_runs(before).len() as u64, ntfsmap::encode_runs(now).len() as u64);
+        if n > b {
+            let need = n.next_multiple_of(8) - b.next_multiple_of(8);
+            let room = g.rec_size.saturating_sub(*used.get(&rec).unwrap_or(&0));
+            if need > room {
+                return Err(format!("record {rec} cannot hold the grown runlist (+{need} bytes, {room} free): growing an attribute list is out of scope"));
+            }
+            *used.get_mut(&rec).unwrap() += need;
+        }
+        Ok(())
+    };
+    let runs_of = |dst: &[(u64, u64)]| -> Vec<Run> {
+        let mut v = 0;
+        dst.iter()
+            .map(|&(l, n)| {
+                let r = Run { vcn: v, lcn: Some(l), len: n };
+                v += n;
+                r
+            })
+            .collect()
+    };
+    let mirr_move = if mirr_moves {
+        let s = mirr_segs[0];
+        // the recovery pointer reads the mirror as one stream: a split
+        // destination would leave its tail unreachable without the MFT
+        let dst = alloc_head(&mut free, s.runs[0].len, s.runs[0].len).ok_or_else(|| format!("$MFTMirr's new home must be one contiguous run; no free range of {} clusters sits below the end", s.runs[0].len))?;
+        let new_runs = runs_of(&dst);
+        fits(&mut used, s.rec, &s.runs, &new_runs)?;
+        Some(BootMove { dst, new_runs })
+    } else {
+        None
+    };
+    let mft_move = if mft_moves {
+        let seg0 = map.segments.iter().find(|s| s.base == MFT && s.ty == AT_DATA && s.name.is_empty()).unwrap();
+        // the boot sector's MFT LCN finds record 0 by reading it whole at
+        // that cluster: the first destination range must hold it
+        let head = g.rec_size.div_ceil(g.cluster);
+        let dst = alloc_head(&mut free, first.len, head).ok_or_else(|| format!("record 0 needs {head} contiguous free clusters below the end; the MFT's first run cannot move"))?;
+        // record 0's write happens after every ordinary step: the runs
+        // after the first are whatever the last $MFT step left them
+        let rest = steps.iter().rev().find(|s| s.base == MFT && s.ty == AT_DATA && s.name.is_empty()).map_or(seg0.runs.clone(), |s| s.new_runs.clone());
+        let mut new_runs = runs_of(&dst);
+        new_runs.extend(rest.iter().filter(|r| r.vcn >= first.len).copied());
+        coalesce(&mut new_runs);
+        fits(&mut used, seg0.rec, &seg0.runs, &new_runs)?;
+        Some(BootMove { dst, new_runs })
+    } else {
+        None
+    };
+    Ok(Plan { new_clusters: new, tail, steps, mirr_move, mft_move, bad_trim })
+}
+
+/// Join runs adjacent in both VCN and LCN, the way NTFS writes them.
+fn coalesce(runs: &mut Vec<Run>) {
+    let mut i = 0;
+    while i + 1 < runs.len() {
+        if runs[i].vcn + runs[i].len == runs[i + 1].vcn && runs[i].lcn.is_some_and(|l| l + runs[i].len == runs[i + 1].lcn.unwrap_or(u64::MAX)) {
+            runs[i].len += runs[i + 1].len;
+            runs.remove(i + 1);
+        } else {
+            i += 1;
+        }
+    }
 }
 
 /// Replay a plan on an in-memory map + bitmap — the simulation the tests use
@@ -484,6 +627,37 @@ pub fn apply(map: &mut Map, bitmap: &mut [u8], plan: &Plan, mut mv: impl FnMut(u
             r.used += after.next_multiple_of(8).saturating_sub(before.next_multiple_of(8));
         }
     }
+    // the pointer moves, mirror first: the run's clusters travel, its
+    // record's runlist is spliced, then the boot sector's pointer follows
+    for (base, bm) in [(MFT_MIRR, &plan.mirr_move), (MFT, &plan.mft_move)] {
+        let Some(m) = bm else { continue };
+        let si = map.segments.iter().position(|x| x.base == base && x.ty == AT_DATA && x.name.is_empty() && x.lowest_vcn == 0).unwrap();
+        let src = map.segments[si].runs.iter().find(|r| r.vcn == 0).copied().unwrap().lcn.unwrap();
+        let mut off = 0u64;
+        for &(d, n) in &m.dst {
+            mv(src + off, d, n);
+            for c in src + off..src + off + n {
+                set(bitmap, c, false);
+            }
+            for c in d..d + n {
+                set(bitmap, c, true);
+            }
+            off += n;
+        }
+        let seg = &mut map.segments[si];
+        let before = ntfsmap::encode_runs(&seg.runs).len() as u64;
+        seg.runs = m.new_runs.clone();
+        let after = ntfsmap::encode_runs(&seg.runs).len() as u64;
+        if let Some(r) = map.records.iter_mut().find(|r| r.num == seg.rec) {
+            r.used += after.next_multiple_of(8).saturating_sub(before.next_multiple_of(8));
+        }
+        let lcn = m.new_runs[0].lcn.unwrap();
+        if base == MFT {
+            map.geom.mft_lcn = lcn;
+        } else {
+            map.geom.mft_mirr_lcn = lcn;
+        }
+    }
     if let Some(t) = &plan.bad_trim {
         let Some(seg) = map.segments.iter_mut().find(|x| x.rec == t.rec && x.base == BAD_CLUS && x.ty == t.ty && x.name == t.name && x.lowest_vcn == t.lowest_vcn) else {
             return Err(format!("record {} has no $Bad segment to trim", t.rec));
@@ -550,9 +724,10 @@ mod tests {
             })
             .collect();
         records.sort_by_key(|r| r.num);
+        let first = |base: u64| segs.iter().find(|s| s.base == base && s.ty == AT_DATA && s.name.is_empty()).and_then(|s| s.runs.first()).and_then(|r| r.lcn).unwrap_or(0);
         (
             Map {
-                geom: Geom { sector: 512, cluster: 512, clusters, rec_size: 1024, mft_lcn: 24, mft_mirr_lcn: 16, sectors: clusters },
+                geom: Geom { sector: 512, cluster: 512, clusters, rec_size: 1024, mft_lcn: first(MFT), mft_mirr_lcn: first(MFT_MIRR), sectors: clusters },
                 mft_records: 64,
                 records,
                 segments: segs,
@@ -638,27 +813,146 @@ mod tests {
     }
 
     #[test]
-    fn refuses_mfts_first_run_at_the_end() {
-        let (m, bm) = hmap(512, base_segs(), 200);
-        // the first run covers 24..64: a new end at 25..64 leaves it (or the
-        // reserved cluster) inside
-        for new in [25, 40, 63, 64] {
-            let e = plan(&m, &bm, new).unwrap_err();
-            assert!(e.contains("$MFT's first run"), "new={new}: {e}");
-        }
-        // at 65 the first run clears; what stops this map is room below, not it
-        if let Err(e) = plan(&m, &bm, 65) {
-            assert!(!e.contains("$MFT's first run"), "{e}");
-        }
+    fn a_pointer_move_keeps_its_bootstrap_contiguous() {
+        // a range that holds the whole run wins, as `alloc` prefers
+        let mut free = vec![(10, 1), (20, 6), (40, 8), (60, 30)];
+        assert_eq!(alloc_head(&mut free, 10, 4), Some(vec![(60, 10)]));
+        assert_eq!(free, vec![(10, 1), (20, 6), (40, 8), (70, 20)]);
+        // none does: the head is the lowest range that can hold the
+        // contiguous prefix, the rest splits lowest-first
+        let mut free = vec![(10, 1), (20, 6), (40, 8), (60, 5)];
+        assert_eq!(alloc_head(&mut free, 15, 4), Some(vec![(20, 6), (10, 1), (40, 8)]));
+        // and when no range can hold the prefix there is no move
+        let mut free = vec![(10, 1), (20, 1), (30, 1)];
+        assert_eq!(alloc_head(&mut free, 5, 2), None);
+        let mut free = vec![(10, 3), (20, 4)];
+        assert_eq!(alloc_head(&mut free, 8, 8), None);
     }
 
     #[test]
-    fn refuses_mftmirr_at_the_end() {
+    fn moves_the_mft_keeping_record_0_in_one_piece() {
+        // the space below the end comes in fragments: the first range the
+        // MFT's first run lands on must still hold record 0 (1 KiB on
+        // 512 B = 2 clusters) — the boot sector's MFT LCN reads it whole
+        let mut segs = base_segs();
+        segs[2] = seg(MFT, AT_DATA, "", &[(400, 40)]);
+        segs.push(seg(24, AT_DATA, "", &[(24, 40)])); // the old MFT home
+        segs.push(seg(25, AT_DATA, "", &[(73, 4)])); // gap (77,1)
+        segs.push(seg(26, AT_DATA, "", &[(78, 72)])); // gap (150,30)
+        segs.push(seg(27, AT_DATA, "", &[(180, 20)])); // gap (200,20)
+        segs.push(seg(28, AT_DATA, "", &[(220, 78)])); // filled to the end
+        let (mut m, mut bm) = hmap(512, segs, 200);
+        let p = plan(&m, &bm, 300).unwrap();
+        let mv = p.mft_move.clone().unwrap();
+        // no range holds 40 whole; the head is the lowest that holds the
+        // record, the tail splits lowest-first
+        assert_eq!(mv.dst, vec![(150, 30), (77, 1), (200, 9)]);
+        apply(&mut m, &mut bm, &p, |_, _, _| {}).unwrap();
+        assert_eq!(check(&m, &bm), Vec::<String>::new());
+    }
+
+    #[test]
+    fn refuses_the_mft_move_when_no_range_holds_record_0() {
+        let mut segs = base_segs();
+        segs[2] = seg(MFT, AT_DATA, "", &[(400, 4)]);
+        segs.push(seg(23, AT_DATA, "", &[(24, 40)])); // the old MFT home
+        // one-cluster free gaps only: nothing holds a 2-cluster record
+        for (i, at) in [73, 75, 77, 79, 81].into_iter().enumerate() {
+            segs.push(seg(24 + i as u64, AT_DATA, "", &[(at, 1)]));
+        }
+        segs.push(seg(29, AT_DATA, "", &[(83, 217)]));
+        let (m, bm) = hmap(512, segs, 200);
+        let e = plan(&m, &bm, 300).unwrap_err();
+        assert!(e.contains("contiguous"), "{e}");
+    }
+
+    #[test]
+    fn moves_the_mirror_as_one_run() {
+        // the recovery pointer reads the mirror without the MFT: its new
+        // home must be a single run
         let mut segs = base_segs();
         segs[1] = seg(MFT_MIRR, AT_DATA, "", &[(400, 8)]);
+        segs.push(seg(24, AT_DATA, "", &[(16, 8)])); // the old mirror home
+        segs.push(seg(25, AT_DATA, "", &[(73, 4)])); // gap (77,3)
+        segs.push(seg(26, AT_DATA, "", &[(80, 70)])); // gap (150,4)
+        segs.push(seg(27, AT_DATA, "", &[(154, 46)])); // gap (200,30)
+        segs.push(seg(28, AT_DATA, "", &[(230, 69)])); // filled to the end
+        let (mut m, mut bm) = hmap(512, segs, 200);
+        let p = plan(&m, &bm, 300).unwrap();
+        let mv = p.mirr_move.clone().unwrap();
+        assert_eq!(mv.dst, vec![(200, 8)]);
+        apply(&mut m, &mut bm, &p, |_, _, _| {}).unwrap();
+        assert_eq!(check(&m, &bm), Vec::<String>::new());
+    }
+
+    #[test]
+    fn refuses_the_mirror_move_when_only_fragments_fit() {
+        let mut segs = base_segs();
+        segs[1] = seg(MFT_MIRR, AT_DATA, "", &[(400, 8)]);
+        segs.push(seg(24, AT_DATA, "", &[(16, 8)]));
+        segs.push(seg(25, AT_DATA, "", &[(73, 4)])); // gap (77,3)
+        segs.push(seg(26, AT_DATA, "", &[(80, 70)])); // gap (150,4)
+        segs.push(seg(27, AT_DATA, "", &[(154, 48)])); // gap (202,2)
+        segs.push(seg(28, AT_DATA, "", &[(204, 95)])); // the last cluster's home
         let (m, bm) = hmap(512, segs, 200);
-        let e = plan(&m, &bm, 200).unwrap_err();
-        assert!(e.contains("$MFTMirr"), "{e}");
+        let e = plan(&m, &bm, 300).unwrap_err();
+        assert!(e.contains("contiguous"), "{e}");
+    }
+
+    #[test]
+    fn moves_mfts_first_run_at_the_end() {
+        // $MFT sits past the new end: the boot sector's pointer follows its
+        // first run to free space below
+        let mut segs = base_segs();
+        segs[2] = seg(MFT, AT_DATA, "", &[(400, 40)]);
+        let (mut m, mut bm) = hmap(512, segs, 200);
+        let p = plan(&m, &bm, 300).unwrap();
+        let mv = p.mft_move.clone().unwrap();
+        assert_eq!(mv.new_runs[0], Run { vcn: 0, lcn: Some(mv.dst[0].0), len: mv.dst[0].1 });
+        assert_eq!(mv.dst.iter().map(|d| d.1).sum::<u64>(), 40);
+        apply(&mut m, &mut bm, &p, |_, _, _| {}).unwrap();
+        assert_eq!(m.geom.mft_lcn, mv.new_runs[0].lcn.unwrap());
+        assert_eq!(attr_segments(&m, MFT, AT_DATA, &[])[0].runs, mv.new_runs);
+        assert_eq!(check(&m, &bm), Vec::<String>::new());
+    }
+
+    #[test]
+    fn moves_mftmirr_at_the_end() {
+        let mut segs = base_segs();
+        segs[1] = seg(MFT_MIRR, AT_DATA, "", &[(400, 8)]);
+        let (mut m, mut bm) = hmap(512, segs, 200);
+        let p = plan(&m, &bm, 300).unwrap();
+        let mv = p.mirr_move.clone().unwrap();
+        assert_eq!(mv.dst.iter().map(|d| d.1).sum::<u64>(), 8);
+        apply(&mut m, &mut bm, &p, |_, _, _| {}).unwrap();
+        assert_eq!(m.geom.mft_mirr_lcn, mv.new_runs[0].lcn.unwrap());
+        assert_eq!(check(&m, &bm), Vec::<String>::new());
+    }
+
+    #[test]
+    fn splits_mfts_first_run_at_the_new_end() {
+        // the pointer's target stays below, the run's tail moves like any
+        // extent's
+        let mut segs = base_segs();
+        segs[2] = seg(MFT, AT_DATA, "", &[(280, 40)]);
+        let (mut m, mut bm) = hmap(512, segs, 200);
+        let p = plan(&m, &bm, 300).unwrap();
+        assert!(p.mft_move.is_none());
+        let s = p.steps.iter().find(|s| s.base == MFT).expect("the $MFT extent's step");
+        assert_eq!((s.vcn, s.lcn, s.len), (19, 299, 21));
+        apply(&mut m, &mut bm, &p, |_, _, _| {}).unwrap();
+        assert_eq!(check(&m, &bm), Vec::<String>::new());
+    }
+
+    #[test]
+    fn refuses_a_multi_run_mirror_that_blocks() {
+        // the mirror's move is one write + one pointer flip: it must be a
+        // single run to cover
+        let mut segs = base_segs();
+        segs[1] = seg(MFT_MIRR, AT_DATA, "", &[(400, 4), (420, 4)]);
+        let (m, bm) = hmap(512, segs, 200);
+        let e = plan(&m, &bm, 300).unwrap_err();
+        assert!(e.contains("single run"), "{e}");
     }
 
     #[test]
@@ -782,6 +1076,7 @@ mod tests {
             rec_size: 1024,
             mft: vec![(64, 128)],
             mft_split: false,
+            mirr_at: None,
             bitmap_at: 40,
             log_at: 48,
             files: Vec::new(),
