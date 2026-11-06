@@ -2453,6 +2453,13 @@ fn cmd_split(args: &[String]) -> Result<(), String> {
     }
     let root = ntfs_root(&d, &p, &vols, "fs", &mut checks);
     let letters: Vec<String> = root.as_deref().map(win::volume_letters).unwrap_or_default();
+    // a profile or known folder redirected onto this partition strands a login
+    // just like the system volume's own would — resolve where Windows keeps
+    // them and refuse those paths below, whatever partition they are on
+    let (profiles, known) = match (dirs.is_empty(), letters.first()) {
+        (false, Some(_)) => win::profile_paths()?,
+        _ => (Vec::new(), Vec::new()),
+    };
     // --dir takes "D:\Photos" (a letter of this partition) or "Photos" (from its root)
     let mut folders = Vec::new();
     let mut problems = Vec::new();
@@ -2469,6 +2476,13 @@ fn cmd_split(args: &[String]) -> Result<(), String> {
         };
         if st.running_windows
             && let Some(why) = splitmerge::c_folder_refusal(&rel)
+        {
+            refused.push(why);
+        }
+        // and the machine's real profile/known-folder paths, on any volume:
+        // the root itself, anything holding it, AppData, a known folder root
+        if let Some(l) = letters.first()
+            && let Some(why) = splitmerge::profile_refusal(&format!("{l}\\{rel}"), &profiles, &known)
         {
             refused.push(why);
         }
@@ -2716,6 +2730,19 @@ fn sm_finish(disk: u32, d: &Disk, l: &engine::Layout, plan: splitmerge::Plan, pr
         return Ok(());
     }
     confirm::gate("partmove", &[("target", &id)], &[plan_line.to_string()])?;
+    // a split --preos plan ends in a reserve step: an existing queue, a
+    // hibernated Windows or no safe queue site must refuse before the
+    // shrink/create below change the disk — the reserve step itself would
+    // only find out after (allocate --preos does the same early pass, #86)
+    if let Some(splitmerge::Step::Reserve { from, to, files, .. }) = plan.steps.last() {
+        let n = sm_num(l);
+        let steps: Vec<alloc::Step> = files
+            .iter()
+            .map(|(src, dst)| alloc::Step::Files { num: n(from).unwrap_or(0), from: *from, src: src.clone(), to: *to, dst: dst.clone() })
+            .collect();
+        let q = preos::Journal::initial(disk, l.disk_guid, win::new_guid()?, steps);
+        preos_reserve_checks(&q, l, false)?;
+    }
     let j = splitmerge::SmJournal { kind: plan.kind, disk, disk_guid: plan.disk_guid, steps: plan.steps, done: 0 };
     // the journal exists before the first step, so a crash anywhere is resumable
     write_journal(&o.journal, &j.to_text())?;
@@ -10570,6 +10597,40 @@ impl alloc::Ops for PreosOps<'_> {
                 preos_log(dir, &format!("moved {}/{} files ({})", t.files, total.files, mib(t.bytes)));
             }
         })?;
+        Ok(())
+    }
+    /// #86: every queued file move is scanned before the first one runs — a
+    /// later folder's refusal (an immovable file, no room) must not strand
+    /// folders already moved. The per-step scan in `files` stays for resume.
+    fn files_preflight(&mut self, pending: &[&alloc::Step]) -> Result<(), String> {
+        let fs = winfs::WinFs::new()?;
+        // room needed per destination root (all folders usually share one)
+        let mut need: Vec<(String, u64)> = Vec::new();
+        for step in pending {
+            let alloc::Step::Files { from, src, to, .. } = *step else { continue };
+            let (sr, dr) = (preos_root(self.d, from)?, preos_root(self.d, to)?);
+            let s = fmove::join(&sr, src);
+            if !fmove::Fs::exists(&fs, &s)? {
+                continue; // a folder an earlier boot already moved
+            }
+            let skip = if src.is_empty() { splitmerge::ROOT_SKIP } else { &[][..] };
+            let (entries, problems) = winfs::scan(&s, skip)?;
+            if let Some(p) = problems.first() {
+                return Err(format!("{} files cannot be moved, nothing was moved (the first: {} — {})", problems.len(), p.path, p.why));
+            }
+            let t = fmove::tally(&entries);
+            let (_, cluster) = winfs::space(&dr)?;
+            match need.iter_mut().find(|(r, _)| r == &dr) {
+                Some((_, n)) => *n += t.bytes + t.files * (cluster + 1024),
+                None => need.push((dr, t.bytes + t.files * (cluster + 1024))),
+            }
+        }
+        for (dr, n) in &need {
+            let (free, _) = winfs::space(dr)?;
+            if *n > free {
+                return Err(format!("the files need about {} but the destination has {} free; nothing was moved", mib(*n), mib(free)));
+            }
+        }
         Ok(())
     }
     /// delete_step calls this with the partition where the queue says: it

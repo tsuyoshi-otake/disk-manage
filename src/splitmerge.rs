@@ -596,6 +596,11 @@ fn run_step<O: Ops>(ops: &mut O, j: &SmJournal, step: &Step, on_progress: &mut d
     }
 }
 
+/// The known folders living inside a profile root: their root may not move
+/// (Windows finds it by path); a folder below them may.
+const KNOWN_FOLDERS: &[&str] =
+    &["desktop", "documents", "downloads", "music", "pictures", "videos", "favorites", "contacts", "links", "saved games", "searches"];
+
 /// Whether a `split --preos --dir` may sit at this path of the running
 /// Windows' own volume (#86): the volume layout Windows needs to boot and the
 /// profile roots that moving would orphan are refused; anything else (a
@@ -607,8 +612,6 @@ pub fn c_folder_refusal(rel: &str) -> Option<String> {
     let is = |i: usize, names: &[&str]| i < c.len() && names.contains(&c[i].as_str());
     // the profile roots' known folders: the root itself refuses (Windows
     // finds it by path), a folder below it may move
-    const KNOWN: &[&str] =
-        &["desktop", "documents", "downloads", "music", "pictures", "videos", "favorites", "contacts", "links", "saved games", "searches"];
     match c[0].as_str() {
         // moving any of these breaks the boot or the servicing stack
         "windows" | "program files" | "program files (x86)" | "programdata" | "recovery" | "$recycle.bin" | "system volume information" => {
@@ -618,11 +621,46 @@ pub fn c_folder_refusal(rel: &str) -> Option<String> {
             1 => Some(format!("{rel}: moving the profile container would take every profile with it")),
             _ if is(2, &["appdata"]) => Some(format!("{rel}: AppData stays with its profile")),
             2 => Some(format!("{rel}: a user profile's root cannot move (Windows finds it by path)")),
-            3 if is(2, KNOWN) => Some(format!("{rel}: a known folder's root cannot move — pick a folder inside it")),
+            3 if is(2, KNOWN_FOLDERS) => Some(format!("{rel}: a known folder's root cannot move — pick a folder inside it")),
             _ => None,
         },
         _ => None,
     }
+}
+
+/// `full` (a --dir folder's absolute `X:\…` path) against the profile roots
+/// and redirected known folders Windows resolves (`win::profile_paths`), on
+/// any volume: refuses when `full` is one of them or their ancestor — moving
+/// it takes what a login points at — or names AppData / a known folder
+/// directly inside a profile root. Case-insensitive, trailing `\` ignored.
+pub fn profile_refusal(full: &str, profiles: &[String], known: &[String]) -> Option<String> {
+    let norm = |p: &str| p.trim_matches('\\').to_ascii_lowercase();
+    let f = norm(full);
+    // `below` = `full` is an ancestor of `p`: moving it takes `p` with it
+    let below = |p: &str| -> bool { p.starts_with(&format!("{f}\\")) };
+    for r in profiles.iter().map(|p| norm(p)) {
+        if f == r {
+            return Some(format!("{full}: a user profile's root cannot move (Windows finds it by path)"));
+        }
+        if below(&r) {
+            return Some(format!("{full}: holds the profile at {r} — moving it takes the profile with it"));
+        }
+        if f == format!("{r}\\appdata") {
+            return Some(format!("{full}: AppData stays with its profile"));
+        }
+        if KNOWN_FOLDERS.iter().any(|k| f == format!("{r}\\{k}")) {
+            return Some(format!("{full}: a known folder's root cannot move — pick a folder inside it"));
+        }
+    }
+    for k in known.iter().map(|p| norm(p)) {
+        if f == k {
+            return Some(format!("{full}: a redirected known folder cannot move (Windows finds it by path)"));
+        }
+        if below(&k) {
+            return Some(format!("{full}: holds the known folder at {k} — moving it takes the folder with it"));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -1075,6 +1113,34 @@ mod tests {
         }
         for p in ["Data", "Photos", "Users\\x\\Videos\\Archive", "Users\\x\\mydata", "PerfLogs", "Users\\x\\AppData2"] {
             assert!(c_folder_refusal(p).is_none(), "{p}");
+        }
+    }
+
+    #[test]
+    fn redirected_profile_rules() {
+        // D: holds a redirected profile and a redirected known folder outside it
+        let profiles = vec!["C:\\Users\\carol".to_string(), "D:\\Profiles\\alice".to_string()];
+        let known = vec!["D:\\Docs".to_string()];
+        for f in [
+            "D:\\Profiles\\alice",      // the profile root itself
+            "d:\\profiles\\alice",      // case
+            "D:\\Profiles",             // an ancestor of it
+            "D:\\Profiles\\alice\\AppData",
+            "D:\\Profiles\\alice\\Documents",
+            "C:\\Users\\carol",
+            "D:\\Docs",                 // the redirected known folder
+            "D:\\",                     // the whole volume root
+        ] {
+            assert!(profile_refusal(f, &profiles, &known).is_some(), "{f}");
+        }
+        for f in [
+            "D:\\Profiles\\alice\\Music\\Live", // below a known folder inside
+            "D:\\Profiles\\bob",                // a sibling that is no profile
+            "D:\\Photos",
+            "D:\\Docs\\archive",                // inside the known folder is fine
+            "E:\\Profiles\\alice",              // another volume
+        ] {
+            assert!(profile_refusal(f, &profiles, &known).is_none(), "{f}");
         }
     }
 

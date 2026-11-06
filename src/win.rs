@@ -2135,6 +2135,75 @@ pub fn fast_startup() -> Result<Option<bool>, String> {
     })
 }
 
+/// Absolute paths Windows resolves to user profile roots (ProfileList) and to
+/// known folders sitting outside them (each loaded hive's User Shell Folders,
+/// %USERPROFILE% expanded to that SID's profile path). `split --dir` refuses
+/// to move what a login still points at — a profile redirected to a data
+/// volume is just as stranded as the system volume's own. Returns (profile
+/// roots, redirected known folders); every failure is an error, never a guess.
+pub fn profile_paths() -> Result<(Vec<String>, Vec<String>), String> {
+    let out = powershell(
+        "$ErrorActionPreference='Stop'; \
+         $pl = @{}; \
+         Get-ChildItem 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion\\ProfileList' | ForEach-Object { \
+           $v = (Get-ItemProperty $_.PSPath -Name ProfileImagePath -ErrorAction SilentlyContinue).ProfileImagePath; \
+           if ($v) { $pl[$_.PSChildName] = $v; Write-Output ('P|' + $_.PSChildName + '|' + $v) } \
+         }; \
+         Get-ChildItem 'Registry::HKEY_USERS' -ErrorAction SilentlyContinue | ForEach-Object { \
+           $sid = $_.PSChildName; \
+           $k = 'Registry::HKEY_USERS\\' + $sid + '\\Software\\Microsoft\\Windows\\CurrentVersion\\Explorer\\User Shell Folders'; \
+           $v = Get-ItemProperty $k -ErrorAction SilentlyContinue; \
+           if ($v) { $v.PSObject.Properties | Where-Object { $_.Name -notmatch '^PS' -and $_.Value -is [string] } | ForEach-Object { \
+             Write-Output ('K|' + $sid + '|' + $_.Value) \
+           } } \
+         }",
+    )?;
+    let (mut roots, mut known) = (Vec::new(), Vec::new());
+    let mut pl: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for line in out.lines() {
+        let mut f = line.trim().splitn(3, '|');
+        match (f.next(), f.next(), f.next()) {
+            (Some("P"), Some(sid), Some(p)) => {
+                pl.insert(sid.to_string(), p.to_string());
+                roots.push(p.to_string());
+            }
+            (Some("K"), Some(sid), Some(v)) => {
+                // User Shell Folders hold REG_EXPAND_SZ values: resolve
+                // %USERPROFILE% against that hive's profile path, the
+                // machine-wide names from the environment
+                let mut e = v.to_string();
+                if let Some(p) = pl.get(sid) {
+                    e = replace_ci(&e, "%userprofile%", p);
+                }
+                for var in ["PUBLIC", "ALLUSERSPROFILE", "ProgramData"] {
+                    if let Ok(x) = std::env::var(var) {
+                        e = replace_ci(&e, &format!("%{}%", var.to_ascii_lowercase()), &x);
+                    }
+                }
+                if !e.contains('%') && e.contains(':') {
+                    known.push(e);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((roots, known))
+}
+
+/// Case-insensitive replace of a %name% token (REG_EXPAND_SZ is case-insensitive).
+fn replace_ci(s: &str, pat: &str, val: &str) -> String {
+    let low = s.to_ascii_lowercase();
+    let mut out = String::with_capacity(s.len());
+    let mut at = 0;
+    while let Some(i) = low[at..].find(pat).map(|i| i + at) {
+        out.push_str(&s[at..i]);
+        out.push_str(val);
+        at = i + pat.len();
+    }
+    out.push_str(&s[at..]);
+    out
+}
+
 /// The Windows build number (mbr2gpt.exe ships since 15063 / 1703).
 pub fn windows_build() -> Result<u32, String> {
     powershell("(Get-ItemProperty 'HKLM:\\SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion').CurrentBuild")?

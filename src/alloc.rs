@@ -621,6 +621,13 @@ pub trait Ops {
     fn files(&mut self, _from: &Guid, _src: &str, _to: &Guid, _dst: &str) -> Result<(), String> {
         Err("a queued file move runs only in PreOS".into())
     }
+    /// Called once before the first pending `Files` step runs, with every
+    /// pending Files step: the PreOS image scans them all now, so a later
+    /// folder's refusal does not strand folders already moved (#86). The
+    /// per-step checks stay — a resume re-runs this on what is left.
+    fn files_preflight(&mut self, _pending: &[&Step]) -> Result<(), String> {
+        Ok(())
+    }
     /// Remove `part`'s entry, refused while it holds anything but
     /// splitmerge::ROOT_SKIP. Only the PreOS image runs it.
     fn delete(&mut self, _part: &Guid) -> Result<(), String> {
@@ -672,6 +679,12 @@ pub fn run<D: Dev, S: AllocStore, O: Ops>(
     // (a done step may name one a later Delete removed)
     if j.steps[j.done..].iter().any(|s| s.needs().iter().any(|g| l.find_id(g).is_none())) {
         return Err("journal's partition is gone".into());
+    }
+    // all pending file moves are scanned before the first one runs: a later
+    // folder's refusal must not strand earlier folders already moved (#86)
+    let files: Vec<&Step> = j.steps[j.done..].iter().filter(|s| matches!(s, Step::Files { .. })).collect();
+    if !files.is_empty() {
+        ops.files_preflight(&files)?;
     }
     // the durable record exists before the first step's mutation
     store.save(&j)?;
