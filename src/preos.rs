@@ -999,14 +999,25 @@ pub fn next_boot(saved: Option<&str>) -> (u32, bool) {
 
 /// `preos --rearm`: Ok(false) = arm again (no result yet: an interrupted run);
 /// Ok(true) = arm after removing result.txt — a failed run that left a move in
-/// flight must be finishable, since --cancel refuses it. A boot that refused a
-/// hibernated Windows (#99) wrote no result at all, so it re-arms as None.
+/// flight must be finishable, since --cancel refuses it, and so must one whose
+/// pending step is a file move (a Files step carries no inner journal because
+/// the move itself converges on retry). A boot that refused a hibernated
+/// Windows (#99) wrote no result at all, so it re-arms as None.
 pub fn rearm_plan(result: Option<&Outcome>, journal: Option<&str>, shrink: Option<&str>) -> Result<bool, String> {
     match result {
         None => Ok(false),
-        Some(r) if !r.ok && move_in_flight(journal, shrink) => Ok(true),
+        Some(r) if !r.ok && (move_in_flight(journal, shrink) || files_pending(journal)) => Ok(true),
         Some(_) => Err("the queued run already wrote a result; nothing to rearm".into()),
     }
+}
+
+/// Whether the journal's next pending step is a file move — restartable by
+/// design, so a failed one may be re-armed. An unverifiable journal is not:
+/// `move_in_flight` already counts it as in flight.
+fn files_pending(journal: Option<&str>) -> bool {
+    journal
+        .and_then(|t| Journal::from_signed(t).ok())
+        .is_some_and(|j| matches!(j.steps.get(j.done), Some(Step::Files { .. })))
 }
 
 /// `%ProgramData%\disk-manage\preos-state.txt`: where the host put the queue and
@@ -1933,6 +1944,14 @@ mod tests {
         let at = |done: usize| Journal { done, ..q.clone() };
         at(1).validate(&gone).unwrap();
         at(2).validate(&gone).unwrap();
+        // the caller resumes from journal.txt and validates the resumed
+        // journal — its done carries the proof the fresh queue lacks (the
+        // queue itself still refuses, at(0) == "before its delete" above)
+        let resumed = |done: usize| q.resume_from(Some(&at(done).to_signed())).unwrap();
+        resumed(1).validate(&gone).unwrap();
+        resumed(2).validate(&gone).unwrap();
+        // a journal from another queue is refused before validate ever runs
+        assert!(q.resume_from(Some(&at(1).to_signed().replace(&g(9).to_string(), &g(8).to_string()))).is_err());
         // recorded deleted, still there
         assert!(at(2).validate(&l).unwrap_err().contains("before a step recorded done"));
         // the extend ran behind the record's back
@@ -2044,6 +2063,25 @@ mod tests {
         assert!(move_in_flight(None, Some("")));
         assert!(cancel_refusal(Some(&between), Some("kind=ntfs-shrink")).is_some());
         assert_eq!(rearm_plan(Some(&failed), Some(&between), Some("kind=ntfs-shrink")), Ok(true));
+        // a failed run whose pending step is a file move re-arms: the move
+        // converges on retry and carries no inner journal (#86)
+        let signed = |done: usize| {
+            let mut j = Journal::initial(
+                0,
+                g(0),
+                g(9),
+                vec![
+                    Step::Files { num: 3, from: g(4), src: String::new(), to: g(3), dst: "_merged_D".into() },
+                    Step::Delete { num: 4, part: g(4), start: 60, len: 40 },
+                    Step::Extend { num: 3, part: g(3), from_len: 40, new_len: 80 },
+                ],
+            );
+            j.done = done;
+            j.to_signed()
+        };
+        assert_eq!(rearm_plan(Some(&failed), Some(&signed(0)), None), Ok(true));
+        // a failed delete behind the files step does not
+        assert!(rearm_plan(Some(&failed), Some(&signed(1)), None).is_err());
         assert!(cancel_refusal(None, None).is_none());
         assert!(cancel_refusal(Some(&between), None).is_none());
         assert!(cancel_refusal(Some(&flying), None).is_some());

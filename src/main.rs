@@ -2510,6 +2510,30 @@ fn cmd_merge(args: &[String]) -> Result<(), String> {
         }
         problems = rest;
         checks.extend(preos_hiber_checks());
+        // the image has no BitLocker driver: an encrypted volume reads as
+        // ciphertext there — files cannot move and the extend cannot run.
+        // Refuse before anything is queued (fail closed on an unreadable
+        // first sector)
+        let mut bde_fail = Vec::new();
+        for p in [&pa, &pb] {
+            let mut boot = [0u8; 512];
+            match Dev::read_at(&d, p.start, &mut boot).map(|_| bitlocker::is_encrypted(&boot)) {
+                Ok(false) => {}
+                Ok(true) => bde_fail.push(tr!(
+                    "#{} は BitLocker で暗号化されています: PreOS には BitLocker のドライバがありません。先に解除してください",
+                    "#{} is encrypted with BitLocker: PreOS has no BitLocker driver; decrypt it first",
+                    p.number
+                )),
+                Err(e) => bde_fail.push(tr!(
+                    "#{}: 先頭セクタを読めず BitLocker の有無を確認できませんでした ({e})",
+                    "#{}: cannot read the first sector to check for BitLocker ({e})",
+                    p.number
+                )),
+            }
+        }
+        if !bde_fail.is_empty() {
+            checks.push(Check::new("bitlocker", Status::Fail, "BitLocker", bde_fail.join(" / ")));
+        }
     }
     let list = problem_check(&problems, &mut checks);
     let (a_free, cluster) = match &ra {
@@ -10322,8 +10346,21 @@ impl alloc::Ops for PreosOps<'_> {
         }
         let total = fmove::tally(&entries);
         let (free, cluster) = winfs::space(&dr)?;
-        let need = total.bytes + total.files * (cluster + 1024);
-        if need > free {
+        // a resumed run may find part of the tree already at the destination:
+        // published files cost nothing more and a `.dm-partial`'s bytes come
+        // back before its file's fresh copy — neither counts against free
+        let dst: std::collections::HashMap<String, u64> = if fmove::Fs::exists(&fs, &d)? {
+            winfs::scan(&d, skip)?
+                .0
+                .into_iter()
+                .filter(|e| e.kind != fmove::Kind::Dir)
+                .map(|e| (e.rel, e.size))
+                .collect()
+        } else {
+            std::collections::HashMap::new()
+        };
+        let (need, freed) = fmove::remaining_need(&entries, &dst, cluster + 1024);
+        if need > free.saturating_add(freed) {
             return Err(format!("the files need about {} but the destination has {} free; nothing was moved", mib(need), mib(free)));
         }
         preos_log(self.dir, &format!("moving {} files ({}) from {s} to {d}", total.files, mib(total.bytes)));
@@ -10415,7 +10452,14 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path, pin: O
         .find(|(_, l)| l.disk_guid == q.disk_guid)
         .map(|(n, l)| (*n, l))
         .ok_or("the disk the queue belongs to is not attached")?;
-    q.validate(l)?;
+    // an existing journal.txt continues an interrupted run — signed, same queue
+    // id, and still consistent with the disk. Resume before validating: the
+    // recorded `done` explains what the layout already shows — a completed or
+    // in-flight delete drops its partition, which the fresh queue's own
+    // validate (done == 0) would refuse.
+    let saved = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
+    let j = q.resume_from(saved.as_deref())?;
+    j.validate(l)?;
     // the queue/journal live on this volume's extent of the op disk — it must
     // still be outside every range the pending moves write (re-verified here,
     // as the design requires, not just at queue time)
@@ -10424,14 +10468,9 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path, pin: O
         .iter()
         .find(|(d, _, _)| *d == dnum)
         .ok_or("the queue's volume has no extent on the queued disk")?;
-    if preos::overlaps(&q.written_ranges(l), off, len) {
+    if preos::overlaps(&j.written_ranges(l), off, len) {
         return Err("the queue's own partition now overlaps a write range; refusing".into());
     }
-    // an existing journal.txt continues an interrupted run — signed, same queue
-    // id, and still consistent with the disk
-    let saved = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
-    let j = q.resume_from(saved.as_deref())?;
-    j.validate(l)?;
     preos_log(
         dir,
         &format!(
