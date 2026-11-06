@@ -167,6 +167,19 @@ impl Job {
         if plan.mirr_move.is_some() && mirr.runs.len() != 1 {
             return Err("the plan moves a multi-run $MFTMirr".into());
         }
+        // a boot-sector pointer reads its target contiguously: the mirror's
+        // whole stream (the recovery path has no runlist), record 0 of $MFT
+        if let Some(m) = &plan.mirr_move
+            && m.dst.len() != 1
+        {
+            return Err("the plan splits $MFTMirr's new home; the recovery pointer reads it as one run".into());
+        }
+        if let Some(m) = &plan.mft_move {
+            let head = g.rec_size.div_ceil(g.cluster);
+            if m.dst.first().is_none_or(|&(_, n)| n < head) {
+                return Err("the plan splits $MFT's record 0 across free ranges; the boot sector's MFT LCN reads it whole".into());
+            }
+        }
         Ok(Job {
             sector: g.sector,
             cluster: g.cluster,
@@ -370,9 +383,10 @@ impl Job {
             s.len > 0 && s.dst.iter().map(|d| d.1).sum::<u64>() == s.len && s.dst.iter().all(|&(d, n)| n > 0 && d + n <= j.tail) && s.lcn + s.len > j.tail && !s.new_runs.is_empty()
         });
         // a pointer move: its destinations cover the source run below
-        // `tail` and its new runlist is a hole-free tiling whose first run
-        // starts where the first destination landed
-        let sane_move = |m: &Option<BootMove>, dst_span: u64, runs_span: u64| -> bool {
+        // `tail`, its new runlist is a hole-free tiling whose first run
+        // starts where the first destination landed, and that first range
+        // holds the `head` clusters the pointer reads contiguously
+        let sane_move = |m: &Option<BootMove>, dst_span: u64, runs_span: u64, head: u64| -> bool {
             match m {
                 None => true,
                 Some(m) => {
@@ -382,6 +396,7 @@ impl Job {
                         && m.new_runs.iter().all(|r| r.lcn.is_some())
                         && m.new_runs.iter().map(|r| r.len).sum::<u64>() == runs_span;
                     !m.dst.is_empty()
+                        && m.dst[0].1 >= head.min(dst_span)
                         && m.dst.iter().all(|&(d, n)| n > 0 && d + n <= j.tail)
                         && m.dst.iter().map(|d| d.1).sum::<u64>() == dst_span
                         && m.new_runs[0].lcn == Some(m.dst[0].0)
@@ -399,8 +414,8 @@ impl Job {
             || j.mirr_records == 0
             || !no_holes
             || moves.len() != j.mirr_move.is_some() as usize + j.mft_move.is_some() as usize
-            || !sane_move(&j.mirr_move, mirr_span, mirr_span)
-            || !sane_move(&j.mft_move, j.mft.first().map_or(0, |r| r.len), mft_span)
+            || !sane_move(&j.mirr_move, mirr_span, mirr_span, mirr_span)
+            || !sane_move(&j.mft_move, j.mft.first().map_or(0, |r| r.len), mft_span, j.rec_size.div_ceil(j.cluster))
         {
             return Err("plan file values out of range".into());
         }
@@ -1348,6 +1363,20 @@ mod tests {
         assert!(Job::from_text(&off).is_err(), "destinations not summing to the extent");
         let no_keep: String = job.to_text().lines().filter(|l| !l.starts_with("keep=")).map(|l| format!("{l}\n")).collect();
         assert_eq!(Job::from_text(&no_keep).unwrap().keep, 0, "a plan from before keep= still resumes");
+    }
+
+    #[test]
+    fn a_plan_file_keeps_the_pointer_targets_contiguous() {
+        // a boot-sector pointer's first range must hold what it reads
+        // whole: the mirror's stream, and record 0 (1 KiB = 2 clusters)
+        let base = "kind=ntfs-shrink-plan\nsector=512\ncluster=512\nrec_size=1024\nnew_clusters=100\ntail=99\nmft=0:60:40\nmirr=0:10:8\nmirr_records=4\nbitmap=0:30:1\nbitmap_sizes=512,512,512\n";
+        // sums and tiling agree; only the contiguous-head check can refuse
+        let m = format!("{base}mirrmove=40+4,50+4;0:40:4,4:50:4\n");
+        assert!(Job::from_text(&m).is_err(), "a split mirror");
+        let m = format!("{base}mftmove=40+1,50+39;0:40:1,1:50:39\n");
+        assert!(Job::from_text(&m).is_err(), "record 0 split across ranges");
+        let m = format!("{base}mirrmove=40+8;0:40:8\nmftmove=50+40;0:50:40\n");
+        assert!(Job::from_text(&m).is_ok());
     }
 
     /// A disk over a byte vector with one partition, and a journal in

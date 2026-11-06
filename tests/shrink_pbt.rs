@@ -98,6 +98,15 @@ proptest! {
                 for w in dsts.windows(2) {
                     prop_assert!(w[0].0 + w[0].1 <= w[1].0, "destinations overlap");
                 }
+                // a boot-sector pointer's target keeps its contiguous
+                // head: the mirror's whole stream, record 0 of $MFT
+                if let Some(mv) = &p.mirr_move {
+                    prop_assert_eq!(mv.dst.len(), 1, "$MFTMirr's new home is not one run");
+                }
+                if let Some(mv) = &p.mft_move {
+                    let head = m.geom.rec_size.div_ceil(m.geom.cluster);
+                    prop_assert!(mv.dst[0].1 >= head, "record 0 is split across ranges");
+                }
                 // apply it: a consistent smaller volume with the same bytes
                 let (mut m2, mut bm2, mut img2) = (m.clone(), bm.clone(), img.clone());
                 shrink::apply(&mut m2, &mut bm2, &p, |s, d, n| img2.copy_within((s * cs) as usize..((s + n) * cs) as usize, (d * cs) as usize)).unwrap();
