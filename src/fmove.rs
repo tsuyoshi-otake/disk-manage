@@ -15,6 +15,7 @@
 //! directory is removed. Links (symlinks, junctions) are moved as links, never
 //! followed.
 
+use std::collections::HashMap;
 use std::fmt::Write as _;
 
 pub const PARTIAL: &str = ".dm-partial";
@@ -94,6 +95,26 @@ pub fn tally(entries: &[Entry]) -> Tally {
         }
     }
     t
+}
+
+/// The room a `move_tree(src, dst)` run still needs at `dst` when an earlier
+/// run may already have moved part of it: a file whose final destination name
+/// is published costs nothing more (`move_one` re-hashes it and only drops
+/// the source), and a `<rel>.dm-partial` is removed before its file's fresh
+/// copy, so its bytes come back. `dst` maps the destination's current files
+/// rel -> size. Returns (bytes the run still writes, bytes it frees first).
+pub fn remaining_need(entries: &[Entry], dst: &HashMap<String, u64>, per_file: u64) -> (u64, u64) {
+    let (mut need, mut freed) = (0u64, 0u64);
+    for e in entries {
+        if e.kind == Kind::Dir || dst.contains_key(&e.rel) {
+            continue;
+        }
+        need += e.size + per_file;
+        if let Some(p) = dst.get(&format!("{}{PARTIAL}", e.rel)) {
+            freed += p;
+        }
+    }
+    (need, freed)
 }
 
 fn hex(h: &Hash) -> String {
@@ -419,6 +440,30 @@ mod tests {
         assert!(e.contains("differs"), "{e}");
         assert_eq!(m.nodes.get("B:\\a.txt"), Some(&Node::File(b"alpha".to_vec())));
         assert_eq!(m.nodes.get("A:\\m\\a.txt"), Some(&Node::File(b"other".to_vec())));
+    }
+
+    /// `remaining_need` prices a resumed move: published destinations cost
+    /// nothing and a `.dm-partial`'s bytes are freed before its file's copy.
+    #[test]
+    fn remaining_need_counts_only_what_is_left() {
+        let entries = vec![
+            Entry { rel: "dir".into(), kind: Kind::Dir, size: 0 },
+            Entry { rel: "dir\\a".into(), kind: Kind::File, size: 100 },
+            Entry { rel: "b".into(), kind: Kind::File, size: 200 },
+            Entry { rel: "c".into(), kind: Kind::File, size: 300 },
+        ];
+        let mut dst = HashMap::new();
+        // `a` published: only the source delete is left — nothing to write
+        dst.insert("dir\\a".into(), 100);
+        // `b` interrupted mid-copy: the partial frees its 50 before b's 200
+        dst.insert(format!("b{PARTIAL}"), 50);
+        assert_eq!(remaining_need(&entries, &dst, 4), (200 + 300 + 2 * 4, 50));
+        // a fresh destination needs everything
+        assert_eq!(remaining_need(&entries, &HashMap::new(), 4), (600 + 3 * 4, 0));
+        // a stray partial for a file not in the entries frees nothing
+        let mut odd = HashMap::new();
+        odd.insert(format!("ghost{PARTIAL}"), 50);
+        assert_eq!(remaining_need(&entries, &odd, 4), (600 + 3 * 4, 0));
     }
 
     /// Every file is somewhere at every crash point, and re-running after any

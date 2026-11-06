@@ -6,7 +6,7 @@
 # part; its serial output lands in <Dir>\serial-preos-*.log as `guest | ...`.
 #
 # Elevated, from the repo root:  pwsh -File tests\vmware\preos-test.ps1 [-Stage <stage>[,<stage>...]]
-#   all (default): build, provision, payload, queue-run, crash, bootlimit, cancel, calloc, cmove, cfall, cshrink, bde, bdemove, bdec, diag, hiber
+#   all (default): build, provision, payload, queue-run, crash, bootlimit, cancel, calloc, cmove, cfall, cshrink, mpreos, bde, bdemove, bdec, diag, hiber
 #   build:     fixed VHD (ESP, MSR, Windows, Recovery, Data + free tail) + DISM apply, then provision
 #   provision: boot files, WinRE, payload, unattend; detach -> VMDK descriptor
 #   payload:   new partmove.exe + preos-guest.ps1 into the installed disk (re-test after a change)
@@ -41,6 +41,10 @@
 #              Get-PartitionSupportedSize reports (the deepest cut the live estimate takes);
 #              Windows must boot from the shrunk C:, files intact, scan clean, WinRE and the
 #              BCD as they were; then C: is extended back
+#   mpreos:    (#86) merge --preos: a 512 MiB partition B right behind Data with a file another
+#              process holds open; the online merge refuses, the queued one moves B's files
+#              into Data:\_merged_MergeB in PreOS, deletes B and extends Data over it (hashes,
+#              scan)
 #   bde:       BitLocker on Data: the online move (and its dry run) must refuse with the
 #              decrypt steps and write nothing; resize -128M/+128M works encrypted while it is
 #              unlocked and refuses while it is locked; decrypting leaves the files intact
@@ -74,7 +78,7 @@ param(
     # Recovery and Data volumes (Esp,Win,Rec,Data)
     [string[]]$Letters = @('V', 'W', 'Y', 'Q'),
     [int]$SourceGB = 40,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'cshrink', 'bde', 'bdemove', 'bdec', 'diag', 'hiber')] [string[]]$Stage = 'all',
+    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'cshrink', 'mpreos', 'bde', 'bdemove', 'bdec', 'diag', 'hiber')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 120,
     # seconds to wait after the guest's restart-for-PreOS line before the hard
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
@@ -378,7 +382,7 @@ function Payload {
         if ("$fs" -eq 'NTFS') { Write-TestData "$($data.DriveLetter):" }
         else { Write-Host "Data reads as '$fs' (BitLocker-locked by an earlier bde run?): no test data written" }
         # a re-test starts the guest's phases over, at the first stage asked for
-        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'cshrink', 'bde', 'bdemove', 'bdec', 'diag', 'hiber') | Where-Object { Has $_ } | Select-Object -First 1
+        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'cshrink', 'mpreos', 'bde', 'bdemove', 'bdec', 'diag', 'hiber') | Where-Object { Has $_ } | Select-Object -First 1
         if (-not $first) { $first = 'queue-run' }
         Set-Content -Encoding ascii "$($win.DriveLetter):\ssdtest\mode" "$first-1"
         Write-Host "refreshed $($win.DriveLetter):\ssdtest"
@@ -546,6 +550,10 @@ if (Has 'all', 'cfall') {
 if (Has 'all', 'cshrink') {
     Write-Vmx 'serial-preos-cshrink.log'
     Start-Vm 'serial-preos-cshrink.log' 'PHASE cshrink OK'
+}
+if (Has 'all', 'mpreos') {
+    Write-Vmx 'serial-preos-mpreos.log'
+    Start-Vm 'serial-preos-mpreos.log' 'PHASE mpreos OK'
 }
 if (Has 'all', 'bde') {
     Write-Vmx 'serial-preos-bde.log'

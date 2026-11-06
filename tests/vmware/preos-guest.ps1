@@ -859,8 +859,75 @@ switch ($mode) {
             Say ((& dism.exe /Online /Set-ReservedStorageState /State:Enabled 2>&1) | Out-String)
             Remove-Item -Force "$dir\reserve-off.txt"
         }
-        Set-Content -Encoding ascii "$dir\mode" 'bde-1'
+        Set-Content -Encoding ascii "$dir\mode" 'mpreos-1'
         Say 'PHASE cshrink OK'
+        Off
+    }
+    'mpreos-1' {
+        # (#86) merge --preos: B right behind Data holds a file another process
+        # keeps open, so the online merge refuses; the queued one moves B's
+        # files into Data in PreOS, deletes B and extends Data over it
+        if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
+        $d = (Get-Disk | Select-Object -First 1).Number
+        # a leftover B from an earlier attempt goes first
+        $old = @(Get-Partition -DiskNumber $d | Where-Object { $_.DriveLetter -and (Get-Volume -DriveLetter $_.DriveLetter -ErrorAction SilentlyContinue).FileSystemLabel -eq 'MergeB' })
+        foreach ($q in $old) { Remove-Partition -DiskNumber $d -PartitionNumber $q.PartitionNumber -Confirm:$false }
+        $dp = DataPart
+        if ($dp.Part.Size -gt 2GB) { Pm resize $d $dp.Part.PartitionNumber --size 2G --apply --yes --allow-system-disk | Out-Null; $dp = DataPart }
+        $tail = (Get-Disk -Number $d).Size - $dp.Part.Offset - $dp.Part.Size
+        if ($tail -lt 600MB) {
+            Pm resize $d $dp.Part.PartitionNumber --size "$([int64](($dp.Part.Size - 512MB) / 1MB))M" --apply --yes --allow-system-disk | Out-Null
+            $dp = DataPart
+        }
+        $bOff = $dp.Part.Offset + $dp.Part.Size
+        $used = @([IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name[0] })
+        $letter = [char[]](72..90) | Where-Object { $used -notcontains $_ } | Select-Object -First 1
+        $b = New-Partition -DiskNumber $d -Offset $bOff -Size 512MB -GptType '{ebd0a0a2-b9e5-4433-87c0-68b6b72699c7}' -DriveLetter $letter
+        $b | Format-Volume -FileSystem NTFS -NewFileSystemLabel MergeB -Confirm:$false | Out-Null
+        $b = Get-Partition -DiskNumber $d -PartitionNumber $b.PartitionNumber
+        New-Item -ItemType Directory -Force "$($letter):\mdata" | Out-Null
+        if (-not ('PreosData' -as [type])) { Add-Type -Path "$dir\preos-data.cs" }
+        foreach ($i in 121..124) { [IO.File]::WriteAllBytes("$($letter):\mdata\data$i.bin", [PreosData]::Make($i, 32MB)) }
+        Hashes "$($letter):\mdata" | Export-Csv -NoTypeInformation "$dir\mhashes.csv"
+        Set-Content "$dir\m-want.txt" ($b.Offset + $b.Size - $dp.Part.Offset)
+        Set-Content "$dir\m-boff.txt" $b.Offset
+        # another process holds a file open with no sharing at all
+        $hold = "`$f = [IO.File]::Open('$($letter):\mdata\data121.bin', 'Open', 'Read', 'None'); Start-Sleep 3600"
+        Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', $hold -WindowStyle Hidden
+        Start-Sleep 5
+        $o = & $pm merge $d $dp.Part.PartitionNumber $b.PartitionNumber --allow-system-disk 2>&1
+        $txt = ($o | Out-String -Width 160)
+        Say $txt
+        if ($LASTEXITCODE -eq 0 -or $txt -notmatch 'open in another process') { Fail 'the online merge did not refuse the open file' }
+        Pm merge $d $dp.Part.PartitionNumber $b.PartitionNumber --preos --allow-system-disk | Out-Null
+        Pm merge $d $dp.Part.PartitionNumber $b.PartitionNumber --preos --apply --yes --allow-system-disk | Out-Null
+        if ((Status) -notmatch 'queued') { Fail 'merge not queued' }
+        Set-Content -Encoding ascii "$dir\mode" 'mpreos-2'
+        Restart
+    }
+    'mpreos-2' {
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "status not done after the merge: $st" }
+        CheckUnstaged $st
+        if ($st -notmatch 'deleted partition') { Fail 'run.log does not show the delete' }
+        $d = (Get-Disk | Select-Object -First 1).Number
+        $boff = [int64](Get-Content "$dir\m-boff.txt")
+        if (Get-Partition -DiskNumber $d | Where-Object Offset -eq $boff) { Fail 'B is still there' }
+        $dp = DataPart
+        $want = [int64](Get-Content "$dir\m-want.txt")
+        if ($dp.Part.Size -ne $want) { Fail "Data is $($dp.Part.Size) bytes, expected $want" }
+        $v = $dp.Part | Get-Volume
+        if ($v.Size -lt $want - 16MB) { Fail "Data's NTFS ($($v.Size)) was not extended to $want" }
+        $root = "$($dp.Part.DriveLetter):\_merged_MergeB\mdata"
+        $a = (Hashes $root | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        $bh = (Import-Csv "$dir\mhashes.csv" | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        if ($a -ne $bh) { Fail "merged files differ: got [$a]" }
+        $scan = Repair-Volume -DriveLetter $dp.Part.DriveLetter -Scan
+        if ("$scan" -ne 'NoErrorsFound') { Fail "Data scan: $scan" }
+        Remove-Item -Recurse -Force "$($dp.Part.DriveLetter):\_merged_MergeB"
+        Say "merged: 4 files intact in $root, Data is $want bytes"
+        Set-Content -Encoding ascii "$dir\mode" 'bde-1'
+        Say 'PHASE mpreos OK'
         Off
     }
     'bde-1' {
