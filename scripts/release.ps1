@@ -2,32 +2,21 @@
 # retired): check.ps1, static-CRT builds, the runtime-import checks, the zip, the Inno Setup
 # installer and SHA256SUMS.txt. With -Publish it then tags the commit (annotated, the notes as
 # the message) and creates the GitHub pre-release "vX.Y.Z (実験版)" with the three files.
-#   pwsh -File scripts\release.ps1 [-Ref origin/main] [-Publish -Notes <notes.md>] [-SkipChecks] [-Sign]
+#   pwsh -File scripts\release.ps1 [-Ref origin/main] [-Publish -Notes <notes.md>] [-SkipChecks]
 # Needs Inno Setup 6.6+ (winget install JRSoftware.InnoSetup) and, unless -SkipChecks, Java +
 # tla2tools.jar for spec\tlc.ps1. The worktree is left in place (git worktree remove <dir>).
-# -Sign sends the three exes and the installer through SignPath (scripts\sign.ps1;
-# env vars and the one-time project setup are in docs\signing.md). Build checks run
-# before any signing request, so an unsigned build never burns a request.
 param(
     [string]$Ref = 'origin/main',
     [switch]$Publish,
     [string]$Notes,
     [switch]$SkipChecks,
-    [string]$Jar,
-    [switch]$Sign
+    [string]$Jar
 )
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $repo = [IO.Path]::GetFullPath((Join-Path $PSScriptRoot '..'))
 if ($Publish -and -not ($Notes -and (Test-Path -LiteralPath $Notes))) { throw '-Publish needs -Notes <file>' }
 if ($Notes) { $Notes = [IO.Path]::GetFullPath($Notes) }
-if ($Sign) {
-    # fail before the expensive check/build, not halfway through a release
-    foreach ($e in 'SIGNPATH_ORGANIZATION_ID', 'SIGNPATH_API_TOKEN') {
-        if (-not (Get-Item "Env:$e" -ErrorAction SilentlyContinue)) { throw "-Sign needs `$env:$e (see docs\signing.md)" }
-    }
-    if (-not (Get-Module -ListAvailable SignPath)) { throw '-Sign needs the SignPath module (Install-Module SignPath -Scope CurrentUser)' }
-}
 
 git -C $repo fetch -q origin
 $sha = git -C $repo rev-parse --verify "$Ref^{commit}"
@@ -55,13 +44,6 @@ try {
     cargo build --release --locked
     cargo build --release --locked --manifest-path gui/Cargo.toml
 
-    if ($Sign) {
-        # sign the binaries first: the zip and the installer then carry signed files
-        pwsh -NoProfile -File scripts\sign.ps1 -File `
-            target\release\partmove.exe, target\release\ssdclone.exe, gui\target\release\disk-manage-gui.exe
-        if ($LASTEXITCODE -ne 0) { throw "signing failed ($LASTEXITCODE)" }
-    }
-
     $d = "dist\$name"
     New-Item -ItemType Directory -Force $d | Out-Null
     Copy-Item target\release\partmove.exe, target\release\ssdclone.exe, gui\target\release\disk-manage-gui.exe, README.md $d
@@ -79,10 +61,6 @@ try {
     Compress-Archive -Path $d -DestinationPath "dist\$name.zip" -Force
 
     pwsh -NoProfile -File scripts\build-installer.ps1
-    if ($Sign) {
-        pwsh -NoProfile -File scripts\sign.ps1 -File "installer\out\$setup"
-        if ($LASTEXITCODE -ne 0) { throw "signing the installer failed ($LASTEXITCODE)" }
-    }
     Copy-Item "installer\out\$setup" dist\
 
     $sums = foreach ($f in "dist\$name.zip", "dist\$setup", "$d\partmove.exe", "$d\ssdclone.exe", "$d\disk-manage-gui.exe") {

@@ -1,0 +1,195 @@
+# Signed release build through SignPath (#8).
+#
+# SignPath's OSS edition only accepts submissions from a *trusted build system*,
+# so the signing request must come from this workflow (GitHub-hosted runner,
+# GA workflow artifact as the input), not from a local script. One-time setup
+# (SignPath project, the GitHub trusted build system + GitHub App, the repo
+# secrets/variables below) is in docs/signing.md.
+#
+# Required configuration:
+#   secrets:  SIGNPATH_API_TOKEN          - a submitter's API token
+#   vars:     SIGNPATH_ORGANIZATION_ID    - the SignPath organization id
+#             SIGNPATH_PROJECT_SLUG       - project slug
+#             SIGNPATH_SIGNING_POLICY_SLUG - signing policy slug
+#             SIGNPATH_ARTIFACT_CONFIG    - artifact configuration that
+#              deep-signs every *.exe inside the uploaded zip (one config
+#              serves both the binary zip and the setup.exe submission)
+#
+#   gh workflow run release-sign.yml -f ref=main            # build + sign only
+#   gh workflow run release-sign.yml -f ref=main -f publish=true
+name: release (signed)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: 'branch, tag or commit to build'
+        required: true
+        default: 'main'
+      publish:
+        description: 'tag vX.Y.Z and create the GitHub pre-release'
+        type: boolean
+        required: true
+        default: false
+
+permissions:
+  contents: write   # tag + release upload
+  actions: read     # the connector reads the job and downloads artifacts
+
+# fresh Windows has no VC++ runtime
+env:
+  RUSTFLAGS: '-C target-feature=+crt-static'
+
+jobs:
+  release:
+    # OSS rule: every job before the signing request runs on a GitHub-hosted agent
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref }}
+          fetch-depth: 0
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: check SignPath configuration
+        shell: pwsh
+        env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          ORG: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          PROJ: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          POL: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          CONF: ${{ vars.SIGNPATH_ARTIFACT_CONFIG }}
+        run: |
+          $missing = @(
+            if (-not $env:SIGNPATH_API_TOKEN) { 'secret SIGNPATH_API_TOKEN' }
+            if (-not $env:ORG)  { 'variable SIGNPATH_ORGANIZATION_ID' }
+            if (-not $env:PROJ) { 'variable SIGNPATH_PROJECT_SLUG' }
+            if (-not $env:POL)  { 'variable SIGNPATH_SIGNING_POLICY_SLUG' }
+            if (-not $env:CONF) { 'variable SIGNPATH_ARTIFACT_CONFIG' }
+          )
+          if ($missing) { throw "missing SignPath configuration: $($missing -join ', ') (see docs/signing.md)" }
+
+      - name: test
+        run: cargo test --locked
+
+      - name: build binaries
+        run: |
+          cargo build --release --locked
+          cargo build --release --locked --manifest-path gui/Cargo.toml
+
+      - name: runtime import checks
+        shell: pwsh
+        run: |
+          function Imports([string]$exe, [string]$pattern) {
+              [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $exe))) -match $pattern
+          }
+          foreach ($exe in 'target\release\partmove.exe', 'target\release\ssdclone.exe') {
+              if (Imports $exe '(?i)vcruntime140|api-ms-win-crt-') { throw "$exe imports the dynamic CRT" }
+          }
+          if (Imports 'gui\target\release\disk-manage-gui.exe' '(?i)vcruntime140|msvcp140') { throw 'disk-manage-gui.exe imports the VC++ runtime' }
+          if (Imports 'gui\target\release\disk-manage-gui.exe' '(?i)WebView2Loader\.dll') { throw 'disk-manage-gui.exe needs an external WebView2Loader.dll' }
+
+      - name: stage unsigned binaries
+        shell: pwsh
+        run: |
+          # upload-artifact keeps the directory structure; stage flat so the
+          # artifact configuration can match "*.exe" and the signed output is flat
+          New-Item -ItemType Directory -Force unsigned | Out-Null
+          Copy-Item target\release\partmove.exe, target\release\ssdclone.exe, gui\target\release\disk-manage-gui.exe unsigned\
+
+      - name: upload unsigned binaries
+        id: unsigned-bin
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-bin
+          path: unsigned/
+
+      - name: sign binaries
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG }}
+          github-artifact-id: ${{ steps.unsigned-bin.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed/bin
+
+      - name: version
+        shell: pwsh
+        run: |
+          $m = [regex]::Match((Get-Content -Raw Cargo.toml), '(?m)^version = "([^"]+)"')
+          "APP_VERSION=v$($m.Groups[1].Value)" >> $env:GITHUB_ENV
+
+      - name: install Inno Setup
+        run: choco install innosetup --no-progress -y
+
+      - name: build the installer from the signed binaries
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force signed\root, signed\gui | Out-Null
+          Copy-Item signed\bin\partmove.exe, signed\bin\ssdclone.exe signed\root\
+          Copy-Item signed\bin\disk-manage-gui.exe signed\gui\
+          pwsh -NoProfile -File scripts\build-installer.ps1 -PayloadDir signed\root -GuiDir signed\gui
+
+      - name: upload unsigned installer
+        id: unsigned-setup
+        uses: actions/upload-artifact@v4
+        with:
+          name: unsigned-setup
+          path: installer/out/*.exe
+
+      - name: sign installer
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG }}
+          github-artifact-id: ${{ steps.unsigned-setup.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: signed/setup
+
+      - name: assemble release files
+        shell: pwsh
+        run: |
+          $name = "disk-manage-$env:APP_VERSION-windows-x64"
+          $d = "dist\$name"
+          New-Item -ItemType Directory -Force $d | Out-Null
+          Copy-Item signed\root\partmove.exe, signed\root\ssdclone.exe, signed\gui\disk-manage-gui.exe, README.md $d
+          foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE') { if (Test-Path $f) { Copy-Item $f $d } }
+          Compress-Archive -Path $d -DestinationPath "dist\$name.zip" -Force
+          $setup = Get-Item signed\setup\*.exe | Select-Object -First 1
+          Copy-Item $setup.FullName "dist\$($setup.Name)"
+          $files = "dist\$name.zip", "dist\$($setup.Name)", "$d\partmove.exe", "$d\ssdclone.exe", "$d\disk-manage-gui.exe"
+          $sums = foreach ($f in $files) { '{0} *{1}' -f (Get-FileHash -Algorithm SHA256 $f).Hash.ToLowerInvariant(), (Split-Path -Leaf $f) }
+          # LF, like sha256sum, so `sha256sum -c` reads it anywhere
+          [IO.File]::WriteAllText("dist\SHA256SUMS.txt", ($sums -join "`n") + "`n")
+          $sums
+
+      - name: upload release files
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: |
+            dist/*.zip
+            dist/*.exe
+            dist/SHA256SUMS.txt
+
+      - name: publish the pre-release
+        if: inputs.publish
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          $sha = git rev-parse HEAD
+          if (git ls-remote --tags origin "refs/tags/$env:APP_VERSION") { throw "tag $env:APP_VERSION already exists" }
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" `
+              tag -a $env:APP_VERSION $sha -m "$env:APP_VERSION"
+          git push -q origin $env:APP_VERSION
+          $files = @(Get-Item dist\*.zip, dist\*.exe, dist\SHA256SUMS.txt | ForEach-Object FullName)
+          gh release create $env:APP_VERSION @files `
+              --verify-tag --prerelease --title "$env:APP_VERSION (実験版)" --generate-notes

@@ -1,66 +1,92 @@
-# コード署名 (SignPath、#8)
+# コード署名 (SignPath) のセットアップ (#8)
 
-リリース物 (`partmove.exe`・`ssdclone.exe`・`disk-manage-gui.exe` と
-Inno Setup の `-setup.exe`) は SignPath の OSS 向け無料枠で署名する。
-`scripts\sign.ps1` がファイル群を 1 つの署名リクエストとして送り、
-署名済みのもので置き換える。`scripts\release.ps1 -Sign` でリリース手順に
-組み込まれる (exe → zip/インストーラ → インストーラ自体、の順に 2 回)。
+リリース物 (`partmove.exe` / `ssdclone.exe` / `disk-manage-gui.exe` と
+インストーラ `*-setup.exe`) の Authenticode 署名を
+[SignPath](https://signpath.io/) の **Open Source プラン** (無料) で行う。
 
-## 一度だけのセットアップ (管理者が行う)
+## なぜ CI 経由か
 
-1. **SignPath に申請する**: <https://signpath.io> でアカウントを作り、
-   Open Source プログラムへ申請する (審査あり。OSS であること・公開
-   リポジトリ・ライセンスが条件)。
-2. **プロジェクトを作る**: ダッシュボードで新規プロジェクト、slug は
-   `disk-manage` (変えるなら `SIGNPATH_PROJECT_SLUG` で指定)。
-3. **署名ポリシー**: `release-signing` という slug の release-signing
-   ポリシーを作る (変えるなら `SIGNPATH_POLICY_SLUG`)。
-4. **artifact configuration を 2 つ作る**:
-   - **zip 用**: 提出物が複数ファイルのとき `*.exe` の各メンバに署名する
-     設定 (deep signing。メンバ名で絞るなら `partmove.exe` /
-     `ssdclone.exe` / `disk-manage-gui.exe`)。
-   - **単一 exe 用**: 提出物そのもの (`-setup.exe`) に署名する設定。
-   デフォルトをプロジェクトに 1 つ設定しておけば `SIGNPATH_ARTIFACT_CONFIG_SLUG`
-   は不要。使い分けるならスクリプト側でファイル数に応じて切り替える
-   (今の sign.ps1 は複数ファイルを zip 化して 1 リクエストにする)。
-5. **API ユーザーを作る**: CI 用のユーザーを作り API トークンを発行、
-   上のプロジェクト・ポリシーでの submit 権限を与える。
-6. **ローカルに設定する**:
-   ```powershell
-   [Environment]::SetEnvironmentVariable('SIGNPATH_ORGANIZATION_ID', '<組織の GUID>', 'User')
-   [Environment]::SetEnvironmentVariable('SIGNPATH_API_TOKEN', '<API トークン>', 'User')
-   Install-Module SignPath -Scope CurrentUser
+OSS プランでは署名申請を **trusted build system からしか受け付けない**
+(API トークンを持つ第三者や手元の PC からの申請は拒否される。
+`Submit-SigningRequest` の `-Origin` も trusted build system 専用)。
+そのため署名はローカルスクリプトではなく
+`.github/workflows/release-sign.yml` が行う。GitHub connector が
+「このアーティファクトはこのリポジトリの GitHub ホスト runner の
+ワークフローで作られた」こと (origin 検証) を担保する。
+
+## 一回だけやる設定
+
+1. **SignPath アカウント**: <https://app.signpath.io/> で組織を作り、
+   OSS プランを申請する (オープンソースプロジェクトの審査あり。
+   [申請フォーム](https://signpath.io/open-source))。
+2. **プロジェクト**: SignPath 側でプロジェクトと署名ポリシー
+   (`test-signing` / `release-signing`) を作成。スラッグを控える。
+3. **GitHub を trusted build system として接続**:
+   - 組織の設定に定義済みの *GitHub.com* trusted build system を追加し、
+     上のプロジェクトにリンクする。
+   - 監査ログ評価のため
+     [SignPath GitHub App](https://github.com/apps/signpath) をこの
+     リポジトリにインストールする。
+4. **証明書**: OSS プランでは SignPath が発行する証明書を使う
+   (プロジェクトに証明書を作り、署名ポリシーに紐付ける)。
+5. **artifact configuration**: 提出物は GitHub Actions の artifact
+   (= zip) なので、zip 内の exe をまとめて署名する設定を 1 つ作る:
+
+   ```xml
+   <artifact-configuration xmlns="http://signpath.io/artifact-configuration/v1">
+     <zip-file>
+       <file-set>
+         <include path="*.exe" />
+       </file-set>
+       <pe-sign>
+         <file-set>
+           <include path="*.exe" />
+         </file-set>
+       </pe-sign>
+     </zip-file>
+   </artifact-configuration>
    ```
-   `SIGNPATH_PROJECT_SLUG` / `SIGNPATH_POLICY_SLUG` / `SIGNPATH_ARTIFACT_CONFIG_SLUG`
-   は既定と違うときだけ。
-7. トークンはリポジトリに入れない。ユーザー環境変数かパスワード管理から。
 
-## 使い方
+   (実際の XML 構文は SignPath の
+   [artifact configuration リファレンス](https://docs.signpath.io/artifact-configuration/)
+   を参照。) exe の zip でもインストーラ 1 本の zip でもこの 1 設定で済む。
+6. **API トークン**: submitter 権限のユーザー (または CI ユーザー) の
+   API トークンを発行する。
+7. **リポジトリの設定** (Settings → Secrets and variables → Actions):
+   - Secrets: `SIGNPATH_API_TOKEN`
+   - Variables: `SIGNPATH_ORGANIZATION_ID`, `SIGNPATH_PROJECT_SLUG`,
+     `SIGNPATH_SIGNING_POLICY_SLUG`, `SIGNPATH_ARTIFACT_CONFIG`
+     (5 で作った設定のスラッグ)
+
+## 署名付きリリースの作り方
 
 ```powershell
-pwsh -File scripts\release.ps1 -Sign                    # 署名つきでビルド
-pwsh -File scripts\release.ps1 -Sign -Publish -Notes notes.md
-pwsh -File scripts\sign.ps1 -File foo.exe               # 単発の署名
+# 署名だけ (成果物は workflow artifacts の release-files に出る)
+gh workflow run release-sign.yml -f ref=main
+gh run watch
+
+# 署名 + タグ + GitHub プレリリース
+gh workflow run release-sign.yml -f ref=main -f publish=true
 ```
 
-- `-Sign` は環境変数とモジュールを先に確かめてから、check.ps1 / ビルドを
-  回す。途中失敗で署名リクエストを無駄にしない順。
-- 署名は先に exe 3 本 (1 リクエスト、zip で一括)、次に出来上がった
-  `-setup.exe` (1 リクエスト)。インストーラは署名済みの exe を内包する。
-- 手動承認のあるポリシーにした場合、`-WaitForCompletion` が承認待ちで
-  ブロックする (タイムアウトはモジュールの既定)。
+ワークフローは windows-latest で `cargo test` → crt-static リリース
+ビルド → import チェック → exe 3 本の署名 → 署名済み exe から
+インストーラを組み立て → インストーラ自体も署名 → zip +
+`SHA256SUMS.txt` を作る。署名前にビルドと import チェックが通るので、
+署名できない成果物に申請を消費しない。
 
-## 確認
+## ローカルの `scripts/release.ps1` との関係
 
-- `Get-AuthenticodeSignature` で各 exe の Status が `Valid`、署名者が
-  SignPath 発行の証明書であること。
-- zip と `-setup.exe` の中身 (exe) も署名済みであること
-  (インストーラの内部は deep-sign ではなく、署名済み exe を梱包する方式)。
-- SHA256SUMS.txt は署名後のファイルで計算される (署名でバイナリが変わる
-  ため、未署名ハッシュとは一致しないことに注意)。
+`release.ps1` は署名なしのローカルビルド/プレリリース用として残る。
+`check.ps1` (TLA+ モデル検査など CI に載せていない重い検査) は引き続き
+リリース前にローカルで回すこと。署名付きで出す場合は CI 側だけを使い、
+両者の `SHA256SUMS.txt` が一致することはない (署名でバイナリが変わる)。
 
-## 断ったとき
+## セキュリティ上の注意
 
-SignPath が落ちる・タイムアウトする場合、`-Sign` なしの今までどおりの
-無署名リリースに戻れる。署名はリリースの必須条件ではなく、SmartScreen の
-警告を消すための付加価値として位置付ける。
+- `SIGNPATH_API_TOKEN` は Secrets へ。リポジトリ・ログ・このドキュメントに
+  トークンを書かない。
+- OSS プランは「全ジョブが GitHub ホスト runner」が要件。self-hosted
+  runner に変えると申請が拒否される。
+- 署名ポリシー `release-signing` の申請は SignPath 側で承認待ちに
+  できる。最初は `test-signing` で配線を確かめるとよい。
