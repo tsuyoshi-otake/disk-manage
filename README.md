@@ -60,7 +60,7 @@ AOMEI Partition Assistant や EaseUS Partition Master、MiniTool Partition Wizar
 - 正しさは TLA+ のモデル検査、プロパティベーステスト、VHDX と VMware の仮想マシンでの通し試験で確かめている
   (下記「検証」)。
 
-まだできないこと (GUI の「今後追加予定」): 移動・allocate 以外の操作の起動時実行 (分割・結合・作成・削除・フォーマットの PreOS 対応は後の段階。移動と allocate は起動時実行で可能、実験的)、システムディスクの GPT → MBR 変換
+まだできないこと (GUI の「今後追加予定」): 作成・削除・フォーマット単独操作の起動時実行 (PreOS 対応は後の段階。移動・allocate・分割・結合は起動時実行で可能、実験的)、システムディスクの GPT → MBR 変換
 (MBR → GPT 方向は `partmove convert <disk> --to gpt --allow-system-disk` で対応、CLI のみ。データディスクは [`partmove convert`](#convert-mbr--gpt-変換) で両方向可能)、GUI からのパーティションの分割・結合
 (CLI の [`partmove split` / `merge`](#split--merge-パーティションの分割結合) で可能)、GUI からの MBR パーティションの
 属性変更 (CLI の [`set-type` / `set-attr --active`](#ドライブ文字ラベルタイプ属性-letter--label--set-type--set-attr--align-check) で可能)。これらは今のところ Windows 標準の
@@ -619,7 +619,33 @@ B のファイルがアプリやサービスに開かれていて移せないと
     削除の記録前に止まっても、B が消えていて範囲に別のパーティションが無ければ完了とみなします
   - A の拡張は `allocate --preos` と同じ (GPT の長さを書き換えてから `FSCTL_EXTEND_VOLUME`)
 - 制限: 予約から再起動までの間に、A に同じ名前の `_merged_…` フォルダを作らないでください
-  (中身が混ざります)。split の PreOS 対応はまだです
+  (中身が混ざります)
+
+### `split --preos`: 使用中のフォルダ・C: のフォルダを起動時に分ける
+
+```
+partmove split <disk#> <part#> --dir <folder> [--dir <folder>]... [--label <L>] [--letter <X> | --no-letter] --preos [--apply] [--yes]
+```
+
+移すフォルダに使用中のファイルがあるとき、または起動中の Windows (C:) の
+フォルダを分けたいときに、分割を次の再起動時の PreOS に予約します。確認・
+取り消しは `move --preos` と同じです。
+
+- 予約時: ホストがオンラインのまま P の縮小・Q の作成 (フォーマット・ドライブ
+  文字の割り当て) まで行い、キュー (縮小と作成は完了済み、ファイル移動だけが
+  未実行) を書いて次の起動を予約します。「使用中」だけだったファイルは
+  `merge --preos` と同じく警告として一覧に出して通し、休止状態の確認も同じです。
+  予約はいつもの split のジャーナルで記録されるので、途中で止まっても
+  `partmove resume` で続きからやり直せます (キューは 2 重に作られません)
+- C: のフォルダも `--dir` に指定できますが、Windows が起動・維持に必要とする
+  フォルダ (Windows、Program Files、ProgramData、Recovery、Users 直下、各
+  プロファイルのルートと AppData、既知のフォルダのルートなど) は拒否します。
+  ユーザーの自分のフォルダや既知のフォルダの中のフォルダは移せます
+- PreOS で: キューはファイル移動だけを実行します。移動の前にフォルダを
+  もう一度走査し、移せないファイルが 1 つでもあるか移動先の空きが足りなければ、
+  1 ファイルも動かさずに失敗します (予約後にファイルが増えた場合など)
+- 制限: 予約から再起動までの間に、Q (ドライブ文字付きで見えています) に
+  同じ名前のフォルダを作らないでください (中身が混ざります)
 
 ## recluster (NTFS のクラスタサイズ変更)
 
@@ -1058,7 +1084,8 @@ partmove fsconvert <disk#> <part#> --to fat32 --stage <X:\dir> [--accept-loss] [
 
 C: 自身を含む、動作中の Windows がロックできないボリュームの移動、および C: が
 donor・target・間のパーティションに含まれる `allocate`。対象は **move と allocate**
-(`split`・`merge`・`create`・`delete`・`format` の PreOS 対応は後の段階)。
+で、ファイル移動をキューに積む `merge --preos`・`split --preos` も同じ予約の仕組みを
+使います (それぞれの節を参照。`create`・`delete`・`format` 単独の PreOS 対応は後の段階)。
 
 ```
 partmove move <disk#> <partition#> (--to <offset> | --by <+/-size>) --preos --apply [--yes]

@@ -1659,6 +1659,7 @@ fn step_desc(s: &alloc::Step, preos: bool) -> String {
             format!("move files {src} -> #{num} \\{dst}   (copy, SHA-256 compare, then delete the source)")
         }
         alloc::Step::Delete { num, len, .. } => format!("delete #{num} ({})", gib(*len)),
+        alloc::Step::Create { num, len, .. } => format!("create #{num} ({})   (made on the host while reserving)", gib(*len)),
     }
 }
 
@@ -2331,6 +2332,14 @@ impl splitmerge::Ops for SmHostOps {
     fn fs(&mut self) -> &mut dyn fmove::Fs {
         &mut self.fs
     }
+    fn reserve(&mut self, steps: &[alloc::Step], done: usize) -> Result<(), String> {
+        // `split --preos` (#86): the shrink and create already ran on this
+        // host — the queue records them done and carries only the file moves
+        let l = self.layout()?;
+        let mut q = preos::Journal::initial(self.disk, l.disk_guid, win::new_guid()?, steps.to_vec());
+        q.done = done;
+        preos_reserve_or_reuse(&q, &l)
+    }
 }
 
 /// The mounted NTFS volume of `p`, as a `\\?\Volume{...}` root without the
@@ -2375,6 +2384,25 @@ fn problem_check(problems: &[winfs::Problem], checks: &mut Vec<alloc::Check>) ->
     list
 }
 
+/// --preos (#86): what only an open handle stops moves in PreOS, where nothing
+/// runs — those come back as a Warn and the rest as refusals. Also adds the
+/// hibernation checks any PreOS reservation needs.
+fn preos_busy(problems: Vec<winfs::Problem>, checks: &mut Vec<alloc::Check>) -> Vec<winfs::Problem> {
+    use alloc::{Check, Status};
+    let (busy, rest): (Vec<_>, Vec<_>) = problems.into_iter().partition(winfs::Problem::in_use);
+    if !busy.is_empty() {
+        let head: Vec<&str> = busy.iter().take(5).map(|p| p.path.as_str()).collect();
+        checks.push(Check::new(
+            "busy",
+            Status::Warn,
+            tl("使用中のファイル", "Files in use"),
+            tr!("{} 個は使用中です。PreOS で移します: {}", "{} are in use: PreOS moves them: {}", busy.len(), head.join("; ")),
+        ));
+    }
+    checks.extend(preos_hiber_checks());
+    rest
+}
+
 /// `partmove split <disk#> <part#> --dir <folder> [--dir …] [--label L] [--letter X | --no-letter]`.
 fn cmd_split(args: &[String]) -> Result<(), String> {
     use alloc::{Check, Status};
@@ -2387,6 +2415,10 @@ fn cmd_split(args: &[String]) -> Result<(), String> {
     let disk: u32 = pos[0].parse().map_err(|_| "bad disk number")?;
     let pnum: u32 = pos[1].parse().map_err(|_| "bad partition number")?;
     let dirs: Vec<&str> = kv.iter().filter(|(k, _)| k == "--dir").map(|(_, v)| v.as_str()).collect();
+    let preos = kv.iter().any(|(k, _)| k == "--preos");
+    if json::enabled() && preos {
+        return Err("split --preos has no --json output yet".into());
+    }
     if json::enabled() && o.apply && !confirm::yes() {
         return Err("--json with --apply requires --yes (the GUI does the confirmation); nothing was written".into());
     }
@@ -2402,16 +2434,36 @@ fn cmd_split(args: &[String]) -> Result<(), String> {
     let (st, extra) = part_status(&d, &p, &vols);
     checks.extend(extra);
     if st.running_windows {
-        checks.push(
-            Check::new("windows", Status::Fail, tl("実行中の Windows", "Running Windows"), tl("実行中の Windows のパーティションは分割できません", "the running Windows' partition cannot be split"))
-                .fix(tl("データ パーティションを指定してください", "pick a data partition")),
-        );
+        if preos {
+            // the folders are checked one by one below (#86): the volume layout
+            // Windows boots from and the profile roots refuse, a user's own
+            // folders may go to the new partition
+            checks.push(Check::new(
+                "windows",
+                Status::Warn,
+                tl("実行中の Windows", "Running Windows"),
+                tl("実行中の Windows のパーティションです。ファイルは PreOS で移します", "the running Windows' partition: its files move in PreOS"),
+            ));
+        } else {
+            checks.push(
+                Check::new("windows", Status::Fail, tl("実行中の Windows", "Running Windows"), tl("実行中の Windows のパーティションは分割できません", "the running Windows' partition cannot be split"))
+                    .fix(tl("データ パーティションを指定するか、--preos で次回再起動時に予約してください", "pick a data partition, or use --preos to queue the move for the next restart")),
+            );
+        }
     }
     let root = ntfs_root(&d, &p, &vols, "fs", &mut checks);
     let letters: Vec<String> = root.as_deref().map(win::volume_letters).unwrap_or_default();
+    // a profile or known folder redirected onto this partition strands a login
+    // just like the system volume's own would — resolve where Windows keeps
+    // them and refuse those paths below, whatever partition they are on
+    let (profiles, known) = match (dirs.is_empty(), letters.first()) {
+        (false, Some(_)) => win::profile_paths()?,
+        _ => (Vec::new(), Vec::new()),
+    };
     // --dir takes "D:\Photos" (a letter of this partition) or "Photos" (from its root)
     let mut folders = Vec::new();
     let mut problems = Vec::new();
+    let mut refused: Vec<String> = Vec::new();
     for raw in &dirs {
         let rel = match raw.split_once(':') {
             Some((drive, rest)) => {
@@ -2422,6 +2474,18 @@ fn cmd_split(args: &[String]) -> Result<(), String> {
             }
             None => raw.trim_matches('\\').to_string(),
         };
+        if st.running_windows
+            && let Some(why) = splitmerge::c_folder_refusal(&rel)
+        {
+            refused.push(why);
+        }
+        // and the machine's real profile/known-folder paths, on any volume:
+        // the root itself, anything holding it, AppData, a known folder root
+        if let Some(l) = letters.first()
+            && let Some(why) = splitmerge::profile_refusal(&format!("{l}\\{rel}"), &profiles, &known)
+        {
+            refused.push(why);
+        }
         if let Some(r) = &root {
             let full = fmove::join(r, &rel);
             if rel.is_empty() || !std::fs::metadata(&full).map(|m| m.is_dir()).unwrap_or(false) {
@@ -2431,6 +2495,15 @@ fn cmd_split(args: &[String]) -> Result<(), String> {
             problems.extend(probs);
             folders.push(splitmerge::Folder { rel, tally: fmove::tally(&entries) });
         }
+    }
+    if preos {
+        problems = preos_busy(problems, &mut checks);
+    }
+    if !refused.is_empty() {
+        checks.push(
+            Check::new("dirs", Status::Fail, tl("移せないフォルダ", "Folders that cannot move"), refused.join("; "))
+                .fix(tl("ドライブ ルート直下のフォルダか、ユーザーの既知のフォルダの中のフォルダを指定してください", "pick a folder at the drive root or inside a user's known folder")),
+        );
     }
     let list = problem_check(&problems, &mut checks);
     let (min_len, cluster) = match &root {
@@ -2454,7 +2527,21 @@ fn cmd_split(args: &[String]) -> Result<(), String> {
     let new_id = win::new_guid()?;
     let mut plan = splitmerge::plan_split(&l, pnum, &folders, min_len, cluster, new_id, &label, letter);
     plan.checks.splice(0..0, checks);
-    sm_finish(disk, &d, &l, plan, &list, &o, &format!("split disk {disk}: folders of #{pnum} to a new partition"))
+    if preos {
+        splitmerge::as_preos_plan(&mut plan, p.id, p.length, new_id);
+    }
+    sm_finish(
+        disk,
+        &d,
+        &l,
+        plan,
+        &list,
+        &o,
+        &format!(
+            "split disk {disk}: folders of #{pnum} to a new partition{}",
+            if preos { ", the moves at the next restart (PreOS)" } else { "" }
+        ),
+    )
 }
 
 /// `partmove merge <disk#> <A#> <B#>`: B's files into `A:\_merged_<label>`, B deleted, A extended.
@@ -2498,18 +2585,7 @@ fn cmd_merge(args: &[String]) -> Result<(), String> {
     // --preos (#86): what only an open handle stops moves in PreOS, where
     // nothing runs; it scans again there and refuses before the first file
     if preos {
-        let (busy, rest): (Vec<_>, Vec<_>) = problems.into_iter().partition(winfs::Problem::in_use);
-        if !busy.is_empty() {
-            let head: Vec<&str> = busy.iter().take(5).map(|p| p.path.as_str()).collect();
-            checks.push(Check::new(
-                "busy",
-                Status::Warn,
-                tl("使用中のファイル", "Files in use"),
-                tr!("{} 個は使用中です。PreOS で移します: {}", "{} are in use: PreOS moves them: {}", busy.len(), head.join("; ")),
-            ));
-        }
-        problems = rest;
-        checks.extend(preos_hiber_checks());
+        problems = preos_busy(problems, &mut checks);
         // the image has no BitLocker driver: an encrypted volume reads as
         // ciphertext there — files cannot move and the extend cannot run.
         // Refuse before anything is queued (fail closed on an unreadable
@@ -2624,6 +2700,11 @@ fn sm_desc(s: &splitmerge::Step, l: &engine::Layout) -> String {
             tr!("{}:\\{} のファイルを {}:\\{} へ移す", "move the files of {}:\\{} to {}:\\{}", n(from), src, n(to), dst)
         }
         Step::Delete { part } => tr!("{} を削除する", "delete {}", n(part)),
+        Step::Reserve { files, .. } => tr!(
+            "{} 個のフォルダの移動を次回再起動時 (PreOS) に予約する",
+            "queue the move of {} folders for the next restart (PreOS)",
+            files.len()
+        ),
     }
 }
 
@@ -2649,6 +2730,19 @@ fn sm_finish(disk: u32, d: &Disk, l: &engine::Layout, plan: splitmerge::Plan, pr
         return Ok(());
     }
     confirm::gate("partmove", &[("target", &id)], &[plan_line.to_string()])?;
+    // a split --preos plan ends in a reserve step: an existing queue, a
+    // hibernated Windows or no safe queue site must refuse before the
+    // shrink/create below change the disk — the reserve step itself would
+    // only find out after (allocate --preos does the same early pass, #86)
+    if let Some(splitmerge::Step::Reserve { from, to, files, .. }) = plan.steps.last() {
+        let n = sm_num(l);
+        let steps: Vec<alloc::Step> = files
+            .iter()
+            .map(|(src, dst)| alloc::Step::Files { num: n(from).unwrap_or(0), from: *from, src: src.clone(), to: *to, dst: dst.clone() })
+            .collect();
+        let q = preos::Journal::initial(disk, l.disk_guid, win::new_guid()?, steps);
+        preos_reserve_checks(&q, l, false)?;
+    }
     let j = splitmerge::SmJournal { kind: plan.kind, disk, disk_guid: plan.disk_guid, steps: plan.steps, done: 0 };
     // the journal exists before the first step, so a crash anywhere is resumable
     write_journal(&o.journal, &j.to_text())?;
@@ -8120,6 +8214,126 @@ fn preos_reserve_inner(
     Ok(())
 }
 
+/// `split --preos`' queue step on the host (#86): an earlier reserve cut after
+/// it wrote the queue left one behind — the same operation's queue is reused
+/// and only the arming redone (same disk GUID, steps and done; the id is a
+/// fresh random each rebuild so it cannot be compared). A queue a run already
+/// started (its journal.txt exists) or a different one is the usual refusal;
+/// a finished one's leftovers go the way `preos_reserve_checks` clears them.
+fn preos_reserve_or_reuse(q: &preos::Journal, l: &engine::Layout) -> Result<(), String> {
+    if let Some(st) = load_state()? {
+        let found = mount_queue(&st).ok().map(|(dir, d, p)| {
+            let r = read_queue_dir(&dir);
+            unmount_queue(d, p);
+            r
+        });
+        match found {
+            Some((Some(qq), journal, result)) => {
+                if result.is_none()
+                    && !journal
+                    && qq.inner.is_none()
+                    && qq.disk_guid == q.disk_guid
+                    && qq.steps == q.steps
+                    && qq.done == q.done
+                {
+                    match preos_rearm_queue(&st, q, l) {
+                        Err(e) => {
+                            // the same rollback a failed fresh reservation gets:
+                            // the queue and what armed it go, the sm journal's
+                            // reserve step stays pending for the next resume
+                            if let Ok(Some(st)) = load_state() {
+                                let _ = preos_cleanup(&st);
+                                let _ = std::fs::remove_file(preos_state_path());
+                            }
+                            return Err(e);
+                        }
+                        ok => return ok,
+                    }
+                }
+                if result.is_some_and(|r| r.ok) {
+                    // a finished reservation's leftovers: clear and start fresh
+                    preos_cleanup(&st)?;
+                    std::fs::remove_file(preos_state_path()).map_err(|e| format!("{}: {e}", preos_state_path().display()))?;
+                } else {
+                    return Err("a PreOS queue already exists: `partmove preos --status` shows it, `--cancel` removes it".into());
+                }
+            }
+            _ => return Err("a PreOS queue already exists: `partmove preos --status` shows it, `--cancel` removes it".into()),
+        }
+    }
+    preos_reserve_plan(q, l, None)
+}
+
+/// Whether the staged PreOS image the state file names is still there — checked
+/// before a cut reservation is re-armed (a durable rename wrote it whole, so
+/// existence is completeness).
+fn wim_present(st: &preos::HostState) -> Result<bool, String> {
+    if st.wim_path.is_empty() || st.wim_part == guid::Guid([0; 16]) {
+        return Ok(false);
+    }
+    let Some((d, p, _)) = find_part(&st.wim_disk_guid, &st.wim_part)? else { return Ok(false) };
+    with_part_mounted(d, p, "preos-wmount", |m| Ok(m.join(st.wim_path.trim_start_matches('\\')).exists()))
+}
+
+/// The second half of a reservation, for a queue an earlier `split --preos`
+/// reserve already wrote to its partition (#86): the same write-free refusals
+/// run again (the gate, the queue's own validation on the live disk), then
+/// windows.txt is refreshed, the image is staged when the state file never
+/// recorded one or it went missing, and the BCD entry is made or re-armed.
+fn preos_rearm_queue(st: &preos::HostState, q: &preos::Journal, l: &engine::Layout) -> Result<(), String> {
+    preos_gate(&preos_hiber_checks())?;
+    q.validate(l)?;
+    let writes = q.written_ranges(l);
+    if let Some(p) = preos::system_part(l, &writes) {
+        return Err(format!(
+            "the operation would write over partition #{} ({}): that cannot be queued for PreOS",
+            p.number,
+            p.ptype.type_name()
+        ));
+    }
+    let sites: Vec<preos::Site> = preos_sites(&all_layouts()?)
+        .into_iter()
+        .filter(|s| {
+            let mut b = [0u8; 512];
+            Disk::open(s.disk, false).and_then(|d| Dev::read_at(&d, s.start, &mut b)).is_ok_and(|_| !bitlocker::is_encrypted(&b))
+        })
+        .collect();
+    let mut st = st.clone();
+    let wref = preos_windows_ref()?;
+    let (disk, number, _) = find_part(&st.queue_disk_guid, &st.queue_part)?.ok_or("the queue's partition is gone")?;
+    with_part_mounted(disk, number, "preos-qmount", |m| {
+        write_journal(&m.join(preos::DIR).join(preos::WINDOWS_FILE), &wref)
+    })?;
+    if !wim_present(&st)? {
+        let (wpart, wdguid, wstart, wpath, _resumable) = preos_stage_wim(q.disk, &writes, &sites)?;
+        st.wim_disk_guid = wdguid;
+        st.wim_part = wpart;
+        st.wim_start = wstart;
+        st.wim_path = wpath;
+        save_state(&st)?;
+    }
+    with_part_mounted(disk, number, "preos-qmount", |m| {
+        write_journal(&m.join(preos::DIR).join(preos::IMAGE_FILE), &preos::image_ref(&st.wim_disk_guid, &st.wim_part, &st.wim_path))
+    })?;
+    if st.bcd.is_empty() {
+        let (wd, _pn, woff) = find_part(&st.wim_disk_guid, &st.wim_part)?.ok_or("the staged image's partition is gone")?;
+        let loc = win::volume_device(wd, woff)?.ok_or("the staged image's volume has no device path")?;
+        st.bcd = preos_arm(&loc, &st.wim_path)?;
+        save_state(&st)?;
+    }
+    win::bcd_arm(&st.bcd)?;
+    if json::enabled() {
+        let class = sites.iter().find(|s| s.part_id == st.queue_part).map(|s| s.class.name()).unwrap_or("data");
+        json::emit(&json::preos_queue(q));
+        json::emit(&json::preos_queued(&q.id, class, disk, number, &st.wim_path, &st.bcd));
+    } else {
+        println!("queued for PreOS: queue on disk {disk} partition #{number}, image at {}", st.wim_path);
+        println!("the next restart boots the staged recovery image once, runs the operation, and reboots back into Windows");
+        println!("restart, do not shut down: with fast startup on, a shut down hibernates Windows and PreOS then writes nothing");
+    }
+    Ok(())
+}
+
 // ---- recover ----
 // `recover <disk#> [--deep] [--apply --pick <n>]`: a read-only scan of the
 // disk's free space for deleted NTFS/FAT32/exFAT volumes; --apply --pick writes
@@ -9847,9 +10061,18 @@ fn preos_rearm() -> Result<(), String> {
     let (queue, _j, result) = read_queue_dir(&dir);
     let journal = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
     let shrink = preos_shrink_journal(&dir.join(preos::SHRINK_FILE));
+    // a failed run with nothing in flight (a step refused: #86's file moves,
+    // or a shrink's plan check) re-arms only while the queue still validates
+    // against the live disk — the disk may have moved on since
+    let queue_valid = queue.as_ref().is_some_and(|q| {
+        all_layouts()
+            .ok()
+            .and_then(|ls| ls.into_iter().find(|(_, l)| l.disk_guid == q.disk_guid).map(|(_, l)| l))
+            .is_some_and(|l| q.validate(&l).is_ok())
+    });
     // a failed run that left a move in flight is re-armed too (--cancel refuses
     // it): its result.txt goes, so the next run's result is the one reported
-    let drop_result = match preos::rearm_plan(result.as_ref(), journal.as_deref(), shrink.as_deref()) {
+    let drop_result = match preos::rearm_plan(result.as_ref(), journal.as_deref(), shrink.as_deref(), queue_valid) {
         Ok(true) if queue.is_some() => std::fs::remove_file(dir.join(preos::RESULT_FILE))
             .map(|()| true)
             .map_err(|e| format!("{}: {e}", preos::RESULT_FILE)),
@@ -10374,6 +10597,40 @@ impl alloc::Ops for PreosOps<'_> {
                 preos_log(dir, &format!("moved {}/{} files ({})", t.files, total.files, mib(t.bytes)));
             }
         })?;
+        Ok(())
+    }
+    /// #86: every queued file move is scanned before the first one runs — a
+    /// later folder's refusal (an immovable file, no room) must not strand
+    /// folders already moved. The per-step scan in `files` stays for resume.
+    fn files_preflight(&mut self, pending: &[&alloc::Step]) -> Result<(), String> {
+        let fs = winfs::WinFs::new()?;
+        // room needed per destination root (all folders usually share one)
+        let mut need: Vec<(String, u64)> = Vec::new();
+        for step in pending {
+            let alloc::Step::Files { from, src, to, .. } = *step else { continue };
+            let (sr, dr) = (preos_root(self.d, from)?, preos_root(self.d, to)?);
+            let s = fmove::join(&sr, src);
+            if !fmove::Fs::exists(&fs, &s)? {
+                continue; // a folder an earlier boot already moved
+            }
+            let skip = if src.is_empty() { splitmerge::ROOT_SKIP } else { &[][..] };
+            let (entries, problems) = winfs::scan(&s, skip)?;
+            if let Some(p) = problems.first() {
+                return Err(format!("{} files cannot be moved, nothing was moved (the first: {} — {})", problems.len(), p.path, p.why));
+            }
+            let t = fmove::tally(&entries);
+            let (_, cluster) = winfs::space(&dr)?;
+            match need.iter_mut().find(|(r, _)| r == &dr) {
+                Some((_, n)) => *n += t.bytes + t.files * (cluster + 1024),
+                None => need.push((dr, t.bytes + t.files * (cluster + 1024))),
+            }
+        }
+        for (dr, n) in &need {
+            let (free, _) = winfs::space(dr)?;
+            if *n > free {
+                return Err(format!("the files need about {} but the destination has {} free; nothing was moved", mib(*n), mib(free)));
+            }
+        }
         Ok(())
     }
     /// delete_step calls this with the partition where the queue says: it

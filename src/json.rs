@@ -635,7 +635,7 @@ pub fn alloc_step_json(n: u64, s: &alloc::Step) -> Val {
         alloc::Step::Files { src, dst, .. } => {
             o.str("src", src).str("dst", dst);
         }
-        alloc::Step::Delete { start, len, .. } => {
+        alloc::Step::Delete { start, len, .. } | alloc::Step::Create { start, len, .. } => {
             o.num("from", *start).num("length", *len);
         }
         alloc::Step::WinreDisable { .. } | alloc::Step::WinreEnable { .. } => {}
@@ -732,6 +732,14 @@ pub fn sm_step_json(n: u64, s: &crate::splitmerge::Step, num: &dyn Fn(&Guid) -> 
         Step::Delete { part } => {
             o.str("kind", "delete").set("partition", opt(part)).str("part_id", &part.to_string());
         }
+        Step::Reserve { from, to, files, .. } => {
+            o.str("kind", "reserve")
+                .set("partition", opt(from))
+                .str("part_id", &from.to_string())
+                .set("to_partition", opt(to))
+                .str("to_part_id", &to.to_string())
+                .num("files", files.len() as u64);
+        }
     }
     Val::Obj(o.0)
 }
@@ -787,6 +795,7 @@ pub fn sm_step(n: u64, total: u64, s: &crate::splitmerge::Step, done: bool) -> O
                 Step::Create { .. } => "create",
                 Step::Move { .. } => "move",
                 Step::Delete { .. } => "delete",
+                Step::Reserve { .. } => "reserve",
             },
         )
         .str("state", if done { "done" } else { "start" });

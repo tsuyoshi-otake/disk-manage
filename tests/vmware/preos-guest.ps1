@@ -18,6 +18,9 @@
 # cshrink-1   -> tagged files on C:, shadows deleted, queue `ntfs-shrink --preos` of C: below
 #                Windows' own floor -> restart -> [PreOS shrinks C: offline] -> cshrink-2
 #                (size, files, scan, WinRE, BCD; extend back) -> off
+# spreos-1    -> (#86) folder on Data with a file held open: online split refuses, split
+#                --preos shrinks Data + makes SplitQ on the host -> restart -> [PreOS moves
+#                the folder] -> spreos-2 (hashes, geometry, scan; merged back) -> off
 # bde-1       -> encrypt Data, refused moves, resize encrypted, locked refusal, decrypt -> off
 # bdemove-1   -> encrypt Data, online move refused, queue +256MiB --preos -> restart -> [PreOS] -> bdemove-2 -> off
 # bdec-1      -> encrypt C:, shrink it, move refused while protected, suspend, queue C: +256MiB -> restart
@@ -926,8 +929,86 @@ switch ($mode) {
         if ("$scan" -ne 'NoErrorsFound') { Fail "Data scan: $scan" }
         Remove-Item -Recurse -Force "$($dp.Part.DriveLetter):\_merged_MergeB"
         Say "merged: 4 files intact in $root, Data is $want bytes"
-        Set-Content -Encoding ascii "$dir\mode" 'bde-1'
+        Set-Content -Encoding ascii "$dir\mode" 'spreos-1'
         Say 'PHASE mpreos OK'
+        Off
+    }
+    'spreos-1' {
+        # (#86) split --preos: a folder of Data with a file another process keeps
+        # open, so the online split refuses; --preos shrinks Data and makes the
+        # new partition online while reserving, and only the folder move is queued
+        if ((Status) -notmatch 'no PreOS queue') { Say 'clearing a leftover queue'; Pm preos --cancel }
+        $d = (Get-Disk | Select-Object -First 1).Number
+        # the new partition takes ~1 GiB over the folder's size: grow Data into
+        # the tail when what is free inside cannot cover it (undone at the end)
+        $dp = RoomyDataPart
+        $v = $dp.Part | Get-Volume
+        if ($v.SizeRemaining -lt 1400MB) {
+            $need = [int64][math]::Ceiling((1400MB - $v.SizeRemaining) / 1MB)
+            Pm resize $d $dp.Part.PartitionNumber --by "+${need}M" --apply --yes --allow-system-disk | Out-Null
+            Set-Content "$dir\s-grew.txt" $need
+            $dp = DataPart
+        }
+        $dl = $dp.Part.DriveLetter
+        Set-Content "$dir\s-oldsize.txt" $dp.Part.Size
+        New-Item -ItemType Directory -Force "${dl}:\splitme\sub" | Out-Null
+        if (-not ('PreosData' -as [type])) { Add-Type -Path "$dir\preos-data.cs" }
+        foreach ($i in 131..133) { [IO.File]::WriteAllBytes("${dl}:\splitme\data$i.bin", [PreosData]::Make($i, 32MB)) }
+        [IO.File]::WriteAllText("${dl}:\splitme\sub\note.txt", 'split me')
+        Hashes "${dl}:\splitme" | Export-Csv -NoTypeInformation "$dir\shashes.csv"
+        # another process holds a file open with no sharing at all
+        $hold = "`$f = [IO.File]::Open('${dl}:\splitme\data131.bin', 'Open', 'Read', 'None'); Start-Sleep 3600"
+        Start-Process powershell.exe -ArgumentList '-NoProfile', '-Command', $hold -WindowStyle Hidden
+        Start-Sleep 5
+        $o = & $pm split $d $dp.Part.PartitionNumber --dir splitme --label SplitQ --allow-system-disk 2>&1
+        $txt = ($o | Out-String -Width 160)
+        Say $txt
+        if ($LASTEXITCODE -eq 0 -or $txt -notmatch 'open in another process') { Fail 'the online split did not refuse the open file' }
+        Pm split $d $dp.Part.PartitionNumber --dir splitme --label SplitQ --preos --allow-system-disk | Out-Null
+        Pm split $d $dp.Part.PartitionNumber --dir splitme --label SplitQ --preos --apply --yes --allow-system-disk | Out-Null
+        if ((Status) -notmatch 'queued') { Fail 'split not queued' }
+        # the host's half ran while reserving: Data shrank, the new partition
+        # exists — and nothing moved yet
+        $q = @(Get-Partition -DiskNumber $d | Where-Object { ($_ | Get-Volume -ErrorAction SilentlyContinue).FileSystemLabel -eq 'SplitQ' })
+        if ($q.Count -ne 1) { Fail 'the new partition was not made while reserving' }
+        $q = $q[0]
+        if ((DataPart).Part.Size -ge [int64](Get-Content "$dir\s-oldsize.txt")) { Fail 'Data was not shrunk while reserving' }
+        if (-not (Test-Path "${dl}:\splitme\data131.bin")) { Fail 'the folder moved before PreOS' }
+        if (Test-Path "$($q.DriveLetter):\splitme") { Fail 'the folder is already on the new partition' }
+        Set-Content -Encoding ascii "$dir\mode" 'spreos-2'
+        Restart
+    }
+    'spreos-2' {
+        $st = Status
+        if ($st -notmatch 'finished') { Fail "status not done after the split: $st" }
+        CheckUnstaged $st
+        $d = (Get-Disk | Select-Object -First 1).Number
+        $q = @(Get-Partition -DiskNumber $d | Where-Object { ($_ | Get-Volume -ErrorAction SilentlyContinue).FileSystemLabel -eq 'SplitQ' })
+        if ($q.Count -ne 1) { Fail "no single SplitQ partition ($($q.Count))" }
+        $q = $q[0]
+        if (-not $q.DriveLetter) { Fail 'the new partition has no drive letter' }
+        $a = (Hashes "$($q.DriveLetter):\splitme" | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        $bh = (Import-Csv "$dir\shashes.csv" | ForEach-Object { "$($_.Path)=$($_.Hash)" }) -join "`n"
+        if ($a -ne $bh) { Fail "split files differ: got [$a]" }
+        $dp = DataPart
+        $old = [int64](Get-Content "$dir\s-oldsize.txt")
+        if ($q.Offset -ne $dp.Part.Offset + $dp.Part.Size) { Fail 'the new partition is not right behind Data' }
+        if ($q.Offset + $q.Size -ne $dp.Part.Offset + $old) { Fail 'Data plus the new partition is not the old Data' }
+        if (Test-Path "$($dp.Part.DriveLetter):\splitme") { Fail 'the folder is still on Data' }
+        $scan = Repair-Volume -DriveLetter $q.DriveLetter -Scan
+        if ("$scan" -ne 'NoErrorsFound') { Fail "split partition scan: $scan" }
+        Say "split: 4 files intact on SplitQ ($($q.Size) bytes), Data is $($dp.Part.Size) bytes"
+        # merge it back online: the folder lands under _merged_SplitQ, Data regrows over Q
+        Pm merge $d $dp.Part.PartitionNumber $q.PartitionNumber --apply --yes --allow-system-disk | Out-Null
+        $dp = DataPart
+        if ($dp.Part.Size -ne $old) { Fail "Data is $($dp.Part.Size) bytes after merging back, expected $old" }
+        Remove-Item -Recurse -Force "$($dp.Part.DriveLetter):\_merged_SplitQ"
+        if (Test-Path "$dir\s-grew.txt") {
+            Pm resize $d $dp.Part.PartitionNumber --by "-$([int64](Get-Content "$dir\s-grew.txt"))M" --apply --yes --allow-system-disk | Out-Null
+            Remove-Item "$dir\s-grew.txt"
+        }
+        Set-Content -Encoding ascii "$dir\mode" 'bde-1'
+        Say 'PHASE spreos OK'
         Off
     }
     'bde-1' {

@@ -45,6 +45,10 @@
 #              process holds open; the online merge refuses, the queued one moves B's files
 #              into Data:\_merged_MergeB in PreOS, deletes B and extends Data over it (hashes,
 #              scan)
+#   spreos:    (#86) split --preos: a folder of Data with a file another process holds open;
+#              the online split refuses, --preos shrinks Data and makes the new partition
+#              while reserving (files not moved yet), and the queued PreOS run moves the
+#              folder onto it (hashes, geometry, scan); merged back at the end
 #   bde:       BitLocker on Data: the online move (and its dry run) must refuse with the
 #              decrypt steps and write nothing; resize -128M/+128M works encrypted while it is
 #              unlocked and refuses while it is locked; decrypting leaves the files intact
@@ -78,7 +82,7 @@ param(
     # Recovery and Data volumes (Esp,Win,Rec,Data)
     [string[]]$Letters = @('V', 'W', 'Y', 'Q'),
     [int]$SourceGB = 40,
-    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'cshrink', 'mpreos', 'bde', 'bdemove', 'bdec', 'diag', 'hiber')] [string[]]$Stage = 'all',
+    [ValidateSet('all', 'build', 'provision', 'payload', 'queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'cshrink', 'mpreos', 'spreos', 'bde', 'bdemove', 'bdec', 'diag', 'hiber')] [string[]]$Stage = 'all',
     [int]$TimeoutMin = 120,
     # seconds to wait after the guest's restart-for-PreOS line before the hard
     # power-off in the crash stage (the copy of ~1.5 GB takes well past this)
@@ -382,7 +386,7 @@ function Payload {
         if ("$fs" -eq 'NTFS') { Write-TestData "$($data.DriveLetter):" }
         else { Write-Host "Data reads as '$fs' (BitLocker-locked by an earlier bde run?): no test data written" }
         # a re-test starts the guest's phases over, at the first stage asked for
-        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'cshrink', 'mpreos', 'bde', 'bdemove', 'bdec', 'diag', 'hiber') | Where-Object { Has $_ } | Select-Object -First 1
+        $first = @('queue-run', 'crash', 'bootlimit', 'cancel', 'calloc', 'cmove', 'cfall', 'cshrink', 'mpreos', 'spreos', 'bde', 'bdemove', 'bdec', 'diag', 'hiber') | Where-Object { Has $_ } | Select-Object -First 1
         if (-not $first) { $first = 'queue-run' }
         Set-Content -Encoding ascii "$($win.DriveLetter):\ssdtest\mode" "$first-1"
         Write-Host "refreshed $($win.DriveLetter):\ssdtest"
@@ -554,6 +558,10 @@ if (Has 'all', 'cshrink') {
 if (Has 'all', 'mpreos') {
     Write-Vmx 'serial-preos-mpreos.log'
     Start-Vm 'serial-preos-mpreos.log' 'PHASE mpreos OK'
+}
+if (Has 'all', 'spreos') {
+    Write-Vmx 'serial-preos-spreos.log'
+    Start-Vm 'serial-preos-spreos.log' 'PHASE spreos OK'
 }
 if (Has 'all', 'bde') {
     Write-Vmx 'serial-preos-bde.log'
