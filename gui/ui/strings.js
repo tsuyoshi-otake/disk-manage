@@ -139,6 +139,7 @@ export const S = {
     next3: T('増えた容量を使うため、管理者 PowerShell か CLI の partmove resize で C: を拡張します。', 'To use the extra space, extend C: from an Administrator PowerShell or with the CLI command partmove resize.'),
     next3b: T('末尾に残った空き領域は D: の拡張 (partmove resize)、または「パーティションを移動」で回復・D: を後ろへずらしてから C: の拡張に使えます。', 'The free space left at the end can extend D: (partmove resize), or extend C: after moving Recovery and D: to the end with "Move partition".'),
     next4: T('BitLocker を掛け直し、新しい回復キーを控えます (復号移行したため、新ディスクは暗号化なしです)。', 'Turn BitLocker back on and save the new recovery key (the new disk is unencrypted because it was migrated decrypted).'),
+    nextOnline: T('2 台目のディスクとして接続したまま使う場合は、管理者 PowerShell でオンラインにします (移行元と同じディスク GUID のため、オフラインのまま残ります)。', 'To keep the target attached as a second disk, bring it online from an Administrator PowerShell (it stays offline because it shares the source\'s disk GUID).'),
     movedNote: T('パーティションを末尾へずらして書いたため、空き領域は C: の直後にあります。', 'The partitions were written at the end of the disk, so the free space is right after C:.'),
     extendCmd: 'Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax',
     vssLine: T('VSS スナップショット', 'VSS snapshot'),

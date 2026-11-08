@@ -586,16 +586,18 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     if gpt::parse_entries(&back_entries, &backup)? != placed || primary.disk_guid != hdr.disk_guid {
         return Err("target GPT read-back mismatch".into());
     }
+    let online_cmd = format!("Set-Disk -Number {dst_no} -IsOffline $false");
     if json::enabled() {
         if !decrypted.is_empty() {
             json::warn(&bitlocker::decrypt_warning(&decrypted));
         }
         let extend_c = (placed != entries).then_some("Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax");
-        json::emit(&json::clone_done(t0.elapsed().as_secs(), placed != entries, extend_c, !decrypted.is_empty()));
+        json::emit(&json::clone_done(t0.elapsed().as_secs(), placed != entries, extend_c, Some(&online_cmd), !decrypted.is_empty()));
     } else {
         println!(
             "done in {:.0}s. Target has the same disk GUID as the source: Windows keeps it offline while both \
-             are attached. Shut down, remove/swap the source disk, and boot from the target.",
+             are attached. To boot from it, shut down, remove/swap the source disk, and boot from the target. \
+             To keep it attached as a second disk instead, bring it online (elevated PowerShell):\n  {online_cmd}",
             t0.elapsed().as_secs_f64()
         );
         if placed != entries {

@@ -394,6 +394,7 @@ function cloneEvents(plan) {
   evs.push({
     event: 'done', seconds: 9.4, moved: plan.grow_c,
     extend_c: plan.grow_c ? 'Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax' : null,
+    online_cmd: `Set-Disk -Number ${plan.target?.number ?? 1} -IsOffline $false`,
     bitlocker_reenable: !!plan.decrypt,
   });
   return evs;
@@ -1522,7 +1523,7 @@ export function frozenEvents(kind) {
 export function frozenDone(kind) {
   if (kind === 'clone') {
     return [
-      { event: 'done', seconds: 1140, moved: true, extend_c: 'Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax', bitlocker_reenable: true },
+      { event: 'done', seconds: 1140, moved: true, extend_c: 'Resize-Partition -DriveLetter C -Size (Get-PartitionSupportedSize -DriveLetter C).SizeMax', online_cmd: 'Set-Disk -Number 1 -IsOffline $false', bitlocker_reenable: true },
       { __exit: true, code: 0 },
     ];
   }

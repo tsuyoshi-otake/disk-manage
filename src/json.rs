@@ -2069,12 +2069,14 @@ pub fn partition_done(partition: u32, verified: bool) -> Obj {
 }
 
 /// `{"event":"done",…}` for ssdclone runs. `moved`: the layout changed (--grow-c), so C:
-/// should be extended after booting; `extend_c` is the command for it.
-pub fn clone_done(seconds: u64, moved: bool, extend_c: Option<&str>, bitlocker_reenable: bool) -> Obj {
+/// should be extended after booting; `extend_c` is the command for it. `online_cmd` brings
+/// the GUID-colliding target online when it stays attached as a second disk.
+pub fn clone_done(seconds: u64, moved: bool, extend_c: Option<&str>, online_cmd: Option<&str>, bitlocker_reenable: bool) -> Obj {
     let mut o = event("done");
     o.num("seconds", seconds)
         .bool("moved", moved)
         .opt_str("extend_c", extend_c)
+        .opt_str("online_cmd", online_cmd)
         .bool("bitlocker_reenable", bitlocker_reenable);
     o
 }
@@ -2582,11 +2584,11 @@ mod tests {
             r#"{"event":"progress","partition":3,"done":10,"total":100,"overall_done":20,"overall_total":500,"rate":12345}"#
         );
         assert_eq!(partition_done(3, true).render(), r#"{"event":"partition_done","partition":3,"verified":true}"#);
-        let d = clone_done(61, true, Some("Resize-Partition -DriveLetter C"), true);
+        let d = clone_done(61, true, Some("Resize-Partition -DriveLetter C"), Some("Set-Disk -Number 1 -IsOffline $false"), true);
         assert_eq!(
             d.render(),
-            r#"{"event":"done","seconds":61,"moved":true,"extend_c":"Resize-Partition -DriveLetter C","bitlocker_reenable":true}"#
+            r#"{"event":"done","seconds":61,"moved":true,"extend_c":"Resize-Partition -DriveLetter C","online_cmd":"Set-Disk -Number 1 -IsOffline $false","bitlocker_reenable":true}"#
         );
-        assert!(clone_done(61, false, None, false).render().contains(r#""extend_c":null"#));
+        assert!(clone_done(61, false, None, None, false).render().contains(r#""extend_c":null"#));
     }
 }
