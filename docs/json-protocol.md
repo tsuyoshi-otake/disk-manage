@@ -1365,7 +1365,8 @@ an existing warning/error would:
 {"event":"progress","partition":3,"done":1048576,"total":160000000000,
  "overall_done":1048576,"overall_total":300000000000,"rate":524288000}
 {"event":"partition_done","partition":3,"verified":true}
-{"event":"done","seconds":61,"moved":false,"extend_c":null,"bitlocker_reenable":false}
+{"event":"done","seconds":61,"moved":false,"extend_c":null,
+ "online_cmd":"Set-Disk -Number 1 -IsOffline $false","bitlocker_reenable":false}
 ```
 
 - `plan` event:
@@ -1396,7 +1397,10 @@ an existing warning/error would:
 - `partition_done`: after each partition's copy+verify; `verified` mirrors `--verify`.
 - `done`: `seconds`; `moved` = `--grow-c` actually moved partitions; `extend_c` (null or a
   PowerShell command line) = how to extend C: after booting the target;
-  `bitlocker_reenable` = a `--decrypt` clone happened: re-enable BitLocker on the target.
+  `online_cmd` (a PowerShell command line) = how to bring the target online when it stays
+  attached as a second disk (Windows keeps it offline: same disk GUID as the source,
+  `OfflineReason=Collision`); `bitlocker_reenable` = a `--decrypt` clone happened:
+  re-enable BitLocker on the target.
 
 ## `partmove move|allocate … --preos --json` / `partmove preos … --json`
 
