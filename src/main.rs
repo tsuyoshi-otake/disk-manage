@@ -676,14 +676,25 @@ fn describe_disk(d: &Disk, vols: &[win::Volume], sys: Option<u32>) -> json::Disk
         info.usable_start = Some(l.usable_start);
         info.usable_end = Some(l.usable_end);
     }
-    // list partitions whatever the style: the home screen shows MBR disks' contents too
-    info.parts = l.parts.iter().map(|p| describe_part(d, p, vols)).collect();
+    // list partitions whatever the style: the home screen shows MBR disks' contents too.
+    // For an MBR disk the table is parsed once so the type byte / logical /
+    // active (boot flag) of each partition can go out alongside it.
+    let mbr = if style == Style::Mbr {
+        match convert::inspect(d) {
+            Ok(convert::Table::Mbr(t)) => Some(t),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    info.parts = l.parts.iter().map(|p| describe_part(d, p, vols, mbr.as_ref())).collect();
     info
 }
 
 /// One partition for the disk object: its BitLocker header (first sector read, no
-/// PowerShell) and the Windows volume covering it, when there is one.
-fn describe_part(d: &Disk, p: &win::RawPart, vols: &[win::Volume]) -> json::PartInfo {
+/// PowerShell), the Windows volume covering it when there is one, and — on an
+/// MBR disk — its type byte / logical / active flags from the parsed table.
+fn describe_part(d: &Disk, p: &win::RawPart, vols: &[win::Volume], mbr: Option<&convert::MbrTable>) -> json::PartInfo {
     let boot = {
         let mut b = vec![0u8; 512];
         Dev::read_at(d, p.start, &mut b).ok().map(|_| b)
@@ -693,6 +704,7 @@ fn describe_part(d: &Disk, p: &win::RawPart, vols: &[win::Volume]) -> json::Part
         let (capacity, free) = win::volume_space(&v.dev).map_or((None, None), |(t, f)| (Some(t), Some(f)));
         json::VolInfo { path: format!("{}\\", v.dev), letters: win::volume_letters(&v.dev), label, fs, capacity, free }
     });
+    let mp = mbr.and_then(|m| m.parts.iter().find(|x| x.number == p.number));
     json::PartInfo {
         number: p.number,
         ptype: p.ptype,
@@ -702,6 +714,9 @@ fn describe_part(d: &Disk, p: &win::RawPart, vols: &[win::Volume]) -> json::Part
         length: p.length,
         attrs: p.attrs,
         bitlocker: boot.map(|b| bitlocker::is_encrypted(&b)),
+        mbr_type: mp.map(|x| x.mbr_type),
+        logical: mp.map(|x| x.logical),
+        active: mp.map(|x| x.boot),
         volume,
     }
 }

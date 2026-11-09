@@ -10,6 +10,7 @@ import { allocScreen, stepLabel } from './alloc.js';
 import { createScreen, deleteScreen, formatScreen, resizeScreen, copyScreen, convertScreen, wipeScreen, recoverScreen } from './ops.js';
 import { mediaScreen } from './media.js';
 import { splitScreen, mergeScreen, smStepLabel, isSmOp, splitWhy, mergeWhyA, mergeNext } from './splitmerge.js';
+import { checkScreen, fsconvertScreen, reclusterScreen, fsStepLabel, isFsOp, checkWhy, fsconvertWhy, reclusterWhy } from './fsops.js';
 import { backupScreen, restoreScreen, backupWhy } from './backup.js';
 import { schedulesScreen, scheduleScreen, schedRunScreen, schedRemoveScreen } from './sched.js';
 import { DISKS as _mockDisks, frozenEvents, frozenDone, setJournal, setPreos } from './mock.js';
@@ -32,6 +33,7 @@ const state = {
   create: null, delete: null, format: null, resize: null,
   copy: null, convert: null, wipe: null, recover: null,
   split: null, merge: null,
+  check: null, fsconvert: null, recluster: null,
   media: null,
   // scheduled backups (#85): the read-only list document + the add/run/remove
   // flows (add wizard opens from the partition action bar)
@@ -93,6 +95,7 @@ function parseHash() {
 const MiB = 1 << 20;
 const KNOWN = new Set(['home', 'clone', 'move', 'alloc', 'resume', 'logs', 'media', 'schedules',
   'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover', 'split', 'merge',
+  'check', 'fsconvert', 'recluster',
   'schedule', 'schedrun', 'schedrm']);
 
 function render() {
@@ -125,13 +128,20 @@ function render() {
     else el = resumeScreen(ctx);
   } else if (root === 'schedules') {
     el = schedulesScreen(ctx);
-  } else if (['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'split', 'merge', 'backup', 'restore', 'schedule', 'schedrun', 'schedrm'].includes(root)) {
+  } else if (['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'split', 'merge', 'backup', 'restore', 'schedule', 'schedrun', 'schedrm', 'fsconvert', 'recluster'].includes(root)) {
     ensureOpState(root);
     // preview of the whole-disk wipe (and its stronger confirm)
     if (root === 'wipe' && mods.has('whole') && state.wipe.partition != null) { state.wipe.partition = null; state.wipe.plan = null; }
     if (sub === 'run') el = runScreen(ensureRun(root));
     else if (sub === 'done') el = doneScreen(ensureDone(root));
     else el = OP_SCREENS[root](ctx);
+  } else if (root === 'check') {
+    // check renders its own result screen for 'done' (the exit code is the
+    // chkdsk verdict, not a success flag); 'run' still uses the shared screen
+    ensureOpState('check');
+    if (sub === 'run') el = runScreen(ensureRun('check'));
+    else if (sub === 'done') { ensureRun('check'); el = checkScreen(ctx); }
+    else el = checkScreen(ctx);
   } else if (root === 'recover') {
     ensureOpState('recover');
     if (sub === 'run') el = runScreen(ensureRun('recover'));
@@ -166,6 +176,7 @@ const OP_SCREENS = {
   create: createScreen, delete: deleteScreen, format: formatScreen, resize: resizeScreen,
   copy: copyScreen, convert: convertScreen, wipe: wipeScreen, recover: recoverScreen,
   split: splitScreen, merge: mergeScreen, backup: backupScreen, restore: restoreScreen,
+  check: checkScreen, fsconvert: fsconvertScreen, recluster: reclusterScreen,
   schedule: scheduleScreen, schedrun: schedRunScreen, schedrm: schedRemoveScreen,
 };
 
@@ -200,6 +211,18 @@ function ensureOpState(root) {
     state.convert = { disk: d?.number, to: d?.style === 'gpt' ? 'mbr' : 'gpt', plan: null };
   } else if (root === 'recover') {
     state.recover = { disk: dataDisk?.number, deep: false, candidates: null, scanned: false, pick: null, plan: null };
+  } else if (root === 'check') {
+    const pd = disks.find((d) => !d.error && (d.partitions ?? []).some((p) => !checkWhy(d, p))) ?? dataDisk;
+    const p = (pd?.partitions ?? []).find((q) => !checkWhy(pd, q));
+    state.check = { disk: pd?.number, partition: p?.number ?? 1, mode: 'scan', plan: null };
+  } else if (root === 'fsconvert') {
+    const pd = disks.find((d) => !d.error && (d.partitions ?? []).some((p) => !fsconvertWhy(d, p))) ?? dataDisk;
+    const p = (pd?.partitions ?? []).find((q) => !fsconvertWhy(pd, q));
+    state.fsconvert = { disk: pd?.number, partition: p?.number ?? null, to: null, stage: '', acceptLoss: false, plan: null };
+  } else if (root === 'recluster') {
+    const pd = disks.find((d) => !d.error && (d.partitions ?? []).some((p) => !reclusterWhy(d, p))) ?? dataDisk;
+    const p = (pd?.partitions ?? []).find((q) => !reclusterWhy(pd, q));
+    state.recluster = { disk: pd?.number, partition: p?.number ?? null, cluster: 4096, stage: '', plan: null };
   } else if (root === 'split' || root === 'merge') {
     // the first eligible partition, data disks before the system disk
     const why = root === 'split' ? splitWhy : mergeWhyA;
@@ -297,11 +320,13 @@ function handleRunEvent(ev) {
     case 'plan':
       r.plan = ev;
       r.stepText = T('計画を確認しています', 'Checking the plan');
-      if (ev.steps && isSmOp(ev.op)) {
-        // split / merge (and their resume): one row per step, bytes per move step
+      if (ev.steps && (isSmOp(ev.op) || isFsOp(ev.op))) {
+        // split / merge / fsconvert / recluster (and their resumes): one row
+        // per journal step, byte counters filled in as each move runs
         const dd = state.disks?.find((x) => x.number === (ev.disk ?? state.journal?.disk));
+        const label = (s) => (isSmOp(ev.op) ? smStepLabel(s, dd) : fsStepLabel(s, dd));
         r.parts = ev.steps.map((s) => ({
-          index: s.n, step: true, label: smStepLabel(s, dd), total: 0, done: 0,
+          index: s.n, step: true, label: label(s), total: 0, done: 0,
           state: ev.done_steps && s.n <= ev.done_steps ? 'done' : 'pending',
         }));
         r.overall.total = ev.bytes ?? 0;
@@ -359,8 +384,8 @@ function handleRunEvent(ev) {
       const dnum = r.plan?.disk ?? state.journal?.disk;
       const dd = state.disks?.find((x) => x.number === dnum);
       const s = (r.plan?.steps ?? []).find((x) => x.n === ev.n);
-      const sl = s && (isSmOp(r.plan?.op) ? smStepLabel(s, dd) : stepLabel(s, dd));
-      r.stepText = ev.name ? ev.name : s ? `${ev.n}/${ev.of}: ${sl}` : T(`ステップ ${ev.n}/${ev.of}`, `Step ${ev.n}/${ev.of}`);
+      const sl = s && (isSmOp(r.plan?.op) ? smStepLabel(s, dd) : isFsOp(r.plan?.op) ? fsStepLabel(s, dd) : stepLabel(s, dd));
+      r.stepText = ev.name ? ev.name : s ? `${ev.n}/${ev.of}: ${sl}` : ev.kind ? `${ev.n}/${ev.of}: ${ev.kind}` : T(`ステップ ${ev.n}/${ev.of}`, `Step ${ev.n}/${ev.of}`);
       break;
     }
     case 'candidates':
@@ -416,7 +441,9 @@ function handleRunEvent(ev) {
         r.rate = ev.rate ?? r.rate;
         // wipe/verify/scan/format/write share the progress event via `phase`
         r.stepText = ev.phase && ev.phase !== 'copy'
-          ? { wipe: S.run.phaseWipe, verify: S.run.phaseVerify, scan: S.run.phaseScan, format: S.run.phaseFormat, write: T('書き込んでいます', 'Writing') }[ev.phase] ?? T('処理しています', 'Processing')
+          ? { wipe: S.run.phaseWipe, verify: S.run.phaseVerify, scan: S.run.phaseScan, format: S.run.phaseFormat,
+              surface: S.run.phaseSurface, convert: S.run.phaseConv, stage: S.run.phaseStage, restore: S.run.phaseRestore,
+              write: T('書き込んでいます', 'Writing') }[ev.phase] ?? T('処理しています', 'Processing')
           : T('データをコピーしています', 'Copying data');
       }
       break;
@@ -425,6 +452,26 @@ function handleRunEvent(ev) {
       if (pt) { pt.done = pt.total; pt.state = 'done'; pt.verified = ev.verified; }
       break;
     }
+    case 'check':
+    case 'surface':
+      // the verdict of `partmove check` — the result screen reads it; the exit
+      // code carries the same verdict so handleRunExit must not mark it failed
+      r.result = ev;
+      r.stepText = T('結果を集計しています', 'Collecting the result');
+      r.overall.done = r.overall.total;
+      for (const pt of r.parts) { pt.done = pt.total; pt.state = 'done'; }
+      break;
+    case 'fsconvert':
+      // the convert-to-NTFS mark event (code/fs/summary); `done` follows
+      r.result = ev;
+      r.stepText = T('変換を確認しています', 'Confirming the conversion');
+      break;
+    case 'verify':
+      r.stepText = S.run.phaseVerify;
+      break;
+    case 'mbr2gpt':
+      r.stepText = `mbr2gpt ${ev.phase ?? ''} (rc ${ev.rc ?? '?'})`;
+      break;
     case 'schedule_plan':
     case 'schedule_decision':
       // schedule add/run/remove lead off with their plan/decision instead of
@@ -457,9 +504,13 @@ function handleRunExit(ev) {
   if (!r) return;
   r.exit = ev.code;
   r.stderr = ev.stderr;
-  const failed = r.error || (r.exit != null && r.exit !== 0 && !r.cancelled);
+  // `partmove check` exits with the chkdsk verdict (0-3); with a result event
+  // that is a completed inspection, not a failure
+  const checkOk = r.kind === 'check' && r.result && r.exit != null && r.exit <= 3;
+  const failed = r.error || (r.exit != null && r.exit !== 0 && !checkOk && !r.cancelled);
   if (failed || r.cancelled) { rerenderIfRun(); return; }
   if (r.kind === 'recscan') { state.run = null; ctx.go('recover/pick'); return; }
+  if (checkOk) { ctx.go('check/done'); return; }
   // a --preos move does not "finish" here: it ends on the queued screen with
   // the restart choice — the move itself happens on the next boot
   if (r.kind === 'move' && r.queued) { ctx.go('move/queued'); return; }
@@ -470,6 +521,7 @@ function rerenderIfRun() {
   const root = ctx.route.split('/')[0];
   if (['clone', 'move', 'alloc', 'resume', 'media', 'backup', 'restore',
     'create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover', 'split', 'merge',
+    'check', 'fsconvert', 'recluster',
     'schedule', 'schedrun', 'schedrm'].includes(root)) render();
 }
 
@@ -617,7 +669,7 @@ async function applyMockMods(mods, path) {
     state.media = { kind: 'volume', letter: 'H:', path: '', overwrite: false, plan: null, planErr: null, oscdimg: undefined };
   }
   // op-flow defaults so preview routes (create/plan, wipe/run…) show a real state
-  const opRoots = ['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover', 'split', 'merge'];
+  const opRoots = ['create', 'delete', 'format', 'resize', 'copy', 'convert', 'wipe', 'recover', 'split', 'merge', 'check', 'fsconvert', 'recluster'];
   const opRoot = opRoots.find((k) => path.startsWith(`${k}/`));
   if (opRoot) {
     ensureOpState(opRoot);

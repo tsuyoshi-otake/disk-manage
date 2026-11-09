@@ -290,6 +290,12 @@ pub struct PartInfo {
     pub attrs: u64,
     /// BitLocker header seen; null when the first sector could not be read
     pub bitlocker: Option<bool>,
+    /// the MBR type byte — MBR disks only, null on GPT
+    pub mbr_type: Option<u8>,
+    /// inside an extended partition (EBR chain) — MBR disks only
+    pub logical: Option<bool>,
+    /// the MBR 0x80 boot/active flag — MBR disks only
+    pub active: Option<bool>,
     /// the Windows volume covering the partition, when there is one
     pub volume: Option<VolInfo>,
 }
@@ -307,6 +313,9 @@ impl PartInfo {
             .num("length", self.length)
             .str("attrs", &format!("{:#018x}", self.attrs))
             .set("bitlocker", self.bitlocker.map_or(Val::Null, Val::Bool))
+            .opt_num("mbr_type", self.mbr_type.map(u64::from))
+            .set("logical", self.logical.map_or(Val::Null, Val::Bool))
+            .set("active", self.active.map_or(Val::Null, Val::Bool))
             .set("volume", self.volume.as_ref().map_or(Val::Null, |v| v.to_json()));
         Val::Obj(o.0)
     }
@@ -2284,6 +2293,9 @@ mod tests {
             length: 100 << 20,
             attrs: 0x8000_0000_0000_0001,
             bitlocker: Some(false),
+            mbr_type: None,
+            logical: None,
+            active: None,
             volume: Some(VolInfo {
                 path: r"\\?\Volume{1111-2222}\".into(),
                 letters: vec![],
@@ -2302,7 +2314,7 @@ mod tests {
             r#""usable_start":1048576,"usable_end":999000000,"partitions":["#,
             r#"{"number":1,"kind":"efi","type_guid":"c12a7328-f81f-11d2-ba4b-00a0c93ec93b","type_name":"efi","#,
             r#""name":"EFI system partition","id":"09090909-0909-0909-0909-090909090909","start":1048576,"length":104857600,"#,
-            r#""bitlocker":false,"volume":{"path":"\\\\?\\Volume{1111-2222}\\","letters":[],"label":"","fs":"FAT32","#,
+            r#""bitlocker":false,"mbr_type":null,"logical":null,"active":null,"volume":{"path":"\\\\?\\Volume{1111-2222}\\","letters":[],"label":"","fs":"FAT32","#,
             r#""capacity":94371840,"free":83886080}}],"error":null}"#,
         ] {
             assert!(s.contains(want), "missing {want:?} in {s}");

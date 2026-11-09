@@ -563,17 +563,76 @@ pub async fn run_copy(app: AppHandle, state: State<'_, AppState>, src_disk: u32,
     start_run(&app, &state, "partmove.exe", args)
 }
 
+/// `allow_system` is what lets the system disk's MBR -> GPT conversion through
+/// (`--allow-system-disk`, the mbr2gpt path); every other system-disk convert
+/// still comes back refused in the plan.
 #[tauri::command]
-pub async fn plan_convert(disk: u32, to: String) -> Result<Value, String> {
-    let args = cli::convert_args(disk, &to, false);
+pub async fn plan_convert(disk: u32, to: String, allow_system: Option<bool>) -> Result<Value, String> {
+    let args = cli::convert_args(disk, &to, false, allow_system.unwrap_or(false));
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn run_convert(app: AppHandle, state: State<'_, AppState>, disk: u32, to: String) -> Result<(), String> {
-    let args = cli::convert_args(disk, &to, true);
+pub async fn run_convert(app: AppHandle, state: State<'_, AppState>, disk: u32, to: String, allow_system: Option<bool>) -> Result<(), String> {
+    let args = cli::convert_args(disk, &to, true, allow_system.unwrap_or(false));
+    start_run(&app, &state, "partmove.exe", args)
+}
+
+/// `partmove check` dry run — only meaningful for `--repair`: a plain check or
+/// surface scan is read-only and runs the real work without --apply, so the
+/// wizard sends those straight to [`run_check`]. The repair dry run emits the
+/// plan + refusals without running chkdsk.
+#[tauri::command]
+pub async fn plan_check(disk: u32, partition: u32, opts: cli::CheckOpts, allow_system: Option<bool>) -> Result<Value, String> {
+    let args = cli::check_args(disk, partition, &opts, false, allow_system.unwrap_or(false));
+    tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+/// `partmove check` run, streamed: read-only chkdsk or a surface scan needs no
+/// --apply and still takes minutes, so it goes through the run screen like
+/// `scan_recover`; `--repair` runs `chkdsk /f /x` under --apply --yes. The CLI
+/// exits with the chkdsk verdict (0-3), so a nonzero exit is a result, not a
+/// crash — the frontend keys the result screen off the `check`/`surface`
+/// event, not the code.
+#[tauri::command]
+pub async fn run_check(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, opts: cli::CheckOpts, allow_system: Option<bool>) -> Result<(), String> {
+    let args = cli::check_args(disk, partition, &opts, opts.repair, allow_system.unwrap_or(false));
+    start_run(&app, &state, "partmove.exe", args)
+}
+
+/// `partmove fsconvert` dry run (FAT -> NTFS in place, or NTFS -> FAT32 via
+/// the stage/format/restore journal).
+#[tauri::command]
+pub async fn plan_fsconvert(disk: u32, partition: u32, opts: cli::FsconvertOpts, allow_system: Option<bool>) -> Result<Value, String> {
+    let args = cli::fsconvert_args(disk, partition, &opts, &journal_path(), false, allow_system.unwrap_or(false))?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn run_fsconvert(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, opts: cli::FsconvertOpts, allow_system: Option<bool>) -> Result<(), String> {
+    let args = cli::fsconvert_args(disk, partition, &opts, &journal_path(), true, allow_system.unwrap_or(false))?;
+    start_run(&app, &state, "partmove.exe", args)
+}
+
+/// `partmove recluster` dry run — the plan reports cluster_from/to, the staged
+/// file tally and which files cannot move.
+#[tauri::command]
+pub async fn plan_recluster(disk: u32, partition: u32, cluster: u64, stage: String, allow_system: Option<bool>) -> Result<Value, String> {
+    let args = cli::recluster_args(disk, partition, cluster, &stage, &journal_path(), false, allow_system.unwrap_or(false))?;
+    tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn run_recluster(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, cluster: u64, stage: String, allow_system: Option<bool>) -> Result<(), String> {
+    let args = cli::recluster_args(disk, partition, cluster, &stage, &journal_path(), true, allow_system.unwrap_or(false))?;
     start_run(&app, &state, "partmove.exe", args)
 }
 

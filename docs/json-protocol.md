@@ -96,6 +96,9 @@ Fields:
   - `attrs` (**addition**): the GPT attribute bits as a hex string (`"0x8000000000000001"`,
     `"0x0000000000000000"`); a string because bits 60–63 do not survive a JS float. `0` on
     MBR entries.
+  - `mbr_type`, `logical`, `active` (**addition**): on MBR entries, the type byte, whether
+    the entry is a logical drive inside the extended partition, and the bootable flag —
+    `null` on GPT entries (those three concepts do not exist there).
   - `volume`: null when Windows has no volume there; otherwise `path` (volume GUID path with
     trailing backslash), `letters` (drive letters only, e.g. `["C:"]`; folder mount points
     are not listed), `label`, `fs` (filesystem name, `""` when unreadable), `capacity`,

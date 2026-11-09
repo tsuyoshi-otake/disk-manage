@@ -72,8 +72,8 @@ export const DISKS = {
       target_ok: false, target_error: 'disk 4 is an MBR disk (clean it with diskpart first)',
       usable_start: 1048576, usable_end: 250059333632,
       partitions: [
-        { number: 1, kind: 'basic', type_guid: null, type_name: 'NTFS', name: '', id: null, start: 1048576, length: 128849018880, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{mbr1}\\', letters: ['G:'], label: T('古いデータ', 'Old Data'), fs: 'NTFS', capacity: 128849018880, free: 40000000000 } },
-        { number: 2, kind: 'basic', type_guid: null, type_name: 'FAT32', name: '', id: null, start: 128849960960, length: 32170225664, attrs: '0x0000000000000000', bitlocker: false, volume: { path: '\\\\?\\Volume{mbr2}\\', letters: [], label: '', fs: 'FAT32', capacity: 32170225664, free: 1000000000 } },
+        { number: 1, kind: 'basic', type_guid: null, type_name: 'NTFS', name: '', id: null, start: 1048576, length: 128849018880, attrs: '0x0000000000000000', bitlocker: false, mbr_type: 7, logical: false, active: true, volume: { path: '\\\\?\\Volume{mbr1}\\', letters: ['G:'], label: T('古いデータ', 'Old Data'), fs: 'NTFS', capacity: 128849018880, free: 40000000000 } },
+        { number: 2, kind: 'basic', type_guid: null, type_name: 'FAT32', name: '', id: null, start: 128849960960, length: 32170225664, attrs: '0x0000000000000000', bitlocker: false, mbr_type: 12, logical: false, active: false, volume: { path: '\\\\?\\Volume{mbr2}\\', letters: [], label: '', fs: 'FAT32', capacity: 32170225664, free: 1000000000 } },
       ],
       error: null,
     },
@@ -367,12 +367,12 @@ export function cancelTimers() { timers.forEach(clearTimeout); timers = []; }
 function at(ms, fn) { timers.push(setTimeout(fn, ms)); }
 const FROZEN = () => window.__MOCK_FROZEN__;
 
-function simulate(kind, events, spanMs = 9000) {
+function simulate(kind, events, spanMs = 9000, code = 0, stderr = '') {
   if (FROZEN()) { return; } // frozen previews inject their own state
   let t = 300;
   const step = spanMs / events.length;
   for (const ev of events) { at(t, () => emit('run-event', ev)); t += step; }
-  at(t, () => emit('run-exit', { code: 0, stderr: '' }));
+  at(t, () => emit('run-exit', { code, stderr }));
 }
 
 function cloneEvents(plan) {
@@ -815,6 +815,102 @@ function smRun(kind, plan) {
   return P(null);
 }
 
+// ---------- check / fsconvert / recluster (#83, #82, #84) ----------
+
+function checkPlanSync({ disk: dn, partition, opts = {} }) {
+  const d = disk(dn), p = findPart(dn, partition);
+  if (!d || !p) return `partition ${partition} not found`;
+  const ntfs = p.volume?.fs === 'NTFS';
+  const letter = p.volume?.letters?.[0];
+  const checks = [];
+  if (!opts.surface) {
+    checks.push(chk('volume', p.volume ? 'ok' : 'fail', T('ボリューム', 'Volume'), p.volume ? `${letter ?? '(no letter)'}` : T('chkdsk の対象ボリュームがありません', 'no volume for chkdsk to run on')));
+    checks.push(chk('fs', ntfs ? 'ok' : 'fail', T('ファイルシステム', 'File system'), p.volume?.fs ?? T('なし', 'none'), ntfs ? '' : T('chkdsk は NTFS だけを対象にします', 'chkdsk targets NTFS only')));
+    checks.push(chk('letter', letter ? 'ok' : 'fail', T('ドライブ文字', 'Drive letter'), letter ?? T('なし', 'none'), letter ? '' : T('chkdsk にはドライブ文字が必要です', 'chkdsk needs a drive letter')));
+  } else {
+    checks.push(chk('surface', 'ok', T('サーフェステスト', 'Surface test'), T(`#${partition} の全 ${Math.floor(p.length / MiB)} MiB を読みます`, `Reads all ${Math.floor(p.length / MiB)} MiB of #${partition}`)));
+  }
+  if (d.system && (p.volume?.letters ?? []).includes('C:')) {
+    checks.push(chk('windows', opts.repair ? 'fail' : 'warn', 'Windows', opts.repair ? T('実行中の Windows は修復できません (起動時実行が必要です)', 'the running Windows cannot be repaired (a boot-time run is needed)') : T('実行中の Windows は読み取り検査のみです', 'the running Windows can only be inspected read-only')));
+  }
+  return { event: 'plan', op: 'check', disk: dn, partition, part_id: p.id, kind: p.kind, type_name: p.type_name, start: p.start, length: p.length, volume: p.volume ? (letter ?? p.volume.path) : null, fs: p.volume?.fs ?? null, surface: !!opts.surface, repair: !!opts.repair, checks, apply: !!opts.repair && false, target: tgt(d), ...blockedBy(checks) };
+}
+function checkPlanMock(a) {
+  const plan = checkPlanSync(a);
+  return typeof plan === 'string' ? err(plan) : P(plan);
+}
+
+// shared stage -> format -> restore step stream for fsconvert(fat32)/recluster
+function fsStepEvents(plan, perStepMs = 7000) {
+  const evs = [];
+  const of = plan.steps.length;
+  const ft = plan.files || 48211, total = plan.bytes || 180 * GiB;
+  for (const s of plan.steps) {
+    evs.push({ event: 'step', n: s.n, of, kind: s.kind, state: 'start' });
+    if (s.kind === 'stage' || s.kind === 'restore') {
+      for (let i = 0; i <= 3; i++) evs.push({ event: 'progress', step: s.n, files: Math.round((ft * i) / 3), files_total: ft, done: Math.round((total * i) / 3), total, rate: 380 * MiB });
+    } else {
+      for (let i = 0; i <= 2; i++) evs.push({ event: 'progress', phase: 'format', done: i * 50, total: 100 });
+    }
+    evs.push({ event: 'step', n: s.n, of, kind: s.kind, state: 'done' });
+  }
+  return evs;
+}
+
+function fcPlanSync({ disk: dn, partition, opts = {} }) {
+  const d = disk(dn), p = findPart(dn, partition);
+  if (!d || !p) return `partition ${partition} not found`;
+  const fs = p.volume?.fs;
+  const letter = p.volume?.letters?.[0];
+  const checks = [fsCheck('fs', p), kindCheck('kind', p)];
+  if (!letter) checks.push(chk('letter', 'fail', T('ドライブ文字', 'Drive letter'), T('なし', 'none'), T('変換にはドライブ文字が必要です', 'conversion needs a drive letter')));
+  const used = p.volume ? p.volume.capacity - p.volume.free : Math.round(p.length * 0.6);
+  if (opts.to === 'fat32') {
+    if (fs !== 'NTFS') checks.push(chk('src', 'fail', T('変換元', 'Source'), fs ?? T('なし', 'none'), T('FAT32 への変換は NTFS からだけです', 'conversion to FAT32 is from NTFS only')));
+    if (p.length > 32 * GiB) checks.push(chk('size', 'fail', T('サイズ', 'Size'), `${Math.floor(p.length / GiB)} GiB`, T('FAT32 は 32 GiB までです', 'FAT32 supports up to 32 GiB')));
+    if (!(opts.stage ?? '').trim()) checks.push(chk('stage', 'fail', T('退避フォルダ', 'Stage folder'), T('未指定', 'not set'), T('別の NTFS ボリューム上のフォルダを指定してください', 'pick a folder on another NTFS volume')));
+    const losses = opts.acceptLoss
+      ? [{ path: 'Photos\\raw\\img001.EFS', kind: 'efs' }, { path: 'Links\\photo-lnk', kind: 'hardlink' }]
+      : [];
+    const steps = [
+      { n: 1, kind: 'stage', partition, part_id: p.id },
+      { n: 2, kind: 'format', partition, part_id: p.id, fs: 'FAT32', label: p.volume?.label ?? '' },
+      { n: 3, kind: 'restore', partition, part_id: p.id },
+    ];
+    checks.push(opts.acceptLoss ? chk('loss', 'warn', T('失われる属性', 'Lost attributes'), T(`${losses.length} 項目の属性が失われます`, `attributes of ${losses.length} items are dropped`)) : chk('loss', 'ok', T('失われる属性', 'Lost attributes'), T('なし', 'none')));
+    return { event: 'plan', op: 'fsconvert', to: 'fat32', disk: dn, partition, stage: opts.stage, steps, checks, files: 48211, bytes: used, losses, problems: [], accept_loss: !!opts.acceptLoss, target: tgt(d), apply: false, ...blockedBy(checks) };
+  }
+  if (fs === 'NTFS') checks.push(chk('src', 'warn', T('変換元', 'Source'), 'NTFS', T('すでに NTFS です', 'already NTFS')));
+  else checks.push(chk('src', ['FAT', 'FAT32'].includes(fs) ? 'ok' : 'fail', T('変換元', 'Source'), fs ?? T('なし', 'none'), ['FAT', 'FAT32'].includes(fs) ? '' : T('FAT/FAT32 からのみ変換できます', 'conversion is from FAT/FAT32 only')));
+  const need = Math.round(used * 0.01 + 50 * MiB);
+  return { event: 'plan', op: 'fsconvert', to: 'ntfs', disk: dn, partition, part_id: p.id, kind: p.kind, type_name: p.type_name, start: p.start, length: p.length, volume: letter ?? null, fs: fs ?? null, used_bytes: used, free_bytes: p.volume?.free ?? null, need_bytes: need, checks, apply: false, target: tgt(d), ...blockedBy(checks) };
+}
+function fcPlanMock(a) {
+  const plan = fcPlanSync(a);
+  return typeof plan === 'string' ? err(plan) : P(plan);
+}
+
+function rcPlanSync({ disk: dn, partition, cluster, stage }) {
+  const d = disk(dn), p = findPart(dn, partition);
+  if (!d || !p) return `partition ${partition} not found`;
+  const checks = [fsCheck('fs', p), kindCheck('kind', p)];
+  if (!(p.volume?.letters ?? []).length) checks.push(chk('letter', 'fail', T('ドライブ文字', 'Drive letter'), T('なし', 'none'), T('ドライブ文字が必要です', 'a drive letter is needed')));
+  const cur = 4096;
+  checks.push(chk('cluster', cluster !== cur ? 'ok' : 'warn', T('クラスタサイズ', 'Cluster size'), `${cur / 1024} KiB -> ${(cluster ?? 0) / 1024} KiB`, cluster === cur ? T('すでにそのサイズです', 'already that size') : ''));
+  if (!(stage ?? '').trim()) checks.push(chk('stage', 'fail', T('退避フォルダ', 'Stage folder'), T('未指定', 'not set'), T('別の NTFS ボリューム上のフォルダを指定してください', 'pick a folder on another NTFS volume')));
+  const used = p.volume ? p.volume.capacity - p.volume.free : Math.round(p.length * 0.6);
+  const steps = [
+    { n: 1, kind: 'stage', partition, part_id: p.id },
+    { n: 2, kind: 'format', partition, part_id: p.id, cluster, label: p.volume?.label ?? '' },
+    { n: 3, kind: 'restore', partition, part_id: p.id },
+  ];
+  return { event: 'plan', op: 'recluster', disk: dn, partition, stage, cluster_from: cur, cluster_to: cluster, steps, checks, files: 48211, bytes: used, problems: [], target: tgt(d), apply: false, ...blockedBy(checks) };
+}
+function rcPlanMock(a) {
+  const plan = rcPlanSync(a);
+  return typeof plan === 'string' ? err(plan) : P(plan);
+}
+
 // ---------- backup / restore / image-info (#85) ----------
 // Flags for the refusal paths: __MOCK_BKREFUSE__ (backup plan refuses),
 // __MOCK_IMGBAD__ (image-info finds a broken chain), __MOCK_RSTCHAIN__
@@ -1226,6 +1322,15 @@ export function invoke(cmd, a = {}) {
         at(9600, () => setJournal({ version: 1, exists: false }));
         return P(null);
       }
+      if (j.kind === 'fsconvert' || j.kind === 'recluster') {
+        // `partmove resume` replays the journal's plan with done_steps already
+        // finished; the stage/format/restore stream picks up at the next step
+        const plan = { event: 'plan', op: j.kind, disk: j.disk, partition: 1, stage: j.stage, cluster_from: 4096, cluster_to: j.kind === 'recluster' ? 65536 : undefined, to: j.kind === 'fsconvert' ? 'fat32' : undefined, steps: j.steps, checks: [], files: 0, bytes: 0, problems: [], target: tgt(disk(j.disk)), apply: true, resume: true, done_steps: j.done_steps };
+        const evs = [plan, ...fsStepEvents({ ...plan, files: 48211, bytes: 180 * GiB, steps: (j.steps ?? []).filter((s) => s.n > j.done_steps) }), { event: 'done', op: j.kind, seconds: 420 }];
+        simulate('resume', evs, 8000);
+        at(8600, () => setJournal({ version: 1, exists: false }));
+        return P(null);
+      }
       const plan = { event: 'plan', disk: j.disk, partition: 2, part_id: j.part_id, type_name: 'basic', length: j.length, from: j.from, to: j.to, direction: j.to > j.from ? 'right' : 'left', distance: Math.abs(j.to - j.from), chunk: 256 * MiB, aligned: true, target: disk(j.disk) };
       simulate('move', moveEvents(plan, true), 7000);
       at(7600, () => setJournal({ version: 1, exists: false }));
@@ -1346,6 +1451,50 @@ export function invoke(cmd, a = {}) {
           { event: 'done', op: 'convert', seconds: 1.1 },
         ], 1500);
       });
+    case 'plan_check': return checkPlanMock(a);
+    case 'run_check': {
+      const plan = checkPlanSync(a);
+      const evs = [{ event: 'plan', ...plan, apply: !!a.opts?.repair }];
+      if (a.opts?.surface) {
+        const total = plan.length ?? 100 * GiB;
+        for (let i = 0; i <= 5; i++) evs.push({ event: 'progress', phase: 'surface', done: Math.round((total * i) / 5), total, rate: 300 * MiB });
+        evs.push({ event: 'surface', scanned: total, bad_count: 0, bad: [] });
+        simulate('check', evs, 4200, 0);
+      } else {
+        evs.push({ event: 'check', repair: !!a.opts?.repair, target: plan.volume ?? 'F:', code: a.opts?.repair ? 1 : 0, verdict: a.opts?.repair ? 'repaired' : 'clean', summary: ['Windows has scanned the file system and found no problems.', 'No further action is required.'] });
+        if (a.opts?.repair) evs.push({ event: 'done', op: 'check', seconds: 42 });
+        simulate('check', evs, 2600, a.opts?.repair ? 1 : 0);
+      }
+      return P(null);
+    }
+    case 'plan_fsconvert': return fcPlanMock(a);
+    case 'run_fsconvert': {
+      const plan = fcPlanSync(a);
+      if (typeof plan === 'string') return err(plan);
+      const evs = [{ event: 'plan', ...plan, apply: true }];
+      if (a.opts?.to === 'fat32') {
+        evs.push(...fsStepEvents(plan, 7000));
+        setJournal({ version: 1, exists: true, kind: 'fsconvert', disk: a.disk, disk_guid: 'F1E20000-0000-4000-8000-0000000000CC', stage: plan.stage, moved_files: 0, moved_bytes: 0, done_steps: 1, total_steps: 3, drops: [], steps: plan.steps });
+        at(11800, () => setJournal({ version: 1, exists: false }));
+      } else {
+        evs.push({ event: 'progress', phase: 'convert', done: 0, total: 0, rate: 0 });
+        evs.push({ event: 'fsconvert', target: 'H:', code: 0, fs: 'NTFS', seconds: 31, summary: ['Conversion complete'] });
+      }
+      evs.push({ event: 'done', op: 'fsconvert', seconds: a.opts?.to === 'fat32' ? 731 : 31 });
+      simulate('fsconvert', evs, a.opts?.to === 'fat32' ? 11000 : 2600);
+      return P(null);
+    }
+    case 'plan_recluster': return rcPlanMock(a);
+    case 'run_recluster': {
+      const plan = rcPlanSync(a);
+      if (typeof plan === 'string') return err(plan);
+      const evs = [{ event: 'plan', ...plan, apply: true }, ...fsStepEvents(plan, 8000)];
+      evs.push({ event: 'done', op: 'recluster', seconds: 845 });
+      setJournal({ version: 1, exists: true, kind: 'recluster', disk: a.disk, disk_guid: 'F1E20000-0000-4000-8000-0000000000CC', stage: plan.stage, moved_files: 0, moved_bytes: 0, done_steps: 1, total_steps: 3, steps: plan.steps });
+      simulate('recluster', evs, 12000);
+      at(12600, () => setJournal({ version: 1, exists: false }));
+      return P(null);
+    }
     case 'run_wipe':
       return wipePlanMock(a).then((plan) => {
         const evs = [{ event: 'plan', ...plan, apply: true }];
@@ -1463,6 +1612,19 @@ export function frozenEvents(kind) {
       { event: 'progress', phase: 'wipe', done: Math.round(total * 0.62), total, rate: 500 * MiB },
     ];
   }
+  if (kind === 'check') {
+    const total = 107374182400;
+    return [
+      { event: 'plan', op: 'check', disk: 3, partition: 2, kind: 'basic', type_name: 'data', start: 105906176, length: total, volume: 'F:', fs: 'NTFS', surface: true, repair: false, checks: [], apply: false },
+      { event: 'progress', phase: 'surface', done: Math.round(total * 0.55), total, rate: 300 * MiB },
+    ];
+  }
+  if (kind === 'fsconvert' || kind === 'recluster') {
+    const plan = kind === 'fsconvert'
+      ? fcPlanSync({ disk: 2, partition: 2, opts: { to: 'fat32', stage: 'I:\\fc-stage', acceptLoss: true } })
+      : rcPlanSync({ disk: 3, partition: 2, cluster: 65536, stage: 'I:\\rc-stage' });
+    return [{ event: 'plan', ...plan, apply: true }, ...fsStepEvents(plan).slice(0, 3)];
+  }
   if (kind === 'split') {
     // Photos is on the new partition, Music half way
     return smEvents(splitPlanSync({ disk: 5, partition: 1, opts: { dirs: ['Photos', 'Music'] } }), 0, { step: 4, i: 2 });
@@ -1534,7 +1696,12 @@ export function frozenDone(kind) {
     wipe: { event: 'done', op: 'wipe', seconds: 22.4, verified: true, trim: null },
     recover: { event: 'done', op: 'recover', seconds: 0.8 },
     split: { event: 'done', seconds: 734 }, merge: { event: 'done', seconds: 1260 },
+    fsconvert: { event: 'done', op: 'fsconvert', seconds: 731 }, recluster: { event: 'done', op: 'recluster', seconds: 845 },
   }[kind];
+  // check ends on its result event + the verdict exit code, not a `done` event
+  if (kind === 'check') {
+    return [{ event: 'check', repair: false, target: 'F:', code: 0, verdict: 'clean', summary: ['Windows has scanned the file system and found no problems.', 'No further action is required.'] }, { __exit: true, code: 0 }];
+  }
   if (short) return [short, { __exit: true, code: 0 }];
   if (kind === 'schedule') return [{ event: 'done', seconds: 0.4 }, { __exit: true, code: 0 }];
   if (kind === 'schedrm') return [{ event: 'done', seconds: 0.3 }, { __exit: true, code: 0 }];

@@ -596,13 +596,16 @@ export function convertScreen(ctx) {
         ? T('MBR ディスク (論理ドライブを含む) を、中身を消さずに GPT に変えます。', 'Converts an MBR disk (including logical drives) to GPT without erasing its contents.')
         : T('GPT ディスクを、中身を消さずに MBR に変えます。4 つを超えるパーティションは論理ドライブとして書き戻されます。', 'Converts a GPT disk to MBR without erasing its contents. Partitions beyond the fourth are written back as logical drives.'),
       T('書き込みは構成情報だけで、順番はクラッシュしても読める形です。', 'Only the partition table is written, in an order that stays readable even after a crash.'),
-      T('起動用のディスクは対象外です (データディスクのみ)。', 'Boot disks are not supported (data disks only).'),
+      d.system && to === 'gpt'
+        ? T('システムディスクも MBR → GPT へは変換できます (Windows の mbr2gpt を使います)。', 'A system disk can also go MBR → GPT (via Windows\' mbr2gpt).')
+        : T('起動用のディスクは対象外です (データディスクのみ)。', 'Boot disks are not supported (data disks only).'),
     ]), 'info')
   );
   const title = to === 'gpt' ? o.titleG : o.titleM;
   return opPlan(ctx, 'convert', {
     title, stepIdx: 0, disk: d,
     back: () => ctx.go('home'),
+    confirm: d.system ? (go) => askConfirm(ctx, d, o.confirmSys, go) : undefined,
     summary: (plan) => {
       if (plan.already) return callout('warn', 'warn', o.already);
       // mbr_type is the MBR side, kind/type_guid the GPT side (docs/json-protocol.md, convert)
@@ -619,11 +622,12 @@ export function convertScreen(ctx) {
         rows.length ? h('table', { class: 'ptable' }, h('thead', {}, h('tr', {}, h('th', {}, '#'), h('th', {}, T('いま', 'Now')), h('th', {}, ''), h('th', {}, T('変換後', 'After')))), h('tbody', {}, rows)) : null,
         h('ol', { class: 'plan-list' }, [
           h('li', {}, T(`ディスク ${d.number} のパーティション形式を ${to.toUpperCase()} に変換します (全 ${plan.parts?.length ?? (d.partitions ?? []).length} パーティション、データはそのまま)。`, `Converts the partition style of Disk ${d.number} to ${to.toUpperCase()} (all ${plan.parts?.length ?? (d.partitions ?? []).length} partitions, data unchanged).`)),
-        ]));
+        ]),
+        d.system ? callout('warn', 'warn', o.sysWarn, o.sysBody) : null);
     },
-    cmd: 'plan_convert', args: () => ({ disk: st.disk, to }),
-    runCmd: 'run_convert', runArgs: () => ({ disk: st.disk, to }),
-    runDesc: () => `partmove convert ${st.disk} --to ${to}`,
+    cmd: 'plan_convert', args: () => ({ disk: st.disk, to, allowSystem: d.system === true }),
+    runCmd: 'run_convert', runArgs: () => ({ disk: st.disk, to, allowSystem: d.system === true }),
+    runDesc: () => `partmove convert ${st.disk} --to ${to}${d.system ? ' --allow-system-disk' : ''}`,
   });
 }
 
@@ -842,12 +846,18 @@ export function propsDialog(ctx, d, p) {
   const used = usedLetters(ctx.state);
   const free = freeLetters(ctx.state);
 
+  // MBR partitions carry their own type byte and the active (boot) flag; the
+  // disks JSON reports them as mbr_type / logical / active (null on GPT)
+  const isMbr = d.style === 'mbr';
+
   // edit state: each aspect keeps its current value unless changed
   const edit = {
     letter: 'keep', letterVal: (v.letters ?? [])[0] ?? free[0] ?? 'D',
     label: 'keep', labelVal: v.label ?? '',
-    ty: 'keep',
+    ty: 'keep', tyVal: '',
     attrs: { hidden: false, readOnly: false, noAutomount: false },
+    // MBR active flag: null = keep, true/false = --active on|off
+    active: null,
   };
   // attrs is a u64 number; bits 60-63 survive the double rounding in the top nibble
   const attrBit = (bit) => !!(Math.floor((Number(p.attrs) || 0) / Math.pow(2, 60)) & Number(bit >> 60n));
@@ -861,12 +871,16 @@ export function propsDialog(ctx, d, p) {
     if (edit.letter === 'set') ops.push({ label: o.opLetter, arg: { op: 'letter', set: edit.letterVal + ':' }, desc: `→ ${edit.letterVal}:` });
     else if (edit.letter === 'remove') ops.push({ label: o.opLetter, arg: { op: 'letter', set: null }, desc: T('→ なし', '→ none') });
     if (edit.label === 'set') ops.push({ label: o.opLabel, arg: { op: 'label', label: edit.labelVal }, desc: edit.labelVal ? `→ ${edit.labelVal}` : T('→ (消去)', '→ (clear)') });
-    if (edit.ty !== 'keep') ops.push({ label: o.opType, arg: { op: 'set_type', ty: edit.ty }, desc: `→ ${edit.ty}` });
+    if (edit.ty !== 'keep') {
+      const ty = edit.ty === 'custom' ? edit.tyVal.trim() : edit.ty;
+      if (ty) ops.push({ label: o.opType, arg: { op: 'set_type', ty }, desc: `→ ${ty}` });
+    }
     const a = edit.attrs, cur = { hidden: attrBit(0x4000000000000000n), readOnly: attrBit(0x1000000000000000n), noAutomount: attrBit(0x8000000000000000n) };
     const chg = {};
     if (a.hidden !== cur.hidden) chg.hidden = a.hidden;
     if (a.readOnly !== cur.readOnly) chg.read_only = a.readOnly;
     if (a.noAutomount !== cur.noAutomount) chg.no_automount = a.noAutomount;
+    if (isMbr && edit.active !== null && edit.active !== p.active) chg.active = edit.active;
     if (Object.keys(chg).length) ops.push({ label: o.opAttr, arg: { op: 'set_attr', ...chg }, desc: Object.entries(chg).map(([k, x]) => `${k}: ${x ? 'on' : 'off'}`).join(', ') });
     return ops;
   };
@@ -892,10 +906,35 @@ export function propsDialog(ctx, d, p) {
       h('option', { value: t, selected: edit.ty === t }, t === 'keep' ? o.typeKeep : S.op.create[`type${t[0].toUpperCase() + t.slice(1)}`] ?? t)));
   typeSel.addEventListener('change', () => { edit.ty = typeSel.value; });
 
+  // MBR: the common type bytes plus a free-form 0xHH (the CLI validates it)
+  const MBR_TYPE_NAMES = { '0x07': 'NTFS', '0x0b': 'FAT32', '0x0c': 'FAT32 (LBA)', '0x27': T('回復', 'recovery'), '0xef': 'ESP' };
+  const mbrHexIn = h('input', { class: 'pos-input', 'data-test': 'prop-type-hex', type: 'text', placeholder: o.typeHexPh, style: 'width:90px' });
+  mbrHexIn.addEventListener('input', () => { edit.tyVal = mbrHexIn.value; });
+  const mbrTypeSel = h('select', { class: 'pos-input', 'data-test': 'prop-type' },
+    ['keep', '0x07', '0x0b', '0x0c', '0x27', '0xef', 'custom'].map((t) =>
+      h('option', { value: t, selected: edit.ty === t },
+        t === 'keep' ? o.typeKeep : t === 'custom' ? o.typeCustom : `${t} (${MBR_TYPE_NAMES[t]})`)));
+  mbrTypeSel.addEventListener('change', () => { edit.ty = mbrTypeSel.value; mbrHexIn.style.display = edit.ty === 'custom' ? '' : 'none'; });
+  mbrHexIn.style.display = 'none';
+  const mbrCur = p.mbr_type != null ? `0x${p.mbr_type.toString(16).padStart(2, '0')}` : null;
+
   const attrBoxes = [['hidden', o.attrHidden], ['readOnly', o.attrRo], ['noAutomount', o.attrNoMount]].map(([k, label]) =>
     h('label', { class: 'prp-c' },
       h('input', { type: 'checkbox', checked: edit.attrs[k], disabled: !isGpt || moving, onchange: (e) => { edit.attrs[k] = e.target.checked; } }),
       h('span', {}, label)));
+
+  // MBR active flag: a tri-state (keep / on / off) since the current value can
+  // be missing from the JSON; the plan's `changed` still tells the truth
+  const actRadio = (val, label) =>
+    h('label', { class: 'prp-r' },
+      h('input', { type: 'radio', name: 'active', checked: edit.active === val, onchange: () => { edit.active = val; } }),
+      h('span', {}, label));
+  const mbrAttrSec = h('div', { class: 'prp-sec' },
+    actRadio(null, `${o.typeKeep}${p.active != null ? ` (${o.attrCur(p.active)})` : ''}`),
+    actRadio(true, o.attrOn),
+    actRadio(false, o.attrOff),
+    p.active == null ? h('div', { class: 'dim-note' }, o.attrUnknown) : null,
+    callout('warn', 'warn', o.attrActive, o.activeWarn));
 
   const editEl = h('div', {},
     h('div', { class: 'dlg-t' }, icon('tag', 18), `${o.title} — #${p.number} ${v.letters?.[0] ?? p.type_name}`),
@@ -913,10 +952,17 @@ export function propsDialog(ctx, d, p) {
           radio('label', 'keep', edit.label, `${o.labelKeep} (${v.label || '—'})`),
           h('div', { class: 'prp-row' }, radio('label', 'set', edit.label, o.labelSet), labelIn))
       : h('div', { class: 'dim-note' }, o.noVol),
-    h('div', { class: 'plan-lbl' }, o.secType),
-    isGpt && !moving ? typeSel : h('div', { class: 'dim-note' }, isGpt ? o.noMoving : o.noGpt),
-    h('div', { class: 'plan-lbl' }, o.secAttr),
-    isGpt && !moving ? h('div', { class: 'prp-sec' }, attrBoxes) : h('div', { class: 'dim-note' }, isGpt ? o.noMoving : o.noGpt),
+    h('div', { class: 'plan-lbl' }, isGpt ? o.secType : o.secTypeM),
+    isGpt ? (moving ? h('div', { class: 'dim-note' }, o.noMoving) : typeSel)
+      : isMbr ? h('div', { class: 'prp-sec' },
+          mbrCur ? h('div', { class: 'dim-note' }, o.mbrTypeCur(mbrCur, p.volume?.fs ?? '')) : null,
+          h('div', { class: 'prp-row' }, mbrTypeSel, mbrHexIn),
+          p.logical ? h('div', { class: 'dim-note' }, T('論理ドライブ (EBR) です', 'A logical drive (EBR)')) : null)
+        : h('div', { class: 'dim-note' }, o.noGpt),
+    h('div', { class: 'plan-lbl' }, isGpt ? o.secAttr : o.secAttrM),
+    isGpt ? (moving ? h('div', { class: 'dim-note' }, o.noMoving) : h('div', { class: 'prp-sec' }, attrBoxes))
+      : isMbr ? (moving ? h('div', { class: 'dim-note' }, o.noMoving) : mbrAttrSec)
+        : h('div', { class: 'dim-note' }, o.noGpt),
     h('div', { class: 'dlg-b' },
       btn(S.common.cancel, { onclick: close }),
       btn(o.review, { kind: 'primary', test: 'prop-review', onclick: review })));

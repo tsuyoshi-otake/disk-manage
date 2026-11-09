@@ -10,6 +10,7 @@ import { stepLabel } from './alloc.js';
 import { propsDialog, copyTargets } from './ops.js';
 import { preosBanner } from './preos.js';
 import { smStepLabel, splitWhy, mergeWhyA, mergeNext } from './splitmerge.js';
+import { fsStepLabel, isFsOp, checkWhy, fsconvertWhy, reclusterWhy } from './fsops.js';
 import { backupWhy } from './backup.js';
 
 const MiB = 1 << 20;
@@ -165,8 +166,10 @@ function diskActions(ctx, d) {
     }),
     btn(d.style === 'gpt' ? S.home.diskConvertM : S.home.diskConvertG, {
       kind: 'ghost sm', ic: 'swap', test: `dact-convert-${d.number}`,
-      disabled: d.system || d.error || (d.style !== 'gpt' && d.style !== 'mbr'),
-      title: d.system ? S.home.noSystemDiskOp : d.style !== 'gpt' && d.style !== 'mbr' ? T('不明な形式のディスクです', 'Unknown disk format') : '',
+      // a system disk may convert MBR -> GPT only (Windows' mbr2gpt path);
+      // GPT -> MBR on it would be unbootable, so it stays refused
+      disabled: d.error || (d.style !== 'gpt' && d.style !== 'mbr') || (d.system && d.style !== 'mbr'),
+      title: d.error ? '' : d.system && d.style !== 'mbr' ? S.home.noSystemDiskOp : d.style !== 'gpt' && d.style !== 'mbr' ? T('不明な形式のディスクです', 'Unknown disk format') : '',
       onclick: () => { ctx.state.convert = { disk: d.number, to: convTo, plan: null }; ctx.go('convert/plan'); },
     }),
     btn(S.home.diskRecover, {
@@ -223,9 +226,14 @@ function actionBar(ctx) {
   const resizeWhy = resizable(d, p);
   const delWhy = destructible(d, p);
   const copyWhy = copyable(ctx, d, p);
-  const propsWhy = d.style !== 'gpt' ? S.home.noMbr : p.kind === 'moving' ? S.home.noMoving : null;
+  // properties open on GPT (type GUID + attribute bits) and MBR (type byte +
+  // active flag) alike; only a mid-move partition is off-limits
+  const propsWhy = p.kind === 'moving' ? S.home.noMoving : null;
   const splitNo = splitWhy(d, p);
   const mergeNo = mergeWhyA(d, p);
+  const checkNo = checkWhy(d, p);
+  const fcNo = fsconvertWhy(d, p);
+  const rcNo = reclusterWhy(d, p);
   const label = `#${p.number} ${p.volume?.letters?.[0] ?? p.type_name} (${fmtBytes(p.length)})`;
   return h('div', { class: 'actbar' },
     h('div', { class: 'act-sel' }, T('選択中: ', 'Selected: '), h('b', {}, T(`ディスク ${d.number} ${label}`, `Disk ${d.number} ${label}`))),
@@ -269,6 +277,21 @@ function actionBar(ctx) {
         ic: 'copy', test: 'act-copy',
         disabled: !!copyWhy, title: copyWhy ?? '',
         onclick: () => { ctx.state.copy = { disk: d.number, partition: p.number, srcLen: p.length, dst: null, size: null, grow: false, letter: 'none', plan: null }; ctx.go('copy/target'); },
+      }),
+      btn(S.home.actCheck, {
+        ic: 'shield', test: 'act-check',
+        disabled: !!checkNo, title: checkNo ?? '',
+        onclick: () => { ctx.state.check = { disk: d.number, partition: p.number, mode: 'scan', plan: null }; ctx.go('check/options'); },
+      }),
+      btn(S.home.actFsconv, {
+        ic: 'swap', test: 'act-fsconvert',
+        disabled: !!fcNo, title: fcNo ?? '',
+        onclick: () => { ctx.state.fsconvert = { disk: d.number, partition: p.number, to: null, stage: '', acceptLoss: false, plan: null }; ctx.go('fsconvert/options'); },
+      }),
+      btn(S.home.actRecluster, {
+        ic: 'resize', test: 'act-recluster',
+        disabled: !!rcNo, title: rcNo ?? '',
+        onclick: () => { ctx.state.recluster = { disk: d.number, partition: p.number, cluster: 4096, stage: '', plan: null }; ctx.go('recluster/options'); },
       }),
       btn(S.home.actFormat, {
         ic: 'format', test: 'act-format',
@@ -324,10 +347,12 @@ export function resumeScreen(ctx) {
   }
   const d = st.disks?.find((x) => x.number === j.disk);
   const isAlloc = j.kind === 'alloc';
-  // split / merge: a step list like allocate, no inner copy journal
+  // split / merge / fsconvert / recluster: a step list like allocate,
+  // no inner copy journal
   const isSm = j.kind === 'split' || j.kind === 'merge';
-  const stepped = isAlloc || isSm;
-  const grid = isSm
+  const isFs = isFsOp(j.kind);
+  const stepped = isAlloc || isSm || isFs;
+  const grid = isSm || isFs
     ? h('div', { class: 'j-grid' },
         jrow(S.common.diskN(0).replace(' 0', ''), `${S.common.diskN(j.disk)}${d ? ` — ${d.model}` : ''}`),
         jrow(S.resume.op, S.op[j.kind].name),
@@ -348,10 +373,12 @@ export function resumeScreen(ctx) {
   const stepsList = stepped
     ? h('ol', { class: 'plan-list j-steps', 'data-test': 'resume-steps' },
         (j.steps ?? []).map((s) => h('li', { class: s.n <= (j.done_steps ?? 0) ? 'done' : '' },
-          `${s.n <= (j.done_steps ?? 0) ? '✓ ' : ''}${isSm ? smStepLabel(s, d) : stepLabel(s, d)}`)))
+          `${s.n <= (j.done_steps ?? 0) ? '✓ ' : ''}${isSm ? smStepLabel(s, d) : isFs ? fsStepLabel(s, d) : stepLabel(s, d)}`)))
     : null;
-  const found = isSm ? (j.kind === 'split' ? S.resume.foundSplit : S.resume.foundMerge) : isAlloc ? S.resume.foundAlloc : S.resume.found;
-  const warnText = isSm ? S.op[j.kind].confirm : isAlloc ? S.alloc.confirm : S.confirm.moveWarn;
+  const found = isSm ? (j.kind === 'split' ? S.resume.foundSplit : S.resume.foundMerge)
+    : isFs ? (j.kind === 'fsconvert' ? S.resume.foundFsconv : S.resume.foundRecluster)
+    : isAlloc ? S.resume.foundAlloc : S.resume.found;
+  const warnText = isSm || isFs ? S.op[j.kind].confirm : isAlloc ? S.alloc.confirm : S.confirm.moveWarn;
   const bar = stepped
     ? h('div', { class: 'meter tall' }, h('div', { class: 'meter-f', style: `width:${pct(j.done_steps, j.total_steps)}%` }))
     : h('div', { class: 'meter tall' }, h('div', { class: 'meter-f', style: `width:${pct(j.done, j.length)}%` }));

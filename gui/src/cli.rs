@@ -586,9 +586,122 @@ pub fn copy_args(src_disk: u32, src_part: u32, dst_disk: u32, o: &CopyOpts, appl
     tail(a, apply, allow_system)
 }
 
-/// `partmove convert <disk> --to gpt|mbr`. Never run on the system disk.
-pub fn convert_args(disk: u32, to: &str, apply: bool) -> Vec<String> {
-    tail(vec!["convert".into(), disk.to_string(), "--to".into(), to.into()], apply, false)
+/// `partmove convert <disk> --to gpt|mbr`. `allow_system` unlocks the system
+/// disk's MBR -> GPT path (mbr2gpt); the plan refuses every other combination.
+pub fn convert_args(disk: u32, to: &str, apply: bool, allow_system: bool) -> Vec<String> {
+    tail(vec!["convert".into(), disk.to_string(), "--to".into(), to.into()], apply, allow_system)
+}
+
+/// `partmove check` options.
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct CheckOpts {
+    /// read the whole partition for unreadable sectors (exclusive with repair)
+    pub surface: bool,
+    /// `chkdsk /f /x`; the only mode that writes, so the only one with --apply
+    pub repair: bool,
+}
+
+/// `partmove check <disk> <part> [--surface] [--repair]`.
+///
+/// A plain check or a surface scan is read-only and runs under the streamed
+/// run command without --apply; only `--repair` ever passes apply=true (the
+/// CLI itself refuses --apply without --repair).
+pub fn check_args(disk: u32, partition: u32, o: &CheckOpts, apply: bool, allow_system: bool) -> Vec<String> {
+    let mut a = vec!["check".into(), disk.to_string(), partition.to_string()];
+    if o.surface {
+        a.push("--surface".into());
+    }
+    if o.repair {
+        a.push("--repair".into());
+    }
+    tail(a, apply && o.repair, allow_system)
+}
+
+/// A `--stage <dir>` argument for fsconvert/recluster: an absolute Windows
+/// path (`X:\dir` or `\\?\…`/`\\server\…`). The CLI re-validates it fully;
+/// rejecting junk here keeps the message next to the input box.
+fn stage_dir(s: &str) -> Result<String, String> {
+    let s = s.trim();
+    let b = s.as_bytes();
+    let rooted = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\';
+    if !rooted && !s.starts_with(r"\\") {
+        return Err("stage folder must be an absolute path like X:\\dir".into());
+    }
+    if s.contains('"') {
+        return Err("stage folder must not contain a quote".into());
+    }
+    Ok(s.to_string())
+}
+
+/// `partmove fsconvert` options (from the fsconvert wizard).
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+pub struct FsconvertOpts {
+    /// --to ntfs|fat32
+    pub to: String,
+    /// --stage <dir>: required for --to fat32, unused for --to ntfs
+    pub stage: Option<String>,
+    #[serde(rename = "acceptLoss")]
+    pub accept_loss: bool,
+}
+
+/// `partmove fsconvert <disk> <part> --to T [--stage D] [--accept-loss] --journal <file>`
+///
+/// The journal path is always passed: an NTFS->FAT32 run stages the files
+/// through a stepped journal so a crash can resume.
+pub fn fsconvert_args(
+    disk: u32,
+    partition: u32,
+    o: &FsconvertOpts,
+    journal: &Path,
+    apply: bool,
+    allow_system: bool,
+) -> Result<Vec<String>, String> {
+    let mut a = vec!["fsconvert".into(), disk.to_string(), partition.to_string(), "--to".into(), o.to.clone()];
+    if let Some(s) = &o.stage {
+        let s = s.trim();
+        if !s.is_empty() {
+            a.extend(["--stage".into(), stage_dir(s)?]);
+        }
+    }
+    if o.accept_loss {
+        a.push("--accept-loss".into());
+    }
+    a.extend(["--journal".into(), path_arg(journal)]);
+    Ok(tail(a, apply, allow_system))
+}
+
+/// `partmove recluster <disk> <part> --cluster <bytes> --stage <dir> --journal <file>`:
+/// stage every file on another NTFS volume, reformat at the new cluster size,
+/// move them back.
+pub fn recluster_args(
+    disk: u32,
+    partition: u32,
+    cluster: u64,
+    stage: &str,
+    journal: &Path,
+    apply: bool,
+    allow_system: bool,
+) -> Result<Vec<String>, String> {
+    if !matches!(cluster, 4096 | 8192 | 16384 | 32768 | 65536) {
+        return Err("cluster size must be one of 4/8/16/32/64 KiB".into());
+    }
+    Ok(tail(
+        vec![
+            "recluster".into(),
+            disk.to_string(),
+            partition.to_string(),
+            "--cluster".into(),
+            cluster.to_string(),
+            "--stage".into(),
+            stage_dir(stage)?,
+            "--journal".into(),
+            path_arg(journal),
+        ],
+        apply,
+        allow_system,
+    ))
 }
 
 /// `partmove wipe` options.
@@ -644,11 +757,13 @@ pub enum PropOp {
     Label { label: String },
     /// set-type <disk> <part> --type T
     SetType { ty: String },
-    /// set-attr <disk> <part> [--hidden on|off] [--read-only on|off] [--no-automount on|off]
+    /// set-attr <disk> <part> [--hidden|--read-only|--no-automount|--active on|off]
+    /// (`active` exists only on MBR; the GPT bits are null there and vice versa)
     SetAttr {
         hidden: Option<bool>,
         read_only: Option<bool>,
         no_automount: Option<bool>,
+        active: Option<bool>,
     },
 }
 
@@ -663,9 +778,11 @@ pub fn prop_args(disk: u32, partition: u32, op: &PropOp, apply: bool, allow_syst
         },
         PropOp::Label { label } => vec!["label".into(), d, p, label.clone()],
         PropOp::SetType { ty } => vec!["set-type".into(), d, p, "--type".into(), ty.clone()],
-        PropOp::SetAttr { hidden, read_only, no_automount } => {
+        PropOp::SetAttr { hidden, read_only, no_automount, active } => {
             let mut a = vec!["set-attr".into(), d, p];
-            for (flag, v) in [("--hidden", hidden), ("--read-only", read_only), ("--no-automount", no_automount)] {
+            for (flag, v) in
+                [("--hidden", hidden), ("--read-only", read_only), ("--no-automount", no_automount), ("--active", active)]
+            {
                 if let Some(on) = v {
                     a.extend([flag.into(), if *on { "on".into() } else { "off".into() }]);
                 }
@@ -1380,10 +1497,15 @@ mod tests {
 
     #[test]
     fn convert_argv() {
-        assert_eq!(convert_args(4, "gpt", false), ["convert", "4", "--to", "gpt", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>());
+        assert_eq!(convert_args(4, "gpt", false, false), ["convert", "4", "--to", "gpt", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>());
         assert_eq!(
-            convert_args(4, "mbr", true),
+            convert_args(4, "mbr", true, false),
             ["convert", "4", "--to", "mbr", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        // a system disk goes through --allow-system-disk (mbr2gpt path, MBR->GPT only)
+        assert_eq!(
+            convert_args(0, "gpt", true, true),
+            ["convert", "0", "--to", "gpt", "--allow-system-disk", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
         );
     }
 
@@ -1439,11 +1561,15 @@ mod tests {
             ["set-type", "0", "3", "--type", "recovery", "--allow-system-disk", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
         );
         assert_eq!(
-            prop_args(0, 3, &PropOp::SetAttr { hidden: Some(true), read_only: None, no_automount: Some(false) }, true, true).unwrap(),
+            prop_args(0, 3, &PropOp::SetAttr { hidden: Some(true), read_only: None, no_automount: Some(false), active: None }, true, true).unwrap(),
             ["set-attr", "0", "3", "--hidden", "on", "--no-automount", "off", "--allow-system-disk", "--apply", "--yes", "--json"]
                 .iter().map(|s| s.to_string()).collect::<Vec<_>>()
         );
-        assert!(prop_args(0, 3, &PropOp::SetAttr { hidden: None, read_only: None, no_automount: None }, false, false).is_err());
+        assert_eq!(
+            prop_args(4, 1, &PropOp::SetAttr { hidden: None, read_only: None, no_automount: None, active: Some(true) }, false, false).unwrap(),
+            ["set-attr", "4", "1", "--active", "on", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+        );
+        assert!(prop_args(0, 3, &PropOp::SetAttr { hidden: None, read_only: None, no_automount: None, active: None }, false, false).is_err());
         assert!(prop_args(0, 3, &PropOp::Letter { set: Some("AB".into()) }, false, false).is_err());
     }
 

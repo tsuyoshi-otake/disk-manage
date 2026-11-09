@@ -618,10 +618,11 @@ function moveQueued(ctx, st) {
 
 // ============================ RUN / DONE ==================================
 
-// a resumed split/merge reads like the op it continues, not like a move
+// a resumed split/merge/fsconvert/recluster reads like the op it continues,
+// not like a move
 function textKind(run) {
   const op = run?.plan?.op;
-  return run?.kind === 'resume' && (op === 'split' || op === 'merge') ? op : null;
+  return run?.kind === 'resume' && ['split', 'merge', 'fsconvert', 'recluster'].includes(op) ? op : null;
 }
 
 // per-kind texts for the run screen (clone/move/alloc keep their bespoke copy)
