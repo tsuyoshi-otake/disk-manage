@@ -654,5 +654,9 @@ while there is no real-hardware track record.
 
 - Comments are sparse and explain *why* (crash-safety, Win32 quirks), not *what*.
 - Error strings are lowercase English.
-- README is Japanese; code, comments and this file are English.
+- README is Japanese; code, comments and this file are English. `README.en.md` is the full
+  English translation of `README.md` — update it together with `README.md`. `docs/recovery.md` /
+  `docs/recovery.en.md` are the what-to-do-when-it-stops guide (same content in both): update them
+  when a user-facing behaviour they describe changes (resume, journal paths, PreOS states,
+  supported environments).
 - Commit only when asked.

@@ -1,5 +1,7 @@
 # 実機ベータ: 起動時実行 (PreOS) と WinPE メディアの実機検証 (#57)
 
+English: [physical-beta.en.md](physical-beta.en.md)
+
 #1 (partmove / ssdclone の物理ディスク検証) の続き。起動時実行 (`move --preos`
 と `allocate --preos`) と `partmove media` の WinPE ブートメディアを、
 VMware では出ない差 (メーカー独自ファームウェア、Secure Boot、OEM 回復
