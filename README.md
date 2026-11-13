@@ -195,6 +195,13 @@ confirmed: --yes
 どちらも静的 CRT で、追加のランタイムはいりません (WebView2 ランタイムは Windows 10/11 に標準で入っています)。
 GUI は `disk-manage-gui.exe` を起動します (管理者権限を要求します)。CLI は**管理者として開いたターミナル**から実行します。
 
+### コード署名ポリシー (Code signing policy)
+
+Free code signing provided by SignPath.io, certificate by SignPath Foundation.
+
+- Team roles (sole maintainer): Tsuyoshi Otake (GitHub: tsuyoshi-otake) — Author, Reviewer, Approver.
+- Privacy policy: disk-manage does not collect personal data, and does not transfer any information to other systems over the network unless explicitly requested by the user.
+
 ソースからビルドする場合 (Rust 1.85 以降、MSVC ツールチェーン):
 
 ```

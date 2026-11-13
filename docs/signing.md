@@ -16,9 +16,11 @@ OSS プランでは署名申請を **trusted build system からしか受け付�
 
 ## 一回だけやる設定
 
-1. **SignPath アカウント**: <https://app.signpath.io/> で組織を作り、
-   OSS プランを申請する (オープンソースプロジェクトの審査あり。
-   [申請フォーム](https://signpath.io/open-source))。
+1. **SignPath Foundation への申請**: OSS プランは SignPath Foundation が
+   審査する。[申請フォーム](https://signpath.org/apply) から申し込む
+   (フォームの氏名・メールアドレスで SignPath アカウントが作られる。
+   オープンソースプロジェクトの審査あり)。承認後に
+   <https://app.signpath.io/> で組織を作る。
 2. **プロジェクト**: SignPath 側でプロジェクトと署名ポリシー
    (`test-signing` / `release-signing`) を作成。スラッグを控える。
 3. **GitHub を trusted build system として接続**:
