@@ -937,7 +937,7 @@ partmove ntfs-map <disk#> <part#> [--json]
   - `$MFT:$BITMAP` がレコードの使用中フラグと一致する
   - 各属性のセグメントが VCN を隙間なく覆い、サイズが合う
   - 属性リストと拡張レコードが互いを指している
-- 状態として確かめること (どれか 1 つでもあればオフライン縮小はできない):
+- 状態として確かめること (どれか 1 つでも満たさなければオフライン縮小はできない):
   - `$Volume` に保留中の処理 (dirty など) がない
   - `$LogFile` が正常に閉じられている
   - `hiberfil.sys` に休止イメージがない
@@ -1148,11 +1148,11 @@ BitLocker なら拒否 (PreOS のイメージに BitLocker のドライバはな
    Windows が ESP の修復などでまだ忙しいことがあり、そこで待ち続けずに、どの段階で止まったかを
    示すエラーで返る (#60)。環境変数 `PARTMOVE_TRACE=1` を付けると各段階を時刻つきで stderr に出す
 6. 途中で落ちてもジャーナルで再開する (PreOS 側は `wpeutil reboot` で必ず戻る)。
-   PreOS は起動のたびに回数を `boots.txt` に記録し、3 回目までは開始直後に
+   PreOS は起動のたびに回数を `boots.txt` に記録し、2 回目までは開始直後に
    自分自身を次の 1 回だけ起動するよう武装し直す (`bcdedit /bootsequence`、
    実行の終わりで解除)。電源断の後はそのまま PreOS に戻って続きを実行するので、
    C: の移動でも人手は要らない。3 回目の起動では武装しない (起動ループ防止):
-   それも途中で落ちたら Windows から `--rearm` する (回数は 0 から数え直し)。
+   それも途中で落ちたら Windows から `--rearm` する (回数はリセットされ、次の起動が 1 回目になる)。
    C: を動かすステップの直前には、PreOS が `{bootmgr}` の既定を自分のエントリに
    切り替える (元の既定はキューの `default.txt` に保存)。そのステップが終わるか、
    実行が (成功・失敗どちらでも) 終わると元に戻す。C: が半分動いている間は、
@@ -1736,18 +1736,38 @@ VHDX / VMware のテストは管理者権限と仮想ディスクが要るので
 src/
   lib.rs, engine.rs, guid.rs   partmove の中核 (Win32 非依存。インメモリディスクでテスト)
   gpt.rs, clone.rs             GPT の解析/生成、NTFS ビットマップ→範囲、範囲コピー + verify
+  ntfs.rs                      ロック・マウント解除後の raw セクタから NTFS $Bitmap を読む (Win32 非依存)
+  ntfsmap.rs                   NTFS 全体マップと整合・静止状態の検査 (Win32 非依存)
+  shrink.rs                    オフライン NTFS 縮小の移動計画 (Win32 非依存)
+  shrinkrun.rs                 オフライン NTFS 縮小の実行エンジン (Win32 非依存)
   layout.rs                    ssdclone --grow-c の配置計画、NTFS hidden sectors の書き換え
+  support.rs                   対象ディスクの判定 (ベーシック GPT のみ、複製は同じセクタサイズ。Win32 非依存)
   bitlocker.rs                 BitLocker ボリュームの判定、拒否時に表示する手順
   confirm.rs, runlog.rs        --apply 前の宛先確認プロンプトと実行ログ
+  deadline.rs                  応答しない処理を打ち切る時間制限 (Win32 非依存)
+  diag.rs                      diag バンドルの内容と伏せ字 (Win32 非依存)
+  lang.rs                      表示言語 (ja/en) の選択 (Win32 非依存)
   win.rs                       Win32 (ディスク/ボリューム IOCTL、特権)
   vss.rs                       VSS リクエスター (IVssBackupComponents: スナップショットセット、ライター)
   alloc.rs                     partmove allocate の複合ステップ計画・ジャーナル・再開
+  preos.rs                     PreOS の署名付きキュー・結果・再武装・複合実行 (Win32 非依存)
+  media.rs                     WinPE メディアのファイル構成・拒否規則・bcdedit/oscdimg 引数 (Win32 非依存)
   partops.rs                   create/delete/format の計画 (空き領域検索・GPT エントリ・保護拒否。Win32 非依存)
+  copy.rs                      copy の計画 (配置・サイズ規則・拒否・照合後の GPT 公開。Win32 非依存)
+  recover.rs                   削除パーティション候補の検出・検証・復旧チェック (Win32 非依存)
+  wipe.rs                      wipe のゼロ埋め・読み戻し照合・ディスク全体の拒否 (Win32 非依存)
+  check.rs                     check の拒否ルール・終了コード・読み取り専用の表面検査 (Win32 非依存)
   fmove.rs                     split/merge のファイル移動 (コピー → SHA-256 照合 → 正式名 → 元を削除。Win32 非依存)
   splitmerge.rs                split/merge の計画・ジャーナル・手順の実行と再開 (Win32 非依存)
+  recluster.rs                 recluster の退避・再フォーマット・復帰計画 (Win32 非依存)
+  fsconvert.rs                 fsconvert の変換計画・損失分類・拒否規則 (Win32 非依存)
+  image.rs                     .pmimg 形式・検証・増分チェーン・復元計画 (Win32 非依存)
+  schedule.rs                  schedule の定義・タスク XML・チェーン構築と保持 (Win32 非依存)
   winfs.rs                     fmove の Win32 側 (BackupRead/BackupWrite、リンク、使用中ファイルの検出)
   resize.rs                    resize の計画 (方向・拡張上限・各種拒否。Win32 非依存)
+  blockers.rs                  オンライン縮小を妨げる要因の診断と対処の提示 (Win32 非依存)
   convert.rs                   MBR ⇔ GPT 変換の解析 (EBR チェーン含む)・タイプ対応・拒否規則・クラッシュ安全な書き込み順 (Win32 非依存)
+  sysconvert.rs                システムディスク MBR→GPT の事前検査と事後検証 (mbr2gpt 経由。Win32 非依存)
   fmt.rs                       fmifs.dll FormatEx のバインド (フォーマット処理本体。format.com/diskpart は使わない)
   attr.rs                      letter/label/set-type/set-attr/align-check の検証と拒否ルール (Win32 非依存)
   json.rs                      --json のイベント出力 (docs/json-protocol.md)

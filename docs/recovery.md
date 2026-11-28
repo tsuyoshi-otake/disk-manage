@@ -11,7 +11,10 @@ English: [recovery.en.md](recovery.en.md)
 次のことをすると、その続きができなくなります。
 
 - **ジャーナル (`partmove.journal`) を消さない・編集しない。** コピーがどこまで進んだかは
-  ジャーナルにしか記録されていません。
+  ジャーナルにしか記録されていません。`ntfs-shrink` は隣に `<ジャーナル>.plan`
+  (例: `partmove.journal.plan`) も置き、これがなければ再開できません。`recluster` と
+  `fsconvert --to fat32` の `--stage` フォルダも触らないでください。実行の途中では、
+  そこにしかないファイルがあります。
 - **見えなくなったパーティションをフォーマット・削除・初期化しない。** 移動中のパーティションは、
   Windows がマウントしないよう専用の種類 (`MOVING`) に変えてあり、ブートセクタも隠してあります。
   エクスプローラーからドライブが消え、「ディスクの管理」では種類不明のパーティションに見えますが、
@@ -24,7 +27,9 @@ English: [recovery.en.md](recovery.en.md)
 対象: `move`、`allocate` (C: を広げる)、`split`、`merge`、`recluster`、
 `fsconvert --to fat32`、`ntfs-shrink`
 
-**GUI:** disk-manage を開き、左の「中断した作業を再開」から実行します。
+**GUI:** disk-manage を開き、左の「中断した作業を再開」から実行します。再開できるのは
+GUI から始めた作業 (`%ProgramData%\disk-manage\partmove.journal`) だけです。CLI から始めた作業は、
+下の CLI で再開します。
 
 **CLI:** 管理者として開いたターミナルで、まず `--apply` なしで内容を確かめてから実行します。
 
@@ -44,7 +49,7 @@ partmove resume --journal <ジャーナル> --apply [--allow-system-disk]    # �
   そのままにして [報告](#報告するとき) してください。
 - `split`・`merge`・`recluster`・`fsconvert` はファイルを 1 つずつ「コピー → 照合 → 元を削除」の
   順で移すので、止まっている間はフォルダが両方のボリュームに分かれて見えます。どのファイルも
-  少なくとも一方に完全な形で残っています。`.dm-partial` という名前のファイルはコピー途中の
+  少なくとも一方に完全な形で残っています。名前が `.dm-partial` で終わるファイルはコピー途中の
   ものなので、手で消したり名前を変えたりせず、`resume` に任せます。
 - `ntfs-shrink` は、まだ何も動かしていない段階で止まっていた場合、`resume` が準備 (種類の変更と
   ブートセクタの隠蔽) を元に戻して終わることがあります。その場合はもう一度 `ntfs-shrink` を
@@ -64,9 +69,10 @@ partmove resume --journal <ジャーナル> --apply [--allow-system-disk]    # �
 | `restore --part` | 上書き先のパーティションは書きかけ。イメージは無傷 | 同じ `restore` をもう一度実行 |
 | `backup` | 正式名のファイルは検証が通ってからできる。元のパーティションには書かない | `<file>.tmp` が残っていれば未完成のイメージなので、消してからやり直す |
 | `wipe` | パーティション消去は自分の範囲だけ、ディスク全体はテーブルから先に消える | もう一度実行 |
-| `resize`、`create`、`delete`、`format`、`letter`、`label`、`set-type`、`set-attr` | 1 回の書き込みで終わる | `partmove list <disk#>` で結果を確かめ、必要ならもう一度実行 |
+| `resize`、`delete`、`format`、`letter`、`label`、`set-type`、`set-attr` | 1 回の書き込みで終わる | `partmove list <disk#>` で結果を確かめ、必要ならもう一度実行 |
+| `create` | GPT エントリ → フォーマット → ドライブ文字の順 | まず `partmove list <disk#>` で確かめ、新しいパーティションがあれば `create` は再実行しない。ファイルシステムがなければ `partmove format <disk#> <part#> --fs ... --apply`、ドライブ文字だけなければ `partmove letter <disk#> <part#> --set <X> --apply` |
 | `ssdclone` | 元のディスクは読み取り専用で開くので無傷。宛先は GPT を最後に書くので、途中では有効なディスクに見えない | もう一度実行。宛先にパーティションテーブルがあると拒否されたら、宛先を `diskpart` の `clean` で空にしてから |
-| `convert --allow-system-disk` (mbr2gpt) | 終了時に「まだ MBR」か「GPT になった」かを表示する | まだ MBR なら BIOS 起動のまま変わっていない。GPT になっていたら、表示された手順どおりファームウェアを UEFI 起動に切り替える |
+| `convert --allow-system-disk` (mbr2gpt) | 終了時に「まだ MBR」か「GPT になった」かを表示する | まだ MBR なら BIOS 起動のまま変わっていない。GPT になっていたら、表示された手順どおりファームウェアを UEFI 起動に切り替える。何も表示されないまま止まった (電源断など) ときは、`Get-Disk` (読み取り専用) でそのディスクの PartitionStyle (MBR か GPT) を確かめ、同じ判断をする |
 
 ## 3. 起動時実行 (PreOS) が止まった・失敗した
 
@@ -80,7 +86,9 @@ partmove preos --status
 |---|---|
 | 予約済みで、まだ実行されていない | 「再起動」する (「シャットダウン」ではなく)。やめるなら `partmove preos --cancel` |
 | 予約が使われたが実行されていない | PreOS が休止状態の Windows などを見つけ、何も書かずに戻ったとき。原因 (高速スタートアップでのシャットダウン、休止中の別の Windows、予約後に付けた BitLocker ディスクなど) を取り除き、`partmove preos --rearm` してから「再起動」 |
-| 中断 (interrupted)・途中で失敗 (failed) | `--status` の実行ログで原因を確かめて取り除き、`partmove preos --rearm` してから「再起動」(GUI ではバナーの「再開する」)。移動が途中の間、`--cancel` は拒否されます |
+| 中断 (interrupted) | `--status` が "PreOS re-armed itself" または "the boot default points at the PreOS image" と表示するときは、そのまま「再起動」 (`--rearm` は不要)。そうでなければ `partmove preos --rearm` してから「再起動」 |
+| 途中で失敗 (failed) | `--status` の実行ログで原因を確かめて取り除き、`partmove preos --rearm` してから「再起動」(GUI ではバナーの「再開する」)。移動が途中の間、`--cancel` は拒否されます。移動が途中でないのに `--rearm` が "the run failed and the queue no longer matches the disk" と拒否するときは、`partmove preos --cancel` してから元のコマンドをやり直します |
+| missing | 予約のキューファイルが無いか読めない。`partmove preos --cancel` で片付く |
 | 成功 | 何もしなくてよい |
 
 - 電源断だけなら、PreOS は自分で次の起動を予約し直しているので、電源を入れれば続きを実行します。
@@ -99,10 +107,12 @@ C: が半分動いた状態では Windows は起動できません。
    WinPE ブートメディアから起動します。開いたコマンドプロンプトで:
 
    ```
-   partmove preos --status
    partmove preos-run
-   wpeutil reboot
    ```
+
+   `preos-run` はキューを自分で見つけて続きを実行し、終わると (成功・失敗どちらでも)
+   PC を再起動します。メディアの中では `partmove preos --status` は使えません (`no PreOS queue` と
+   表示されます)。再起動のあと、Windows から `partmove preos --status` で結果を確かめてください。
 
 - メディアは C: を動かす**前に**作っておいてください。作っていなかった場合は、別の Windows PC
   (UEFI・x64) に同じバージョンの disk-manage を入れて作ることになりますが、この経路は未検証です。

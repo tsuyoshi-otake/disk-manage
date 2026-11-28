@@ -368,8 +368,9 @@ partmove allocate <disk#> --from <part#> --to <part#> --size <n> [--journal <fil
   `reagentc /setreimage` + `/enable` runs, the enabled state is verified, and only then
   is the copy under System32 deleted. If the recovery partition does not have enough
   free space it stops without changing anything
-  (up to v0.3.2 this failed here with "指定されたパスに有効なイメージが見つかりませんでした".
-  Install v0.3.3 and `resume` (the GUI's "Resume") finishes the rest)
+  (up to v0.3.2 this failed here with reagentc's message as shown on a Japanese Windows;
+  in English it means "no valid image was found at the specified path". Install v0.3.3
+  and `resume` (the GUI's "Resume") finishes the rest)
 - `--json` prints the plan, each step and the progress machine-readably (the GUI uses
   it. [docs/json-protocol.md](docs/json-protocol.md))
 
@@ -1054,7 +1055,7 @@ partmove ntfs-map <disk#> <part#> [--json]
   - `$MFT:$BITMAP` matches the records' in-use flags
   - each attribute's segments tile their VCNs with no gaps and their sizes fit
   - attribute lists and extension records point at each other
-- What it checks as the state (any one of them makes an offline shrink impossible):
+- What it checks as the state (if any one of these does not hold, an offline shrink is impossible):
   - `$Volume` has no pending processing (dirty etc.)
   - `$LogFile` is closed cleanly
   - `hiberfil.sys` holds no hibernation image
@@ -1293,11 +1294,11 @@ Flow:
    timestamp to stderr
 6. A crash midway is resumed by the journal (PreOS always comes back via `wpeutil
    reboot`). PreOS records its boot count in `boots.txt` on every boot, and up to
-   the 3rd boot it re-arms itself for the next single boot right at the start
+   the 2nd boot it re-arms itself for the next single boot right at the start
    (`bcdedit /bootsequence`, cleared at the end of the run). After a power loss it
    lands back in PreOS and continues, so even a C: move needs no one in front of
    the machine. The 3rd boot does not arm (boot-loop prevention): if that one also
-   crashes, `--rearm` from Windows (the count restarts from 0).
+   crashes, `--rearm` from Windows (the count is reset and the next boot counts as the 1st).
    Right before a step that moves C:, PreOS switches `{bootmgr}`'s default to its
    own entry (the original default is saved in the queue's `default.txt`). When
    that step ends, or the run ends (success or failure), it is put back. While C:
@@ -1396,8 +1397,8 @@ the boot-count limit (Windows cannot boot from the half-moved C: either, so the
 media is what fixes it)
 
 **Note:** when moving C:, the PreOS image is placed outside C: (the recovery
-partition, or a data partition like D:). Recovery partitions are often barely
-bigger than winre.wim, so leave about 1 GB free on another partition. If only C:
+partition, or if there is none, a data partition like D:). Recovery partitions are often
+barely bigger than winre.wim, so leave about 1 GB free on another partition. If only C:
 has room, the image is placed on the moving C: (the `no room for the PreOS image
 outside` warning), and a power loss mid-move means bootmgr cannot read the image
 from the half-moved C: (0xc000000f). Then run `partmove preos-run` from the media.
@@ -1768,7 +1769,7 @@ run from the running Windows 11 inside a virtual machine, and physical is real d
 | Diagnosing what blocks a shrink (pagefile, hibernation, restore points) | ✅ restore points | — | — | On a request beyond the shrink bound it shows what blocks it and the remedy (`shadows --delete` / `hibernate --off`). The pagefile/hiberfil runs are unverified on VMware |
 | OS migration (`ssdclone`) → boot from the clone alone | ✅ data volume | ✅ | ✅ USB destination (data) | Read-back verify, hashes, `Repair-Volume`. On the physical machine only a VHDX → SD card clone ran — not booted yet |
 | Extending C: while migrating (`--grow-c`) | — | ✅ | — | |
-| Migrating from BitLocker (`--decrypt`) | — | ✅ data / OS | — | Experimental |
+| Migrating a BitLocker volume (`--decrypt`) | — | ✅ data / OS | — | Experimental |
 | Cloning a BitLocker data volume still encrypted (`ssdclone`) | — | ✅ data | — | Experimental. Locked and copied whole → booted from the clone, unlocked with the original recovery key, hashes match (`boot-test.ps1 -BitLocker keep`) |
 | Shrinking/extending a BitLocker volume, refusing a move while Windows runs | — | ✅ data | — | Experimental. Still-encrypted -128M/+128M, refused while locked, a move while running (dry run too) refuses without writing, hashes match after unlocking (`preos-test.ps1 -Stage bde`). VMware also confirmed that fvevol blocks raw writes |
 | Moving a BitLocker volume still encrypted at boot time | — | ✅ data / C: | — | Experimental. Data (recovery password) +256 MiB → unlocks with the original recovery key, hashes match, NoErrorsFound (`-Stage bdemove`). C: (password-protected, no TPM) shrunk still encrypted → refused while protection is enabled → suspended, +256 MiB → booted from the moved C:, FullyEncrypted, hashes match, NoErrorsFound, WinRE enabled → extended, and encryption of the added space completed → BitLocker turned off (decrypted) (`-Stage bdec`) |
@@ -1969,18 +1970,38 @@ The VHDX / VMware tests need administrator rights and virtual disks, so they are
 src/
   lib.rs, engine.rs, guid.rs   partmove's core (Win32-free. Tested on an in-memory disk)
   gpt.rs, clone.rs             GPT parse/build, NTFS bitmap→ranges, range copy + verify
+  ntfs.rs                      the NTFS $Bitmap from a locked, dismounted volume's raw sectors (Win32-free)
+  ntfsmap.rs                   the whole-volume NTFS map and its consistency/quiescence checks (Win32-free)
+  shrink.rs                    the offline NTFS shrink planner (Win32-free)
+  shrinkrun.rs                 the offline NTFS shrink engine (Win32-free)
   layout.rs                    the ssdclone --grow-c placement plan, the NTFS hidden-sectors rewrite
+  support.rs                   which disks are accepted (basic GPT only, same sector size for a clone. Win32-free)
   bitlocker.rs                 BitLocker volume detection, the steps shown on a refusal
   confirm.rs, runlog.rs        the destination confirmation prompt before --apply, and the run log
+  deadline.rs                  bounded waits for operations that can hang (Win32-free)
+  diag.rs                      the diag bundle's contents and redaction (Win32-free)
+  lang.rs                      display-language selection (ja/en. Win32-free)
   win.rs                       Win32 (disk/volume IOCTLs, privileges)
   vss.rs                       the VSS requester (IVssBackupComponents: snapshot sets, writers)
   alloc.rs                     partmove allocate's composite step plan, journal and resume
+  preos.rs                     the PreOS signed queue, result, re-arming and composite runner (Win32-free)
+  media.rs                     the WinPE media tree, refusal rules and bcdedit/oscdimg arguments (Win32-free)
   partops.rs                   create/delete/format planning (free-space search, GPT entry, protection refusals. Win32-free)
+  copy.rs                      copy planning (placement, size rules, refusals, publish after verify. Win32-free)
+  recover.rs                   deleted-partition candidate detection, validation and restore checks (Win32-free)
+  wipe.rs                      wipe's zero-fill, read-back verify and whole-disk refusals (Win32-free)
+  check.rs                     check's refusal rules, exit codes and read-only surface scan (Win32-free)
   fmove.rs                     split/merge's file move (copy → SHA-256 compare → final name → delete the source. Win32-free)
   splitmerge.rs                split/merge's plan, journal, step running and resume (Win32-free)
+  recluster.rs                 recluster's staging, reformat and move-back plan (Win32-free)
+  fsconvert.rs                 fsconvert's conversion plans, loss classification and refusal rules (Win32-free)
+  image.rs                     the .pmimg format, verification, incremental chains and restore planning (Win32-free)
+  schedule.rs                  schedule definitions, task XML, chain building and retention (Win32-free)
   winfs.rs                     fmove's Win32 side (BackupRead/BackupWrite, links, in-use-file detection)
   resize.rs                    resize planning (direction, extend bound, the refusals. Win32-free)
+  blockers.rs                  diagnosing what blocks an online shrink, with remedies (Win32-free)
   convert.rs                   MBR ⇔ GPT conversion parsing (including the EBR chain), type maps, refusal rules, the crash-safe write order (Win32-free)
+  sysconvert.rs                system-disk MBR→GPT prechecks and post-verification (via mbr2gpt. Win32-free)
   fmt.rs                       the fmifs.dll FormatEx binding (the format itself. format.com/diskpart are not used)
   attr.rs                      letter/label/set-type/set-attr/align-check validation and refusal rules (Win32-free)
   json.rs                      --json event output (docs/json-protocol.md)

@@ -102,7 +102,7 @@ WinRE Disabled の 1 台、パスワード保護 BDE の 1 台、残り手持ち
    - **休止状態を切る**: `partmove hibernate --off --apply`。
      暗号化されたシステムボリュームの休止状態は PreOS 側で読めないため、
      このままでは予約時に拒否される。試験が全部終わったら
-     `partmove hibernate --on --apply` で戻す。
+     管理者権限で `powercfg /h on` を実行して戻す。
 4. `partmove move <disk> <Cの番号> --by +256M --preos --apply --allow-system-disk`。
 5. 再起動 → 移動した C: から Windows が起動 → 位置・ハッシュ・
    `Repair-Volume`・`reagentc /info` (WinRE 有効のまま)・
@@ -143,7 +143,8 @@ WinRE Disabled の 1 台、パスワード保護 BDE の 1 台、残り手持ち
 
 1. 末尾の空きに 2 つの小さな NTFS パーティション (StagE/StagF など) を作る。
 2. `partmove allocate <disk> --from <StagF> --to <Data> --size <n> --preos --apply`
-   で予約 → 再起動 → イメージが shrink + 2 move + extend を 1 キューで実行。
+   で予約 (ドナーの shrink は予約時にホスト上でオンライン実行される) → 再起動 →
+   イメージが 2 move + extend を 1 キューで実行。
 3. 各パーティションの位置・長さ・ファイルハッシュ・`Repair-Volume` を確認。
 
 ### F. (#1 引き継ぎ、任意の台で)

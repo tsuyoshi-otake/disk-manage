@@ -12,7 +12,9 @@ A disk that stopped mid-operation is in an in-between state, but one the tools c
 from. These actions take that away:
 
 - **Do not delete or edit the journal (`partmove.journal`).** It is the only record of how far
-  the copy got.
+  the copy got. `ntfs-shrink` also needs the `<journal>.plan` next to it (for example
+  `partmove.journal.plan`); resume fails without it. Do not touch the `--stage` folder of
+  `recluster` / `fsconvert --to fat32` either: mid-run, some files exist only there.
 - **Do not format, delete or initialise a partition that disappeared.** A partition being moved
   is retyped to a dedicated type (`MOVING`) and its boot sectors are masked, so that Windows
   does not mount it. The drive vanishes from Explorer and Disk Management shows a partition of
@@ -25,7 +27,9 @@ from. These actions take that away:
 Applies to: `move`, `allocate` (Extend C:), `split`, `merge`, `recluster`,
 `fsconvert --to fat32`, `ntfs-shrink`
 
-**GUI:** open disk-manage and use "Resume interrupted work" in the left navigation.
+**GUI:** open disk-manage and use "Resume interrupted work" in the left navigation. This resumes
+only work started from the GUI (`%ProgramData%\disk-manage\partmove.journal`). Resume a job started
+from the CLI with the CLI below.
 
 **CLI:** in a terminal opened as administrator, look first (no `--apply`), then run.
 
@@ -45,8 +49,8 @@ partmove resume --journal <journal> --apply [--allow-system-disk]    # continues
   journal and the disk alone and [report it](#reporting).
 - `split`, `merge`, `recluster` and `fsconvert` move files one at a time (copy, verify, delete
   the source), so while stopped a folder shows up split across both volumes. Every file is whole
-  on at least one side. A file named `.dm-partial` is a copy in progress: leave it to `resume`,
-  do not delete or rename it.
+  on at least one side. A file whose name ends in `.dm-partial` is a copy in progress: leave it
+  to `resume`, do not delete or rename it.
 - If `ntfs-shrink` stopped before anything moved, `resume` may undo the preparation (the retype
   and the masked boot sectors) and end there. Run `ntfs-shrink` again.
 - If `allocate` stopped in the recovery-partition steps (`reagentc`), `resume` continues there
@@ -64,9 +68,10 @@ command again**.
 | `restore --part` | The overwritten partition is half-written. The image is untouched | Run the same `restore` again |
 | `backup` | The final file name appears only after the image verifies. The source is never written | A leftover `<file>.tmp` is an unfinished image: delete it and start over |
 | `wipe` | A partition wipe writes only its own range; a whole-disk wipe erases the table first | Run it again |
-| `resize`, `create`, `delete`, `format`, `letter`, `label`, `set-type`, `set-attr` | One write each | Check with `partmove list <disk#>`; run again if needed |
+| `resize`, `delete`, `format`, `letter`, `label`, `set-type`, `set-attr` | One write each | Check with `partmove list <disk#>`; run again if needed |
+| `create` | GPT entry → format → drive letter, in that order | Check with `partmove list <disk#>` first; if the new partition is there, do not run `create` again. If it has no filesystem, run `partmove format <disk#> <part#> --fs ... --apply`; if it only lacks a letter, `partmove letter <disk#> <part#> --set <X> --apply` |
 | `ssdclone` | The source is opened read-only and is intact. The target's GPT is written last, so a half-written target does not look like a valid disk | Run it again. If it refuses because the target has a partition table, empty the target with `diskpart` `clean` first |
-| `convert --allow-system-disk` (mbr2gpt) | The tool prints whether the disk is still MBR or now GPT | Still MBR: nothing changed, BIOS boot works as before. Now GPT: switch the firmware to UEFI boot as the printed steps say |
+| `convert --allow-system-disk` (mbr2gpt) | The tool prints whether the disk is still MBR or now GPT | Still MBR: nothing changed, BIOS boot works as before. Now GPT: switch the firmware to UEFI boot as the printed steps say. If it stopped with no message (a power loss), check the disk's PartitionStyle with `Get-Disk` (read-only) — MBR or GPT — and follow the same rule |
 
 ## 3. A boot-time run (PreOS) stopped or failed
 
@@ -80,7 +85,9 @@ partmove preos --status
 |---|---|
 | Reserved, not run yet | Restart (not shut down). To drop it: `partmove preos --cancel` |
 | Reservation used, but nothing ran | PreOS found a hibernated Windows or similar and went back without writing anything. Remove the cause (a shut down with fast startup, another Windows left hibernated, a BitLocker disk attached after reserving), then `partmove preos --rearm` and restart |
-| Interrupted or failed part-way | Read the run log in `--status`, remove the cause, then `partmove preos --rearm` and restart ("Resume" in the GUI banner). `--cancel` is refused while a move is in flight |
+| `interrupted` | If `--status` says "PreOS re-armed itself" or "the boot default points at the PreOS image", just restart (no `--rearm`). Otherwise `partmove preos --rearm`, then restart |
+| `failed` | Read the run log in `--status`, remove the cause, then `partmove preos --rearm` and restart ("Resume" in the GUI banner). `--cancel` is refused while a move is in flight. If nothing is in flight but `--rearm` refuses with "the run failed and the queue no longer matches the disk", run `partmove preos --cancel` and then run the original command again |
+| `missing` | The reservation's queue file is gone or unreadable. `partmove preos --cancel` cleans up |
 | Succeeded | Nothing to do |
 
 - After a plain power loss PreOS has already re-armed its own next boot: power on and it
@@ -99,10 +106,13 @@ Windows cannot start from a half-moved C:.
    with `partmove media`. In the command prompt it opens:
 
    ```
-   partmove preos --status
    partmove preos-run
-   wpeutil reboot
    ```
+
+   `preos-run` finds the queue itself, continues it, and restarts the PC when it ends
+   (success or failure). `partmove preos --status` does not work inside the media (it shows
+   "no PreOS queue"). After the restart, check the result from Windows with
+   `partmove preos --status`.
 
 - Make the media **before** moving C:. If you did not, the only route is to build it on another
   Windows PC (UEFI, x64) with the same disk-manage version; that route has not been verified.

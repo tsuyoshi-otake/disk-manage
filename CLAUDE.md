@@ -448,8 +448,8 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   ReclusterDefended keeps the pre-format re-tally while the journal is allowed to lie
   (BugJournalEarly drops both and the format erases P-only files); BugWipeStage drops the
   stage while a file exists only there.
-- `spec/NtfsShrink.tla` models the offline NTFS shrink's step order (#13 stage B; the engine
-  is not written yet, so this is the order it must follow). Two file extents share one record
+- `spec/NtfsShrink.tla` models the offline NTFS shrink's step order (#13 stage B), the order
+  shrinkrun.rs follows. Two file extents share one record
   r, r lives in an MFT extent m, and record 0 (fixed, mirrored in $MFTMirr) maps m. v1 moves
   neither $MFT's first run nor $MFTMirr: the planner refuses an N that would need either.
   $Bitmap's record is cut to the new size in the finish. The new backup boot sector is a
@@ -644,8 +644,9 @@ and merge to main, then `pwsh -File scripts\release.ps1 -Publish -Notes notes.md
 `origin/main` in a clean temp worktree: check.ps1, both crates with the static CRT
 (`RUSTFLAGS=-C target-feature=+crt-static`), rejects exes that import the VC++ runtime (the GUI may
 import the Universal CRT, which Windows 10/11 ship), zips `partmove.exe`, `ssdclone.exe`,
-`disk-manage-gui.exe` and README.md as `disk-manage-vX.Y.Z-windows-x64.zip` (folder inside named the
-same), builds the installer `disk-manage-vX.Y.Z-setup.exe`, writes `SHA256SUMS.txt` (zip, installer
+`disk-manage-gui.exe`, README.md, README.en.md and docs/recovery*.md as
+`disk-manage-vX.Y.Z-windows-x64.zip` (folder inside named the same), builds the installer
+`disk-manage-vX.Y.Z-setup.exe`, writes `SHA256SUMS.txt` (zip, installer
 and the three exes), tags the commit (annotated, the notes as its message) and creates a GitHub
 **pre-release** `vX.Y.Z (実験版)`. Without `-Publish` it only builds. Keep releases pre-releases
 while there is no real-hardware track record.

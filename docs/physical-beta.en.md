@@ -110,7 +110,7 @@ Before and after each step, record `partmove preos --status` and the layout
    - **Turn off hibernation**: `partmove hibernate --off --apply`.
      A hibernated state of an encrypted system volume is unreadable from the PreOS
      side, so the reservation is refused as is. When every test is done, put it back
-     with `partmove hibernate --on --apply`.
+     with `powercfg /h on` from an elevated prompt.
 4. `partmove move <disk> <C:'s number> --by +256M --preos --apply --allow-system-disk`.
 5. Restart → Windows boots from the moved C: → check the position, hashes,
    `Repair-Volume`, `reagentc /info` (WinRE still enabled) and
@@ -154,7 +154,8 @@ Make the move include a few GB of files so the copy actually starts.
 1. Make two small NTFS partitions (StagE/StagF and so on) in the tail free space.
 2. Reserve with
    `partmove allocate <disk> --from <StagF> --to <Data> --size <n> --preos --apply`
-   → restart → the image runs shrink + 2 moves + extend in one queue.
+   → the donor shrink runs online on the host while reserving → restart → the image runs
+   the 2 moves + extend in one queue.
 3. Check each partition's position, length, file hashes and `Repair-Volume`.
 
 ### F. (carried over from #1, on any machine)

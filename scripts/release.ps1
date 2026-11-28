@@ -46,7 +46,9 @@ try {
 
     $d = "dist\$name"
     New-Item -ItemType Directory -Force $d | Out-Null
-    Copy-Item target\release\partmove.exe, target\release\ssdclone.exe, gui\target\release\disk-manage-gui.exe, README.md $d
+    Copy-Item target\release\partmove.exe, target\release\ssdclone.exe, gui\target\release\disk-manage-gui.exe, README.md, README.en.md $d
+    New-Item -ItemType Directory -Force "$d\docs" | Out-Null
+    Copy-Item docs\recovery.md, docs\recovery.en.md "$d\docs"
     foreach ($f in 'LICENSE-MIT', 'LICENSE-APACHE') { if (Test-Path $f) { Copy-Item $f $d } }
     function Imports([string]$exe, [string]$pattern) {
         [Text.Encoding]::ASCII.GetString([IO.File]::ReadAllBytes((Resolve-Path $exe))) -match $pattern
