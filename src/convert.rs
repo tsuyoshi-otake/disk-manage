@@ -156,6 +156,16 @@ pub struct MbrTable {
     pub extended: Option<(u64, u64)>,
 }
 
+impl MbrTable {
+    /// The parsed partition covering a byte range Windows reported. Windows'
+    /// PartitionNumber follows slot order, not this table's offset order.
+    pub fn part_at(&self, start: u64, length: u64, ss: u64) -> Option<&Part> {
+        self.parts
+            .iter()
+            .find(|p| p.start_lba.checked_mul(ss) == Some(start) && p.len_lba.checked_mul(ss) == Some(length))
+    }
+}
+
 /// The parsed GPT side of a disk.
 #[derive(Debug)]
 pub struct GptTable {
@@ -1170,6 +1180,19 @@ mod tests {
 
     fn at(m: &MbrTable, start: u64) -> &Part {
         m.parts.iter().find(|p| p.start_lba == start).unwrap()
+    }
+
+    #[test]
+    fn mbr_part_at_matches_bytes_not_partition_number() {
+        let (_d, m) = mbr_disk();
+        let ss = 512;
+        // slot 0's primary is not `parts[0]`: the extended container's two
+        // logicals come before it in offset order
+        let p = m.part_at(2048 * ss, 400 * ss, ss).unwrap();
+        assert_eq!((p.slot, p.mbr_type, p.boot, p.logical), (Some(0), 0x07, true, false));
+        let q = m.part_at(3000 * ss, 500 * ss, ss).unwrap();
+        assert_eq!((q.slot, q.mbr_type, q.boot, q.logical), (Some(1), 0x0B, false, false));
+        assert!(m.part_at(2048 * ss, 401 * ss, ss).is_none());
     }
 
     #[test]

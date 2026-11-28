@@ -868,9 +868,11 @@ export function propsDialog(ctx, d, p) {
   const ops = [];
   const buildOps = () => {
     ops.length = 0;
-    if (edit.letter === 'set') ops.push({ label: o.opLetter, arg: { op: 'letter', set: edit.letterVal + ':' }, desc: `→ ${edit.letterVal}:` });
-    else if (edit.letter === 'remove') ops.push({ label: o.opLetter, arg: { op: 'letter', set: null }, desc: T('→ なし', '→ none') });
-    if (edit.label === 'set') ops.push({ label: o.opLabel, arg: { op: 'label', label: edit.labelVal }, desc: edit.labelVal ? `→ ${edit.labelVal}` : T('→ (消去)', '→ (clear)') });
+    if (isGpt) {
+      if (edit.letter === 'set') ops.push({ label: o.opLetter, arg: { op: 'letter', set: edit.letterVal + ':' }, desc: `→ ${edit.letterVal}:` });
+      else if (edit.letter === 'remove') ops.push({ label: o.opLetter, arg: { op: 'letter', set: null }, desc: T('→ なし', '→ none') });
+      if (edit.label === 'set') ops.push({ label: o.opLabel, arg: { op: 'label', label: edit.labelVal }, desc: edit.labelVal ? `→ ${edit.labelVal}` : T('→ (消去)', '→ (clear)') });
+    }
     if (edit.ty !== 'keep') {
       const ty = edit.ty === 'custom' ? edit.tyVal.trim() : edit.ty;
       if (ty) ops.push({ label: o.opType, arg: { op: 'set_type', ty }, desc: `→ ${ty}` });
@@ -939,19 +941,19 @@ export function propsDialog(ctx, d, p) {
   const editEl = h('div', {},
     h('div', { class: 'dlg-t' }, icon('tag', 18), `${o.title} — #${p.number} ${v.letters?.[0] ?? p.type_name}`),
     h('div', { class: 'plan-lbl' }, o.secLetter),
-    v.fs || (v.letters ?? []).length
+    isGpt && (v.fs || (v.letters ?? []).length)
       ? h('div', { class: 'prp-sec' },
           radio('letter', 'keep', edit.letter, `${o.letterKeep} (${(v.letters ?? []).join(' ') || '—'})`),
           h('div', { class: 'prp-row' }, radio('letter', 'set', edit.letter, o.letterSet), letterSel),
           sysLetter ? null : radio('letter', 'remove', edit.letter, o.letterRemove, sysLetter),
           sysLetter ? h('div', { class: 'dim-note' }, o.noWindows) : null)
-      : h('div', { class: 'dim-note' }, o.noVol),
+      : h('div', { class: 'dim-note' }, isGpt ? o.noVol : o.noGpt),
     h('div', { class: 'plan-lbl' }, o.secLabel),
-    v.fs
+    isGpt && v.fs
       ? h('div', { class: 'prp-sec' },
           radio('label', 'keep', edit.label, `${o.labelKeep} (${v.label || '—'})`),
           h('div', { class: 'prp-row' }, radio('label', 'set', edit.label, o.labelSet), labelIn))
-      : h('div', { class: 'dim-note' }, o.noVol),
+      : h('div', { class: 'dim-note' }, isGpt ? o.noVol : o.noGpt),
     h('div', { class: 'plan-lbl' }, isGpt ? o.secType : o.secTypeM),
     isGpt ? (moving ? h('div', { class: 'dim-note' }, o.noMoving) : typeSel)
       : isMbr ? h('div', { class: 'prp-sec' },
@@ -965,7 +967,7 @@ export function propsDialog(ctx, d, p) {
         : h('div', { class: 'dim-note' }, o.noGpt),
     h('div', { class: 'dlg-b' },
       btn(S.common.cancel, { onclick: close }),
-      btn(o.review, { kind: 'primary', test: 'prop-review', onclick: review })));
+      btn(o.review, { kind: 'primary', test: 'prop-review', onclick: () => review() })));
 
   // ---- review stage: one dry-run per op ----
   const review = () => {

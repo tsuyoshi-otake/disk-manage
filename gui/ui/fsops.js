@@ -20,6 +20,7 @@ const hasLetter = (p) => (p.volume?.letters ?? []).length > 0;
 // ---------- GUI mirrors of the CLI's certain refusals (null = selectable) ----
 
 export function checkWhy(d, p) {
+  if (d.style !== 'gpt') return S.home.noMbr;
   if (p.kind === 'moving') return S.home.noMoving;
   // a surface scan reads the raw byte range and works on any partition;
   // the chkdsk modes pre-check their target on the options screen
@@ -119,7 +120,7 @@ export function checkScreen(ctx) {
   const sub = ctx.route.split('/')[1] ?? 'options';
   if (sub === 'run') return runScreen(ctx);
   if (sub === 'done') return checkDone(ctx);
-  if (sub === 'plan') return checkPlan(ctx, st);
+  if (sub === 'plan') return st.mode === 'repair' ? checkPlan(ctx, st) : checkOptions(ctx, st);
   return checkOptions(ctx, st);
 }
 
@@ -128,8 +129,9 @@ function checkOptions(ctx, st) {
   const p = part(d, st.partition);
   if (!d || !p) return h('span');
   const o = S.op.check;
-  st.mode ??= 'scan';
   const chkdskOk = p.volume?.fs === 'NTFS' && hasLetter(p);
+  st.mode ??= 'scan';
+  if (!chkdskOk && st.mode !== 'surface') st.mode = 'surface';
   guide.stick(
     guide.section(T('チェックとは', 'About checking'), T('ボリュームの健全さを調べます。「検査」「サーフェステスト」は読み取りだけで、ドライブには何も書き込みません。', 'Looks at how healthy the volume is. "Check" and "Surface test" only read; nothing is written to the drive.'), 'shield') +
     guide.section(T('モードの選び方', 'Choosing a mode'), guide.list([
@@ -210,6 +212,7 @@ function checkDone(ctx) {
     body = callout('warn', 'warn', o.noResult, o.noResultWhy);
   } else if (res.event === 'surface') {
     const bad = res.bad ?? [];
+    const start = run.plan?.start ?? part(disk(ctx, st.disk), st.partition)?.start ?? 0;
     body = h('div', {},
       callout(bad.length ? 'danger' : 'ok', bad.length ? 'error' : 'check',
         bad.length ? o.surfaceBad(bad.length) : o.surfaceClean,
@@ -218,7 +221,7 @@ function checkDone(ctx) {
         ? h('table', { class: 'ptable', 'data-test': 'surface-bad' },
             h('thead', {}, h('tr', {}, h('th', {}, o.badAt), h('th', { class: 'c-num' }, o.badLen))),
             h('tbody', {}, bad.map((b) => h('tr', {},
-              h('td', { class: 'mono' }, `+${fmtBytes(b.offset)}`),
+              h('td', { class: 'mono' }, `+${fmtBytes(b.offset - start)}`),
               h('td', { class: 'c-num' }, fmtBytes(b.length))))))
         : null,
       bad.length ? callout('warn', 'warn', o.badAdvise, o.badAdviseBody) : null);
@@ -231,7 +234,7 @@ function checkDone(ctx) {
             h('div', { class: 'plan-lbl' }, o.summaryLbl),
             h('div', { class: 'cmdline', 'data-test': 'check-summary' }, (res.summary ?? []).map((l) => h('div', {}, l))))
         : null,
-      res.verdict === 'errors' && st.mode !== 'repair'
+      res.verdict === 'errors' && res.repair !== true
         ? callout('warn', 'warn', o.errorsLeft, o.errorsLeftBody)
         : null);
   }
@@ -240,7 +243,7 @@ function checkDone(ctx) {
     content: h('div', { 'data-test': 'check-done' }, body),
     foot: [
       btn(S.common.back, { ic: 'arrowL', onclick: () => ctx.go('check/options') }),
-      res?.event === 'check' && res.verdict === 'errors' && st.mode !== 'repair'
+      res?.event === 'check' && res.verdict === 'errors' && res.repair !== true
         ? btn(o.repairBtn, { kind: 'primary', ic: 'shield', test: 'check-repair-go', onclick: () => { st.mode = 'repair'; st.plan = null; ctx.go('check/plan'); } })
         : null,
       btn(T('ディスク一覧へ戻る', 'Back to disk list'), { kind: 'primary', onclick: () => ctx.refresh().then(() => ctx.go('home')) }),

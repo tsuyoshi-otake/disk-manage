@@ -419,6 +419,19 @@ function handleRunEvent(ev) {
         r.overall.total = Math.max(r.plan?.bytes ?? 0, sum('total'));
         r.rate = ev.rate ?? r.rate;
         r.stepText = `${pt?.label ?? `#${ev.step}`} — ${S.sm.filesNow(ev.files, ev.files_total)}`;
+      } else if (ev.step == null && ev.overall_done == null && r.parts.some((p) => p.step)) {
+        // format writes its filesystem without a journal step: its progress has
+        // no `step`, but the run still has the create/delete/… step rows. Update
+        // the active step's bar only; these bytes are not the operation's overall
+        // byte total, so the overall bar must not jump backwards.
+        const pt = r.parts.find((p) => p.step && p.state === 'active');
+        if (pt) { pt.done = ev.done; pt.total = ev.total ?? pt.total; }
+        r.rate = ev.rate ?? r.rate;
+        r.stepText = ev.phase && ev.phase !== 'copy'
+          ? { wipe: S.run.phaseWipe, verify: S.run.phaseVerify, scan: S.run.phaseScan, format: S.run.phaseFormat,
+              surface: S.run.phaseSurface, convert: S.run.phaseConv, stage: S.run.phaseStage, restore: S.run.phaseRestore,
+              write: T('書き込んでいます', 'Writing') }[ev.phase] ?? T('処理しています', 'Processing')
+          : T('データをコピーしています', 'Copying data');
       } else if (r.kind === 'alloc' || (ev.step != null && r.parts.some((p) => p.step))) {
         const pt = r.parts.find((p) => p.index === ev.step);
         if (pt) { pt.done = ev.done; pt.total = ev.total ?? pt.total; pt.state = 'active'; }
