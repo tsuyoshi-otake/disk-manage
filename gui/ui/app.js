@@ -544,7 +544,7 @@ const NAV = [
   { key: 'home', route: 'home', ic: 'disks', label: () => S.nav.home, g: T('ディスクとパーティションの一覧を表示します。', 'Shows the disks and their partitions.') },
   { key: 'clone', route: 'clone/source', ic: 'migrate', label: () => S.nav.clone, g: T('システムディスクを別のディスクへ丸ごと複製します (OS の SSD 移行)。', 'Clones the whole system disk to another disk (migrating the OS to an SSD).') },
   { key: 'move', route: 'move/disk', ic: 'move', label: () => S.nav.move, g: T('パーティションを同じディスク上の別の位置へずらします (例: C: を広げるため回復を後ろへ)。', 'Shifts a partition to another position on the same disk (e.g. recovery toward the end to extend C:).') },
-  { key: 'alloc', route: 'alloc/target', ic: 'resize', label: () => S.nav.alloc, g: T('後ろのパーティションから空きを移して C: などを大きくします (空き領域の割り当て)。', 'Grows C: or another partition with space from a partition after it (free space allocation).') },
+  { key: 'alloc', route: 'alloc/target', ic: 'grow', label: () => S.nav.alloc, g: T('後ろのパーティションから空きを移して C: などを大きくします (空き領域の割り当て)。', 'Grows C: or another partition with space from a partition after it (free space allocation).') },
   // a fresh start each time: the plan is cached in the flow's state
   { key: 'split', route: 'split/disk', ic: 'split', label: () => S.nav.split, g: T('NTFS パーティションのフォルダを、そのパーティションを縮小して作った新しいパーティションへ切り出します。', 'Moves folders of an NTFS partition to a new partition made by shrinking it.'), reset: () => { state.split = null; } },
   { key: 'merge', route: 'merge/disk', ic: 'merge', label: () => S.nav.merge, g: T('隣り合う 2 つの NTFS パーティションを、ファイルを移して 1 つにします。', 'Merges two adjacent NTFS partitions into one, moving the files over.'), reset: () => { state.merge = null; } },
@@ -585,7 +585,8 @@ function buildShell() {
         onmouseleave: () => guide.show(),
       },
         icon(n.ic, 17), h('span', { class: 'ni-t' }, n.label()),
-        n.badge ? h('span', { class: 'ni-badge', id: `badge-${n.key}` }, '') : null))));
+        // hidden until journal_status answers: shown empty it reads as "unfinished work"
+        n.badge ? h('span', { class: 'ni-badge', id: `badge-${n.key}`, style: 'display:none' }, '') : null))));
 
   const guideEl = h('aside', { id: 'guide' },
     h('div', { class: 'g-head' },
@@ -763,8 +764,12 @@ async function applyMockMods(mods, path) {
 
 async function refresh() {
   state.disksError = null;
-  try {
-    const doc = await invoke('list_disks');
+  // side by side: when a spun-down HDD has to wake, the waits must not add up
+  const [disks, journal, preos] = await Promise.allSettled([
+    invoke('list_disks'), invoke('journal_status'), invoke('preos_status'),
+  ]);
+  if (disks.status === 'fulfilled') {
+    const doc = disks.value;
     state.disks = doc.disks ?? [];
     state.systemDisk = doc.system_disk ?? -1;
     state.volumesError = doc.volumes_error ?? null;
@@ -773,21 +778,17 @@ async function refresh() {
     if (state.sel && !state.disks.some((d) => d.number === state.sel.disk && (d.partitions ?? []).some((p) => p.number === state.sel.part))) {
       state.sel = null;
     }
-  } catch (e) {
-    state.disksError = e;
+  } else {
+    state.disksError = disks.reason;
     state.disks = state.disks ?? null;
   }
-  try {
-    state.journal = await invoke('journal_status');
-  } catch {
-    state.journal = null;
-  }
-  try {
-    state.preos = await invoke('preos_status');
+  state.journal = journal.status === 'fulfilled' ? journal.value : null;
+  if (preos.status === 'fulfilled') {
+    state.preos = preos.value;
     state.preosErr = null;
-  } catch (e) {
+  } else {
     state.preos = null;
-    state.preosErr = String(e);
+    state.preosErr = String(preos.reason);
   }
   const { path, mods } = parseHash();
   await applyMockMods(mods, path);
@@ -817,6 +818,7 @@ async function boot() {
   await listen('run-exit', (e) => handleRunExit(e.payload));
   await listen('confirm-close', () => showCloseConfirm());
   try { state.info = await invoke('app_info'); } catch { state.info = null; }
+  paintHeader();
   window.addEventListener('hashchange', render);
   if (!location.hash) location.hash = '#home';
   await refresh();

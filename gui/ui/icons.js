@@ -25,6 +25,7 @@ const P = {
   plus: 'M4 9a5 5 0 0 1 5-5h6a5 5 0 0 1 5 5v6a5 5 0 0 1-5 5H9a5 5 0 0 1-5-5Z M12 8v8 M8 12h8',
   trash: 'M4 7h16 M9 7V4h6v3 M6 7l1 13h10l1-13 M10 11v5 M14 11v5',
   resize: 'M4 12h16 M4 12l3-3 M4 12l3 3 M20 12l-3-3 M20 12l-3 3',
+  grow: 'M3 7h8v10H3Z M11 12h9 M17 9l3 3-3 3',
   tag: 'M3 3h8l10 10-8 8L3 11Z M8 8.5v.3',
   swap: 'M7 4 3 8l4 4 M3 8h14 M17 12l4 4-4 4 M21 16H7',
   merge: 'M4 6h5l3 4-3 4H4 M20 6h-5l-3 4 3 4h5 M12 8V6 M12 18v-2 M12 14v-4',
