@@ -48,12 +48,14 @@ export function icon(name, size = 18, cls = '') {
   tpl.innerHTML = iconHtml(name, size, cls).trim();
   return tpl.content.firstChild;
 }
+// an <img> rather than inline SVG: the mark's gradient ids would collide if it
+// were inlined more than once
 export function logo(size = 26) {
-  const tpl = document.createElement('template');
-  tpl.innerHTML = `<svg width="${size}" height="${size}" viewBox="0 0 24 24" aria-hidden="true">
-    <rect x="1.5" y="1.5" width="21" height="21" rx="5.5" fill="var(--accent)"/>
-    <path d="M6 8.2c0-1.5 2.7-2.7 6-2.7s6 1.2 6 2.7-2.7 2.7-6 2.7-6-1.2-6-2.7Zm0 0v7.6c0 1.5 2.7 2.7 6 2.7s6-1.2 6-2.7V8.2" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>
-    <path d="M6 12c0 1.5 2.7 2.7 6 2.7s6-1.2 6-2.7" fill="none" stroke="#fff" stroke-width="1.6" stroke-linecap="round"/>
-  </svg>`;
-  return tpl.content.firstChild;
+  const img = document.createElement('img');
+  img.src = 'logo.svg';
+  img.width = size;
+  img.height = size;
+  img.alt = '';
+  img.setAttribute('aria-hidden', 'true');
+  return img;
 }

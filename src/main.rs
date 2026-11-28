@@ -704,7 +704,7 @@ fn describe_part(d: &Disk, p: &win::RawPart, vols: &[win::Volume], mbr: Option<&
         let (capacity, free) = win::volume_space(&v.dev).map_or((None, None), |(t, f)| (Some(t), Some(f)));
         json::VolInfo { path: format!("{}\\", v.dev), letters: win::volume_letters(&v.dev), label, fs, capacity, free }
     });
-    let mp = mbr.and_then(|m| m.parts.iter().find(|x| x.number == p.number));
+    let mp = mbr.and_then(|m| m.part_at(p.start, p.length, d.sector_size as u64));
     json::PartInfo {
         number: p.number,
         ptype: p.ptype,

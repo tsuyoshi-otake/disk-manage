@@ -523,7 +523,7 @@ pub async fn run_delete(app: AppHandle, state: State<'_, AppState>, disk: u32, p
 
 #[tauri::command]
 pub async fn plan_format(disk: u32, partition: u32, opts: cli::FormatOpts, allow_system: Option<bool>) -> Result<Value, String> {
-    let args = cli::format_args(disk, partition, &opts, false, allow_system.unwrap_or(false));
+    let args = cli::format_args(disk, partition, &opts, &journal_path(), false, allow_system.unwrap_or(false));
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
         .await
         .map_err(|e| e.to_string())?
@@ -531,13 +531,13 @@ pub async fn plan_format(disk: u32, partition: u32, opts: cli::FormatOpts, allow
 
 #[tauri::command]
 pub async fn run_format(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, opts: cli::FormatOpts, allow_system: Option<bool>) -> Result<(), String> {
-    let args = cli::format_args(disk, partition, &opts, true, allow_system.unwrap_or(false));
+    let args = cli::format_args(disk, partition, &opts, &journal_path(), true, allow_system.unwrap_or(false));
     start_run(&app, &state, "partmove.exe", args)
 }
 
 #[tauri::command]
 pub async fn plan_resize(disk: u32, partition: u32, size: Option<u64>, allow_system: Option<bool>) -> Result<Value, String> {
-    let args = cli::resize_args(disk, partition, size, false, allow_system.unwrap_or(false));
+    let args = cli::resize_args(disk, partition, size, &journal_path(), false, allow_system.unwrap_or(false));
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
         .await
         .map_err(|e| e.to_string())?
@@ -545,13 +545,13 @@ pub async fn plan_resize(disk: u32, partition: u32, size: Option<u64>, allow_sys
 
 #[tauri::command]
 pub async fn run_resize(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, size: u64, allow_system: Option<bool>) -> Result<(), String> {
-    let args = cli::resize_args(disk, partition, Some(size), true, allow_system.unwrap_or(false));
+    let args = cli::resize_args(disk, partition, Some(size), &journal_path(), true, allow_system.unwrap_or(false));
     start_run(&app, &state, "partmove.exe", args)
 }
 
 #[tauri::command]
 pub async fn plan_copy(src_disk: u32, partition: u32, dst_disk: u32, opts: cli::CopyOpts, allow_system: Option<bool>) -> Result<Value, String> {
-    let args = cli::copy_args(src_disk, partition, dst_disk, &opts, false, allow_system.unwrap_or(false));
+    let args = cli::copy_args(src_disk, partition, dst_disk, &opts, &journal_path(), false, allow_system.unwrap_or(false));
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
         .await
         .map_err(|e| e.to_string())?
@@ -559,7 +559,7 @@ pub async fn plan_copy(src_disk: u32, partition: u32, dst_disk: u32, opts: cli::
 
 #[tauri::command]
 pub async fn run_copy(app: AppHandle, state: State<'_, AppState>, src_disk: u32, partition: u32, dst_disk: u32, opts: cli::CopyOpts, allow_system: Option<bool>) -> Result<(), String> {
-    let args = cli::copy_args(src_disk, partition, dst_disk, &opts, true, allow_system.unwrap_or(false));
+    let args = cli::copy_args(src_disk, partition, dst_disk, &opts, &journal_path(), true, allow_system.unwrap_or(false));
     start_run(&app, &state, "partmove.exe", args)
 }
 
@@ -586,7 +586,7 @@ pub async fn run_convert(app: AppHandle, state: State<'_, AppState>, disk: u32, 
 /// plan + refusals without running chkdsk.
 #[tauri::command]
 pub async fn plan_check(disk: u32, partition: u32, opts: cli::CheckOpts, allow_system: Option<bool>) -> Result<Value, String> {
-    let args = cli::check_args(disk, partition, &opts, false, allow_system.unwrap_or(false));
+    let args = cli::check_args(disk, partition, &opts, &journal_path(), false, allow_system.unwrap_or(false));
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
         .await
         .map_err(|e| e.to_string())?
@@ -600,7 +600,7 @@ pub async fn plan_check(disk: u32, partition: u32, opts: cli::CheckOpts, allow_s
 /// event, not the code.
 #[tauri::command]
 pub async fn run_check(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, opts: cli::CheckOpts, allow_system: Option<bool>) -> Result<(), String> {
-    let args = cli::check_args(disk, partition, &opts, opts.repair, allow_system.unwrap_or(false));
+    let args = cli::check_args(disk, partition, &opts, &journal_path(), opts.repair, allow_system.unwrap_or(false));
     start_run(&app, &state, "partmove.exe", args)
 }
 
@@ -638,7 +638,7 @@ pub async fn run_recluster(app: AppHandle, state: State<'_, AppState>, disk: u32
 
 #[tauri::command]
 pub async fn plan_wipe(disk: u32, partition: Option<u32>, opts: cli::WipeOpts, allow_system: Option<bool>) -> Result<Value, String> {
-    let args = cli::wipe_args(disk, partition, &opts, false, allow_system.unwrap_or(false));
+    let args = cli::wipe_args(disk, partition, &opts, &journal_path(), false, allow_system.unwrap_or(false));
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
         .await
         .map_err(|e| e.to_string())?
@@ -646,28 +646,28 @@ pub async fn plan_wipe(disk: u32, partition: Option<u32>, opts: cli::WipeOpts, a
 
 #[tauri::command]
 pub async fn run_wipe(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: Option<u32>, opts: cli::WipeOpts, allow_system: Option<bool>) -> Result<(), String> {
-    let args = cli::wipe_args(disk, partition, &opts, true, allow_system.unwrap_or(false));
+    let args = cli::wipe_args(disk, partition, &opts, &journal_path(), true, allow_system.unwrap_or(false));
     start_run(&app, &state, "partmove.exe", args)
 }
 
 /// `partmove recover` scan: read-only but streamed so its progress shows.
 #[tauri::command]
 pub async fn scan_recover(app: AppHandle, state: State<'_, AppState>, disk: u32, deep: bool, allow_system: Option<bool>) -> Result<(), String> {
-    let args = cli::recover_args(disk, deep, None, false, allow_system.unwrap_or(false))?;
+    let args = cli::recover_args(disk, deep, None, &journal_path(), false, allow_system.unwrap_or(false))?;
     start_run(&app, &state, "partmove.exe", args)
 }
 
 /// Apply a reviewed restore (`--pick n --apply`).
 #[tauri::command]
 pub async fn run_recover(app: AppHandle, state: State<'_, AppState>, disk: u32, deep: bool, pick: u64, allow_system: Option<bool>) -> Result<(), String> {
-    let args = cli::recover_args(disk, deep, Some(pick), true, allow_system.unwrap_or(false))?;
+    let args = cli::recover_args(disk, deep, Some(pick), &journal_path(), true, allow_system.unwrap_or(false))?;
     start_run(&app, &state, "partmove.exe", args)
 }
 
 /// Dry-run of a picked restore candidate (the `plan` the apply would write).
 #[tauri::command]
 pub async fn plan_recover(disk: u32, deep: bool, pick: u64, allow_system: Option<bool>) -> Result<Value, String> {
-    let args = cli::recover_args(disk, deep, Some(pick), false, allow_system.unwrap_or(false))?;
+    let args = cli::recover_args(disk, deep, Some(pick), &journal_path(), false, allow_system.unwrap_or(false))?;
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
         .await
         .map_err(|e| e.to_string())?
@@ -687,7 +687,7 @@ pub async fn align_check(state: State<'_, AppState>, disk: u32) -> Result<Value,
 /// Dry-run one property change (letter / label / set-type / set-attr).
 #[tauri::command]
 pub async fn plan_prop(disk: u32, partition: u32, op: cli::PropOp, allow_system: Option<bool>) -> Result<Value, String> {
-    let args = cli::prop_args(disk, partition, &op, false, allow_system.unwrap_or(false))?;
+    let args = cli::prop_args(disk, partition, &op, &journal_path(), false, allow_system.unwrap_or(false))?;
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
         .await
         .map_err(|e| e.to_string())?
@@ -700,7 +700,7 @@ pub async fn run_prop(state: State<'_, AppState>, disk: u32, partition: u32, op:
     if running(&state) {
         return Err(crate::lang::t("ほかの操作を実行中です", "another operation is running").into());
     }
-    let args = cli::prop_args(disk, partition, &op, true, allow_system.unwrap_or(false))?;
+    let args = cli::prop_args(disk, partition, &op, &journal_path(), true, allow_system.unwrap_or(false))?;
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
         .await
         .map_err(|e| e.to_string())?

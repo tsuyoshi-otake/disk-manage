@@ -656,6 +656,7 @@ function propPlanMock({ disk: dn, partition, op }) {
   const d = disk(dn), p = findPart(dn, partition);
   if (!d || !p) return err(`partition ${partition} not found on disk ${dn}`);
   const base = { event: 'plan', op: op.op, disk: dn, partition, part_id: p.id, changed: true, apply: false, target: tgt(d) };
+  if (d.style !== 'gpt' && (op.op === 'letter' || op.op === 'label')) return err(`disk ${dn} is an MBR disk: MBR disks are not supported (GPT only)`);
   if (op.op === 'letter') return P({ ...base, action: op.set ? 'set' : 'remove', letter: op.set ?? undefined, letters_before: p.volume?.letters ?? [], volume: p.volume?.path });
   if (op.op === 'label') return P({ ...base, old_label: p.volume?.label ?? '', label: op.label ?? '', fs: p.volume?.fs, volume: p.volume?.path });
   if (op.op === 'set_type') return P({ ...base, old_type: p.type_guid, type_guid: op.ty });
@@ -820,6 +821,7 @@ function smRun(kind, plan) {
 function checkPlanSync({ disk: dn, partition, opts = {} }) {
   const d = disk(dn), p = findPart(dn, partition);
   if (!d || !p) return `partition ${partition} not found`;
+  if (d.style !== 'gpt') return `disk ${dn} is an MBR disk: MBR disks are not supported (GPT only)`;
   const ntfs = p.volume?.fs === 'NTFS';
   const letter = p.volume?.letters?.[0];
   const checks = [];
@@ -1454,6 +1456,7 @@ export function invoke(cmd, a = {}) {
     case 'plan_check': return checkPlanMock(a);
     case 'run_check': {
       const plan = checkPlanSync(a);
+      if (typeof plan === 'string') return err(plan);
       const evs = [{ event: 'plan', ...plan, apply: !!a.opts?.repair }];
       if (a.opts?.surface) {
         const total = plan.length ?? 100 * GiB;

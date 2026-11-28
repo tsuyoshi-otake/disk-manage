@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="78 74 868 868">
+  <defs>
+    <linearGradient id="l1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#A6D0FF"/><stop offset="1" stop-color="#6AA8FF"/></linearGradient>
+    <linearGradient id="l2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#7DB6FF"/><stop offset="1" stop-color="#4C8FF8"/></linearGradient>
+    <linearGradient id="l3" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#5B9BFF"/><stop offset="1" stop-color="#3474EE"/></linearGradient>
+    <linearGradient id="l4" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3F83F5"/><stop offset="1" stop-color="#2459D2"/></linearGradient>
+    <linearGradient id="ls1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#2350BF"/><stop offset="1" stop-color="#1A3C98"/></linearGradient>
+    <linearGradient id="ls2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1B3E9E"/><stop offset="1" stop-color="#132C74"/></linearGradient>
+    <linearGradient id="lw" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1D3384"/><stop offset="1" stop-color="#0E1948"/></linearGradient>
+    <linearGradient id="r1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#9AF5FF"/><stop offset="1" stop-color="#52DCF4"/></linearGradient>
+    <linearGradient id="r2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#4FD8F2"/><stop offset="1" stop-color="#1DB4DA"/></linearGradient>
+    <linearGradient id="r3" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#25C0E2"/><stop offset="1" stop-color="#0C93BF"/></linearGradient>
+    <linearGradient id="r4" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#3ACDEC"/><stop offset="1" stop-color="#12A2CC"/></linearGradient>
+    <linearGradient id="rs1" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0D8DB6"/><stop offset="1" stop-color="#076A90"/></linearGradient>
+    <linearGradient id="rs2" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0A7AA2"/><stop offset="1" stop-color="#055676"/></linearGradient>
+    <linearGradient id="rs3" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#109CC3"/><stop offset="1" stop-color="#0A7BA3"/></linearGradient>
+    <linearGradient id="rs4" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#0B88B0"/><stop offset="1" stop-color="#066385"/></linearGradient>
+    <linearGradient id="hl" gradientUnits="userSpaceOnUse" x1="201" y1="-165" x2="-51" y2="113">
+      <stop offset="0" stop-color="#FFFFFF" stop-opacity="0"/><stop offset="0.3" stop-color="#FFFFFF" stop-opacity="0.95"/><stop offset="0.75" stop-color="#FFFFFF" stop-opacity="0.35"/><stop offset="1" stop-color="#FFFFFF" stop-opacity="0"/>
+    </linearGradient>
+  </defs>
+  <g transform="translate(512,512) scale(1.25) translate(-37,-47)" stroke-linejoin="round" stroke-width="5">
+    <!-- left half: the wall the cut leaves, its side, its top -->
+    <polygon points="126.3,-138.6 -126.3,138.6 -126.3,258.6 126.3,-18.6" fill="url(#lw)" stroke="url(#lw)"/>
+    <polygon points="-126.3,138.6 -304.9,57.4 -304.9,177.4" fill="url(#ls1)" stroke="url(#ls1)"/>
+    <polygon points="-126.3,138.6 -304.9,177.4 -126.3,258.6" fill="url(#ls2)" stroke="url(#ls2)"/>
+    <polygon points="0,0 -304.9,-57.4 -126.3,-138.6" fill="url(#l1)" stroke="url(#l1)"/>
+    <polygon points="0,0 -304.9,57.4 -304.9,-57.4" fill="url(#l2)" stroke="url(#l2)"/>
+    <polygon points="0,0 -126.3,-138.6 126.3,-138.6" fill="url(#l3)" stroke="url(#l3)"/>
+    <polygon points="0,0 -126.3,138.6 -304.9,57.4" fill="url(#l4)" stroke="url(#l4)"/>
+    <!-- right half, slid out and lifted -->
+    <polygon points="379.9,31.4 201.3,112.6 201.3,232.6" fill="url(#rs1)" stroke="url(#rs1)"/>
+    <polygon points="379.9,31.4 201.3,232.6 379.9,151.4" fill="url(#rs2)" stroke="url(#rs2)"/>
+    <polygon points="201.3,112.6 -51.3,112.6 -51.3,232.6" fill="url(#rs3)" stroke="url(#rs3)"/>
+    <polygon points="201.3,112.6 -51.3,232.6 201.3,232.6" fill="url(#rs4)" stroke="url(#rs4)"/>
+    <polygon points="75,-26 201.3,-164.6 379.9,-83.4" fill="url(#r1)" stroke="url(#r1)"/>
+    <polygon points="75,-26 379.9,-83.4 379.9,31.4" fill="url(#r2)" stroke="url(#r2)"/>
+    <polygon points="75,-26 379.9,31.4 201.3,112.6" fill="url(#r3)" stroke="url(#r3)"/>
+    <polygon points="75,-26 201.3,112.6 -51.3,112.6" fill="url(#r4)" stroke="url(#r4)"/>
+    <polygon points="75,-26 -51.3,112.6 201.3,-164.6" fill="url(#r1)" stroke="url(#r1)"/>
+    <!-- sheen along the cut -->
+    <polygon points="201.3,-164.6 -51.3,112.6 -39.5,123.4 213.1,-153.8" fill="url(#hl)" stroke="none"/>
+  </g>
+</svg>
