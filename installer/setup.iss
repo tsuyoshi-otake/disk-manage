@@ -112,6 +112,9 @@ Source: "{#GuiDir}\disk-manage-gui.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\partmove.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#PayloadDir}\ssdclone.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\README.en.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\docs\recovery.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\recovery.en.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\LICENSE-MIT"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE-APACHE"; DestDir: "{app}"; Flags: ignoreversion
 
