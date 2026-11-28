@@ -68,7 +68,9 @@ export function homeScreen(ctx) {
     wrap.append(callout('warn', 'warn', S.home.volErrTitle, S.home.volErrBody + ` (${st.volumesError})`));
   }
   if (!st.disks) {
-    wrap.append(h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.common.loading));
+    wrap.append(h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.common.loading),
+      // CSS fades it in only once the wait passes a few seconds
+      h('div', { class: 'loading-hint' }, S.home.slowHint));
     return wrap;
   }
   // the PreOS reservation banner sits with the other state callouts, above
@@ -239,7 +241,7 @@ function actionBar(ctx) {
     h('div', { class: 'act-sel' }, T('選択中: ', 'Selected: '), h('b', {}, T(`ディスク ${d.number} ${label}`, `Disk ${d.number} ${label}`))),
     h('div', { class: 'act-btns' },
       btn(S.home.actionAlloc, {
-        ic: 'resize', kind: 'primary', test: 'act-alloc',
+        ic: 'grow', kind: 'primary', test: 'act-alloc',
         disabled: !growable(d, p), title: growable(d, p) ? '' : T('後ろに縮小できる NTFS ボリュームがありません', 'No shrinkable NTFS volume after it'),
         onclick: () => { ctx.state.alloc = { disk: d.number, target: p.number, donor: null, size: null, plan: null, probe: null }; ctx.go('alloc/donor'); },
       }),

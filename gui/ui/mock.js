@@ -1232,7 +1232,11 @@ export function invoke(cmd, a = {}) {
         logs: 'C:\\ProgramData\\disk-manage\\logs',
         cli: { partmove: '(mock)', ssdclone: '(mock)' },
       });
-    case 'list_disks': return P(structuredClone(DISKS));
+    // `index.html?slow` stands in for a spun-down HDD waking up (a query, not a
+    // hash mod: the app starts with no hash, and that start draws the loading screen)
+    case 'list_disks': return new URLSearchParams(location.search).has('slow')
+      ? new Promise((r) => setTimeout(() => r(structuredClone(DISKS)), 6000))
+      : P(structuredClone(DISKS));
     case 'journal_status': return P(structuredClone(journalState));
     case 'plan_clone': return clonePlan(a);
     case 'plan_move': return movePlan(a);

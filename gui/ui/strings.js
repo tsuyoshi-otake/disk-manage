@@ -77,6 +77,7 @@ export const S = {
     noSystemDiskOp: T('起動中の Windows があるディスクでは実行できません', 'Not available on the disk of the running Windows'),
     noSystemPart: T('実行中の Windows があるパーティションです', 'This partition holds the running Windows'),
     noMbr: T('MBR ディスクのパーティションでは実行できません', 'Not available for partitions on an MBR disk'),
+    slowHint: T('ディスクの応答を待っています。スリープ中の HDD があると、回転し始めるまで数秒かかることがあります。', 'Waiting for the disks. A sleeping HDD can take a few seconds to spin up.'),
     noMoving: T('移動が中断した状態です。先に「中断した作業を再開」で完了させてください', 'A move was interrupted. Finish it first with "Resume interrupted work"'),
     noKindOp: T('この種類のパーティションでは実行できません (データ・回復パーティションが対象です)', 'Not available for this partition type (only data and recovery partitions)'),
     noVolOp: T('ボリュームのないパーティションでは実行できません', 'Not available for a partition without a volume'),
