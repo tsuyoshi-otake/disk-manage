@@ -859,11 +859,76 @@ pub async fn cancel_reboot() -> Result<(), String> {
     shutdown_exe(&["/a".to_string()], crate::lang::t("再起動の取り消し", "cancel the restart"))
 }
 
-/// Fetch + verify the signed release manifest (src/update.rs). Never installs.
+/// Fetch + verify the signed release manifest (src/update.rs). `auto`: the
+/// install can run here; `manual` says why not (`portable` / `updater`).
 #[tauri::command]
 pub async fn check_update() -> Result<Value, String> {
+    use crate::update::Manual;
     let c = tauri::async_runtime::spawn_blocking(crate::update::check).await.map_err(|e| e.to_string())??;
-    Ok(json!({ "current": c.current.to_string(), "latest": c.latest.to_string(), "newer": c.newer() }))
+    let manual = match c.manual {
+        None => Value::Null,
+        Some(Manual::Portable) => json!("portable"),
+        Some(Manual::Updater(_)) => json!("updater"),
+    };
+    Ok(json!({ "current": c.current.to_string(), "latest": c.latest.to_string(), "newer": c.newer(), "auto": c.auto(), "manual": manual }))
+}
+
+/// 「今すぐ更新」: refuse while anything a new build could disturb is in
+/// flight (update::busy), then download, verify and start setup; on success
+/// the GUI exits shortly after, so the frontend can say so first, and setup
+/// replaces it and starts the new one.
+#[tauri::command]
+pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
+    use crate::update::Busy;
+    let own_run = running(&state);
+    let journal = journal_path();
+    let (procs, journal, preos) = tauri::async_runtime::spawn_blocking(move || {
+        (
+            crate::update::win::processes(),
+            run_oneshot("partmove.exe", cli::journal_args(&journal)),
+            run_oneshot("partmove.exe", cli::preos_args("status")),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?;
+    let procs = procs?;
+    if let Some(b) = crate::update::busy(own_run, &procs, std::process::id(), &journal, &preos) {
+        return Err(match b {
+            Busy::Run => crate::lang::t("実行中の操作があるため更新できません。終わってから更新してください", "an operation is running: update after it finishes").into(),
+            Busy::Cli(n) => crate::tr!(
+                "{n} が実行中です (予約バックアップの可能性もあります)。終わってから更新してください",
+                "{n} is running (perhaps a scheduled backup): update after it finishes"
+            ),
+            Busy::OtherGui => crate::lang::t("ほかの disk-manage のウィンドウを閉じてから更新してください", "close the other disk-manage windows, then update").into(),
+            Busy::Journal => crate::lang::t(
+                "中断した作業があります。「中断した作業を再開」で終わらせてから更新してください",
+                "there is interrupted work: finish it from \"Resume\" first, then update",
+            )
+            .into(),
+            Busy::Preos(s) => crate::tr!(
+                "起動時実行 (PreOS) の予約が残っています ({s})。完了させるか取り消してから更新してください",
+                "a boot-time run (PreOS) is still reserved ({s}): let it finish or cancel it, then update"
+            ),
+            Busy::Unknown(e) => crate::tr!("実行中の作業を確認できないため更新しません: {e}", "cannot tell whether work is in flight, so no update: {e}"),
+        });
+    }
+    let v = tauri::async_runtime::spawn_blocking(crate::update::install).await.map_err(|e| e.to_string())??;
+    std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        app.exit(0);
+    });
+    Ok(json!({ "version": v.to_string() }))
+}
+
+/// The previous install's result, once (pending.txt is cleared): null, or
+/// `{ target, ok, log }`.
+#[tauri::command]
+pub async fn update_outcome() -> Result<Value, String> {
+    let o = tauri::async_runtime::spawn_blocking(crate::update::last_outcome).await.map_err(|e| e.to_string())?;
+    Ok(match o {
+        None => Value::Null,
+        Some(o) => json!({ "target": o.target.to_string(), "ok": o.ok, "log": o.log.map(|p| p.display().to_string()) }),
+    })
 }
 
 /// Open a version's release page. The URL is built from the parsed version,

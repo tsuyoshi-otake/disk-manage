@@ -1,20 +1,31 @@
-//! Update check, step 1: notify only. The scheme is Sakura Input's updater's
-//! (its verification/update-signing-v2.md) with disk-manage's names: every
-//! release carries `release-manifest-v2.txt` and its detached signature
-//! envelope `release-manifest-v2.sig`; the GUI fetches both from the newest
-//! release (`releases/latest/download/...`) and says when a newer version
-//! exists. Nothing is downloaded or run: the release page opens in the browser.
+//! Update check and install. The scheme is Sakura Input's updater's (its
+//! verification/update-signing-v2.md and docs/decisions/update-trust-state.md)
+//! with disk-manage's names: every release carries `release-manifest-v2.txt`
+//! and its detached signature envelope `release-manifest-v2.sig`; the GUI
+//! fetches both from the newest release (`releases/latest/download/...`) and
+//! says when a newer version exists.
 //!
 //! No manifest field is read before the envelope binds the exact bytes and
 //! every signature in it verifies against the keyring compiled into this build
 //! (update-signing/public-keys-v1.txt). The GUI runs elevated and scheduled
-//! backups run the installed exe as SYSTEM, so step 2 (install) will lean on
-//! this check; SHA256SUMS alone would not do, since whoever controls a release
-//! controls those too. Step 2 also brings the persisted highest-sequence state;
-//! for a notice the embedded floor and the expiry are enough (a replayed old
-//! manifest can only hide an update, which blocking the request does as well).
+//! backups run the installed exe as SYSTEM, so the install leans on this check;
+//! SHA256SUMS alone would not do, since whoever controls a release controls
+//! those too.
+//!
+//! Install (「今すぐ更新」) exists only in the copy setup.iss put in Program
+//! Files, because its staging folder `<app>\update\` inherits Program Files'
+//! ACL: standard users can neither plant nor swap a file there. The manifest is
+//! fetched and verified again and held against the persisted highest sequence
+//! (`trust-state.txt`: replay, equivocation, rollback); the installer is
+//! downloaded, then a read handle that shares neither write nor delete is held
+//! from the size + SHA-256 check through WinVerifyTrust (given that handle) to
+//! the setup process's creation. The signed `authenticode` must agree with
+//! WinVerifyTrust: `required` = a valid signature, `unsigned` = exactly
+//! TRUST_E_NOSIGNATURE. Setup runs /SILENT /RELAUNCH, the GUI exits, and
+//! setup.iss starts the new GUI when it is done.
 
 use sha2::{Digest, Sha256};
+use std::path::{Component, Path, PathBuf};
 
 pub const PRODUCT: &str = "disk-manage";
 pub const REPOSITORY: &str = "tsuyoshi-otake/disk-manage";
@@ -107,6 +118,130 @@ pub fn installer_url(v: Version) -> String {
 /// The path of an asset of the newest (non-pre-release) release.
 pub fn latest_path(name: &str) -> String {
     format!("/{REPOSITORY}/releases/latest/download/{name}")
+}
+
+/// The installer's path on github.com: `installer_url` without the origin.
+pub fn installer_path(v: Version) -> String {
+    format!("/{REPOSITORY}/releases/download/v{v}/{}", asset_name(v))
+}
+
+/// The staging folder inside the install dir, and what lives in it.
+pub const STAGING: &str = "update";
+pub const STATE_NAME: &str = "trust-state.txt";
+pub const PENDING_NAME: &str = "pending.txt";
+pub const LOG_NAME: &str = "install.log";
+const MAX_STATE: usize = 1024;
+
+/// The folder of an installed copy: the exe's own folder when it lies inside
+/// Program Files (setup.iss refuses any other install dir). Only there is the
+/// install offered: `<app>\update\` then inherits Program Files' ACL.
+pub fn installed_dir(exe: &Path, program_files: &Path) -> Option<PathBuf> {
+    let dir = exe.parent()?;
+    if dir.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir)) {
+        return None;
+    }
+    let pf = format!("{}\\", program_files.to_str()?.trim_end_matches('\\')).to_ascii_lowercase();
+    let d = format!("{}\\", dir.to_str()?.trim_end_matches('\\')).to_ascii_lowercase();
+    (d.len() > pf.len() && d.starts_with(&pf)).then(|| dir.to_path_buf())
+}
+
+/// Setup's command line: silent with a progress window (the GUI is about to
+/// close, so something must show), no message boxes, no reboot, a log next to
+/// the installer, and /RELAUNCH, which setup.iss answers by starting the GUI.
+pub fn setup_args(log: &Path) -> String {
+    format!("/SILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH /LOG=\"{}\"", log.display())
+}
+
+/// `pending.txt`: the version an install was started for, read back by the
+/// next GUI to say whether it took.
+pub fn pending_text(v: Version) -> String {
+    format!("version={v}\n")
+}
+
+pub fn parse_pending(bytes: &[u8]) -> Option<Version> {
+    match lines(bytes, 64).ok()?.as_slice() {
+        [("version", v)] => parse_version(v),
+        _ => None,
+    }
+}
+
+/// What the previous install attempt came to.
+#[derive(Debug, PartialEq, Eq)]
+pub struct Outcome {
+    pub target: Version,
+    pub ok: bool,
+    pub log: Option<PathBuf>,
+}
+
+/// Read and clear `pending.txt`, and delete any staged installer: it either
+/// ran or failed, and the next update downloads afresh.
+pub fn take_outcome(dir: &Path, current: Version) -> Option<Outcome> {
+    let pending = dir.join(PENDING_NAME);
+    let bytes = std::fs::read(&pending).ok()?;
+    let _ = std::fs::remove_file(&pending);
+    if let Ok(rd) = std::fs::read_dir(dir) {
+        for e in rd.flatten() {
+            let name = e.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with("disk-manage-v") && name.ends_with("-setup.exe") {
+                let _ = std::fs::remove_file(e.path());
+            }
+        }
+    }
+    let target = parse_pending(&bytes)?;
+    let log = dir.join(LOG_NAME);
+    let ok = current >= target;
+    Some(Outcome { target, ok, log: (!ok && log.exists()).then_some(log) })
+}
+
+/// Why an update must wait. Setup replaces partmove, ssdclone and the GUI:
+/// never under a running CLI (this GUI's, another window's, or a scheduled
+/// backup running as SYSTEM), an interrupted journal or a PreOS reservation
+/// (the new build would pick them up mid-way), or another GUI window (setup
+/// would close it, maybe mid-wizard).
+#[derive(Debug, PartialEq, Eq)]
+pub enum Busy {
+    Run,
+    Cli(String),
+    OtherGui,
+    Journal,
+    Preos(String),
+    Unknown(String),
+}
+
+pub fn busy(
+    own_run: bool,
+    procs: &[(u32, String)],
+    own_pid: u32,
+    journal: &Result<serde_json::Value, String>,
+    preos: &Result<serde_json::Value, String>,
+) -> Option<Busy> {
+    if own_run {
+        return Some(Busy::Run);
+    }
+    if let Some((_, n)) = procs.iter().find(|(_, n)| n.eq_ignore_ascii_case("partmove.exe") || n.eq_ignore_ascii_case("ssdclone.exe")) {
+        return Some(Busy::Cli(n.to_ascii_lowercase()));
+    }
+    if procs.iter().any(|(pid, n)| *pid != own_pid && n.eq_ignore_ascii_case("disk-manage-gui.exe")) {
+        return Some(Busy::OtherGui);
+    }
+    match journal {
+        Err(e) => return Some(Busy::Unknown(e.clone())),
+        Ok(v) => match v.get("exists").and_then(|e| e.as_bool()) {
+            Some(false) => {}
+            Some(true) => return Some(Busy::Journal),
+            None => return Some(Busy::Unknown("the journal status has no exists".into())),
+        },
+    }
+    match preos {
+        Err(e) => Some(Busy::Unknown(e.clone())),
+        Ok(v) => match v.get("status").and_then(|s| s.as_str()) {
+            // a finished run leaves `done` until the next reservation
+            Some("idle" | "done") => None,
+            Some(s) => Some(Busy::Preos(s.to_string())),
+            None => Some(Busy::Unknown("the PreOS status has no status".into())),
+        },
+    }
 }
 
 /// The final URL of a download must stay on GitHub.
@@ -422,38 +557,366 @@ pub fn verified_manifest(
     Ok(m)
 }
 
+/// The persisted anti-replay record (`<app>\update\trust-state.txt`): the
+/// highest sequence a verified manifest has shown this install, with its
+/// version and manifest hash.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TrustState {
+    pub trust_epoch: u64,
+    pub highest_sequence: u64,
+    pub highest_version: Version,
+    pub manifest_sha256: [u8; 32],
+}
+
+impl TrustState {
+    pub fn parse(bytes: &[u8]) -> Result<Self, String> {
+        let ls = lines(bytes, MAX_STATE)?;
+        let [("schema", "1"), ("trust_epoch", e), ("highest_sequence", s), ("highest_version", v), ("manifest_sha256", h)] = ls.as_slice() else {
+            return Err("not schema=1/trust_epoch/highest_sequence/highest_version/manifest_sha256".into());
+        };
+        let st = TrustState {
+            trust_epoch: positive(e).ok_or("bad trust_epoch")?,
+            highest_sequence: positive(s).ok_or("bad highest_sequence")?,
+            highest_version: parse_version(v).ok_or("bad highest_version")?,
+            manifest_sha256: hex_bytes::<32>(h).ok_or("bad manifest_sha256")?,
+        };
+        if st.text().as_bytes() != bytes {
+            return Err("not canonical".into());
+        }
+        Ok(st)
+    }
+
+    pub fn text(&self) -> String {
+        format!(
+            "schema=1\ntrust_epoch={}\nhighest_sequence={}\nhighest_version={}\nmanifest_sha256={}\n",
+            self.trust_epoch,
+            self.highest_sequence,
+            self.highest_version,
+            hex(&self.manifest_sha256)
+        )
+    }
+
+    /// A record from another epoch or below this build's floor says nothing
+    /// the floor does not: it counts as absent.
+    fn bounds(&self, floor: u64) -> bool {
+        self.trust_epoch == TRUST_EPOCH && self.highest_sequence >= floor
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Decision {
+    Current,
+    Available,
+}
+
+/// Sakura's authorize_manifest over a verified manifest. Never older than the
+/// running build. A stored record that cannot bound anything counts as absent,
+/// never as an error: it sits where anyone with admin rights can delete it,
+/// and a manual install raises the floor past it (Sakura #150: a stale record
+/// must not fail harder than a missing one). Otherwise: no sequence below the
+/// highest seen (replay), the same sequence only with the same version and
+/// manifest hash (equivocation), a higher one only with a higher version.
+/// Returns the record to persist when it moves.
+pub fn authorize(
+    current: Version,
+    floor: u64,
+    m: &Manifest,
+    manifest_sha256: [u8; 32],
+    previous: Option<&TrustState>,
+) -> Result<(Decision, Option<TrustState>), String> {
+    if m.version < current {
+        return Err(format!("rollback refused: release {} is older than this build {current}", m.version));
+    }
+    if m.release_sequence < floor {
+        return Err(format!("rollback refused: sequence {} is below this build's {floor}", m.release_sequence));
+    }
+    let decide = if m.version > current { Decision::Available } else { Decision::Current };
+    let next = TrustState { trust_epoch: m.trust_epoch, highest_sequence: m.release_sequence, highest_version: m.version, manifest_sha256 };
+    let Some(p) = previous.filter(|p| p.bounds(floor)) else {
+        return Ok((decide, Some(next)));
+    };
+    if m.trust_epoch != p.trust_epoch {
+        return Err("the manifest's trust epoch is not the recorded one".into());
+    }
+    if m.release_sequence < p.highest_sequence {
+        return Err(format!("replay refused: sequence {} is below the {} already seen", m.release_sequence, p.highest_sequence));
+    }
+    if m.release_sequence == p.highest_sequence {
+        if m.version != p.highest_version || manifest_sha256 != p.manifest_sha256 {
+            return Err(format!("equivocation refused: sequence {} now names another release", m.release_sequence));
+        }
+        return Ok((decide, None));
+    }
+    if m.version <= p.highest_version {
+        return Err(format!("refused: sequence {} rose but version {} is not above {}", m.release_sequence, m.version, p.highest_version));
+    }
+    Ok((decide, Some(next)))
+}
+
+/// What WinVerifyTrust said about the installer.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Signed {
+    Valid,
+    Absent,
+}
+
+pub const TRUST_E_NOSIGNATURE: i32 = 0x800B_0100_u32 as i32;
+
+/// 0 is a valid signature and exactly TRUST_E_NOSIGNATURE is none; anything
+/// else (an invalid, expired or revoked signature, a file WinVerifyTrust does
+/// not know how to read) is an error, never "unsigned".
+pub fn classify_trust(status: i32) -> Result<Signed, String> {
+    match status {
+        0 => Ok(Signed::Valid),
+        TRUST_E_NOSIGNATURE => Ok(Signed::Absent),
+        s => Err(format!("WinVerifyTrust refused the installer (0x{:08x})", s as u32)),
+    }
+}
+
+/// The signed policy and the file must agree, both ways: a valid signature
+/// on an `unsigned` release is as wrong as none on a `required` one.
+pub fn authenticode_ok(policy: Authenticode, got: Signed) -> bool {
+    matches!((policy, got), (Authenticode::Required, Signed::Valid) | (Authenticode::Unsigned, Signed::Absent))
+}
+
+/// Why a newer version must be installed by hand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Manual {
+    /// not the copy setup.iss installed (the zip, a build tree)
+    Portable,
+    /// the release asks for a newer updater than this GUI
+    Updater(Version),
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub struct Check {
     pub current: Version,
     pub latest: Version,
+    pub manual: Option<Manual>,
 }
 
 impl Check {
     pub fn newer(&self) -> bool {
         self.latest > self.current
     }
+
+    /// 「今すぐ更新」 is offered.
+    pub fn auto(&self) -> bool {
+        self.newer() && self.manual.is_none()
+    }
 }
 
-/// Fetch, verify and compare against the running build.
 #[cfg(windows)]
-pub fn check() -> Result<Check, String> {
-    let current = parse_version(env!("CARGO_PKG_VERSION")).ok_or("bad build version")?;
+fn build_version() -> Result<Version, String> {
+    parse_version(env!("CARGO_PKG_VERSION")).ok_or_else(|| "bad build version".into())
+}
+
+/// The newest manifest, verified, and the SHA-256 of its exact bytes.
+#[cfg(windows)]
+fn fetch(current: Version, floor: u64) -> Result<(Manifest, [u8; 32]), String> {
     let keys = parse_keyring(KEYRING)?;
-    let floor = parse_sequence(SEQUENCE)?;
     let ua = format!("disk-manage/{current}");
     let manifest = win::https_get(HOST, &latest_path(MANIFEST_NAME), &ua, MAX_MANIFEST)?;
     let envelope = win::https_get(HOST, &latest_path(SIG_NAME), &ua, MAX_SIG)?;
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_err(|_| "clock before 1970")?.as_secs();
     let m = verified_manifest(&manifest, &envelope, &Trust { keys: &keys, epoch: TRUST_EPOCH, floor }, now, win::verify_p256)?;
-    Ok(Check { current, latest: m.version })
+    Ok((m, sha256(&[&manifest])))
+}
+
+/// `authorize` against the record in `dir`, under its lock; the record is
+/// replaced (tmp + rename) when it moves. A record that does not parse is an
+/// error naming the file, since deleting it is the way out.
+#[cfg(windows)]
+fn authorize_stored(dir: &Path, current: Version, floor: u64, m: &Manifest, sha: [u8; 32]) -> Result<Decision, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let _lock = win::lock(&dir.join("trust-state.lock"), std::time::Duration::from_secs(2))?;
+    let path = dir.join(STATE_NAME);
+    let previous = match std::fs::read(&path) {
+        Ok(b) => Some(TrustState::parse(&b).map_err(|e| format!("{}: {e} (delete it to start over)", path.display()))?),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    };
+    let (d, next) = authorize(current, floor, m, sha, previous.as_ref())?;
+    if let Some(n) = next {
+        let tmp = dir.join(format!("{STATE_NAME}.tmp"));
+        let write = || -> std::io::Result<()> {
+            use std::io::Write;
+            let mut f = std::fs::File::create(&tmp)?;
+            f.write_all(n.text().as_bytes())?;
+            f.sync_all()?;
+            drop(f);
+            std::fs::rename(&tmp, &path)
+        };
+        write().map_err(|e| format!("{}: {e}", path.display()))?;
+    }
+    Ok(d)
+}
+
+/// Fetch, verify and compare against the running build. An installed copy
+/// also holds the manifest against its trust record; a portable one has only
+/// the floor and is told to update by hand.
+#[cfg(windows)]
+pub fn check() -> Result<Check, String> {
+    let current = build_version()?;
+    let floor = parse_sequence(SEQUENCE)?;
+    let (m, sha) = fetch(current, floor)?;
+    let manual = match win::installed_dir() {
+        None => Some(Manual::Portable),
+        Some(app) => {
+            authorize_stored(&app.join(STAGING), current, floor, &m, sha)?;
+            (m.minimum_updater_version > current).then_some(Manual::Updater(m.minimum_updater_version))
+        }
+    };
+    Ok(Check { current, latest: m.version, manual })
+}
+
+/// A downloaded, verified installer, held by its guard until `launch`.
+#[cfg(windows)]
+pub struct Staged {
+    guard: win::Guard,
+    dir: PathBuf,
+    path: PathBuf,
+    pub version: Version,
+    _apply: win::Lock,
+}
+
+/// Everything up to the launch: the single-flight lock, the manifest again,
+/// the trust record, the download, the size + hash through the guard, and
+/// WinVerifyTrust on the guard's handle against the signed policy. On any
+/// failure the staged file is deleted.
+#[cfg(windows)]
+pub fn stage(dir: &Path, current: Version, floor: u64) -> Result<Staged, String> {
+    std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let apply = win::lock(&dir.join("apply.lock"), std::time::Duration::ZERO).map_err(|_| "another update is already running".to_string())?;
+    let (m, sha) = fetch(current, floor)?;
+    if authorize_stored(dir, current, floor, &m, sha)? != Decision::Available {
+        return Err(format!("{current} is already the newest version"));
+    }
+    if m.minimum_updater_version > current {
+        return Err(format!("v{} needs updater {} or newer: install it from the release page", m.version, m.minimum_updater_version));
+    }
+    let path = dir.join(asset_name(m.version));
+    match std::fs::remove_file(&path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(format!("{}: {e}", path.display())),
+    }
+    let guard = download_verified(&path, &m, &format!("disk-manage/{current}"))?;
+    Ok(Staged { guard, dir: dir.to_path_buf(), path, version: m.version, _apply: apply })
+}
+
+/// Download the manifest's installer to `path` (created new) and check it:
+/// size + SHA-256 in memory, then again through the guard, then
+/// WinVerifyTrust on the guard's handle against the signed policy. The file
+/// is deleted on any failure.
+#[cfg(windows)]
+fn download_verified(path: &Path, m: &Manifest, ua: &str) -> Result<win::Guard, String> {
+    let staged = (|| -> Result<win::Guard, String> {
+        let body = win::https_get(HOST, &installer_path(m.version), ua, m.size as usize)?;
+        if body.len() as u64 != m.size || sha256(&[&body]) != m.sha256 {
+            return Err(format!("the downloaded installer is not the one the manifest names ({} bytes)", body.len()));
+        }
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            f.write_all(&body).and_then(|_| f.sync_all()).map_err(|e| format!("{}: {e}", path.display()))?;
+        }
+        // from here the bytes are checked through this handle, and nobody can
+        // write, rename or delete the file until setup's process exists
+        let mut guard = win::Guard::open(path)?;
+        guard.verify(m.size, m.sha256)?;
+        let signed = win::authenticode(path, &guard)?;
+        if !authenticode_ok(m.authenticode, signed) {
+            return Err(format!("the installer's Authenticode ({signed:?}) contradicts the signed policy ({:?})", m.authenticode));
+        }
+        guard.same_path()?;
+        Ok(guard)
+    })();
+    if staged.is_err() {
+        let _ = std::fs::remove_file(path);
+    }
+    staged
+}
+
+#[cfg(windows)]
+impl Staged {
+    /// Write pending.txt and start setup, the guard held until its process
+    /// exists. A setup that exits within the first moments (a refusal) is
+    /// reported here, while the GUI is still open.
+    pub fn launch(self) -> Result<Version, String> {
+        use std::os::windows::process::CommandExt;
+        let log = self.dir.join(LOG_NAME);
+        let pending = self.dir.join(PENDING_NAME);
+        std::fs::write(&pending, pending_text(self.version)).map_err(|e| format!("{}: {e}", pending.display()))?;
+        let child = self
+            .guard
+            .same_path()
+            .and_then(|_| {
+                std::process::Command::new(&self.path)
+                    .raw_arg(setup_args(&log))
+                    .current_dir(&self.dir)
+                    .spawn()
+                    .map_err(|e| format!("could not start {}: {e}", self.path.display()))
+            });
+        let mut child = match child {
+            Ok(c) => c,
+            Err(e) => {
+                drop(self.guard);
+                let _ = std::fs::remove_file(&pending);
+                let _ = std::fs::remove_file(&self.path);
+                return Err(e);
+            }
+        };
+        drop(self.guard);
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_millis(1500) {
+            match child.try_wait() {
+                Ok(Some(st)) if !st.success() => {
+                    let _ = std::fs::remove_file(&pending);
+                    return Err(format!("setup stopped at once (exit code {}); log: {}", st.code().unwrap_or(-1), log.display()));
+                }
+                Ok(Some(_)) => break,
+                Ok(None) => std::thread::sleep(std::time::Duration::from_millis(100)),
+                // setup exists and runs; only its early result is unknown
+                Err(_) => break,
+            }
+        }
+        Ok(self.version)
+    }
+}
+
+/// 「今すぐ更新」: stage and launch from the installed copy.
+#[cfg(windows)]
+pub fn install() -> Result<Version, String> {
+    let current = build_version()?;
+    let floor = parse_sequence(SEQUENCE)?;
+    let app = win::installed_dir().ok_or("this copy is not the installed one: install the update from the release page")?;
+    stage(&app.join(STAGING), current, floor)?.launch()
+}
+
+/// The previous install attempt's result, read once at startup.
+#[cfg(windows)]
+pub fn last_outcome() -> Option<Outcome> {
+    let current = build_version().ok()?;
+    take_outcome(&win::installed_dir()?.join(STAGING), current)
 }
 
 #[cfg(windows)]
 pub mod win {
+    use sha2::{Digest, Sha256};
     use std::ffi::c_void;
+    use std::fs::{File, OpenOptions};
+    use std::io::{Read, Seek, SeekFrom};
+    use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use std::path::{Path, PathBuf};
     use std::ptr::{null, null_mut};
+    use std::time::{Duration, Instant};
+    use windows_sys::Win32::Foundation::{CloseHandle, HANDLE, INVALID_HANDLE_VALUE};
     use windows_sys::Win32::Networking::WinHttp::*;
     use windows_sys::Win32::Security::Cryptography::*;
+    use windows_sys::Win32::Storage::FileSystem::{GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_SHARE_READ};
 
     fn wide(s: &str) -> Vec<u16> {
         s.encode_utf16().chain(std::iter::once(0)).collect()
@@ -572,6 +1035,155 @@ pub mod win {
             }
         }
     }
+
+    /// This exe's folder when it is the installed copy (under %ProgramW6432%,
+    /// the folder the CLIs' own installed-path checks use).
+    pub fn installed_dir() -> Option<PathBuf> {
+        let exe = std::env::current_exe().ok()?;
+        let pf = std::env::var_os("ProgramW6432").or_else(|| std::env::var_os("ProgramFiles"))?;
+        super::installed_dir(&exe, Path::new(&pf))
+    }
+
+    /// An exclusive (share-nothing) handle on a lock file, waited for up to
+    /// `wait`.
+    pub struct Lock(#[allow(dead_code)] File);
+
+    pub fn lock(path: &Path, wait: Duration) -> Result<Lock, String> {
+        const ERROR_SHARING_VIOLATION: i32 = 32;
+        let t0 = Instant::now();
+        loop {
+            match OpenOptions::new().read(true).write(true).create(true).truncate(false).share_mode(0).open(path) {
+                Ok(f) => return Ok(Lock(f)),
+                Err(e) if e.raw_os_error() == Some(ERROR_SHARING_VIOLATION) && t0.elapsed() < wait => std::thread::sleep(Duration::from_millis(50)),
+                Err(e) => return Err(format!("{}: {e}", path.display())),
+            }
+        }
+    }
+
+    fn identity(f: &File) -> Result<(u32, u64), String> {
+        let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+        if unsafe { GetFileInformationByHandle(f.as_raw_handle() as HANDLE, &mut info) } == 0 {
+            return Err(last("GetFileInformationByHandle"));
+        }
+        Ok((info.dwVolumeSerialNumber, (u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow)))
+    }
+
+    /// A read handle on the staged installer that shares read only: while it
+    /// lives nobody can write, rename or delete the file, yet WinVerifyTrust
+    /// and the image loader can still open it. Every check goes through it.
+    #[derive(Debug)]
+    pub struct Guard {
+        file: File,
+        id: (u32, u64),
+        path: PathBuf,
+    }
+
+    impl Guard {
+        pub fn open(path: &Path) -> Result<Self, String> {
+            let file = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+            let id = identity(&file)?;
+            Ok(Guard { file, id, path: path.to_path_buf() })
+        }
+
+        /// The path still names the very file this handle has open.
+        pub fn same_path(&self) -> Result<(), String> {
+            let again = OpenOptions::new().read(true).share_mode(FILE_SHARE_READ).open(&self.path).map_err(|e| format!("{}: {e}", self.path.display()))?;
+            if identity(&again)? != self.id || identity(&self.file)? != self.id {
+                return Err(format!("{} is no longer the file that was checked", self.path.display()));
+            }
+            Ok(())
+        }
+
+        /// Size and SHA-256 read back through this handle.
+        pub fn verify(&mut self, size: u64, sha: [u8; 32]) -> Result<(), String> {
+            self.same_path()?;
+            let len = self.file.metadata().map_err(|e| e.to_string())?.len();
+            if len != size {
+                return Err(format!("the staged installer is {len} bytes, not {size}"));
+            }
+            self.file.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
+            let mut h = Sha256::new();
+            let mut total = 0u64;
+            let mut buf = vec![0u8; 64 * 1024];
+            loop {
+                let n = self.file.read(&mut buf).map_err(|e| e.to_string())?;
+                if n == 0 {
+                    break;
+                }
+                total += n as u64;
+                if total > size {
+                    return Err("the staged installer grew".into());
+                }
+                h.update(&buf[..n]);
+            }
+            if total != size || <[u8; 32]>::from(h.finalize()) != sha {
+                return Err("the staged installer does not match the manifest's SHA-256".into());
+            }
+            self.same_path()
+        }
+
+        fn raw(&self) -> HANDLE {
+            self.file.as_raw_handle() as HANDLE
+        }
+    }
+
+    /// WinVerifyTrust (Authenticode, whole-chain revocation) on the guard's
+    /// own handle, the path given for the provider's sake.
+    pub fn authenticode(path: &Path, guard: &Guard) -> Result<super::Signed, String> {
+        use windows_sys::Win32::Security::WinTrust::*;
+        let wpath: Vec<u16> = path.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let mut fi = WINTRUST_FILE_INFO {
+            cbStruct: std::mem::size_of::<WINTRUST_FILE_INFO>() as u32,
+            pcwszFilePath: wpath.as_ptr(),
+            hFile: guard.raw(),
+            pgKnownSubject: null_mut(),
+        };
+        let mut data = WINTRUST_DATA {
+            cbStruct: std::mem::size_of::<WINTRUST_DATA>() as u32,
+            dwUIChoice: WTD_UI_NONE,
+            fdwRevocationChecks: WTD_REVOKE_WHOLECHAIN,
+            dwUnionChoice: WTD_CHOICE_FILE,
+            Anonymous: WINTRUST_DATA_0 { pFile: &mut fi },
+            dwStateAction: WTD_STATEACTION_VERIFY,
+            dwProvFlags: WTD_REVOCATION_CHECK_CHAIN_EXCLUDE_ROOT | WTD_DISABLE_MD2_MD4,
+            dwUIContext: WTD_UICONTEXT_INSTALL,
+            ..Default::default()
+        };
+        let mut action = WINTRUST_ACTION_GENERIC_VERIFY_V2;
+        let status = unsafe { WinVerifyTrust(null_mut(), &mut action, (&mut data as *mut WINTRUST_DATA).cast()) };
+        // every VERIFY is paired with a CLOSE on the same state, failures included
+        data.dwStateAction = WTD_STATEACTION_CLOSE;
+        let close = unsafe { WinVerifyTrust(null_mut(), &mut action, (&mut data as *mut WINTRUST_DATA).cast()) };
+        if close != 0 {
+            return Err(format!("WinVerifyTrust cleanup failed (0x{:08x})", close as u32));
+        }
+        super::classify_trust(status)
+    }
+
+    /// Every running process's id and exe name.
+    pub fn processes() -> Result<Vec<(u32, String)>, String> {
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::*;
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE {
+                return Err(last("CreateToolhelp32Snapshot"));
+            }
+            let mut e: PROCESSENTRY32W = std::mem::zeroed();
+            e.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            let mut out = Vec::new();
+            let mut ok = Process32FirstW(snap, &mut e);
+            while ok != 0 {
+                let n = e.szExeFile.iter().position(|&c| c == 0).unwrap_or(e.szExeFile.len());
+                out.push((e.th32ProcessID, String::from_utf16_lossy(&e.szExeFile[..n])));
+                ok = Process32NextW(snap, &mut e);
+            }
+            CloseHandle(snap);
+            if out.is_empty() {
+                return Err(last("Process32FirstW"));
+            }
+            Ok(out)
+        }
+    }
 }
 
 #[cfg(test)]
@@ -647,9 +1259,263 @@ minimum_updater_version=0.6.4\nexpires_unix=1900000000\n";
         }
         assert!(Version(0, 10, 0) > Version(0, 9, 9));
         assert!(Version(1, 0, 0) > Version(0, 99, 99));
-        assert!(Check { current: Version(0, 6, 3), latest: Version(0, 6, 4) }.newer());
-        assert!(!Check { current: Version(0, 6, 3), latest: Version(0, 6, 3) }.newer());
-        assert!(!Check { current: Version(0, 6, 3), latest: Version(0, 6, 2) }.newer());
+        let c = |cur, lat, manual| Check { current: cur, latest: lat, manual };
+        assert!(c(Version(0, 6, 3), Version(0, 6, 4), None).newer());
+        assert!(!c(Version(0, 6, 3), Version(0, 6, 3), None).newer());
+        assert!(!c(Version(0, 6, 3), Version(0, 6, 2), None).newer());
+        // the install is offered only for a newer version, in the installed copy
+        assert!(c(Version(0, 6, 3), Version(0, 6, 4), None).auto());
+        assert!(!c(Version(0, 6, 4), Version(0, 6, 4), None).auto());
+        assert!(!c(Version(0, 6, 3), Version(0, 6, 4), Some(Manual::Portable)).auto());
+        assert!(!c(Version(0, 6, 3), Version(0, 6, 4), Some(Manual::Updater(Version(0, 6, 4)))).auto());
+    }
+
+    #[test]
+    fn installer_path_is_the_url_on_github() {
+        let v = Version(0, 6, 5);
+        assert_eq!(format!("https://{HOST}{}", installer_path(v)), installer_url(v));
+    }
+
+    #[test]
+    fn installed_only_inside_program_files() {
+        let pf = Path::new(r"C:\Program Files");
+        let at = |exe: &str| installed_dir(Path::new(exe), pf);
+        assert_eq!(at(r"C:\Program Files\disk-manage\disk-manage-gui.exe"), Some(PathBuf::from(r"C:\Program Files\disk-manage")));
+        assert!(at(r"c:\program files\Disk-Manage\disk-manage-gui.exe").is_some(), "case-insensitive");
+        assert!(installed_dir(Path::new(r"C:\Program Files\dm\x.exe"), Path::new(r"C:\Program Files\")).is_some());
+        for bad in [
+            r"C:\Program Files\disk-manage-gui.exe",          // Program Files itself
+            r"C:\Program FilesX\disk-manage\disk-manage-gui.exe",
+            r"C:\Program Files (x86)\disk-manage\disk-manage-gui.exe",
+            r"C:\Users\me\Downloads\disk-manage-v0.6.5-windows-x64\disk-manage-gui.exe",
+            r"C:\Program Files\..\Users\me\disk-manage-gui.exe",
+            r"D:\Program Files\disk-manage\disk-manage-gui.exe",
+            "disk-manage-gui.exe",
+        ] {
+            assert_eq!(at(bad), None, "{bad}");
+        }
+    }
+
+    #[test]
+    fn setup_command_line_and_pending() {
+        assert_eq!(
+            setup_args(Path::new(r"C:\Program Files\disk-manage\update\install.log")),
+            r#"/SILENT /SUPPRESSMSGBOXES /NORESTART /RELAUNCH /LOG="C:\Program Files\disk-manage\update\install.log""#
+        );
+        assert_eq!(pending_text(Version(0, 6, 5)), "version=0.6.5\n");
+        assert_eq!(parse_pending(pending_text(Version(1, 2, 3)).as_bytes()), Some(Version(1, 2, 3)));
+        for bad in [&b"version=0.6\n"[..], b"version=0.6.5", b"version=0.6.5\r\n", b"x=0.6.5\n", b"version=0.6.5\nx=1\n", b""] {
+            assert_eq!(parse_pending(bad), None, "{bad:?}");
+        }
+    }
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("dm-update-test-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    #[test]
+    fn the_outcome_is_read_once() {
+        let d = temp_dir("outcome");
+        assert_eq!(take_outcome(&d, Version(0, 6, 5)), None, "nothing pending");
+        // the update took: the leftover installer goes, other files stay
+        std::fs::write(d.join(PENDING_NAME), pending_text(Version(0, 6, 5))).unwrap();
+        std::fs::write(d.join("disk-manage-v0.6.5-setup.exe"), b"x").unwrap();
+        std::fs::write(d.join(STATE_NAME), b"keep").unwrap();
+        std::fs::write(d.join(LOG_NAME), b"log").unwrap();
+        assert_eq!(take_outcome(&d, Version(0, 6, 5)), Some(Outcome { target: Version(0, 6, 5), ok: true, log: None }));
+        assert!(!d.join(PENDING_NAME).exists() && !d.join("disk-manage-v0.6.5-setup.exe").exists());
+        assert!(d.join(STATE_NAME).exists());
+        assert_eq!(take_outcome(&d, Version(0, 6, 5)), None, "only once");
+        // it did not: the log is pointed at
+        std::fs::write(d.join(PENDING_NAME), pending_text(Version(0, 6, 6))).unwrap();
+        assert_eq!(take_outcome(&d, Version(0, 6, 5)), Some(Outcome { target: Version(0, 6, 6), ok: false, log: Some(d.join(LOG_NAME)) }));
+        // a garbled marker is cleared and ignored
+        std::fs::write(d.join(PENDING_NAME), b"junk").unwrap();
+        assert_eq!(take_outcome(&d, Version(0, 6, 5)), None);
+        assert!(!d.join(PENDING_NAME).exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    fn manifest(seq: u64, v: Version) -> Manifest {
+        Manifest {
+            trust_epoch: 1,
+            release_sequence: seq,
+            version: v,
+            source_commit: "ab".repeat(20),
+            sha256: [7; 32],
+            size: 1,
+            authenticode: Authenticode::Unsigned,
+            minimum_updater_version: Version(0, 6, 4),
+            expires_unix: 2_000_000_000,
+        }
+    }
+
+    fn state(seq: u64, v: Version, sha: u8) -> TrustState {
+        TrustState { trust_epoch: 1, highest_sequence: seq, highest_version: v, manifest_sha256: [sha; 32] }
+    }
+
+    #[test]
+    fn trust_state_is_canonical() {
+        let s = state(3, Version(0, 6, 6), 0xab);
+        let text = s.text();
+        assert_eq!(text, format!("schema=1\ntrust_epoch=1\nhighest_sequence=3\nhighest_version=0.6.6\nmanifest_sha256={}\n", "ab".repeat(32)));
+        assert_eq!(TrustState::parse(text.as_bytes()), Ok(s));
+        let cases = [
+            text.replace('\n', "\r\n"),
+            text.trim_end().to_string(),
+            text.replace("schema=1", "schema=2"),
+            text.replace("highest_sequence=3", "highest_sequence=03"),
+            text.replace("highest_sequence=3", "highest_sequence=0"),
+            text.replace("highest_version=0.6.6", "highest_version=0.6"),
+            text.replace("trust_epoch=1\nhighest_sequence=3\n", "highest_sequence=3\ntrust_epoch=1\n"),
+            text.replace(&"ab".repeat(32), &"AB".repeat(32)),
+            format!("{text}x=1\n"),
+            format!("\u{feff}{text}"),
+        ];
+        for (i, c) in cases.iter().enumerate() {
+            assert!(TrustState::parse(c.as_bytes()).is_err(), "case {i}");
+        }
+    }
+
+    #[test]
+    fn authorize_keeps_sakuras_rules() {
+        let cur = Version(0, 6, 5);
+        let floor = 2;
+        let m3 = manifest(3, Version(0, 6, 6));
+        let (s3, sha3) = (state(3, Version(0, 6, 6), 3), [3; 32]);
+        // nothing recorded: decided and recorded
+        assert_eq!(authorize(cur, floor, &m3, sha3, None), Ok((Decision::Available, Some(s3.clone()))));
+        assert_eq!(authorize(cur, floor, &manifest(2, cur), [2; 32], None).unwrap().0, Decision::Current);
+        // the same release again: nothing to write
+        assert_eq!(authorize(cur, floor, &m3, sha3, Some(&s3)), Ok((Decision::Available, None)));
+        // equivocation: sequence 3 naming another version or other bytes
+        assert!(authorize(cur, floor, &manifest(3, Version(0, 6, 7)), sha3, Some(&s3)).unwrap_err().contains("equivocation"));
+        assert!(authorize(cur, floor, &m3, [9; 32], Some(&s3)).unwrap_err().contains("equivocation"));
+        // replay: a lower sequence than seen, though still newer than this build
+        let s4 = state(4, Version(0, 6, 7), 4);
+        assert!(authorize(cur, floor, &m3, sha3, Some(&s4)).unwrap_err().contains("replay"));
+        // forward: recorded; but a rise without a newer version is refused
+        assert_eq!(authorize(cur, floor, &manifest(4, Version(0, 6, 7)), [4; 32], Some(&s3)), Ok((Decision::Available, Some(s4.clone()))));
+        assert!(authorize(cur, floor, &manifest(4, Version(0, 6, 6)), [4; 32], Some(&s3)).is_err());
+        // never older than this build, never below its floor
+        assert!(authorize(cur, floor, &manifest(5, Version(0, 6, 4)), [5; 32], None).unwrap_err().contains("rollback"));
+        assert!(authorize(cur, floor, &manifest(1, Version(0, 6, 6)), [1; 32], None).unwrap_err().contains("rollback"));
+    }
+
+    #[test]
+    fn a_stale_record_never_fails_harder_than_a_missing_one() {
+        // Sakura #150: a record below the floor (a manual install raised it) or
+        // from another epoch is treated as absent, with the same result
+        let cur = Version(0, 6, 8);
+        let floor = 5;
+        let m = manifest(6, Version(0, 6, 9));
+        let missing = authorize(cur, floor, &m, [6; 32], None);
+        assert!(missing.is_ok());
+        let below = state(3, Version(0, 6, 6), 3);
+        assert_eq!(authorize(cur, floor, &m, [6; 32], Some(&below)), missing);
+        let mut epoch = state(6, Version(0, 6, 9), 9);
+        epoch.trust_epoch = 2;
+        assert_eq!(authorize(cur, floor, &m, [6; 32], Some(&epoch)), missing);
+        // and the current release, just installed by hand, is Current either way
+        let here = manifest(5, cur);
+        assert_eq!(authorize(cur, floor, &here, [5; 32], Some(&below)).unwrap().0, Decision::Current);
+        assert_eq!(authorize(cur, floor, &here, [5; 32], None).unwrap().0, Decision::Current);
+    }
+
+    #[test]
+    fn authenticode_must_match_the_signed_policy() {
+        assert_eq!(classify_trust(0), Ok(Signed::Valid));
+        assert_eq!(classify_trust(TRUST_E_NOSIGNATURE), Ok(Signed::Absent));
+        // TRUST_E_SUBJECT_FORM_UNKNOWN, TRUST_E_BAD_DIGEST, CERT_E_EXPIRED,
+        // CERT_E_REVOKED, TRUST_E_PROVIDER_UNKNOWN: errors, never "unsigned"
+        for s in [0x800B_0003_u32, 0x8009_6010, 0x800B_0101, 0x800B_010C, 0x800B_0001] {
+            assert!(classify_trust(s as i32).is_err(), "{s:#x}");
+        }
+        assert!(authenticode_ok(Authenticode::Required, Signed::Valid));
+        assert!(authenticode_ok(Authenticode::Unsigned, Signed::Absent));
+        assert!(!authenticode_ok(Authenticode::Required, Signed::Absent));
+        assert!(!authenticode_ok(Authenticode::Unsigned, Signed::Valid));
+    }
+
+    #[test]
+    fn busy_refuses_whatever_a_new_build_could_disturb() {
+        let me = 100;
+        let procs = |names: &[(u32, &str)]| names.iter().map(|(p, n)| (*p, n.to_string())).collect::<Vec<_>>();
+        let idle = procs(&[(4, "System"), (me, "disk-manage-gui.exe"), (7, "explorer.exe")]);
+        let no_journal: Result<serde_json::Value, String> = Ok(serde_json::json!({ "exists": false }));
+        let preos_idle: Result<serde_json::Value, String> = Ok(serde_json::json!({ "status": "idle" }));
+        assert_eq!(busy(false, &idle, me, &no_journal, &preos_idle), None);
+        assert_eq!(busy(false, &idle, me, &no_journal, &Ok(serde_json::json!({ "status": "done" }))), None);
+        assert_eq!(busy(true, &idle, me, &no_journal, &preos_idle), Some(Busy::Run));
+        let backup = procs(&[(me, "disk-manage-gui.exe"), (9, "PARTMOVE.EXE")]);
+        assert_eq!(busy(false, &backup, me, &no_journal, &preos_idle), Some(Busy::Cli("partmove.exe".into())));
+        assert_eq!(busy(false, &procs(&[(9, "ssdclone.exe")]), me, &no_journal, &preos_idle), Some(Busy::Cli("ssdclone.exe".into())));
+        let two = procs(&[(me, "disk-manage-gui.exe"), (101, "disk-manage-gui.exe")]);
+        assert_eq!(busy(false, &two, me, &no_journal, &preos_idle), Some(Busy::OtherGui));
+        assert_eq!(busy(false, &idle, me, &Ok(serde_json::json!({ "exists": true, "error": "bad" })), &preos_idle), Some(Busy::Journal));
+        for s in ["queued", "queued-disarmed", "interrupted", "failed", "failed-flying", "missing"] {
+            assert_eq!(busy(false, &idle, me, &no_journal, &Ok(serde_json::json!({ "status": s }))), Some(Busy::Preos(s.into())), "{s}");
+        }
+        // not knowing is a refusal
+        assert!(matches!(busy(false, &idle, me, &Err("timeout".into()), &preos_idle), Some(Busy::Unknown(_))));
+        assert!(matches!(busy(false, &idle, me, &no_journal, &Err("bcdedit".into())), Some(Busy::Unknown(_))));
+        assert!(matches!(busy(false, &idle, me, &Ok(serde_json::json!({})), &preos_idle), Some(Busy::Unknown(_))));
+        assert!(matches!(busy(false, &idle, me, &no_journal, &Ok(serde_json::json!({}))), Some(Busy::Unknown(_))));
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_guard_pins_the_checked_file() {
+        let d = temp_dir("guard");
+        let p = d.join("setup.exe");
+        let body = b"pretend installer bytes".to_vec();
+        std::fs::write(&p, &body).unwrap();
+        let sha = sha256(&[&body]);
+        let mut g = win::Guard::open(&p).unwrap();
+        g.verify(body.len() as u64, sha).unwrap();
+        assert!(g.verify(body.len() as u64 + 1, sha).is_err(), "size");
+        assert!(g.verify(body.len() as u64, [0; 32]).is_err(), "hash");
+        // while it is held: no write, no rename, no delete, but readers may open it
+        assert!(std::fs::OpenOptions::new().write(true).open(&p).is_err());
+        assert!(std::fs::rename(&p, d.join("other.exe")).is_err());
+        assert!(std::fs::remove_file(&p).is_err());
+        assert!(std::fs::rename(&d, d.with_extension("moved")).is_err(), "its folder cannot be renamed either");
+        assert_eq!(std::fs::read(&p).unwrap(), body);
+        g.same_path().unwrap();
+        drop(g);
+        // once released the file can go, and a guard on a vanished path fails
+        std::fs::rename(&p, d.join("old.exe")).unwrap();
+        assert!(win::Guard::open(&p).is_err());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn winverifytrust_reads_the_guarded_file() {
+        let d = temp_dir("trust");
+        // this test binary is unsigned: exactly TRUST_E_NOSIGNATURE
+        let exe = d.join("unsigned.exe");
+        std::fs::copy(std::env::current_exe().unwrap(), &exe).unwrap();
+        let g = win::Guard::open(&exe).unwrap();
+        assert_eq!(win::authenticode(&exe, &g), Ok(Signed::Absent));
+        drop(g);
+        // not a PE at all: an error, not "unsigned"
+        let txt = d.join("notes.txt");
+        std::fs::write(&txt, b"hello").unwrap();
+        let g = win::Guard::open(&txt).unwrap();
+        assert!(win::authenticode(&txt, &g).is_err());
+        drop(g);
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn the_process_list_sees_this_process() {
+        let me = std::process::id();
+        assert!(win::processes().unwrap().iter().any(|(pid, _)| *pid == me));
     }
 
     #[test]
@@ -889,7 +1755,65 @@ minimum_updater_version=0.6.4\nexpires_unix=1900000000\n";
     fn live_latest_manifest() {
         let c = check().unwrap();
         assert!(c.latest >= c.current, "{c:?}");
+        // a test binary is never the installed copy
+        assert_eq!(c.manual, Some(Manual::Portable));
         let e = win::https_get(HOST, &latest_path("no-such-asset.txt"), "disk-manage/test", 4096).unwrap_err();
         assert_eq!(e, "HTTP 404");
+    }
+
+    // The latest release's real installer through download_verified: the
+    // download, the guard's size + hash, WinVerifyTrust against the signed
+    // policy, and the guard holding the file. A folder with a space, like
+    // Program Files.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_download_latest_installer() {
+        let (m, _) = fetch(Version(0, 0, 1), 1).unwrap();
+        let d = temp_dir("live dl");
+        let p = d.join(asset_name(m.version));
+        let g = download_verified(&p, &m, "disk-manage/test").unwrap();
+        assert_eq!(std::fs::metadata(&p).unwrap().len(), m.size);
+        assert!(std::fs::rename(&p, d.join("x.exe")).is_err());
+        assert!(std::fs::remove_file(&p).is_err());
+        drop(g);
+        // the file exists now, so a second download refuses to overwrite it
+        assert!(download_verified(&p, &m, "disk-manage/test").is_err());
+        assert!(!p.exists(), "a failed download leaves nothing behind");
+        let mut bad = m;
+        bad.sha256[0] ^= 1;
+        assert!(download_verified(&p, &bad, "disk-manage/test").unwrap_err().contains("not the one"));
+        assert!(!p.exists());
+        std::fs::remove_dir_all(&d).unwrap();
+    }
+
+    // Runs the latest release's setup for real with setup_args (from an
+    // elevated shell): it reinstalls that release into Program Files.
+    // DM_LIVE_SETUP=1 to opt in.
+    #[cfg(windows)]
+    #[test]
+    #[ignore]
+    fn live_launch_latest_setup() {
+        if std::env::var_os("DM_LIVE_SETUP").is_none() {
+            return;
+        }
+        let (m, _) = fetch(Version(0, 0, 1), 1).unwrap();
+        let d = temp_dir("live setup");
+        let path = d.join(asset_name(m.version));
+        let guard = download_verified(&path, &m, "disk-manage/test").unwrap();
+        let staged = Staged { guard, dir: d.clone(), path: path.clone(), version: m.version, _apply: win::lock(&d.join("apply.lock"), std::time::Duration::ZERO).unwrap() };
+        assert_eq!(staged.launch().unwrap(), m.version);
+        assert_eq!(parse_pending(&std::fs::read(d.join(PENDING_NAME)).unwrap()), Some(m.version));
+        // wait for setup (setup.exe stays until setup.tmp is done) and read its log
+        let t0 = std::time::Instant::now();
+        while t0.elapsed() < std::time::Duration::from_secs(300) {
+            let running = win::processes().unwrap().iter().any(|(_, n)| n.eq_ignore_ascii_case(&asset_name(m.version)));
+            if !running {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(500));
+        }
+        let log = std::fs::read_to_string(d.join(LOG_NAME)).unwrap();
+        assert!(log.contains("Installation process succeeded"), "{log}");
     }
 }
