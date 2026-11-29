@@ -616,8 +616,12 @@ function paintHeader() {
   }
   const u = document.getElementById('tb-upd');
   if (u) {
-    u.textContent = upd.newer() ? T(`v${upd.state().result.latest} があります`, `v${upd.state().result.latest} available`) : '';
-    u.style.display = upd.newer() ? '' : 'none';
+    // a failed update outranks "newer available": the dialog explains it
+    const failed = upd.failedUpdate();
+    u.textContent = failed ? T('更新が完了しませんでした', 'Update did not finish')
+      : upd.newer() ? T(`v${upd.state().result.latest} があります`, `v${upd.state().result.latest} available`) : '';
+    u.classList.toggle('warn', !!failed);
+    u.style.display = failed || upd.newer() ? '' : 'none';
   }
 }
 
@@ -833,6 +837,7 @@ async function boot() {
   render();
   // after the first paint, never in its way; a failure only shows in the dialog
   upd.onChange(paintHeader);
+  upd.loadOutcome();
   if (upd.enabled()) upd.check();
 }
 

@@ -21,6 +21,8 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             backend::app_info,
             backend::check_update,
+            backend::install_update,
+            backend::update_outcome,
             backend::open_release,
             backend::list_disks,
             backend::journal_status,

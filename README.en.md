@@ -219,7 +219,7 @@ Both are built with the static CRT and need no extra runtime (the WebView2 runti
 with Windows 10/11). Start `disk-manage-gui.exe` for the GUI (it asks for administrator
 rights). Run the CLIs from a **terminal opened as administrator**.
 
-### Checking for a newer version (GUI, v0.6.4 and later)
+### Checking for and installing a newer version (GUI; checking since v0.6.4, updating since v0.6.5)
 
 Each time the GUI starts, it checks whether a newer version has been released.
 
@@ -229,12 +229,28 @@ Each time the GUI starts, it checks whether a newer version has been released.
   product, repository, release number and expiry, before comparing versions. A manifest that
   fails any of these is ignored.
 - When a newer version exists, "vX.Y.Z available" appears next to the version in the title
-  bar. Clicking it opens the version dialog, from which the release page opens in your browser.
-- Nothing is downloaded or installed automatically. Run the installer yourself (finish any
-  running or interrupted operation first).
-- The request goes through Windows' WinHTTP and follows the system proxy settings and
-  certificate store. It is a plain HTTPS request (User-Agent `disk-manage/<version>`). The CLIs
-  (partmove / ssdclone) make no network requests.
+  bar. Clicking it opens the version dialog.
+- **Update now** (only in a GUI installed with the installer) downloads and runs the installer,
+  and only when you press it; nothing updates by itself. It goes like this:
+  1. It refuses while an operation runs (including partmove / ssdclone started by another
+     window or a scheduled backup), work is interrupted, a boot-time run (PreOS) is reserved,
+     or another disk-manage window is open.
+  2. It reads the update manifest again and checks its signature. A release number lower than
+     one already seen, or the same number with different contents, is refused (the record is
+     `update\trust-state.txt` in the install folder).
+  3. It downloads the installer to `C:\Program Files\disk-manage\update\` and checks that its
+     size and SHA-256 match the manifest and that its Authenticode signature, or the lack of
+     one, matches what the manifest says (currently "unsigned"). From the check until it starts,
+     the file is held open so it cannot be changed or deleted.
+  4. It starts the installer with `/SILENT` (only a progress window shows) and the GUI closes.
+     When the installation is done, the new GUI opens by itself.
+  5. If it does not work out, the next time the GUI opens it says "Update did not finish" and
+     shows where the installer's log is (`update\install.log`). The old version keeps running.
+- A GUI that was not installed with the installer, such as the zip, cannot update itself: get
+  the new version from the release page. v0.6.4 has no updater, so install v0.6.5 by hand.
+- The requests go through Windows' WinHTTP and follow the system proxy settings and certificate
+  store. They are plain HTTPS requests (User-Agent `disk-manage/<version>`), and downloads stay
+  on github.com and its download hosts. The CLIs (partmove / ssdclone) make no network requests.
 - To stop checking, click the version in the title bar and turn off "Check for a newer version
   at startup".
 
@@ -2037,7 +2053,7 @@ src/
   main.rs                      the partmove CLI
   bin/ssdclone.rs              the ssdclone CLI
 gui/                           disk-manage-gui (Tauri v2. gui/ui/ is plain HTML/CSS/JS, calls the CLI with --json)
-  src/update.rs                the newer-version check (fetch the signed manifest, verify it with CNG, compare. Notify only)
+  src/update.rs                the newer-version check and update (fetch the signed manifest, verify it with CNG, compare, verify and start the installer)
   update-signing/              the update manifest's public keys (public-keys-v1.txt) and release number (release-sequence.txt), built into the GUI
 installer/                     the Inno Setup installer (setup.iss, wizard images). Built by scripts/build-installer.ps1
 examples/vss_probe.rs          for checking the VSS requester on the host

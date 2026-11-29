@@ -128,6 +128,12 @@ b, strong { font-weight: 600; }
 .tb-ver:hover { background: var(--surface-2); color: var(--ink-2); }
 .tb-upd { font-size: 11.5px; font-weight: 600; background: var(--accent-soft); color: var(--accent-ink); border: 0; border-radius: 999px; padding: 2px 9px; cursor: pointer; }
 .tb-upd:hover { background: var(--accent); color: #fff; }
+.tb-upd.warn { background: var(--warn-soft); color: var(--warn); }
+.tb-upd.warn:hover { background: var(--warn); color: #fff; }
+.upd-confirm { margin-top: 4px; }
+.dialog.upd-dialog { width: 600px; }
+.upd-dialog .dlg-b { flex-wrap: wrap; }
+.upd-dialog .dlg-b .btn { white-space: nowrap; }
 .upd-line { padding: 10px 0; justify-content: flex-start; }
 .upd-pref { display: flex; gap: 12px; align-items: flex-start; margin-top: 14px; cursor: pointer; }
 .upd-pref .sw { flex: none; margin-top: 2px; }

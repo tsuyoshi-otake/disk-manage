@@ -409,8 +409,8 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
 - `src/vss.rs`: the VSS requester (IVssBackupComponents through raw vtables, vssapi.dll via
   raw-dylib): one snapshot set for all volumes, writers involved. `examples/vss_probe.rs` drives
   it on the host.
-- `gui/src/update.rs`: the GUI's newer-version check (notify only; step 2, install, is not
-  built), Sakura Input's update-signing v2 scheme with disk-manage's names. It fetches
+- `gui/src/update.rs`: the GUI's newer-version check and 「今すぐ更新」 install, Sakura Input's
+  update-signing v2 scheme (and its updater's install rules) with disk-manage's names. It fetches
   `releases/latest/download/release-manifest-v2.txt` + `.sig` over WinHTTP (the final URL
   must stay on github.com / *.githubusercontent.com). The manifest is 17 canonical fields in
   a fixed order (identity, trust_epoch, release_sequence, version/tag, source_commit, the
@@ -423,7 +423,26 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
   window). Only after every signature verifies is a field read; then the epoch, key windows,
   the floor `gui/update-signing/release-sequence.txt` (this build's own sequence) and the
   expiry. Those two files are `-text` in .gitattributes: a CRLF checkout would break them.
-  The persisted highest-sequence state comes with step 2. The release-page URL is built
+  The install exists only in the copy under %ProgramW6432% (setup.iss refuses other install
+  dirs): `<app>\update\` inherits Program Files' ACL, so no standard user can plant or swap
+  a file there. A copy elsewhere (the zip) only notifies (`Manual::Portable`). In the installed
+  copy each verified manifest is also held against `<app>\update\trust-state.txt` (Sakura's
+  authorize_manifest: never older than the build, no sequence below the highest seen, the
+  same sequence only with the same version + manifest SHA-256, a higher one only with a higher
+  version). A record that is from another epoch or below the floor counts as absent, never as
+  an error (Sakura #150: a manual install raises the floor past it). `install_update` first
+  refuses while anything a new build could disturb is in flight (`update::busy`: this GUI's
+  run, any partmove/ssdclone process, another GUI window, the journal, a PreOS status other
+  than idle/done, or not being able to tell). `stage` then takes `apply.lock`, fetches and
+  authorizes again, and requires `minimum_updater_version` <= this build. It downloads the
+  canonical asset (exact size, SHA-256), writes it CREATE_NEW and opens `win::Guard`, a read
+  handle sharing read only, so the file cannot be written, renamed or deleted. Size and hash
+  are re-read through that handle, and WinVerifyTrust gets that same handle. `authenticode`
+  must agree both ways: `required` = 0, `unsigned` = exactly TRUST_E_NOSIGNATURE, anything
+  else refuses. `launch` writes `pending.txt` and starts setup `/SILENT /SUPPRESSMSGBOXES
+  /NORESTART /RELAUNCH /LOG=...` with the guard still held. The GUI exits; setup.iss's
+  RelaunchRequested [Run] entry starts the new GUI, and `update_outcome` (`take_outcome`) tells
+  the next GUI whether the version took (log path if not). The release-page URL is built
   from the parsed version, never read from the manifest, and opened via explorer.exe so the
   browser does not inherit the GUI's elevated token. `scripts/update-key.ps1` holds the
   active + standby keys (DPAPI-protected PKCS#8 in `%LOCALAPPDATA%\disk-manage-release\`,
@@ -556,11 +575,15 @@ partmove:
   whose header names the definition's GUIDs, and only after a new full has
   verified and published;
 
-GUI update check:
+GUI updater:
 - no manifest field is used before the envelope binds the exact bytes and every signature in it
   verifies against the compiled-in keyring; a manifest below the build's sequence floor or past
-  its expiry is refused; nothing is downloaded or run (notify only); the CLIs make no network
-  requests;
+  its expiry is refused; the CLIs make no network requests;
+- nothing installs unless the user presses 「今すぐ更新」 in the copy installed under Program
+  Files, and never while update::busy finds work in flight; the installer runs only after the
+  manifest passed the trust record, its size and SHA-256 matched through the guard handle, and
+  WinVerifyTrust on that handle agreed with the signed `authenticode`; the guard is held until
+  setup's process exists. Every refusal leaves no installer launched and the staged file deleted;
 
 both tools:
 - `--apply` shows the target's identity and needs its token typed (last 4 serial characters, or
@@ -656,8 +679,9 @@ Tee stdout into `testenv/` (gitignored).
 
 Installer (local): `winget install JRSoftware.InnoSetup` (6.6+), build both crates with `--release`, then
 `pwsh -File scripts\build-installer.ps1` -> `installer\out\disk-manage-vX.Y.Z-setup.exe`. `installer\setup.iss`
-restricts the install dir to Program Files (the elevated GUI runs the CLIs from its folder) and refuses
-to install/uninstall while partmove/ssdclone run.
+restricts the install dir to Program Files (the elevated GUI runs the CLIs from its folder), refuses
+to install/uninstall while partmove/ssdclone run, and under `/RELAUNCH` (the GUI's 「今すぐ更新」) starts
+the new GUI when done; uninstall removes `{app}\update`.
 
 There is no CI (GitHub Actions were retired, #59); both steps run locally.
 

@@ -1242,8 +1242,22 @@ export function invoke(cmd, a = {}) {
     case 'check_update': {
       const mods = (location.hash.split(':')[1] ?? '').split(',');
       if (mods.includes('update-fail')) return new Promise((_, rej) => setTimeout(() => rej('HTTP 404'), 400));
-      const latest = mods.includes('update') ? '9.9.9' : '0.2.0';
-      return new Promise((r) => setTimeout(() => r({ current: '0.2.0', latest, newer: latest !== '0.2.0' }), 400));
+      const newer = mods.some((m) => ['update', 'update-portable', 'update-updater', 'update-busy', 'update-failed'].includes(m));
+      const latest = newer ? '9.9.9' : '0.2.0';
+      // #home:update offers the install; update-portable / update-updater do not
+      const manual = mods.includes('update-portable') ? 'portable' : mods.includes('update-updater') ? 'updater' : null;
+      return new Promise((r) => setTimeout(() => r({ current: '0.2.0', latest, newer, auto: newer && !manual, manual }), 400));
+    }
+    case 'install_update': {
+      const mods = (location.hash.split(':')[1] ?? '').split(',');
+      if (mods.includes('update-busy')) return new Promise((_, rej) => setTimeout(() => rej('partmove.exe が実行中です (予約バックアップの可能性もあります)。終わってから更新してください'), 600));
+      return new Promise((r) => setTimeout(() => r({ version: '9.9.9' }), 1500));
+    }
+    case 'update_outcome': {
+      const mods = (location.hash.split(':')[1] ?? '').split(',');
+      if (mods.includes('updated')) return P({ target: '0.2.0', ok: true, log: null });
+      if (mods.includes('update-failed')) return P({ target: '9.9.9', ok: false, log: 'C:\\Program Files\\disk-manage\\update\\install.log' });
+      return P(null);
     }
     case 'open_release': return P(null);
     case 'plan_clone': return clonePlan(a);
