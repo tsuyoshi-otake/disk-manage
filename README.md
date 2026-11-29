@@ -198,6 +198,22 @@ confirmed: --yes
 どちらも静的 CRT で、追加のランタイムはいりません (WebView2 ランタイムは Windows 10/11 に標準で入っています)。
 GUI は `disk-manage-gui.exe` を起動します (管理者権限を要求します)。CLI は**管理者として開いたターミナル**から実行します。
 
+### 新しいバージョンの確認 (GUI、v0.6.4 以降)
+
+GUI は起動のたびに、新しいバージョンが出ていないかを確認します。
+
+- 読むのは[最新リリース](../../releases/latest)にある署名付きの更新情報 (`release-manifest-v2.txt` と
+  署名の `release-manifest-v2.sig`、合わせて 1 KB ほど) だけです。署名 (ECDSA P-256) を GUI に組み込まれた
+  公開鍵で確かめ、製品名・配布元・リリース番号・有効期限も確かめてから、バージョンを比べます。どれか一つでも
+  合わない更新情報は使いません。
+- 新しいバージョンがあると、タイトルバーのバージョン表示の横に「vX.Y.Z があります」と出ます。
+  クリックするとバージョン情報が開き、そこからリリースページをブラウザで開けます。
+- ダウンロードやインストールは自動では行いません。インストーラーは手で実行してください
+  (実行中の操作や中断した作業は先に終えてください)。
+- 通信には Windows の WinHTTP を使い、システムのプロキシ設定と証明書ストアに従います。送るのは
+  通常の HTTPS 要求 (User-Agent `disk-manage/<バージョン>`) だけです。CLI (partmove / ssdclone) は通信しません。
+- 確認をやめるには、バージョン表示をクリックして「起動時に新しいバージョンを確認する」をオフにします。
+
 ソースからビルドする場合 (Rust 1.85 以降、MSVC ツールチェーン):
 
 ```
@@ -1726,7 +1742,14 @@ CI (GitHub Actions) は廃止した (#59)。チェックとリリースは手元
   (SourceIntact / MountableIsWhole など) の違反が出ることを確認する。最後に結果の表を出す
 - `pwsh -File scripts\release.ps1 [-Publish -Notes <notes.md>]`: origin/main を一時フォルダの
   クリーンなワークツリーでビルドする。check.ps1、静的 CRT でのビルド、実行時 DLL の確認、zip、
-  インストーラー、SHA256SUMS.txt。`-Publish` でタグを打ち、GitHub のプレリリースを作る
+  インストーラー、SHA256SUMS.txt、更新確認用の署名付き `release-manifest-v2.txt` / `.sig`。`-Publish` で
+  リリース番号 (`gui/update-signing/release-sequence.txt`) が公開済みの最新より大きいことを確かめてから
+  タグを打ち、GitHub のリリースを下書きで作って、全ファイルが揃ってから Latest として公開する
+- `pwsh -File scripts\update-key.ps1 -New | -Show | -Export <file> | -Import <file>` (`-Standby` で予備鍵):
+  更新情報の署名鍵 (ECDSA P-256。署名に使う active と、失ったときのための standby)。秘密鍵は DPAPI で保護して
+  `%LOCALAPPDATA%\disk-manage-release\` に置き、リポジトリには入れない。公開鍵は
+  `gui/update-signing/public-keys-v1.txt` に置いて GUI に組み込む。両方の鍵について `-Export` で
+  パスワード付きのバックアップを取っておくこと
 
 VHDX / VMware のテストは管理者権限と仮想ディスクが要るので、check.ps1 には入れていない。
 
@@ -1775,6 +1798,8 @@ src/
   main.rs                      partmove CLI
   bin/ssdclone.rs              ssdclone CLI
 gui/                           disk-manage-gui (Tauri v2。gui/ui/ は素の HTML/CSS/JS、CLI を --json で呼ぶ)
+  src/update.rs                新しいバージョンの確認 (署名付きマニフェストの取得・CNG での署名検証・比較。通知のみ)
+  update-signing/              更新情報の公開鍵 (public-keys-v1.txt) とリリース番号 (release-sequence.txt)。GUI に組み込まれる
 installer/                     Inno Setup のインストーラー (setup.iss、ウィザード画像)。scripts/build-installer.ps1 でビルド
 examples/vss_probe.rs          VSS リクエスターのホスト確認用
 spec/                          TLA+ 仕様と TLC 設定

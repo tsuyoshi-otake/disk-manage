@@ -409,6 +409,26 @@ README.md (Japanese) is the user-facing doc: usage, safety design, verification 
 - `src/vss.rs`: the VSS requester (IVssBackupComponents through raw vtables, vssapi.dll via
   raw-dylib): one snapshot set for all volumes, writers involved. `examples/vss_probe.rs` drives
   it on the host.
+- `gui/src/update.rs`: the GUI's newer-version check (notify only; step 2, install, is not
+  built), Sakura Input's update-signing v2 scheme with disk-manage's names. It fetches
+  `releases/latest/download/release-manifest-v2.txt` + `.sig` over WinHTTP (the final URL
+  must stay on github.com / *.githubusercontent.com). The manifest is 17 canonical fields in
+  a fixed order (identity, trust_epoch, release_sequence, version/tag, source_commit, the
+  canonical setup asset name + URL, sha256, size, authenticode, minimum_updater_version,
+  expires_unix); the envelope binds its SHA-256 and holds 1-3 `id:r||s` records, ids
+  ascending. Each signature is ECDSA P-256 over SHA-256("disk-manage update manifest v2\0"
+  || "ecdsa-p256-sha256-p1363\0" || M), verified with CNG against the keyring
+  `gui/update-signing/public-keys-v1.txt` (include_bytes!; key id = SHA-256("disk-manage
+  update key v1\0" || X || Y); roles active/standby/retired/revoked, epoch, sequence
+  window). Only after every signature verifies is a field read; then the epoch, key windows,
+  the floor `gui/update-signing/release-sequence.txt` (this build's own sequence) and the
+  expiry. Those two files are `-text` in .gitattributes: a CRLF checkout would break them.
+  The persisted highest-sequence state comes with step 2. The release-page URL is built
+  from the parsed version, never read from the manifest, and opened via explorer.exe so the
+  browser does not inherit the GUI's elevated token. `scripts/update-key.ps1` holds the
+  active + standby keys (DPAPI-protected PKCS#8 in `%LOCALAPPDATA%\disk-manage-release\`,
+  never in the repo) and signs; it refuses a key, epoch or sequence the keyring does not
+  allow and re-verifies against the keyring's point before writing the envelope.
 - `src/main.rs` is the partmove CLI. `src/bin/ssdclone.rs` is the ssdclone CLI: it plans each
   partition, snapshots all NTFS volumes in one set (src/vss.rs), copies, and writes the GPT.
 - `spec/PartMove.tla` models engine.rs. `tests/pbt.rs` checks the same invariants (JournalSound,
@@ -536,6 +556,12 @@ partmove:
   whose header names the definition's GUIDs, and only after a new full has
   verified and published;
 
+GUI update check:
+- no manifest field is used before the envelope binds the exact bytes and every signature in it
+  verifies against the compiled-in keyring; a manifest below the build's sequence floor or past
+  its expiry is refused; nothing is downloaded or run (notify only); the CLIs make no network
+  requests;
+
 both tools:
 - `--apply` shows the target's identity and needs its token typed (last 4 serial characters, or
   the size) or `--yes`; a non-interactive run without `--yes` is refused. The gate runs before
@@ -640,16 +666,26 @@ Before merging: `pwsh -File scripts\check.ps1` — `cargo test --release`, `carg
 summary into the PR.
 
 Release: bump `version` in Cargo.toml, gui\Cargo.toml, gui\tauri.conf.json (and the two lockfiles)
-and merge to main, then `pwsh -File scripts\release.ps1 -Publish -Notes notes.md`. It builds
+and the number in gui\update-signing\release-sequence.txt (+1), and merge to main, then `pwsh -File scripts\release.ps1 -Publish -Notes notes.md`. It builds
 `origin/main` in a clean temp worktree: check.ps1, both crates with the static CRT
 (`RUSTFLAGS=-C target-feature=+crt-static`), rejects exes that import the VC++ runtime (the GUI may
 import the Universal CRT, which Windows 10/11 ship), zips `partmove.exe`, `ssdclone.exe`,
 `disk-manage-gui.exe`, README.md, README.en.md and docs/recovery*.md as
 `disk-manage-vX.Y.Z-windows-x64.zip` (folder inside named the same), builds the installer
 `disk-manage-vX.Y.Z-setup.exe`, writes `SHA256SUMS.txt` (zip, installer
-and the three exes), tags the commit (annotated, the notes as its message) and creates a GitHub
-**pre-release** `vX.Y.Z (実験版)`. Without `-Publish` it only builds. Keep releases pre-releases
-while there is no real-hardware track record.
+and the three exes) and the update manifest (`release-manifest-v2.txt` + `.sig`: the
+sequence from `gui/update-signing/release-sequence.txt`, expiry now + 180 days, signed with
+the active key and verified against the keyring). With `-Publish` it refuses unless the
+sequence is above the newest published manifest's, tags the commit (annotated, the notes as
+its message), creates the GitHub release `vX.Y.Z (実験版)` as a draft, checks every asset is
+up, then publishes it as **Latest** — a stable release, since the GUI reads
+`releases/latest` (Sakura Input's transport; the title still says 実験版 and the README keeps
+its v0.x warnings). Without `-Publish` it only builds. A release bump therefore touches
+release-sequence.txt too (+1, never reused, even for a withdrawn release). The signing keys
+live only on the release machine; back both up with `update-key.ps1 -Export [-Standby]`.
+Rotate by adding a key to the keyring (dual-sign while both are pinned), never by replacing
+one; a lost or compromised key means a new trust epoch in a GUI users install by hand.
+A release that goes 180 days without a successor leaves the GUI saying it cannot verify.
 
 ## Style
 

@@ -1,0 +1,16 @@
+schema=1
+key_count=2
+key.0.id=d5ad16b2ca96270a0f149922afda34b384b4f0ac79c079fa60f5f7a7fce5c807
+key.0.role=active
+key.0.x=abe9f541bb86950808250df70456e7d506ed6dd37377330102de65a8ee176320
+key.0.y=80200c3f85a719e43ad452c56dffbcb06b365b0f9f9f55d7f8b5fbb50f31bed2
+key.0.trust_epoch=1
+key.0.not_before_sequence=1
+key.0.not_after_sequence=18446744073709551615
+key.1.id=2f947822800708b124eb9168242e6c7633dc2fa827dd84d2971dffc87aae0e24
+key.1.role=standby
+key.1.x=31c5f36f94edc4f3941a3c3b072ba7f25c069ca5581844e21077cee14d8ef66c
+key.1.y=d86e1e59f14874c97b90c7f2ac369d7c06d8966361999be5396b03aa1faf8a63
+key.1.trust_epoch=1
+key.1.not_before_sequence=1
+key.1.not_after_sequence=18446744073709551615

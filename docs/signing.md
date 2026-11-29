@@ -77,7 +77,7 @@ gh workflow run release-sign.yml -f ref=main -f publish=true
 
 ## ローカルの `scripts/release.ps1` との関係
 
-`release.ps1` は署名なしのローカルビルド/プレリリース用として残る。
+`release.ps1` は署名なしのローカルビルド/リリース用として残る (更新確認用の署名付きマニフェストもこちらが作る)。
 `check.ps1` (TLA+ モデル検査など CI に載せていない重い検査) は引き続き
 リリース前にローカルで回すこと。署名付きで出す場合は CI 側だけを使い、
 両者の `SHA256SUMS.txt` が一致することはない (署名でバイナリが変わる)。

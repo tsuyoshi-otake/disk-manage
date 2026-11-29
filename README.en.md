@@ -219,6 +219,25 @@ Both are built with the static CRT and need no extra runtime (the WebView2 runti
 with Windows 10/11). Start `disk-manage-gui.exe` for the GUI (it asks for administrator
 rights). Run the CLIs from a **terminal opened as administrator**.
 
+### Checking for a newer version (GUI, v0.6.4 and later)
+
+Each time the GUI starts, it checks whether a newer version has been released.
+
+- All it reads is the signed update manifest on the [latest release](../../releases/latest)
+  (`release-manifest-v2.txt` and its signature `release-manifest-v2.sig`, about 1 KB together).
+  It checks the signature (ECDSA P-256) against the public keys built into the GUI, and the
+  product, repository, release number and expiry, before comparing versions. A manifest that
+  fails any of these is ignored.
+- When a newer version exists, "vX.Y.Z available" appears next to the version in the title
+  bar. Clicking it opens the version dialog, from which the release page opens in your browser.
+- Nothing is downloaded or installed automatically. Run the installer yourself (finish any
+  running or interrupted operation first).
+- The request goes through Windows' WinHTTP and follows the system proxy settings and
+  certificate store. It is a plain HTTPS request (User-Agent `disk-manage/<version>`). The CLIs
+  (partmove / ssdclone) make no network requests.
+- To stop checking, click the version in the title bar and turn off "Check for a newer version
+  at startup".
+
 To build from source (Rust 1.85 or later, MSVC toolchain):
 
 ```
@@ -1960,7 +1979,16 @@ CI (GitHub Actions) was dropped (#59). Checks and releases are one command each,
   violated. Prints a results table at the end
 - `pwsh -File scripts\release.ps1 [-Publish -Notes <notes.md>]`: builds origin/main in a clean worktree
   under a temporary folder. check.ps1, a static-CRT build, runtime-DLL checks, zip, the installer,
-  SHA256SUMS.txt. `-Publish` tags it and makes a GitHub prerelease
+  SHA256SUMS.txt, the signed `release-manifest-v2.txt` / `.sig` for the update check. `-Publish`
+  checks that the release number (`gui/update-signing/release-sequence.txt`) is above the newest
+  published one, tags it, creates the GitHub release as a draft and publishes it as Latest once
+  every file is up
+- `pwsh -File scripts\update-key.ps1 -New | -Show | -Export <file> | -Import <file>` (`-Standby` for
+  the standby key): the update manifest signing keys (ECDSA P-256: `active` signs, `standby` is
+  there in case it is lost). The private keys are DPAPI-protected under
+  `%LOCALAPPDATA%\disk-manage-release\` and never in the repository; the public keys are in
+  `gui/update-signing/public-keys-v1.txt`, built into the GUI. Keep a password-protected backup of
+  both made with `-Export`
 
 The VHDX / VMware tests need administrator rights and virtual disks, so they are not in check.ps1.
 
@@ -2009,6 +2037,8 @@ src/
   main.rs                      the partmove CLI
   bin/ssdclone.rs              the ssdclone CLI
 gui/                           disk-manage-gui (Tauri v2. gui/ui/ is plain HTML/CSS/JS, calls the CLI with --json)
+  src/update.rs                the newer-version check (fetch the signed manifest, verify it with CNG, compare. Notify only)
+  update-signing/              the update manifest's public keys (public-keys-v1.txt) and release number (release-sequence.txt), built into the GUI
 installer/                     the Inno Setup installer (setup.iss, wizard images). Built by scripts/build-installer.ps1
 examples/vss_probe.rs          for checking the VSS requester on the host
 spec/                          the TLA+ specs and TLC configurations
