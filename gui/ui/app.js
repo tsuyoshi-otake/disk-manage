@@ -3,6 +3,7 @@ import { S, T, EN } from './strings.js';
 import { icon, iconHtml, logo } from './icons.js';
 import { h, chip, btn, callout, segmentsOf } from './components.js';
 import * as guide from './guide.js';
+import * as upd from './update.js';
 import { invoke, listen, isMock } from './backend.js';
 import { homeScreen, resumeScreen, logsScreen } from './screens.js';
 import { cloneScreen, moveScreen, runScreen, doneScreen, placementIntervals, movable, moveSelectable } from './wizards.js';
@@ -564,7 +565,8 @@ function buildShell() {
     h('div', { class: 'tb-l' },
       logo(24),
       h('span', { class: 'tb-name' }, S.app.name),
-      h('span', { class: 'tb-ver', id: 'tb-ver' }, ''),
+      h('button', { class: 'tb-ver', id: 'tb-ver', title: T('バージョン情報', 'About disk-manage'), onclick: () => upd.openDialog(state.info?.version) }, ''),
+      h('button', { class: 'tb-upd', id: 'tb-upd', style: 'display:none', 'data-test': 'upd-pill', onclick: () => upd.openDialog(state.info?.version) }, ''),
       chip(S.app.admin, 'admin'),
       isMock ? chip('MOCK', 'mock') : null),
     h('div', { class: 'tb-r' },
@@ -611,6 +613,11 @@ function paintHeader() {
     const n = state.journal?.exists ? 1 : 0;
     b.textContent = n || '';
     b.style.display = n ? '' : 'none';
+  }
+  const u = document.getElementById('tb-upd');
+  if (u) {
+    u.textContent = upd.newer() ? T(`v${upd.state().result.latest} があります`, `v${upd.state().result.latest} available`) : '';
+    u.style.display = upd.newer() ? '' : 'none';
   }
 }
 
@@ -824,6 +831,9 @@ async function boot() {
   await refresh();
   paintHeader();
   render();
+  // after the first paint, never in its way; a failure only shows in the dialog
+  upd.onChange(paintHeader);
+  if (upd.enabled()) upd.check();
 }
 
 boot().catch((e) => {

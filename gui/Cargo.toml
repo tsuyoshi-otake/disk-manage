@@ -1,6 +1,6 @@
 [package]
 name = "disk-manage-gui"
-version = "0.6.3"
+version = "0.6.4"
 description = "GUI wrapper for the partmove and ssdclone CLIs"
 edition = "2021"
 rust-version = "1.85"
@@ -24,3 +24,8 @@ serde_json = "1"
 tauri = { version = "2.9", features = [] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+# the update check's manifest/keyring hashing (already in the tree via tauri)
+sha2 = "0.10"
+# the update check (src/update.rs): CNG for the manifest signature, WinHTTP for
+# the fetch (system proxy + certificate store); 0.61 is the one tauri already builds
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Networking_WinHttp", "Win32_Security_Cryptography"] }

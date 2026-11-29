@@ -1,7 +1,10 @@
 # Build a release from a commit in a clean worktree (what release.yml did before CI was
 # retired): check.ps1, static-CRT builds, the runtime-import checks, the zip, the Inno Setup
-# installer and SHA256SUMS.txt. With -Publish it then tags the commit (annotated, the notes as
-# the message) and creates the GitHub pre-release "vX.Y.Z (実験版)" with the three files.
+# installer, SHA256SUMS.txt and the signed update manifest release-manifest-v2.txt + .sig
+# (scripts\update-key.ps1). With -Publish it then checks the release sequence climbs above the
+# newest published manifest's, tags the commit (annotated, the notes as the message) and
+# publishes the GitHub release "vX.Y.Z (実験版)" with those files as Latest — the GUI's
+# update check reads releases/latest/download/release-manifest-v2.txt.
 #   pwsh -File scripts\release.ps1 [-Ref origin/main] [-Publish -Notes <notes.md>] [-SkipChecks]
 # Needs Inno Setup 6.6+ (winget install JRSoftware.InnoSetup) and, unless -SkipChecks, Java +
 # tla2tools.jar for spec\tlc.ps1. The worktree is left in place (git worktree remove <dir>).
@@ -73,10 +76,65 @@ try {
     $sums
     $files = "$wt\dist\$name.zip", "$wt\dist\$setup", "$wt\dist\SHA256SUMS.txt"
 
+    # release-manifest-v2.txt + .sig, the scheme of Sakura Input's updater (gui/src/update.rs):
+    # canonical fields in a fixed order, signed with the active update key over a
+    # domain-separated digest and verified against the keyring compiled into this GUI —
+    # before anything is tagged
+    $seqText = [IO.File]::ReadAllText("$wt\gui\update-signing\release-sequence.txt")
+    if ($seqText -cnotmatch '\A([1-9][0-9]*)\n\z') { throw 'gui\update-signing\release-sequence.txt is not one positive number + LF' }
+    $seq = [UInt64]$Matches[1]
+    # the first GUI that reads v2 manifests; never newer than the release itself
+    $minUpdater = '0.6.4'
+    if ([version]$minUpdater -gt [version]$v.Substring(1)) { throw "minimum updater $minUpdater is newer than $v" }
+    $auth = Get-AuthenticodeSignature -LiteralPath "dist\$setup"
+    $authenticode = switch ($auth.Status) {
+        'NotSigned' { 'unsigned' }
+        'Valid' { 'required' }
+        default { throw "$setup has Authenticode status $($auth.Status)" }
+    }
+    # a manifest nobody re-signs stops being believed after 180 days (Sakura's window)
+    $expires = [DateTimeOffset]::UtcNow.AddDays(180).ToUnixTimeSeconds()
+    $manifest = (@(
+            'schema=2', 'product=disk-manage', 'repository=tsuyoshi-otake/disk-manage', 'channel=stable',
+            'platform=windows-x86_64', 'trust_epoch=1', "release_sequence=$seq", "version=$($v.Substring(1))", "tag=$v",
+            "source_commit=$sha", "asset_name=$setup", "installer_url=https://github.com/tsuyoshi-otake/disk-manage/releases/download/$v/$setup",
+            "sha256=$((Get-FileHash -Algorithm SHA256 "dist\$setup").Hash.ToLowerInvariant())", "size=$((Get-Item "dist\$setup").Length)",
+            "authenticode=$authenticode", "minimum_updater_version=$minUpdater", "expires_unix=$expires"
+        ) -join "`n") + "`n"
+    [IO.File]::WriteAllText("$wt\dist\release-manifest-v2.txt", $manifest, [Text.Encoding]::ASCII)
+    $keyFile = Join-Path $env:LOCALAPPDATA 'disk-manage-release\update-signing-key.dpapi'
+    if ($Publish -or (Test-Path -LiteralPath $keyFile)) {
+        pwsh -NoProfile -File scripts\update-key.ps1 -Sign "$wt\dist\release-manifest-v2.txt" -Keyring "$wt\gui\update-signing\public-keys-v1.txt"
+        $files += "$wt\dist\release-manifest-v2.txt", "$wt\dist\release-manifest-v2.sig"
+    } else {
+        'no update signing key: release-manifest-v2.txt left unsigned (a -Publish run refuses this)'
+    }
+
     if ($Publish) {
+        # a sequence is never reused: it must climb above the newest published manifest's
+        $PSNativeCommandUseErrorActionPreference = $false
+        $latest = gh api repos/tsuyoshi-otake/disk-manage/releases/latest --jq .tag_name 2>&1
+        $rc = $LASTEXITCODE
+        $PSNativeCommandUseErrorActionPreference = $true
+        if ($rc -ne 0) {
+            if ("$latest" -notmatch 'HTTP 404') { throw "cannot read the latest release: $latest" }
+            'no stable release yet: no earlier sequence to climb above'
+        } else {
+            $pd = Join-Path $wt 'dist\previous'
+            gh release download $latest --repo tsuyoshi-otake/disk-manage --pattern release-manifest-v2.txt --dir $pd
+            $pm = [regex]::Match([IO.File]::ReadAllText("$pd\release-manifest-v2.txt"), '(?m)^release_sequence=([1-9][0-9]*)$')
+            if (-not $pm.Success) { throw "the manifest of $latest has no release_sequence" }
+            if ([UInt64]$pm.Groups[1].Value -ge $seq) { throw "release_sequence $seq is not above $latest's $($pm.Groups[1].Value): bump gui\update-signing\release-sequence.txt" }
+        }
         git -C $repo tag -a $v $sha --cleanup=verbatim -F $Notes
         git -C $repo push -q origin $v
-        gh release create $v @files --repo tsuyoshi-otake/disk-manage --verify-tag --prerelease --title "$v (実験版)" --notes-file $Notes
+        # a stable release, so releases/latest (what the GUI reads) points at it; created as a
+        # draft and published only once every asset is up, so the newest release is never
+        # seen without its manifest
+        gh release create $v @files --repo tsuyoshi-otake/disk-manage --verify-tag --draft --title "$v (実験版)" --notes-file $Notes
+        $up = @(gh release view $v --repo tsuyoshi-otake/disk-manage --json assets --jq '.assets[].name')
+        foreach ($f in $files) { if ((Split-Path -Leaf $f) -cnotin $up) { throw "the draft $v lacks $(Split-Path -Leaf $f)" } }
+        gh release edit $v --repo tsuyoshi-otake/disk-manage --draft=false --latest
     } else {
         ''
         'built (not published):'

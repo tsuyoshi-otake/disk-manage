@@ -859,6 +859,30 @@ pub async fn cancel_reboot() -> Result<(), String> {
     shutdown_exe(&["/a".to_string()], crate::lang::t("再起動の取り消し", "cancel the restart"))
 }
 
+/// Fetch + verify the signed release manifest (src/update.rs). Never installs.
+#[tauri::command]
+pub async fn check_update() -> Result<Value, String> {
+    let c = tauri::async_runtime::spawn_blocking(crate::update::check).await.map_err(|e| e.to_string())??;
+    Ok(json!({ "current": c.current.to_string(), "latest": c.latest.to_string(), "newer": c.newer() }))
+}
+
+/// Open a version's release page. The URL is built from the parsed version,
+/// and explorer.exe hands it to the signed-in user's shell, so the browser
+/// does not start with this process's elevated token.
+#[tauri::command]
+pub async fn open_release(version: String) -> Result<(), String> {
+    let v = crate::update::parse_version(&version).ok_or_else(|| format!("bad version {version:?}"))?;
+    let mut cmd = Command::new("explorer.exe");
+    cmd.arg(crate::update::release_url(v));
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(NO_WINDOW);
+    }
+    cmd.spawn().map_err(|e| crate::tr!("ブラウザを開けません: {e}", "could not open the browser: {e}"))?;
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn open_logs() -> Result<(), String> {
     let dir = logs_dir();

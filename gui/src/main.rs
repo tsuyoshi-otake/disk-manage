@@ -3,6 +3,7 @@
 mod backend;
 mod cli;
 mod lang;
+mod update;
 
 use backend::AppState;
 use tauri::{Emitter, Manager, WindowEvent};
@@ -19,6 +20,8 @@ fn main() {
         .manage(AppState::default())
         .invoke_handler(tauri::generate_handler![
             backend::app_info,
+            backend::check_update,
+            backend::open_release,
             backend::list_disks,
             backend::journal_status,
             backend::plan_clone,

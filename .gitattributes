@@ -1,0 +1,2 @@
+# compiled into the GUI with include_bytes! and verified byte for byte: never CRLF
+gui/update-signing/*.txt -text

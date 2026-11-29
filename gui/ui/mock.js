@@ -1238,6 +1238,14 @@ export function invoke(cmd, a = {}) {
       ? new Promise((r) => setTimeout(() => r(structuredClone(DISKS)), 6000))
       : P(structuredClone(DISKS));
     case 'journal_status': return P(structuredClone(journalState));
+    // `#home:update` a newer release, `#home:update-fail` an unreachable manifest
+    case 'check_update': {
+      const mods = (location.hash.split(':')[1] ?? '').split(',');
+      if (mods.includes('update-fail')) return new Promise((_, rej) => setTimeout(() => rej('HTTP 404'), 400));
+      const latest = mods.includes('update') ? '9.9.9' : '0.2.0';
+      return new Promise((r) => setTimeout(() => r({ current: '0.2.0', latest, newer: latest !== '0.2.0' }), 400));
+    }
+    case 'open_release': return P(null);
     case 'plan_clone': return clonePlan(a);
     case 'plan_move': return movePlan(a);
     case 'plan_alloc': return allocPlan(a);
