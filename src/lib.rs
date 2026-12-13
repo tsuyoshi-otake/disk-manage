@@ -79,6 +79,7 @@ pub mod confirm;
 pub mod runlog;
 /// cross-volume file moves (copy, verify, publish, delete) for split/merge (#17)
 pub mod fmove;
+pub mod stage;
 /// `split` / `merge` (#17): plans, the journal and the step runner
 pub mod splitmerge;
 pub mod recluster;

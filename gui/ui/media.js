@@ -179,11 +179,12 @@ function mediaPlan(ctx, st) {
   const foot = h('div', { class: 'wiz-foot' });
   const planKey = JSON.stringify(destArg(st)) + `:${st.overwrite ? 1 : 0}`;
 
-  const startRun = () => {
-    ctx.beginRun('media', `partmove media → ${st.plan?.target ?? ''}`);
-    ctx.go('media/run');
-    invoke('run_media', { dest: destArg(st), overwrite: st.overwrite }).catch((e) => ctx.runError(String(e)));
-  };
+  const startRun = () => ctx.startRun(
+    'media',
+    `partmove media → ${st.plan?.target ?? ''}`,
+    'media/run',
+    (runId) => invoke('run_media', { dest: destArg(st), overwrite: st.overwrite, runId }),
+  );
 
   const render = () => {
     if (st.planErr) {

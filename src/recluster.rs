@@ -190,6 +190,9 @@ pub struct Journal {
     pub disk: u32,
     pub disk_guid: Guid,
     pub stage: String,
+    /// Fresh per run; the marker in `stage` prevents adopting a foreign folder.
+    pub stage_id: Guid,
+    pub proof: crate::stage::Proof,
     pub moved: Tally,
     pub steps: Vec<Step>,
     pub done: usize,
@@ -249,6 +252,8 @@ impl Journal {
         let _ = writeln!(s, "disk={}", self.disk);
         let _ = writeln!(s, "disk_guid={}", self.disk_guid);
         let _ = writeln!(s, "stage={}", hex(&self.stage));
+        let _ = writeln!(s, "stage_id={}", self.stage_id);
+        let _ = writeln!(s, "proof={}:{}", self.proof.formatting, self.proof.digest);
         let _ = writeln!(s, "moved={}:{}", self.moved.files, self.moved.bytes);
         let _ = writeln!(s, "done={}", self.done);
         let _ = writeln!(s, "steps={}", self.steps.len());
@@ -259,7 +264,8 @@ impl Journal {
     }
 
     pub fn from_text(text: &str) -> Result<Journal, String> {
-        let (mut disk, mut disk_guid, mut stage, mut moved, mut done, mut nsteps) = (None, None, None, None, None, None);
+        let mut proof = None;
+        let (mut disk, mut disk_guid, mut stage, mut stage_id, mut moved, mut done, mut nsteps) = (None, None, None, None, None, None, None);
         let mut raw: Vec<(usize, String)> = Vec::new();
         for line in text.lines() {
             let Some((k, v)) = line.split_once('=') else { continue };
@@ -272,6 +278,8 @@ impl Journal {
                 "disk" => disk = Some(v.parse::<u32>().map_err(|_| "journal: bad disk")?),
                 "disk_guid" => disk_guid = Some(Guid::parse(v).ok_or("journal: bad disk_guid")?),
                 "stage" => stage = Some(unhex(v)?),
+                "proof" => proof = Some(crate::stage::Proof::parse(v)?),
+                "stage_id" => stage_id = Some(Guid::parse(v).ok_or("journal: bad stage_id")?),
                 "moved" => {
                     let Some((f, b)) = v.split_once(':') else { return Err("journal: bad moved".into()) };
                     moved = Some(Tally {
@@ -288,7 +296,7 @@ impl Journal {
                 }
             }
         }
-        let (Some(disk), Some(disk_guid), Some(stage), Some(moved), Some(done), Some(nsteps)) = (disk, disk_guid, stage, moved, done, nsteps) else {
+        let (Some(disk), Some(disk_guid), Some(stage), Some(stage_id), Some(moved), Some(done), Some(nsteps)) = (disk, disk_guid, stage, stage_id, moved, done, nsteps) else {
             return Err("journal: missing field".into());
         };
         if stage.is_empty() || nsteps == 0 || raw.len() != nsteps || done > nsteps {
@@ -299,7 +307,8 @@ impl Journal {
             return Err("journal: steps out of order".into());
         }
         let steps = raw.iter().map(|(_, v)| parse_step(v)).collect::<Result<Vec<_>, _>>()?;
-        Ok(Journal { disk, disk_guid, stage, moved, steps, done })
+        let proof = proof.ok_or("missing staging proof; resume legacy operations with the original version")?;
+        Ok(Journal { disk, disk_guid, stage, stage_id, proof, moved, steps, done })
     }
 }
 
@@ -313,6 +322,7 @@ pub trait Ops {
     /// The volume's root as `fs` paths take it.
     fn root(&self, part: &Guid) -> Result<String, String>;
     fn fs(&mut self) -> &mut dyn Fs;
+    fn is_raw(&self, part: &Guid) -> bool;
     /// The cluster size the volume's NTFS boot sector reports; an error is
     /// fine (a crash mid-format leaves a volume with no readable BPB).
     fn cluster_of(&self, part: &Guid) -> Result<u64, String>;
@@ -365,26 +375,36 @@ pub fn run<S: Store, O: Ops>(
         }
         let step = j.steps[j.done].clone();
         on_step(n as u32, &step);
-        run_step(ops, &mut j, &step, on_progress)?;
+        run_step(store, ops, &mut j, &step, on_progress)?;
         j.done += 1;
         // moved (from a Stage step) and done land in the same durable write
         store.save(&j)?;
     }
+    crate::stage::cleanup(ops.fs(), &j.stage, j.stage_id)?;
     store.remove()
 }
 
 fn tally_root(fs: &mut dyn Fs, root: &str) -> Result<Tally, String> {
-    Ok(fmove::tally(&fs.walk(root, &[])?))
+    Ok(fmove::tally(&fs.walk(root, &[STAGE_MARKER])?))
 }
 
-fn run_step<O: Ops>(ops: &mut O, j: &mut Journal, step: &Step, on_progress: &mut dyn FnMut(Tally, Tally)) -> Result<(), String> {
+use crate::stage::MARKER as STAGE_MARKER;
+
+#[cfg(test)]
+fn marker_path(stage: &str) -> String {
+    fmove::join(stage, STAGE_MARKER)
+}
+
+fn run_step<S: Store, O: Ops>(store: &mut S, ops: &mut O, j: &mut Journal, step: &Step, on_progress: &mut dyn FnMut(Tally, Tally)) -> Result<(), String> {
     match step {
         Step::Stage { part } => {
             let pr = ops.root(part)?;
             let total = fmove::tally(&ops.fs().walk(&pr, crate::splitmerge::ROOT_SKIP)?);
             let fs = ops.fs();
-            if !fs.exists(&j.stage)? {
-                fs.mkdir(&j.stage)?;
+            crate::stage::claim(fs, &j.stage, j.stage_id, &j.proof)?;
+            if j.proof.digest.is_empty() {
+                j.proof.digest = crate::stage::digest(fs, &pr, crate::splitmerge::ROOT_SKIP, Some(&j.stage))?;
+                store.save(j)?;
             }
             fmove::move_tree(fs, &pr, &j.stage, crate::splitmerge::ROOT_SKIP, false, &mut |t| on_progress(t, total))?;
             // what the stage folder holds now — the Format step re-verifies
@@ -393,6 +413,7 @@ fn run_step<O: Ops>(ops: &mut O, j: &mut Journal, step: &Step, on_progress: &mut
             Ok(())
         }
         Step::Format { part, cluster, label } => {
+            crate::stage::check(ops.fs(), &j.stage, j.stage_id)?;
             let staged = tally_root(ops.fs(), &j.stage).map_err(|e| format!("cannot read the stage folder ({e}); refusing to format"))?;
             if staged != j.moved {
                 return Err(format!(
@@ -400,18 +421,31 @@ fn run_step<O: Ops>(ops: &mut O, j: &mut Journal, step: &Step, on_progress: &mut
                     staged.files, staged.bytes, j.moved.files, j.moved.bytes
                 ));
             }
-            match ops.cluster_of(part) {
-                Ok(c) if c == *cluster => Ok(()), // an earlier run already formatted
+            let current = ops.cluster_of(part);
+            match &current {
+                Ok(c) if c == cluster && j.proof.formatting => Ok(()), // an earlier run already formatted
                 _ => {
-                    // the volume must hold nothing but ROOT_SKIP before it is
-                    // erased. A walk that fails means the fs is already gone
-                    // (an earlier crash mid-format): formatting is the recovery.
-                    let pr = ops.root(part)?;
-                    if let Ok(left) = ops.fs().walk(&pr, crate::splitmerge::ROOT_SKIP)
-                        && let Some(e) = left.first()
-                    {
-                        return Err(format!("refusing to format: {} is still on the volume", fmove::join(&pr, &e.rel)));
+                    if !j.proof.digest.is_empty() {
+                        crate::stage::verify(ops.fs(), &j.stage, true, &j.proof)?;
                     }
+                    // An interrupted format can leave a RAW volume. The
+                    // durable intent alone never excuses a failed listing on
+                    // a readable filesystem.
+                    let pr = ops.root(part)?;
+                    match ops.fs().walk(&pr, crate::splitmerge::ROOT_SKIP) {
+                        Ok(left) => {
+                            if let Some(e) = left.first() {
+                                return Err(format!("refusing to format: {} is still on the volume", fmove::join(&pr, &e.rel)));
+                            }
+                        }
+                        Err(_) if j.proof.formatting && current.is_err() && ops.is_raw(part) => {}
+                        Err(e) => return Err(format!("cannot read the source volume ({e}); refusing to format")),
+                    }
+                    if j.proof.digest.is_empty() {
+                        return Err("no staged content digest; refusing to format".into());
+                    }
+                    j.proof.formatting = true;
+                    store.save(j)?;
                     ops.format(part, *cluster, label)?;
                     match ops.cluster_of(part) {
                         Ok(c) if c == *cluster => Ok(()),
@@ -423,19 +457,11 @@ fn run_step<O: Ops>(ops: &mut O, j: &mut Journal, step: &Step, on_progress: &mut
         Step::Restore { part } => {
             let pr = ops.root(part)?;
             let fs = ops.fs();
-            if !fs.exists(&j.stage)? {
-                // the stage folder only goes once its contents verified on the
-                // volume: gone means an earlier run finished the move-back
-                let left = fs.walk(&pr, crate::splitmerge::ROOT_SKIP).unwrap_or_default();
-                return if !left.is_empty() || j.moved.files == 0 {
-                    Ok(())
-                } else {
-                    Err("the stage folder is gone and the volume is empty".into())
-                };
-            }
-            let total = fmove::tally(&fs.walk(&j.stage, &[])?);
-            fmove::move_tree(fs, &j.stage, &pr, &[], false, &mut |t| on_progress(t, total))?;
-            fs.remove(&j.stage)
+            crate::stage::check(fs, &j.stage, j.stage_id)
+                .map_err(|e| format!("restore incomplete: {e}"))?;
+            let total = fmove::tally(&fs.walk(&j.stage, &[STAGE_MARKER])?);
+            fmove::move_tree(fs, &j.stage, &pr, &[STAGE_MARKER], false, &mut |t| on_progress(t, total))?;
+            crate::stage::verify(fs, &pr, false, &j.proof)
         }
     }
 }
@@ -560,6 +586,7 @@ mod tests {
         fn fs(&mut self) -> &mut dyn Fs {
             &mut self.fs
         }
+        fn is_raw(&self, part: &Guid) -> bool { self.cluster.get(part) == Some(&None) }
         fn cluster_of(&self, part: &Guid) -> Result<u64, String> {
             self.cluster.get(part).and_then(|c| *c).ok_or_else(|| "no readable BPB".into())
         }
@@ -617,10 +644,17 @@ mod tests {
             disk: 1,
             disk_guid: g(9),
             stage: STAGE.into(),
+            stage_id: g(7),
+            proof: crate::stage::Proof::default(),
             moved: Tally::default(),
             steps: steps(g(1), 65536, "Data"),
             done: 0,
         }
+    }
+
+    fn own_stage(w: &mut World, j: &Journal) {
+        w.fs.nodes.insert(j.stage.clone(), Node::Dir);
+        w.fs.nodes.insert(marker_path(&j.stage), Node::File(j.stage_id.to_string().into_bytes()));
     }
 
     /// Every file is whole somewhere: on the volume, in the stage folder, or
@@ -697,7 +731,7 @@ mod tests {
         assert!(e.contains("cannot read the stage folder"), "{e}");
         assert_eq!(w.cluster[&g(1)], Some(4096), "the volume is untouched");
         // a stage folder that only half-filled refuses too
-        w.fs.nodes.insert(STAGE.into(), Node::Dir);
+        own_stage(&mut w, &j);
         let e = run(&mut Store::default(), &mut w, j.clone(), Crash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap_err();
         assert!(e.contains("not complete"), "{e}");
         assert_eq!(w.cluster[&g(1)], Some(4096));
@@ -705,10 +739,65 @@ mod tests {
         // volume only if the stage is genuinely empty... but P still holds
         // files, which the walk check refuses
         j.moved = Tally::default();
-        w.fs.nodes.insert(STAGE.into(), Node::Dir);
+        own_stage(&mut w, &j);
         let e = run(&mut Store::default(), &mut w, j, Crash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap_err();
         assert!(e.contains("still on the volume"), "{e}");
         assert_eq!(w.cluster[&g(1)], Some(4096));
+    }
+
+    #[test]
+    fn refuses_foreign_stage_and_never_formats_on_unreadable_source() {
+        let mut w = world();
+        let j = journal();
+        w.fs.nodes.insert(STAGE.into(), Node::Dir);
+        w.fs.nodes.insert(marker_path(STAGE), Node::File(b"someone-else".to_vec()));
+        let e = run(&mut Store::default(), &mut w, j.clone(), Crash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap_err();
+        assert!(e.contains("another run"), "{e}");
+        assert!(w.fs.nodes.contains_key(&format!("{}\\b.bin", root_of(&g(1)))));
+
+        let mut w = world();
+        let mut j = j;
+        j.done = 1;
+        own_stage(&mut w, &j);
+        w.fs.nodes.remove(&root_of(&g(1)));
+        let e = run(&mut Store::default(), &mut w, j, Crash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap_err();
+        assert!(e.contains("cannot read the source volume"), "{e}");
+        assert_eq!(w.cluster[&g(1)], Some(4096));
+    }
+
+    #[test]
+    fn missing_stage_needs_the_complete_restored_tally() {
+        let mut w = world();
+        let mut j = journal();
+        j.done = 2;
+        j.moved = Tally { files: 3, bytes: 9570 };
+        w.fs.nodes.retain(|k, _| !k.starts_with(&format!("{}\\", root_of(&g(1)))) || k.ends_with("b.bin"));
+        let e = run(&mut Store::default(), &mut w, j, Crash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap_err();
+        assert!(e.contains("incomplete"), "{e}");
+    }
+
+    #[test]
+    fn foreign_files_links_and_same_length_corruption_stay_detectable() {
+        for node in [Node::Link("other".into()), Node::File(vec![9; 4])] {
+            let mut w = world();
+            w.fs.nodes.insert(STAGE.into(), Node::Dir);
+            w.fs.nodes.insert(format!("{STAGE}\\b.bin.dm-partial"), node);
+            let before = w.fs.nodes.clone();
+            assert!(run(&mut Store::default(), &mut w, journal(), Crash::default(), &mut |_, _| {}, &mut |_, _| {}).is_err());
+            assert_eq!(w.fs.nodes, before);
+        }
+        for before in [2, 3] {
+            let mut w = world();
+            let mut st = Store::default();
+            assert!(run(&mut st, &mut w, journal(), Crash { step: Some(before) }, &mut |_, _| {}, &mut |_, _| {}).is_err());
+            let saved = Journal::from_text(&st.saved.as_ref().unwrap().to_text()).unwrap();
+            w.fs.nodes.insert(format!("{STAGE}\\b.bin"), Node::File(vec![0; 9000]));
+            assert!(run(&mut st, &mut w, saved, Crash::default(), &mut |_, _| {}, &mut |_, _| {}).is_err());
+            assert!(!st.removed && w.fs.nodes.contains_key(&marker_path(STAGE)));
+            if before == 2 {
+                assert_eq!(w.cluster[&g(1)], Some(4096));
+            }
+        }
     }
 
     #[test]

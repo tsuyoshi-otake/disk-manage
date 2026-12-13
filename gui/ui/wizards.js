@@ -283,10 +283,12 @@ export function askConfirm(ctx, diskObj, warnText, onOk) {
 }
 
 function startCloneRun(ctx, st) {
-  ctx.beginRun('clone', `ssdclone clone ${st.source} ${st.target}`);
-  ctx.go('clone/run');
-  invoke('run_clone', { source: st.source, target: st.target, opts: st.opts })
-    .catch((e) => ctx.runError(String(e)));
+  ctx.startRun(
+    'clone',
+    `ssdclone clone ${st.source} ${st.target}`,
+    'clone/run',
+    (runId) => invoke('run_clone', { source: st.source, target: st.target, opts: st.opts, expected: st.plan?.target, runId }),
+  );
 }
 
 // ============================ MOVE ========================================
@@ -515,11 +517,12 @@ function movePlan(ctx, st) {
         ? h('div', {}, callout('warn', 'boot', S.preos.planWhy), callout('safe', 'shield', S.move.planSafe2))
         : h('div', {}, callout('safe', 'shield', S.move.planSafe1), callout('safe', 'shield', S.move.planSafe2))),
   );
-  const startRun = () => {
-    ctx.beginRun('move', `partmove move ${st.disk} ${st.part} --to ${st.to}${st.preos ? ' --preos' : ''}`);
-    ctx.go('move/run');
-    invoke('run_move', { disk: st.disk, partition: st.part, to: st.to, allowSystem: moveAllowSystem(d), preos: !!st.preos }).catch((e) => ctx.runError(String(e)));
-  };
+  const startRun = () => ctx.startRun(
+    'move',
+    `partmove move ${st.disk} ${st.part} --to ${st.to}${st.preos ? ' --preos' : ''}`,
+    'move/run',
+    (runId) => invoke('run_move', { disk: st.disk, partition: st.part, to: st.to, allowSystem: moveAllowSystem(d), preos: !!st.preos, runId }),
+  );
   // dry-run the real CLI once per (disk, part, to, preos): refuses surface here, not at apply
   const planKey = `${st.disk}:${st.part}:${st.to}:${st.preos ? 'preos' : ''}`;
   if (st.planKey !== planKey) {

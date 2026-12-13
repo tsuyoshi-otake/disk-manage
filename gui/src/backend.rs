@@ -126,7 +126,8 @@ fn run_oneshot(exe: &str, args: Vec<String>) -> Result<Value, String> {
 
 /// Spawn a long run and forward every stdout JSON line as `run-event`.
 /// Ends with `run-exit` carrying the exit code and collected stderr.
-fn start_run(app: &AppHandle, state: &State<'_, AppState>, exe: &str, args: Vec<String>) -> Result<(), String> {
+fn start_run(app: &AppHandle, exe: &str, args: Vec<String>, run_id: u64) -> Result<(), String> {
+    let state = app.state::<AppState>();
     let mut guard = state.child.lock().unwrap();
     if guard.is_some() {
         return Err(crate::lang::t("ほかの操作を実行中です", "another operation is running").into());
@@ -161,19 +162,27 @@ fn start_run(app: &AppHandle, state: &State<'_, AppState>, exe: &str, args: Vec<
                     }
                     Line::Noise(_) => continue,
                 };
+                let payload = match payload {
+                    Value::Object(mut fields) => {
+                        fields.insert("run_id".into(), json!(run_id));
+                        Value::Object(fields)
+                    }
+                    other => json!({ "run_id": run_id, "event": "warning", "message": format!("unexpected run payload: {other}") }),
+                };
                 let _ = app.emit("run-event", payload);
             }
         }
         let stderr_text = rx.recv().unwrap_or_default();
         let code = shared.lock().unwrap().wait().ok().and_then(|s| s.code());
+        app.state::<AppState>().child.lock().unwrap().take();
         let _ = app.emit(
             "run-exit",
-            json!({"code": code, "stderr": stderr_text.trim()}),
+            json!({"run_id": run_id, "code": code, "stderr": stderr_text.trim()}),
         );
-        app.state::<AppState>().child.lock().unwrap().take();
     });
     Ok(())
 }
+
 
 #[tauri::command]
 pub async fn app_info() -> Result<Value, String> {
@@ -207,7 +216,7 @@ pub async fn journal_status() -> Result<Value, String> {
 
 #[tauri::command]
 pub async fn plan_clone(source: u32, target: u32, opts: CloneOpts) -> Result<Value, String> {
-    let args = cli::clone_args(source, target, &opts, false)?;
+    let args = cli::clone_args(source, target, &opts, false, None)?;
     tauri::async_runtime::spawn_blocking(move || run_oneshot("ssdclone.exe", args))
         .await
         .map_err(|e| e.to_string())?
@@ -270,15 +279,15 @@ pub async fn plan_alloc(disk: u32, from: u32, to: u32, size: u64, allow_system: 
 #[tauri::command]
 pub async fn run_alloc(
     app: AppHandle,
-    state: State<'_, AppState>,
     disk: u32,
     from: u32,
     to: u32,
     size: u64,
     allow_system: Option<bool>,
+    run_id: u64,
 ) -> Result<(), String> {
     let args = cli::alloc_args(disk, from, to, size, &journal_path(), true, allow_system.unwrap_or(false));
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 // split / merge share the move journal: without --journal the CLI would write it to the
@@ -294,14 +303,14 @@ pub async fn plan_split(disk: u32, partition: u32, opts: cli::SplitOpts, allow_s
 #[tauri::command]
 pub async fn run_split(
     app: AppHandle,
-    state: State<'_, AppState>,
     disk: u32,
     partition: u32,
     opts: cli::SplitOpts,
     allow_system: Option<bool>,
+    run_id: u64,
 ) -> Result<(), String> {
     let args = cli::split_args(disk, partition, &opts, &journal_path(), true, allow_system.unwrap_or(false))?;
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 #[tauri::command]
@@ -313,9 +322,9 @@ pub async fn plan_merge(disk: u32, a: u32, b: u32, allow_system: Option<bool>) -
 }
 
 #[tauri::command]
-pub async fn run_merge(app: AppHandle, state: State<'_, AppState>, disk: u32, a: u32, b: u32, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_merge(app: AppHandle, disk: u32, a: u32, b: u32, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::merge_args(disk, a, b, &journal_path(), true, allow_system.unwrap_or(false));
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 // ---------- backup / restore / image-info (#85) ----------
@@ -329,9 +338,9 @@ pub async fn plan_backup(disk: u32, partition: u32, opts: cli::BackupOpts, allow
 }
 
 #[tauri::command]
-pub async fn run_backup(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, opts: cli::BackupOpts, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_backup(app: AppHandle, disk: u32, partition: u32, opts: cli::BackupOpts, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::backup_args(disk, partition, &opts, true, allow_system.unwrap_or(false))?;
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// `image-info` is a read-only document, so it runs one-shot even with --verify.
@@ -348,16 +357,16 @@ pub async fn image_info(state: State<'_, AppState>, image: String, verify: Optio
 
 #[tauri::command]
 pub async fn plan_restore(image: String, disk: u32, opts: cli::RestoreOpts, allow_system: Option<bool>) -> Result<Value, String> {
-    let args = cli::restore_args(&image, disk, &opts, false, allow_system.unwrap_or(false))?;
+    let args = cli::restore_args(&image, disk, &opts, false, allow_system.unwrap_or(false), None)?;
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn run_restore(app: AppHandle, state: State<'_, AppState>, image: String, disk: u32, opts: cli::RestoreOpts, allow_system: Option<bool>) -> Result<(), String> {
-    let args = cli::restore_args(&image, disk, &opts, true, allow_system.unwrap_or(false))?;
-    start_run(&app, &state, "partmove.exe", args)
+pub async fn run_restore(app: AppHandle, image: String, disk: u32, opts: cli::RestoreOpts, allow_system: Option<bool>, expected: cli::ExpectedDisk, run_id: u64) -> Result<(), String> {
+    let args = cli::restore_args(&image, disk, &opts, true, allow_system.unwrap_or(false), Some(&expected))?;
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// `partmove schedule list --json` — a read-only document like `image_info`;
@@ -386,9 +395,9 @@ pub async fn plan_schedule_add(disk: u32, partition: u32, opts: cli::ScheduleOpt
 /// `schedule add --apply --yes` as the elevated GUI user: writes the definition
 /// + destination key under %ProgramData% and registers the Task Scheduler task.
 #[tauri::command]
-pub async fn run_schedule_add(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, opts: cli::ScheduleOpts) -> Result<(), String> {
+pub async fn run_schedule_add(app: AppHandle, disk: u32, partition: u32, opts: cli::ScheduleOpts, run_id: u64) -> Result<(), String> {
     let args = cli::schedule_add_args(disk, partition, &opts, true)?;
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// `schedule run` dry run: answers with the `schedule_decision` event (the
@@ -405,9 +414,9 @@ pub async fn plan_schedule_run(name: String) -> Result<Value, String> {
 /// but as the elevated GUI user, not SYSTEM; the CLI's trust chain applies
 /// unchanged. Streams the decision then ordinary backup progress + backup_done.
 #[tauri::command]
-pub async fn run_schedule_run(app: AppHandle, state: State<'_, AppState>, name: String) -> Result<(), String> {
+pub async fn run_schedule_run(app: AppHandle, name: String, run_id: u64) -> Result<(), String> {
     let args = cli::schedule_run_args(&name, true)?;
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// `schedule remove` dry run: answers with the `schedule_decision` event
@@ -422,9 +431,9 @@ pub async fn plan_schedule_remove(name: String) -> Result<Value, String> {
 }
 
 #[tauri::command]
-pub async fn run_schedule_remove(app: AppHandle, state: State<'_, AppState>, name: String) -> Result<(), String> {
+pub async fn run_schedule_remove(app: AppHandle, name: String, run_id: u64) -> Result<(), String> {
     let args = cli::schedule_remove_args(&name, true)?;
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// The root folders of a mounted volume, for the split wizard's folder list (read-only).
@@ -462,24 +471,25 @@ fn file_attrs(_: &std::fs::DirEntry) -> u32 {
 #[tauri::command]
 pub async fn run_clone(
     app: AppHandle,
-    state: State<'_, AppState>,
     source: u32,
     target: u32,
     opts: CloneOpts,
+    expected: cli::ExpectedDisk,
+    run_id: u64,
 ) -> Result<(), String> {
-    let args = cli::clone_args(source, target, &opts, true)?;
-    start_run(&app, &state, "ssdclone.exe", args)
+    let args = cli::clone_args(source, target, &opts, true, Some(&expected))?;
+    start_run(&app, "ssdclone.exe", args, run_id)
 }
 
 #[tauri::command]
 pub async fn run_move(
     app: AppHandle,
-    state: State<'_, AppState>,
     disk: u32,
     partition: u32,
     to: u64,
     allow_system: Option<bool>,
     preos: Option<bool>,
+    run_id: u64,
 ) -> Result<(), String> {
     let args = cli::move_args(
         disk,
@@ -490,7 +500,7 @@ pub async fn run_move(
         allow_system.unwrap_or(false),
         preos.unwrap_or(false),
     );
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 #[tauri::command]
@@ -502,9 +512,9 @@ pub async fn plan_create(disk: u32, opts: cli::CreateOpts, allow_system: Option<
 }
 
 #[tauri::command]
-pub async fn run_create(app: AppHandle, state: State<'_, AppState>, disk: u32, opts: cli::CreateOpts, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_create(app: AppHandle, disk: u32, opts: cli::CreateOpts, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::create_args(disk, &opts, true, allow_system.unwrap_or(false));
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 #[tauri::command]
@@ -516,9 +526,9 @@ pub async fn plan_delete(disk: u32, partition: u32, allow_system: Option<bool>) 
 }
 
 #[tauri::command]
-pub async fn run_delete(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_delete(app: AppHandle, disk: u32, partition: u32, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::delete_args(disk, partition, true, allow_system.unwrap_or(false));
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 #[tauri::command]
@@ -530,9 +540,9 @@ pub async fn plan_format(disk: u32, partition: u32, opts: cli::FormatOpts, allow
 }
 
 #[tauri::command]
-pub async fn run_format(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, opts: cli::FormatOpts, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_format(app: AppHandle, disk: u32, partition: u32, opts: cli::FormatOpts, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::format_args(disk, partition, &opts, &journal_path(), true, allow_system.unwrap_or(false));
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 #[tauri::command]
@@ -544,9 +554,9 @@ pub async fn plan_resize(disk: u32, partition: u32, size: Option<u64>, allow_sys
 }
 
 #[tauri::command]
-pub async fn run_resize(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, size: u64, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_resize(app: AppHandle, disk: u32, partition: u32, size: u64, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::resize_args(disk, partition, Some(size), &journal_path(), true, allow_system.unwrap_or(false));
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 #[tauri::command]
@@ -558,9 +568,9 @@ pub async fn plan_copy(src_disk: u32, partition: u32, dst_disk: u32, opts: cli::
 }
 
 #[tauri::command]
-pub async fn run_copy(app: AppHandle, state: State<'_, AppState>, src_disk: u32, partition: u32, dst_disk: u32, opts: cli::CopyOpts, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_copy(app: AppHandle, src_disk: u32, partition: u32, dst_disk: u32, opts: cli::CopyOpts, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::copy_args(src_disk, partition, dst_disk, &opts, &journal_path(), true, allow_system.unwrap_or(false));
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// `allow_system` is what lets the system disk's MBR -> GPT conversion through
@@ -575,9 +585,9 @@ pub async fn plan_convert(disk: u32, to: String, allow_system: Option<bool>) -> 
 }
 
 #[tauri::command]
-pub async fn run_convert(app: AppHandle, state: State<'_, AppState>, disk: u32, to: String, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_convert(app: AppHandle, disk: u32, to: String, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::convert_args(disk, &to, true, allow_system.unwrap_or(false));
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// `partmove check` dry run — only meaningful for `--repair`: a plain check or
@@ -599,9 +609,9 @@ pub async fn plan_check(disk: u32, partition: u32, opts: cli::CheckOpts, allow_s
 /// crash — the frontend keys the result screen off the `check`/`surface`
 /// event, not the code.
 #[tauri::command]
-pub async fn run_check(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, opts: cli::CheckOpts, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_check(app: AppHandle, disk: u32, partition: u32, opts: cli::CheckOpts, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::check_args(disk, partition, &opts, &journal_path(), opts.repair, allow_system.unwrap_or(false));
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// `partmove fsconvert` dry run (FAT -> NTFS in place, or NTFS -> FAT32 via
@@ -615,9 +625,9 @@ pub async fn plan_fsconvert(disk: u32, partition: u32, opts: cli::FsconvertOpts,
 }
 
 #[tauri::command]
-pub async fn run_fsconvert(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, opts: cli::FsconvertOpts, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_fsconvert(app: AppHandle, disk: u32, partition: u32, opts: cli::FsconvertOpts, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::fsconvert_args(disk, partition, &opts, &journal_path(), true, allow_system.unwrap_or(false))?;
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// `partmove recluster` dry run — the plan reports cluster_from/to, the staged
@@ -631,37 +641,41 @@ pub async fn plan_recluster(disk: u32, partition: u32, cluster: u64, stage: Stri
 }
 
 #[tauri::command]
-pub async fn run_recluster(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: u32, cluster: u64, stage: String, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_recluster(app: AppHandle, disk: u32, partition: u32, cluster: u64, stage: String, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::recluster_args(disk, partition, cluster, &stage, &journal_path(), true, allow_system.unwrap_or(false))?;
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 #[tauri::command]
 pub async fn plan_wipe(disk: u32, partition: Option<u32>, opts: cli::WipeOpts, allow_system: Option<bool>) -> Result<Value, String> {
-    let args = cli::wipe_args(disk, partition, &opts, &journal_path(), false, allow_system.unwrap_or(false));
+    let args = cli::wipe_args(disk, partition, &opts, false, allow_system.unwrap_or(false), None)?;
     tauri::async_runtime::spawn_blocking(move || run_oneshot("partmove.exe", args))
         .await
         .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn run_wipe(app: AppHandle, state: State<'_, AppState>, disk: u32, partition: Option<u32>, opts: cli::WipeOpts, allow_system: Option<bool>) -> Result<(), String> {
-    let args = cli::wipe_args(disk, partition, &opts, &journal_path(), true, allow_system.unwrap_or(false));
-    start_run(&app, &state, "partmove.exe", args)
+pub async fn run_wipe(app: AppHandle, disk: u32, partition: Option<u32>, opts: cli::WipeOpts, allow_system: Option<bool>, expected: cli::ExpectedDisk, run_id: u64) -> Result<(), String> {
+    let journal = journal_path();
+    if journal.try_exists().map_err(|e| e.to_string())? {
+        return Err(crate::tr!("未完了の操作があるため消去できません: {}", "cannot wipe while an earlier operation is unfinished: {}", journal.display()));
+    }
+    let args = cli::wipe_args(disk, partition, &opts, true, allow_system.unwrap_or(false), Some(&expected))?;
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// `partmove recover` scan: read-only but streamed so its progress shows.
 #[tauri::command]
-pub async fn scan_recover(app: AppHandle, state: State<'_, AppState>, disk: u32, deep: bool, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn scan_recover(app: AppHandle, disk: u32, deep: bool, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::recover_args(disk, deep, None, &journal_path(), false, allow_system.unwrap_or(false))?;
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// Apply a reviewed restore (`--pick n --apply`).
 #[tauri::command]
-pub async fn run_recover(app: AppHandle, state: State<'_, AppState>, disk: u32, deep: bool, pick: u64, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn run_recover(app: AppHandle, disk: u32, deep: bool, pick: u64, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::recover_args(disk, deep, Some(pick), &journal_path(), true, allow_system.unwrap_or(false))?;
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// Dry-run of a picked restore candidate (the `plan` the apply would write).
@@ -707,9 +721,9 @@ pub async fn run_prop(state: State<'_, AppState>, disk: u32, partition: u32, op:
 }
 
 #[tauri::command]
-pub async fn resume_move(app: AppHandle, state: State<'_, AppState>, allow_system: Option<bool>) -> Result<(), String> {
+pub async fn resume_move(app: AppHandle, allow_system: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::resume_args(&journal_path(), true, allow_system.unwrap_or(false));
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 /// `partmove media …` dry run. A refused destination still returns its plan
@@ -724,9 +738,9 @@ pub async fn plan_media(dest: cli::MediaDest, overwrite: Option<bool>) -> Result
 }
 
 #[tauri::command]
-pub async fn run_media(app: AppHandle, state: State<'_, AppState>, dest: cli::MediaDest, overwrite: Option<bool>) -> Result<(), String> {
+pub async fn run_media(app: AppHandle, dest: cli::MediaDest, overwrite: Option<bool>, run_id: u64) -> Result<(), String> {
     let args = cli::media_args(&dest, overwrite.unwrap_or(false), true)?;
-    start_run(&app, &state, "partmove.exe", args)
+    start_run(&app, "partmove.exe", args, run_id)
 }
 
 #[tauri::command]
@@ -870,17 +884,11 @@ pub async fn check_update() -> Result<Value, String> {
         Some(Manual::Portable) => json!("portable"),
         Some(Manual::Updater(_)) => json!("updater"),
     };
-    Ok(json!({ "current": c.current.to_string(), "latest": c.latest.to_string(), "newer": c.newer(), "auto": c.auto(), "manual": manual }))
+    Ok(json!({ "current": c.current.to_string(), "latest": c.latest.to_string(), "manifest_sha256": crate::update::hex(&c.manifest_sha256), "newer": c.newer(), "auto": c.auto(), "manual": manual }))
 }
 
-/// 「今すぐ更新」: refuse while anything a new build could disturb is in
-/// flight (update::busy), then download, verify and start setup; on success
-/// the GUI exits shortly after, so the frontend can say so first, and setup
-/// replaces it and starts the new one.
-#[tauri::command]
-pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Result<Value, String> {
-    use crate::update::Busy;
-    let own_run = running(&state);
+async fn update_busy(state: &State<'_, AppState>) -> Result<Option<crate::update::Busy>, String> {
+    let own_run = running(state);
     let journal = journal_path();
     let (procs, journal, preos) = tauri::async_runtime::spawn_blocking(move || {
         (
@@ -892,32 +900,70 @@ pub async fn install_update(app: AppHandle, state: State<'_, AppState>) -> Resul
     .await
     .map_err(|e| e.to_string())?;
     let procs = procs?;
-    if let Some(b) = crate::update::busy(own_run, &procs, std::process::id(), &journal, &preos) {
-        return Err(match b {
-            Busy::Run => crate::lang::t("実行中の操作があるため更新できません。終わってから更新してください", "an operation is running: update after it finishes").into(),
-            Busy::Cli(n) => crate::tr!(
-                "{n} が実行中です (予約バックアップの可能性もあります)。終わってから更新してください",
-                "{n} is running (perhaps a scheduled backup): update after it finishes"
-            ),
-            Busy::OtherGui => crate::lang::t("ほかの disk-manage のウィンドウを閉じてから更新してください", "close the other disk-manage windows, then update").into(),
-            Busy::Journal => crate::lang::t(
-                "中断した作業があります。「中断した作業を再開」で終わらせてから更新してください",
-                "there is interrupted work: finish it from \"Resume\" first, then update",
-            )
-            .into(),
-            Busy::Preos(s) => crate::tr!(
-                "起動時実行 (PreOS) の予約が残っています ({s})。完了させるか取り消してから更新してください",
-                "a boot-time run (PreOS) is still reserved ({s}): let it finish or cancel it, then update"
-            ),
-            Busy::Unknown(e) => crate::tr!("実行中の作業を確認できないため更新しません: {e}", "cannot tell whether work is in flight, so no update: {e}"),
-        });
+    Ok(crate::update::busy(own_run, &procs, std::process::id(), &journal, &preos))
+}
+
+fn update_busy_error(b: crate::update::Busy) -> String {
+    use crate::update::Busy;
+    match b {
+        Busy::Run => crate::lang::t("実行中の操作があるため更新できません。終わってから更新してください", "an operation is running: update after it finishes").into(),
+        Busy::Cli(n) => crate::tr!("{n} が実行中です (予約バックアップの可能性もあります)。終わってから更新してください", "{n} is running (perhaps a scheduled backup): update after it finishes"),
+        Busy::OtherGui => crate::lang::t("ほかの disk-manage のウィンドウを閉じてから更新してください", "close the other disk-manage windows, then update").into(),
+        Busy::Journal => crate::lang::t("中断した作業があります。「中断した作業を再開」で終わらせてから更新してください", "there is interrupted work: finish it from \"Resume\" first, then update").into(),
+        Busy::Preos(s) => crate::tr!("起動時実行 (PreOS) の予約が残っています ({s})。完了させるか取り消してから更新してください", "a boot-time run (PreOS) is still reserved ({s}): let it finish or cancel it, then update"),
+        Busy::Unknown(e) => crate::tr!("実行中の作業を確認できないため更新しません: {e}", "cannot tell whether work is in flight, so no update: {e}"),
     }
-    let v = tauri::async_runtime::spawn_blocking(crate::update::install).await.map_err(|e| e.to_string())??;
+}
+
+fn post_stage_busy_error(check: Result<Option<crate::update::Busy>, String>) -> Result<(), String> {
+    match check? {
+        Some(b) => Err(update_busy_error(b)),
+        None => Ok(()),
+    }
+}
+
+/// 「今すぐ更新」: refuse while anything a new build could disturb is in
+/// flight (update::busy), then download, verify and start setup; on success
+/// the GUI exits shortly after, so the frontend can say so first, and setup
+/// replaces it and starts the new one.
+#[tauri::command]
+pub async fn install_update(app: AppHandle, state: State<'_, AppState>, expected_version: String, expected_manifest_sha256: String) -> Result<Value, String> {
+    let expected = crate::update::ExpectedUpdate {
+        version: crate::update::parse_version(&expected_version).ok_or("bad expected update version")?,
+        manifest_sha256: crate::update::parse_sha256(&expected_manifest_sha256).ok_or("bad expected update manifest hash")?,
+    };
+    if let Some(b) = update_busy(&state).await? {
+        return Err(update_busy_error(b));
+    }
+    let current = crate::update::build_version()?;
+    let floor = crate::update::parse_sequence(crate::update::SEQUENCE)?;
+    let app_dir = crate::update::win::installed_dir().ok_or("this copy is not the installed one: install the update from the release page")?;
+    let staged = tauri::async_runtime::spawn_blocking(move || crate::update::stage(&app_dir.join(crate::update::STAGING), current, floor, expected))
+        .await
+        .map_err(|e| e.to_string())??;
+    if let Err(e) = post_stage_busy_error(update_busy(&state).await) {
+        staged.discard();
+        return Err(e);
+    }
+    let v = tauri::async_runtime::spawn_blocking(move || staged.launch()).await.map_err(|e| e.to_string())??;
     std::thread::spawn(move || {
         std::thread::sleep(std::time::Duration::from_millis(1200));
         app.exit(0);
     });
     Ok(json!({ "version": v.to_string() }))
+}
+
+#[cfg(test)]
+mod update_tests {
+    use super::*;
+
+    #[test]
+    fn post_download_busy_check_blocks_new_gui_and_preos_before_launch() {
+        assert!(post_stage_busy_error(Ok(Some(crate::update::Busy::OtherGui))).is_err());
+        assert!(post_stage_busy_error(Ok(Some(crate::update::Busy::Preos("queued".into())))).is_err());
+        assert!(post_stage_busy_error(Err("status probe failed".into())).is_err());
+        assert!(post_stage_busy_error(Ok(None)).is_ok());
+    }
 }
 
 /// The previous install's result, once (pending.txt is cleared): null, or

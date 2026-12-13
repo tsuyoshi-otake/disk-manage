@@ -470,8 +470,10 @@ function allocPlan(ctx, st) {
 }
 
 function startAllocRun(ctx, st) {
-  ctx.beginRun('alloc', `partmove allocate ${st.disk} --from ${st.donor} --to ${st.target} --size ${st.size}`);
-  ctx.go('alloc/run');
-  invoke('run_alloc', { disk: st.disk, from: st.donor, to: st.target, size: st.size, allowSystem: allowSystem(disk(ctx, st.disk)) })
-    .catch((e) => ctx.runError(String(e)));
+  ctx.startRun(
+    'alloc',
+    `partmove allocate ${st.disk} --from ${st.donor} --to ${st.target} --size ${st.size}`,
+    'alloc/run',
+    (runId) => invoke('run_alloc', { disk: st.disk, from: st.donor, to: st.target, size: st.size, allowSystem: allowSystem(disk(ctx, st.disk)), runId }),
+  );
 }

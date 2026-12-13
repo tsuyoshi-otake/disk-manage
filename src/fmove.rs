@@ -60,6 +60,13 @@ pub trait Fs {
     fn remove(&mut self, path: &str) -> Result<(), String>;
     /// Gives `dst` the directory metadata of `src` (after its contents moved).
     fn dir_meta(&mut self, src: &str, dst: &str) -> Result<(), String>;
+    /// Reject reparse points in the staging path before touching its contents.
+    fn check_stage_path(&self, _path: &str) -> Result<(), String> { Ok(()) }
+    /// Create a small, durable ownership marker.  Staged operations use this
+    /// before accepting an existing destination directory after a crash.
+    fn create_marker(&mut self, path: &str, value: &str) -> Result<(), String>;
+    /// Read an ownership marker; `None` means it does not exist.
+    fn marker(&self, path: &str) -> Result<Option<String>, String>;
     /// Whether `e` can be carried to `dst` at all: when false the source is
     /// removed without a copy — an accepted loss, it never reaches the
     /// destination (a link or an over-4 GiB file heading for FAT32). Always
@@ -347,6 +354,23 @@ pub mod mem {
             match self.nodes.get(dst) {
                 Some(Node::Dir) => Ok(()),
                 _ => Err(format!("{dst} is not a directory")),
+            }
+        }
+        fn create_marker(&mut self, path: &str, value: &str) -> Result<(), String> {
+            if self.nodes.contains_key(path) {
+                return Err(format!("{path} already exists"));
+            }
+            self.check_parent(path)?;
+            self.nodes.insert(path.into(), Node::File(value.as_bytes().to_vec()));
+            Ok(())
+        }
+        fn marker(&self, path: &str) -> Result<Option<String>, String> {
+            match self.nodes.get(path) {
+                None => Ok(None),
+                Some(Node::File(b)) => String::from_utf8(b.clone())
+                    .map(Some)
+                    .map_err(|_| format!("{path} is not a text marker")),
+                Some(_) => Err(format!("{path} is not a marker file")),
             }
         }
         fn carries(&self, e: &Entry, dst: &str) -> bool {

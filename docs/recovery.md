@@ -88,7 +88,9 @@ partmove preos --status
 | 予約が使われたが実行されていない | PreOS が休止状態の Windows などを見つけ、何も書かずに戻ったとき。原因 (高速スタートアップでのシャットダウン、休止中の別の Windows、予約後に付けた BitLocker ディスクなど) を取り除き、`partmove preos --rearm` してから「再起動」 |
 | 中断 (interrupted) | `--status` が "PreOS re-armed itself" または "the boot default points at the PreOS image" と表示するときは、そのまま「再起動」 (`--rearm` は不要)。そうでなければ `partmove preos --rearm` してから「再起動」 |
 | 途中で失敗 (failed) | `--status` の実行ログで原因を確かめて取り除き、`partmove preos --rearm` してから「再起動」(GUI ではバナーの「再開する」)。移動が途中の間、`--cancel` は拒否されます。移動が途中でないのに `--rearm` が "the run failed and the queue no longer matches the disk" と拒否するときは、`partmove preos --cancel` してから元のコマンドをやり直します |
-| missing | 予約のキューファイルが無いか読めない。`partmove preos --cancel` で片付く |
+| missing | 予約のキューが見つからないか読めません。まず保存先へのアクセスを確認してください。 |
+
+保存先をマウントできない場合や `journal.txt` が読めない場合は、取り消しや再開を中止します。ファイルを削除せず、接続や読み取り権限を回復してから `partmove preos --status` を再実行してください。
 | 成功 | 何もしなくてよい |
 
 - 電源断だけなら、PreOS は自分で次の起動を予約し直しているので、電源を入れれば続きを実行します。

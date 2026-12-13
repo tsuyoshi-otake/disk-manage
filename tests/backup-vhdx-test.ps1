@@ -57,7 +57,15 @@ function Write-Files([string]$dir, [int]$count, [int]$size) {
 }
 function Get-Hashes([string]$dir) {
     $h = @{}
-    Get-ChildItem -LiteralPath $dir -Recurse -File -Force -Attributes !ReparsePoint | ForEach-Object {
+    # VSS may create a protected System Volume Information between passes.
+    # Exclude it before descent, but still surface errors on user files.
+    Get-ChildItem -LiteralPath $dir -Force -Attributes !ReparsePoint |
+        Where-Object { $_.Name -notin 'System Volume Information', '$RECYCLE.BIN' } |
+        ForEach-Object {
+            if ($_.PSIsContainer) {
+                Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Force -Attributes !ReparsePoint
+            } else { $_ }
+        } | ForEach-Object {
         $rel = $_.FullName.Substring($dir.Length)
         # System Volume Information / recycle bins are per-volume and unreadable
         if ($rel -notmatch '^(System Volume Information|\$RECYCLE\.BIN)[\\/]') {
@@ -245,10 +253,17 @@ assign letter=$lt
     $pd = Get-Partition -DiskNumber 0 | Where-Object DriveLetter -eq 'D'
     if ($pd) {
         $jev = & $exe backup 0 $pd.PartitionNumber --to (Join-Path $Dir 'd.pmimg') --json | Parse-JsonLines
-        if ($LASTEXITCODE -ne 0) { throw "D: dry run -> $LASTEXITCODE ($($jev[-1] | ConvertTo-Json -Compress))" }
+        $rc = $LASTEXITCODE
         $plan = $jev | Where-Object event -eq 'plan'
         if ($plan.method -notmatch 'VSS') { throw "D: must plan through a VSS snapshot: $($plan.method)" }
-        if ($jev[-1].event -ne 'dry_run') { throw "the D: dry run went past the plan" }
+        if ($rc -ne 0) {
+            # The host's D: can also be larger than the test volume. Only
+            # accept that specific refusal, with a valid VSS plan and no writes.
+            $failures = @($plan.checks | Where-Object status -eq 'fail')
+            if ($jev[-1].event -ne 'error' -or $failures.Count -ne 1 -or $failures[0].id -ne 'space') {
+                throw "D: unexpected dry-run failure: $($jev[-1] | ConvertTo-Json -Compress)"
+            }
+        } elseif ($jev[-1].event -ne 'dry_run') { throw "the D: dry run went past the plan" }
         if (Test-Path (Join-Path $Dir 'd.pmimg')) { throw "the dry run wrote a D: image" }
     }
 

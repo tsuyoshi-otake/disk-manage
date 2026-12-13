@@ -38,10 +38,16 @@ fn main() {
         exit(2)
     });
     let flag = |f: &str| args.iter().any(|a| a == f);
-    let pos: Vec<&String> = args.iter().filter(|a| !a.starts_with("--")).collect();
+    let expected_device = parse_expected_device(&args);
+    let pos: Vec<&String> = args
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| !a.starts_with("--") && args.get(i.saturating_sub(1)).is_none_or(|p| p != "--expect-device"))
+        .map(|(_, a)| a)
+        .collect();
     let r = match pos.first().map(|s| s.as_str()) {
         Some("clone") if pos.len() == 3 => match (pos[1].parse(), pos[2].parse()) {
-            (Ok(s), Ok(d)) => cmd_clone(
+            (Ok(s), Ok(d)) => expected_device.and_then(|expected_device| cmd_clone(
                 s,
                 d,
                 Opts {
@@ -51,8 +57,9 @@ fn main() {
                     strict: flag("--strict-writers"),
                     grow_c: flag("--grow-c"),
                     decrypt: flag("--decrypt"),
+                    expected_device,
                 },
-            ),
+            )),
             _ => Err("bad disk number".into()),
         },
         _ => {
@@ -82,6 +89,23 @@ fn main() {
     }
 }
 
+/// `--expect-device` is an internal GUI apply guard.  Keep it out of the
+/// positional parser; the other clone flags are valueless.
+fn parse_expected_device(args: &[String]) -> Result<Option<confirm::ExpectedDevice>, String> {
+    let mut out = None;
+    for (i, arg) in args.iter().enumerate() {
+        if arg != "--expect-device" {
+            continue;
+        }
+        if out.is_some() {
+            return Err("--expect-device given more than once".into());
+        }
+        let value = args.get(i + 1).ok_or("--expect-device needs a value")?;
+        out = Some(confirm::ExpectedDevice::parse(value)?);
+    }
+    Ok(out)
+}
+
 fn gib(v: u64) -> String {
     format!("{:.2} GiB", v as f64 / (1u64 << 30) as f64)
 }
@@ -95,6 +119,7 @@ struct Opts {
     strict: bool,
     grow_c: bool,
     decrypt: bool,
+    expected_device: Option<confirm::ExpectedDevice>,
 }
 
 enum Src {
@@ -326,7 +351,7 @@ fn encrypted_partitions(src: &Disk, entries: &[gpt::Entry], ss: u64) -> Result<V
 }
 
 fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
-    let Opts { apply, vss, verify, grow_c, decrypt, .. } = o;
+    let Opts { apply, vss, verify, grow_c, decrypt, ref expected_device, .. } = o;
     if src_no == dst_no {
         return Err("source and target are the same disk".into());
     }
@@ -417,6 +442,9 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
         }
     }
     let (src_id, dst_id) = (src.identity(), dst.identity());
+    if apply && let Some(expected_device) = expected_device {
+        expected_device.matches(&dst_id)?;
+    }
     if json::enabled() {
         // the identities go out in the plan event; the human block still helps on stderr
         eprintln!("{}", src_id.summary("source"));
@@ -502,6 +530,10 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     }
     runlog::note(&plans.iter().map(plan_line).collect::<Vec<_>>());
 
+    // Snapshot preparation can take minutes. Recheck the same open handle
+    // immediately before the first write, including its partition ranges.
+    confirm::ExpectedDevice::from_identity(&dst_id).matches(&dst.identity())?;
+
     // 1. invalidate whatever GPT the target had, so a half-done clone is never a valid disk
     let total_lba = dst.size / ss;
     let head = hdr.first_usable.max(34) * ss;
@@ -579,6 +611,7 @@ fn cmd_clone(src_no: u32, dst_no: u32, o: Opts) -> Result<(), String> {
     for (off, data) in &target_gpt {
         win::write_aligned(&dst, *off, data)?;
     }
+    gpt::verify_target(&target_gpt, |off, len| win::read_sector(&dst, off, len))?;
     dst.refresh();
     let primary = gpt::Header::parse(&win::read_sector(&dst, ss, ss)?)?;
     let backup = gpt::Header::parse(&win::read_sector(&dst, primary.alt_lba * ss, ss)?)?;

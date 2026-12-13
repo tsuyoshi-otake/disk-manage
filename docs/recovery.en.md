@@ -87,7 +87,9 @@ partmove preos --status
 | Reservation used, but nothing ran | PreOS found a hibernated Windows or similar and went back without writing anything. Remove the cause (a shut down with fast startup, another Windows left hibernated, a BitLocker disk attached after reserving), then `partmove preos --rearm` and restart |
 | `interrupted` | If `--status` says "PreOS re-armed itself" or "the boot default points at the PreOS image", just restart (no `--rearm`). Otherwise `partmove preos --rearm`, then restart |
 | `failed` | Read the run log in `--status`, remove the cause, then `partmove preos --rearm` and restart ("Resume" in the GUI banner). `--cancel` is refused while a move is in flight. If nothing is in flight but `--rearm` refuses with "the run failed and the queue no longer matches the disk", run `partmove preos --cancel` and then run the original command again |
-| `missing` | The reservation's queue file is gone or unreadable. `partmove preos --cancel` cleans up |
+| `missing` | The queue file is missing or unreadable. Check access to its volume first. |
+
+If the queue volume cannot be mounted or `journal.txt` cannot be read, cancellation and resumption stop. Leave the files intact, restore access, then run `partmove preos --status` again.
 | Succeeded | Nothing to do |
 
 - After a plain power loss PreOS has already re-armed its own next boot: power on and it

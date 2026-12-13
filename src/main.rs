@@ -13,6 +13,8 @@
 //! - copy chunk size never exceeds the move distance, so re-copying the chunk that was in flight
 //!   when interrupted is idempotent; progress is journaled after every chunk (`resume`)
 
+#[cfg(test)]
+mod preservation_tests;
 mod fmt;
 mod vss;
 mod win;
@@ -89,6 +91,9 @@ struct Opts {
     journal: PathBuf,
     crash_after: Option<u64>,
     crash_chunks: Option<u64>,
+    /// Identity captured by a GUI dry run.  Only JSON apply requests require
+    /// it; an interactive CLI run is still protected by its live prompt.
+    expected_device: Option<confirm::ExpectedDevice>,
 }
 
 fn main() {
@@ -342,6 +347,7 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
         journal: PathBuf::from("partmove.journal"),
         crash_after: None,
         crash_chunks: None,
+        expected_device: None,
     };
     let mut kv = Vec::new();
     let mut i = 0;
@@ -351,6 +357,11 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
             "--allow-system-disk" => o.allow_system_disk = true,
             "--force-system" => o.force_system = true,
             "--remove" => o.remove = true,
+            "--expect-device" => {
+                let v = args.get(i + 1).ok_or("--expect-device needs a value")?;
+                o.expected_device = Some(confirm::ExpectedDevice::parse(v)?);
+                i += 1;
+            }
             // valueless per-command flags ride along in kv as (flag, "")
             k @ ("--no-letter" | "--quick" | "--full" | "--no-vss" | "--no-verify" | "--strict-writers" | "--trim" | "--verify" | "--deep" | "--preos" | "--status" | "--cancel" | "--rearm" | "--overwrite" | "--surface" | "--repair" | "--accept-loss" | "--compress" | "--new" | "--keep-guids") => {
                 kv.push((k.to_string(), String::new()))
@@ -374,6 +385,19 @@ fn parse_opts(args: &[String]) -> Result<(Opts, Vec<(String, String)>), String> 
         i += 1;
     }
     Ok((o, kv))
+}
+
+/// JSON apply requests from the GUI carry its dry-run identity.  Older JSON
+/// callers keep working by comparing this process's plan-time and write-time
+/// handles; interactive CLI invocations are also protected by `confirm::gate`.
+fn check_expected_device(o: &Opts, planned: &confirm::DiskIdentity, actual: &confirm::DiskIdentity) -> Result<(), String> {
+    if o.apply {
+        match &o.expected_device {
+            Some(expected) => expected.matches(actual)?,
+            None => confirm::ExpectedDevice::from_identity(planned).matches(actual)?,
+        }
+    }
+    Ok(())
 }
 
 fn mib(v: u64) -> String {
@@ -2868,6 +2892,9 @@ impl recluster::Ops for RcHostOps {
     fn fs(&mut self) -> &mut dyn fmove::Fs {
         &mut self.fs
     }
+    fn is_raw(&self, part: &guid::Guid) -> bool {
+        self.root(part).is_ok_and(|root| winfs::is_raw(&root))
+    }
     fn cluster_of(&self, part: &guid::Guid) -> Result<u64, String> {
         let l = self.layout()?;
         let p = l.find_id(part).ok_or("partition gone")?;
@@ -3002,13 +3029,53 @@ fn cmd_recluster(args: &[String]) -> Result<(), String> {
 /// `\\?\Volume{guid}` prefix for a device path. None when it is not absolute.
 fn stage_volume_root(stage: &str) -> Option<String> {
     let s = stage.trim_end_matches('\\');
-    if s.len() >= 3 && s.as_bytes()[0].is_ascii_alphabetic() && s.as_bytes()[1] == b':' && s.as_bytes()[2] == b'\\' {
-        return Some(format!("{}:\\", s[..1].to_ascii_uppercase()));
+    let (root, folder) = if let Some(drive) = s.as_bytes().first().filter(|b| b.is_ascii_alphabetic())
+        && let Some(folder) = s[1..].strip_prefix(":\\")
+    {
+        (format!("{}:\\", drive.to_ascii_uppercase() as char), folder)
+    } else {
+        const PREFIX: &str = r"\\?\Volume{";
+        if !s.get(..PREFIX.len())?.eq_ignore_ascii_case(PREFIX) {
+            return None;
+        }
+        let (id, folder) = s[PREFIX.len()..].split_once("}\\")?;
+        let guid = guid::Guid::parse(id)?;
+        (format!("{PREFIX}{guid}}}"), folder)
+    };
+    if folder.split('\\').any(|p| matches!(p, "" | "." | "..") || p.contains(['/', ':'])) {
+        return None;
     }
-    if s.len() > 12 && s[..12].eq_ignore_ascii_case("\\\\?\\Volume{") {
-        return s.find('\\').map(|i| s[..i].to_string());
+    Some(root)
+}
+
+#[cfg(test)]
+mod stage_volume_root_tests {
+    use super::stage_volume_root;
+
+    #[test]
+    fn parses_only_absolute_drive_and_volume_guid_stage_paths() {
+        let cases = [
+            (r"D:\stage", Some("D:\\")),
+            (r"d:\stage\nested\\", Some("D:\\")),
+            ("D:\\", None),
+            (r"D:\日本語", Some("D:\\")),
+            (r"D:\a\..", None),
+            (r"あ:\abc", None),
+            (r"D:relative", None),
+            (r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\stage", Some(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}")),
+            (r"\\?\volume{01234567-89AB-CDEF-0123-456789ABCDEF}\stage\nested", Some(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}")),
+            (r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}", None),
+            (r"\\?\VOLUME{01234567-89ab-cdef-0123-456789abcdef}\", None),
+            (r"\\?\Volume{}\stage", None),
+            (r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}suffix", None),
+            (r"\\?\Volume{日本語}\stage", None),
+            (r"\\?\Volumë{日本語}\stage", None),
+            (r"relative\stage", None),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(stage_volume_root(input).as_deref(), expected, "{input}");
+        }
     }
-    None
 }
 
 /// The volume device the stage root names: by letter for `X:\`, by device path
@@ -3066,6 +3133,8 @@ fn rc_finish(
         disk,
         disk_guid: plan.disk_guid,
         stage: stage.to_string(),
+        stage_id: win::new_guid()?,
+        proof: partmove::stage::Proof::default(),
         moved: fmove::Tally::default(),
         steps: plan.steps,
         done: 0,
@@ -5470,6 +5539,24 @@ enum ImgSrc {
     Zero,
 }
 
+/// No usable bitmap means one whole-partition copy, including the boot
+/// sector at the end. Only a bitmap-based copy needs a separate tail.
+fn raw_image_extents(length: u64, clusters: u64, cs: u64, bitmap: Option<(Vec<u8>, u64)>) -> Vec<ImgExt> {
+    let mut out = Vec::new();
+    let mut tail = 0;
+    if let Some((map, n)) = bitmap
+        && n == clusters && n.div_ceil(8) <= map.len() as u64
+        && let Some(end) = n.checked_mul(cs).filter(|&end| end <= length)
+    {
+        out.extend(clone::runs_from_bitmap(&map, n, cs, RUN).into_iter()
+            .map(|(off, len)| ImgExt { off, len, stored: 0, src: ImgSrc::Disk }));
+        tail = end;
+    }
+    out.extend(clone::whole(length - tail, RUN).into_iter()
+        .map(|(off, len)| ImgExt { off: tail + off, len, stored: 0, src: ImgSrc::Disk }));
+    out
+}
+
 /// The image extents for a source partition. `snap` is the VSS snapshot device
 /// of the mounted volume (None pre-snapshot — then only the estimate is
 /// meaningful) or the marker to use the raw-disk bitmap. `left_out` names the
@@ -5485,60 +5572,39 @@ fn backup_extents(
 ) -> Result<Vec<ImgExt>, String> {
     let clusters = geom.clusters();
     let cs = geom.cluster_size;
+    let Some((snap, dev)) = snap else {
+        let bitmap = if raw_bitmap {
+            let mut rd = |off: u64, buf: &mut [u8]| clone::ReadAt::read_at(src, sp.start + off, buf);
+            ntfs::raw_bitmap(&mut rd, ss)?
+        } else {
+            None
+        };
+        return Ok(raw_image_extents(sp.length, clusters, cs, bitmap));
+    };
+    let (mut bitmap, bclusters) = snap.bitmap()?;
+    if bclusters > clusters || bclusters.div_ceil(8) > bitmap.len() as u64 {
+        return Err(format!("snapshot bitmap covers {bclusters} clusters, boot sector says {clusters}"));
+    }
+    let tail = clusters.checked_mul(cs).filter(|&end| end <= sp.length).ok_or("NTFS extends past partition")?;
     let mk = |map: &[u8], tag: ImgSrc| -> Vec<ImgExt> {
-        clone::runs_from_bitmap(map, clusters, cs, RUN)
+        clone::runs_from_bitmap(map, bclusters, cs, RUN)
             .into_iter()
             .map(|(o, l)| ImgExt { off: o, len: l, stored: 0, src: tag })
             .collect()
     };
-    // past the last cluster: the backup boot sector — static, read off the disk
-    let tail = clusters * cs;
-    let mut raw_tail: Vec<ImgExt> = clone::whole(sp.length - tail, RUN)
-        .into_iter()
-        .map(|(o, l)| ImgExt { off: tail + o, len: l, stored: 0, src: ImgSrc::Disk })
-        .collect();
-    if let Some((snap, dev)) = snap {
-        // mounted NTFS via its VSS snapshot: allocated clusters only, minus the
-        // files the snapshot does not freeze (paging files, the VSS store…)
-        let (mut bitmap, bclusters) = snap.bitmap()?;
-        if bclusters > clusters || bclusters * cs > sp.length {
-            return Err(format!("snapshot bitmap covers {bclusters} clusters, boot sector says {clusters}"));
+    let mut zero_map = vec![0u8; bitmap.len()];
+    for (name, runs, zero) in win::unstable_files(dev)? {
+        clone::mark_runs(&mut bitmap, bclusters, &runs, false);
+        if zero {
+            clone::mark_runs(&mut zero_map, bclusters, &runs, true);
         }
-        let mut zero_map = vec![0u8; bitmap.len()];
-        for (name, runs, zero) in win::unstable_files(dev)? {
-            clone::mark_runs(&mut bitmap, bclusters, &runs, false);
-            if zero {
-                clone::mark_runs(&mut zero_map, bclusters, &runs, true);
-            }
-            let bytes = runs.iter().map(|r| r.1).sum::<u64>() * cs;
-            left_out.push(format!("{name} {}{}", gib(bytes), if zero { " (zeroed)" } else { "" }));
-        }
-        let mut out = mk(&bitmap, ImgSrc::Snap);
-        out.extend(mk(&zero_map, ImgSrc::Zero));
-        out.append(&mut raw_tail);
-        out.sort_by_key(|e| e.off);
-        return Ok(out);
+        let bytes = runs.iter().map(|r| r.1).sum::<u64>() * cs;
+        left_out.push(format!("{name} {}{}", gib(bytes), if zero { " (zeroed)" } else { "" }));
     }
-    if raw_bitmap {
-        // unmounted NTFS: rebuild the allocation map from $Bitmap off the raw
-        // sectors (a locked volume's FSCTL_GET_VOLUME_BITMAP is refused)
-        let mut rd = |off: u64, buf: &mut [u8]| clone::ReadAt::read_at(src, sp.start + off, buf);
-        if let Some((bitmap, bclusters)) = ntfs::raw_bitmap(&mut rd, ss)?
-            && bclusters <= clusters
-        {
-            let mut out = mk(&bitmap, ImgSrc::Disk);
-            out.append(&mut raw_tail);
-            out.sort_by_key(|e| e.off);
-            return Ok(out);
-        }
-    }
-    // fall back to a whole-partition image (non-NTFS sources never reach apply;
-    // an NTFS whose bitmap cannot be read is still safely imaged whole)
-    let mut out: Vec<ImgExt> = clone::whole(sp.length, RUN)
-        .into_iter()
-        .map(|(o, l)| ImgExt { off: o, len: l, stored: 0, src: ImgSrc::Disk })
-        .collect();
-    out.append(&mut raw_tail);
+    let mut out = mk(&bitmap, ImgSrc::Snap);
+    out.extend(mk(&zero_map, ImgSrc::Zero));
+    out.extend(clone::whole(sp.length - tail, RUN).into_iter()
+        .map(|(off, len)| ImgExt { off: tail + off, len, stored: 0, src: ImgSrc::Disk }));
     out.sort_by_key(|e| e.off);
     Ok(out)
 }
@@ -5647,6 +5713,39 @@ fn backup_used_estimate(
     Ok((method, used_est, n_est, left_out))
 }
 
+/// Keep the complete dependency chain open without delete/write sharing
+/// through publication. This also protects aliases during the final rename.
+fn backup_base(base: &str, output: &Path) -> Result<(image::Image, Vec<std::fs::File>), String> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let out = match output.canonicalize() {
+        Ok(path) => Some(path),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => return Err(format!("{}: {e}", output.display())),
+    };
+    let mut chain = resolve_chain(Path::new(base), None)?;
+    let mut guards = Vec::new();
+    for (path, img) in &chain {
+        let mut f = std::fs::OpenOptions::new().read(true).share_mode(1) // FILE_SHARE_READ
+            .open(path).map_err(|e| format!("{}: {e}", path.display()))?;
+        let real = path.canonicalize().map_err(|e| format!("{}: {e}", path.display()))?;
+        if out.as_ref().is_some_and(|p| p.as_os_str().eq_ignore_ascii_case(real.as_os_str())) {
+            return Err(format!("{}: {}", path.display(), tl("出力先がベースまたはその祖先です", "output would overwrite the base or an ancestor")));
+        }
+        // Check that the handle still refers to the chain we just resolved.
+        let len = f.metadata().map_err(|e| e.to_string())?.len();
+        if image::parse_image(&mut img_read(&mut f), len)?.trailer != img.trailer {
+            return Err(format!("{} changed while opening the backup chain", path.display()));
+        }
+        guards.push(f);
+    }
+    Ok((chain.pop().unwrap().1, guards))
+}
+
+fn new_image_temp(path: &Path) -> Result<std::fs::File, String> {
+    std::fs::OpenOptions::new().read(true).write(true).create_new(true).open(path)
+        .map_err(|e| format!("{}: {e}", path.display()))
+}
+
 /// `partmove backup`: the checks/plan, then a VSS (or raw-bitmap) read of the
 /// used clusters into the image file. The source is opened read-only and is
 /// never written.
@@ -5713,19 +5812,9 @@ fn cmd_backup(args: &[String]) -> Result<(), String> {
             disk_guid: raw.disk_guid, part_guid: sp.id, ptype: sp.ptype, attrs: sp.attrs,
             part_length: sp.length, data_bytes: 0,
         };
-        let same_out = std::fs::canonicalize(bf).ok() == std::fs::canonicalize(&fpath).ok();
-        let row = if same_out {
-            Err(tl("出力ファイルがベースそのものです", "the output file is the base itself").to_string())
-        } else {
-            (|| -> Result<image::Image, String> {
-                let mut bfile = std::fs::File::open(bf).map_err(|e| format!("{bf}: {e}"))?;
-                let blen = bfile.metadata().map_err(|e| format!("{bf}: {e}"))?.len();
-                image::parse_image(&mut img_read(&mut bfile), blen).map_err(|e| format!("{bf}: {e}"))
-            })()
-            .and_then(|bi| {
-                if image::same_source(&bi.head, &probe_head) { Ok(bi) } else { Err(tl("別のパーティションかジオメトリが違います", "a different partition or different geometry").to_string()) }
-            })
-        };
+        let row = backup_base(bf, &fpath).and_then(|(bi, _)| {
+            if image::same_source(&bi.head, &probe_head) { Ok(bi) } else { Err(tl("別のパーティションかジオメトリが違います", "a different partition or different geometry").to_string()) }
+        });
         match row {
             Ok(bi) => {
                 let kind = if bi.is_incremental() { tl("増分", "incremental") } else { tl("全量", "full") };
@@ -5832,13 +5921,19 @@ fn backup_apply(
     let mut base_id = guid::Guid([0; 16]);
     let mut base_sha = [0u8; 32];
     let mut base_name = Vec::new();
+    let mut base_guards = Vec::new();
     if let Some(bf) = base_file {
-        let mut bfile = std::fs::File::open(bf).map_err(|e| format!("base {bf}: {e}"))?;
+        let (tip, guards) = backup_base(bf, Path::new(file))?;
+        base_guards = guards;
+        let bfile = base_guards.last_mut().unwrap();
+        if tip.head.disk_guid != disk_guid || tip.head.part_guid != sp.id || tip.head.part_length != sp.length {
+            return Err("base no longer matches the source partition".into());
+        }
         let blen = bfile.metadata().map_err(|e| format!("base {bf}: {e}"))?.len();
-        let bi = image::verify_file(&mut img_read(&mut bfile), blen).map_err(|e| format!("base {bf}: {e}"))?;
+        let bi = image::verify_file(&mut img_read(bfile), blen).map_err(|e| format!("base {bf}: {e}"))?;
         base_map = Some(match &bi.map {
             Some(m) => m.clone(),
-            None => image::map_from_extents(&mut img_read(&mut bfile), &bi.exts, &|i| bi.extent_pos(i), bi.head.compressed, bs, sp.length)?,
+            None => image::map_from_extents(&mut img_read(bfile), &bi.exts, &|i| bi.extent_pos(i), bi.head.compressed, bs, sp.length)?,
         });
         base_id = bi.id();
         base_sha = bi.trailer;
@@ -5924,21 +6019,14 @@ fn backup_apply(
         // descriptor lands at CREATE, so a watcher grabbing a read handle
         // before a later re-DACL cannot keep reading. Where the volume cannot
         // persist ACLs (FAT/exFAT — `add` warns) it is created without one.
-        if std::fs::symlink_metadata(&tmppath).is_ok() {
-            std::fs::remove_file(&tmppath).map_err(|e| format!("{}: {e}", tmppath.display()))?;
-        }
         let vol = win::volume_of_path(&tmppath).map_err(|e| format!("{}: {e}", tmppath.display()))?;
         if win::volume_acls(&vol).map_err(|e| format!("{vol}: {e}"))? {
             win::create_secure(&tmppath)?
         } else {
-            std::fs::OpenOptions::new()
-                .read(true).write(true).create_new(true).open(&tmppath)
-                .map_err(|e| format!("{}: {e}", tmppath.display()))?
+            new_image_temp(&tmppath)?
         }
     } else {
-        std::fs::OpenOptions::new()
-            .read(true).write(true).create(true).truncate(true).open(&tmppath)
-            .map_err(|e| format!("{}: {e}", tmppath.display()))?
+        new_image_temp(&tmppath)?
     };
     if let Some(recheck) = sched
         && let Err(e) = recheck(&f)
@@ -6054,6 +6142,7 @@ fn backup_apply(
     let flen = match vres {
         Ok(flen) => {
             win::rename_durable(&tmppath, &fpath)?;
+            drop(base_guards);
             flen
         }
         Err(e) => {
@@ -6133,6 +6222,14 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
         return Err(format!("image is from a {}-byte-sector disk, target has {ss}", head.sector_size));
     }
     let l = d.layout()?;
+    // `restore_plan` validates the writable extent, but for --part the entry
+    // itself is also an invariant: another partition can have the same byte
+    // range after a table rewrite.  Keep all four stable facts for the final
+    // write-handle recheck below.
+    let planned_part = match mode {
+        image::Mode::Part(n) => l.find_num(n).map(|p| (l.disk_guid, p.id, p.start, p.length)),
+        image::Mode::New => None,
+    };
     // --keep-guids collision scan: every attached disk's part ids + disk guids
     let (mut att_parts, mut att_disks) = (Vec::new(), Vec::new());
     if keep_guids {
@@ -6195,6 +6292,7 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
         dry_run();
         return Ok(());
     }
+    check_expected_device(&o, &dst_id, &dst_id)?;
     confirm::gate("partmove", &[("target", &dst_id)], std::slice::from_ref(&plan_line))?;
     let t0 = std::time::Instant::now();
 
@@ -6240,6 +6338,15 @@ fn cmd_restore(args: &[String]) -> Result<(), String> {
     let dst_w = Disk::open(disk, true)?;
     {
         let now = dst_w.layout()?;
+        check_expected_device(&o, &dst_id, &dst_w.identity())?;
+        if let Some((disk_guid, part_id, start, length)) = planned_part {
+            let current = now.find_num(match mode { image::Mode::Part(n) => n, image::Mode::New => unreachable!() });
+            if now.disk_guid != disk_guid
+                || current.map(|p| (p.id, p.start, p.length)) != Some((part_id, start, length))
+            {
+                return Err("the target partition identity changed since the plan; re-run".into());
+            }
+        }
         let again = image::restore_plan(&head, disk, &now, mode, size, offset, keep_guids, &att_parts, &att_disks);
         if !again.ok() || again.extent != plan.extent || again.slot != plan.slot || again.target_start() != plan.target_start() {
             return Err("the target's layout changed since the plan; re-run".into());
@@ -7427,6 +7534,50 @@ fn sched_run_body(
     Ok((kind_s, out_file, flen, deleted))
 }
 
+// Validate wipe's narrow grammar before the shared parser sees it.  `parse_opts`
+// understands every command's flags, so accepting `--part 2` here would make
+// a user intend a partition wipe but leave `pnum` absent (whole disk).
+fn check_wipe_args(args: &[String]) -> Result<(), String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut i = 0;
+    while i < args.len() {
+        let arg = &args[i];
+        let needs_value = matches!(arg.as_str(), "--expect-device" | "--crash-after");
+        if matches!(arg.as_str(), "--apply" | "--allow-system-disk" | "--force-system" | "--trim" | "--verify") || needs_value {
+            if !seen.insert(arg.as_str()) {
+                return Err(format!("wipe option {arg} was given more than once"));
+            }
+            if needs_value {
+                let value = args.get(i + 1).ok_or_else(|| format!("wipe option {arg} needs a value"))?;
+                if value.starts_with("--") {
+                    return Err(format!("wipe option {arg} needs a value"));
+                }
+                i += 1;
+            }
+        } else if arg.starts_with("--") {
+            return Err(format!("wipe does not support {arg}"));
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+#[test]
+fn wipe_rejects_other_commands_options_before_opening_a_disk() {
+    let args = |xs: &[&str]| xs.iter().map(|s| (*s).to_string()).collect::<Vec<_>>();
+    for bad in [
+        args(&["7", "--part", "2"]),
+        args(&["7", "--size", "1G"]),
+        args(&["7", "--journal", "x"]),
+        args(&["7", "--verify", "--verify"]),
+        args(&["7", "--expect-device", "v2:1::-:-", "--expect-device", "v2:1::-:-"]),
+    ] {
+        assert!(check_wipe_args(&bad).is_err(), "{bad:?}");
+    }
+    assert!(check_wipe_args(&args(&["7", "2", "--trim", "--verify", "--crash-after", "1"])).is_ok());
+}
+
 // `wipe <disk#> [<part#>] [--trim] [--verify]`: zero-fill one partition's byte
 // range — its GPT entry stays, the table is never written, so a crash mid-wipe
 // cannot damage it — or, without <part#>, the whole disk, table included (the
@@ -7434,6 +7585,7 @@ fn sched_run_body(
 // a crash must not leave a valid table above half-wiped partitions). Wiping is
 // idempotent, so it carries no journal — a crashed run is simply run again.
 fn cmd_wipe(args: &[String]) -> Result<(), String> {
+    check_wipe_args(args)?;
     let (o, kv) = parse_opts(args)?;
     let pos: Vec<&String> = kv.iter().filter(|(k, _)| k.is_empty()).map(|(_, v)| v).collect();
     let has = |k: &str| kv.iter().any(|(key, _)| key == k);
@@ -7458,7 +7610,10 @@ fn cmd_wipe(args: &[String]) -> Result<(), String> {
         // "windows" entry is a Fail no flag downgrades, so it never reaches here
         check_system_disk(disk, &o)?;
     }
-    let d = Disk::open(disk, false)?;
+    // Preserve this write-capable handle from planning through confirmation
+    // and the first byte.  A target without a serial or GPT GUID cannot be
+    // safely reopened by a potentially reused disk number.
+    let d = Disk::open(disk, o.apply)?;
     let vols = win::volumes()?;
     let mut checks = Vec::new();
     let (part, start, length) = match pnum {
@@ -7555,9 +7710,14 @@ fn cmd_wipe(args: &[String]) -> Result<(), String> {
         dry_run();
         return Ok(());
     }
+    check_expected_device(&o, &id, &id)?;
     confirm::gate("partmove", &[("target", &id)], std::slice::from_ref(&plan_line))?;
-    drop(d);
-    let d = Disk::open(disk, true)?;
+    // The handle binds the physical device. A partition can still change
+    // while the operator is reading the confirmation prompt.
+    check_expected_device(&o, &id, &d.identity())?;
+    if let Some(ref p) = part && d.layout()?.find_num(p.number) != Some(p) {
+        return Err("wipe partition changed since the plan; re-run".into());
+    }
     // every volume overlapping the wiped range is locked and dismounted for the
     // whole operation — the handles lock_volume stashes on the Disk hold them
     // through the writes, the verify pass and the TRIM
@@ -7771,9 +7931,10 @@ fn preos_reserve_checks(q: &preos::Journal, l: &engine::Layout, validate: bool) 
         // a queue PreOS finished successfully is history: clear it and go on.
         // Anything else (queued, interrupted, failed) is the user's to look at
         let done = mount_queue(&st).ok().is_some_and(|(dir, d, p)| {
-            let (_, _, result) = read_queue_dir(&dir);
+            let (_, result) = read_queue_dir(&dir);
+            let pending = !matches!(read_preos_progress(&dir), Ok(None)) || preos_shrink_journal(&dir.join(preos::SHRINK_FILE)).is_some();
             unmount_queue(d, p);
-            result.is_some_and(|r| r.ok)
+            !pending && result.is_some_and(|r| r.ok)
         });
         if !done {
             return Err("a PreOS queue already exists: `partmove preos --status` shows it, `--cancel` removes it".into());
@@ -8238,9 +8399,10 @@ fn preos_reserve_inner(
 fn preos_reserve_or_reuse(q: &preos::Journal, l: &engine::Layout) -> Result<(), String> {
     if let Some(st) = load_state()? {
         let found = mount_queue(&st).ok().map(|(dir, d, p)| {
-            let r = read_queue_dir(&dir);
+            let (queue, result) = read_queue_dir(&dir);
+            let pending = !matches!(read_preos_progress(&dir), Ok(None)) || preos_shrink_journal(&dir.join(preos::SHRINK_FILE)).is_some();
             unmount_queue(d, p);
-            r
+            (queue, pending, result)
         });
         match found {
             Some((Some(qq), journal, result)) => {
@@ -8265,7 +8427,7 @@ fn preos_reserve_or_reuse(q: &preos::Journal, l: &engine::Layout) -> Result<(), 
                         ok => return ok,
                     }
                 }
-                if result.is_some_and(|r| r.ok) {
+                if !journal && result.is_some_and(|r| r.ok) {
                     // a finished reservation's leftovers: clear and start fresh
                     preos_cleanup(&st)?;
                     std::fs::remove_file(preos_state_path()).map_err(|e| format!("{}: {e}", preos_state_path().display()))?;
@@ -9431,6 +9593,9 @@ impl fsconvert::FcOps for FcHostOps {
     fn fs(&mut self) -> &mut dyn fmove::Fs {
         &mut self.fs
     }
+    fn is_raw(&self, part: &guid::Guid) -> bool {
+        self.root(part).is_ok_and(|root| winfs::is_raw(&root))
+    }
     fn fs_of(&self, part: &guid::Guid) -> Result<String, String> {
         let root = self.root(part)?;
         win::volume_info(&root).map(|(_, f)| f).ok_or_else(|| format!("cannot read the filesystem of {root}"))
@@ -9573,6 +9738,8 @@ fn cmd_fat32(o: &Opts, disk: u32, pnum: u32, stage: &str, accept_loss: bool) -> 
         disk,
         disk_guid: plan.disk_guid,
         stage: stage.to_string(),
+        stage_id: win::new_guid()?,
+        proof: partmove::stage::Proof::default(),
         moved: fmove::Tally::default(),
         steps: plan.steps,
         drops: plan.drops,
@@ -9937,12 +10104,23 @@ fn preos_log(dir: &Path, msg: &str) {
     }
 }
 
-/// Read the queue dir's files: (queue, journal pending?, result).
-fn read_queue_dir(dir: &Path) -> (Option<preos::Journal>, bool, Option<preos::Outcome>) {
+/// Only a missing entry means a fresh run. In particular, a sharing
+/// violation or bad UTF-8 must never authorize a reset or cancellation.
+fn read_preos_progress(dir: &Path) -> Result<Option<String>, String> {
+    let path = dir.join(preos::JOURNAL_FILE);
+    match std::fs::read_to_string(&path) {
+        Ok(s) => Ok(Some(s)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+            && std::fs::symlink_metadata(&path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound) => Ok(None),
+        Err(e) => Err(format!("cannot read {}: {e}. Restore access before retrying", path.display())),
+    }
+}
+
+/// The plan and result are advisory. Read progress separately and fail closed.
+fn read_queue_dir(dir: &Path) -> (Option<preos::Journal>, Option<preos::Outcome>) {
     let q = std::fs::read_to_string(dir.join(preos::QUEUE_FILE)).ok().and_then(|t| preos::Journal::from_signed(&t).ok());
-    let j = dir.join(preos::JOURNAL_FILE).exists();
     let r = std::fs::read_to_string(dir.join(preos::RESULT_FILE)).ok().and_then(|t| preos::Outcome::from_text(&t).ok());
-    (q, j, r)
+    (q, r)
 }
 
 fn preos_status() -> Result<(), String> {
@@ -9961,21 +10139,17 @@ fn preos_status() -> Result<(), String> {
     // C: in flight: PreOS made its entry the boot default (#63)
     let pinned = !st.bcd.is_empty() && win::bcd_default().ok().flatten().is_some_and(|d| d.eq_ignore_ascii_case(&st.bcd));
     stage("finding and mounting the queue partition");
-    let mounted = mount_queue(&st).ok();
+    let (dir, d, p) = mount_queue(&st)?;
     stage("reading the queue files");
-    let (queue, journal, result) = match &mounted {
-        Some((dir, _, _)) => read_queue_dir(dir),
-        None => (None, false, None),
-    };
-    let log = mounted.as_ref().and_then(|(dir, _, _)| std::fs::read_to_string(dir.join(preos::LOG_FILE)).ok());
-    let flying = preos::move_in_flight(
-        mounted.as_ref().and_then(|(dir, _, _)| std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok()).as_deref(),
-        mounted.as_ref().and_then(|(dir, _, _)| preos_shrink_journal(&dir.join(preos::SHRINK_FILE))).as_deref(),
-    );
-    if let Some((_, d, p)) = &mounted {
-        stage("unmounting the queue partition");
-        unmount_queue(*d, *p);
-    }
+    let (queue, result) = read_queue_dir(&dir);
+    let log = std::fs::read_to_string(dir.join(preos::LOG_FILE)).ok();
+    let progress = read_preos_progress(&dir);
+    let shrink = preos_shrink_journal(&dir.join(preos::SHRINK_FILE));
+    stage("unmounting the queue partition");
+    unmount_queue(d, p);
+    let progress = progress?;
+    let journal = progress.is_some();
+    let flying = preos::move_in_flight(progress.as_deref(), shrink.as_deref());
     stage("printing the status");
     // a result ends the story; a journal means a run started and never finished
     let status = match (&queue, journal, &result) {
@@ -10040,13 +10214,12 @@ fn preos_cancel() -> Result<(), String> {
     let Some(st) = load_state()? else {
         return Err("no PreOS queue to cancel".into());
     };
-    if let Ok((dir, d, p)) = mount_queue(&st) {
-        let journal = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
-        let shrink = preos_shrink_journal(&dir.join(preos::SHRINK_FILE));
-        unmount_queue(d, p);
-        if let Some(why) = preos::cancel_refusal(journal.as_deref(), shrink.as_deref()) {
-            return Err(why.into());
-        }
+    let (dir, d, p) = mount_queue(&st)?;
+    let journal = read_preos_progress(&dir);
+    let shrink = preos_shrink_journal(&dir.join(preos::SHRINK_FILE));
+    unmount_queue(d, p);
+    if let Some(why) = preos::cancel_refusal(journal?.as_deref(), shrink.as_deref()) {
+        return Err(why.into());
     }
     preos_cleanup(&st)?;
     let _ = std::fs::remove_file(preos_state_path());
@@ -10073,13 +10246,14 @@ fn preos_rearm() -> Result<(), String> {
         unmount_queue(d, p);
         return Err(e);
     }
-    let (queue, _j, result) = read_queue_dir(&dir);
-    let journal = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
+    let (queue, result) = read_queue_dir(&dir);
+    let journal = read_preos_progress(&dir).inspect_err(|_| unmount_queue(d, p))?;
     let shrink = preos_shrink_journal(&dir.join(preos::SHRINK_FILE));
     // a failed run with nothing in flight (a step refused: #86's file moves,
     // or a shrink's plan check) re-arms only while the queue still validates
-    // against the live disk — the disk may have moved on since
-    let queue_valid = queue.as_ref().is_some_and(|q| {
+    // against the live disk. Include steps already finished on recovery
+    // media before another interruption (spec/PreOS.tla ReadFailure).
+    let queue_valid = queue.as_ref().and_then(|q| q.resume_from(journal.as_deref()).ok()).is_some_and(|q| {
         all_layouts()
             .ok()
             .and_then(|ls| ls.into_iter().find(|(_, l)| l.disk_guid == q.disk_guid).map(|(_, l)| l))
@@ -10731,7 +10905,7 @@ fn preos_run_validated(q: &preos::Journal, vol: &win::Volume, dir: &Path, pin: O
     // recorded `done` explains what the layout already shows — a completed or
     // in-flight delete drops its partition, which the fresh queue's own
     // validate (done == 0) would refuse.
-    let saved = std::fs::read_to_string(dir.join(preos::JOURNAL_FILE)).ok();
+    let saved = read_preos_progress(dir)?;
     let j = q.resume_from(saved.as_deref())?;
     j.validate(l)?;
     // the queue/journal live on this volume's extent of the op disk — it must

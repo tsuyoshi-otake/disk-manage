@@ -19,7 +19,8 @@ CONSTANTS Files,
           MaxBad,      \* copies the device silently corrupts
           Verify,      \* TRUE: the copy is hashed before it is published
           Partial,     \* TRUE: copy to `.dm-partial`, publish by rename
-          DeleteLast   \* TRUE: the source is deleted after the rename
+          DeleteLast,  \* TRUE: the source is deleted after the rename
+          PreexistingPartial \* an unrelated `<dst>.dm-partial` exists
 
 VARIABLES src,   \* file -> "whole" | "none"
           part,  \* file -> "none" | "torn" | "whole" | "bad"   (`.dm-partial`)
@@ -29,7 +30,7 @@ VARIABLES src,   \* file -> "whole" | "none"
           crashes, bads
 
 vars == <<src, part, dst, pc, f, crashes, bads>>
-States == {"none", "torn", "whole", "bad"}
+States == {"none", "torn", "whole", "bad", "foreign"}
 
 TypeOK == /\ src \in [Files -> {"whole", "none"}]
           /\ part \in [Files -> States] /\ dst \in [Files -> States]
@@ -37,14 +38,21 @@ TypeOK == /\ src \in [Files -> {"whole", "none"}]
           /\ f \in Files /\ crashes \in 0..MaxCrashes /\ bads \in 0..MaxBad
 
 Init == /\ src = [g \in Files |-> "whole"]
-        /\ part = [g \in Files |-> "none"] /\ dst = [g \in Files |-> "none"]
+        /\ part = [g \in Files |-> IF PreexistingPartial /\ g = CHOOSE h \in Files : TRUE THEN "foreign" ELSE "none"]
+        /\ dst = [g \in Files |-> "none"]
         /\ pc = "pick" /\ f \in Files /\ crashes = 0 /\ bads = 0
 
 \* where the copy is written
 Target == IF Partial THEN part ELSE dst
 
 \* walk(): the next file whose source still exists (any order)
-Pick == /\ pc = "pick"
+\* Staged moves refuse a non-empty destination before starting the
+\* per-file protocol. Negative config bypasses that ownership check.
+ClaimGuard == TRUE
+BypassClaim == FALSE
+RejectForeign == /\ pc = "pick" /\ PreexistingPartial /\ ClaimGuard
+                 /\ pc' = "refused" /\ UNCHANGED <<src, part, dst, f, crashes, bads>>
+Pick == /\ pc = "pick" /\ ~(PreexistingPartial /\ ClaimGuard)
         /\ \E g \in Files : src[g] = "whole" /\ f' = g /\ pc' = "check"
         /\ UNCHANGED <<src, part, dst, crashes, bads>>
 Finish == /\ pc = "pick" /\ \A g \in Files : src[g] = "none"
@@ -101,7 +109,7 @@ Crash == /\ pc \notin {"end", "refused"} /\ crashes < MaxCrashes
          /\ crashes' = crashes + 1 /\ pc' = "pick"
          /\ UNCHANGED <<src, part, dst, f, bads>>
 
-Progress == Pick \/ Finish \/ Check \/ CopyBegin \/ CopyEnd \/ VerifyStep \/ Publish \/ DelSrc
+Progress == RejectForeign \/ Pick \/ Finish \/ Check \/ CopyBegin \/ CopyEnd \/ VerifyStep \/ Publish \/ DelSrc
 \* the run is over (finished, or stopped on a destination it cannot explain)
 Stop == pc \in {"end", "refused"} /\ UNCHANGED vars
 
@@ -111,5 +119,8 @@ Spec == Init /\ [][Next]_vars /\ WF_vars(Progress)
 NoLoss == \A g \in Files : src[g] = "whole" \/ dst[g] = "whole"
 NeverRefused == pc /= "refused"
 Clean == pc = "end" => \A g \in Files : src[g] = "none" /\ part[g] = "none" /\ dst[g] = "whole"
+\* A recovery must never delete a partial it did not create. The current
+\* `Check` action deliberately demonstrates the old unconditional remove.
+ForeignPartialIntact == PreexistingPartial => \E g \in Files : part[g] = "foreign"
 Completes == <>(pc = "end")
 =============================================================================

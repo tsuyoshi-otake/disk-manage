@@ -1406,8 +1406,8 @@ impl Disk {
         let (dev, adapter) = self.storage_props();
 
         // not raw_layout(): that refuses MBR, and a clone target may be MBR or blank
-        let (style, parts) = match self.layout_raw() {
-            Err(e) => (format!("layout unreadable ({e})"), Vec::new()),
+        let (style, parts, disk_guid) = match self.layout_raw() {
+            Err(e) => (format!("layout unreadable ({e})"), Vec::new(), None),
             Ok((mut buf, got)) => {
                 let (head, entries) = Self::split_layout(&mut buf, got);
                 let style = head.map_or(PARTITION_STYLE_RAW, |h| h.style as i32);
@@ -1430,6 +1430,8 @@ impl Disk {
                             start,
                             length: e.PartitionLength as u64,
                             kind,
+                            id: (style != PARTITION_STYLE_MBR && style != PARTITION_STYLE_RAW)
+                                .then(|| guid_from_win(unsafe { &e.Anonymous.Gpt.PartitionId })),
                             mount: volume_label_for(self.number, start).unwrap_or_default(),
                         }
                     })
@@ -1439,7 +1441,7 @@ impl Disk {
                     PARTITION_STYLE_RAW => "RAW (no partition table)",
                     _ => "GPT",
                 };
-                (name.to_string(), parts)
+                (name.to_string(), parts, head.filter(|h| h.style as i32 == windows_sys::Win32::System::Ioctl::PARTITION_STYLE_GPT).map(|h| h.disk_guid))
             }
         };
         DiskIdentity {
@@ -1456,6 +1458,7 @@ impl Disk {
             parts,
             bus_type: dev.bus_type,
             adapter_bus_type: adapter,
+            disk_guid,
         }
     }
 }

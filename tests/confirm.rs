@@ -2,7 +2,8 @@
 //! matching, the decision with/without `--yes` and a console, `--yes`/`--log` parsing, the
 //! storage descriptor parsers, identity rendering, log records and timestamps.
 
-use partmove::confirm::{self, ApplyArgs, DeviceDescriptor, DiskIdentity, PartSummary, Token};
+use partmove::confirm::{self, ApplyArgs, DeviceDescriptor, DiskIdentity, ExpectedDevice, PartSummary, Token};
+use partmove::guid::Guid;
 use partmove::runlog;
 use proptest::prelude::*;
 use std::path::PathBuf;
@@ -221,8 +222,8 @@ fn adapter_descriptor_and_bus_labels() {
 fn identity_rendering() {
     let mut d = disk("", 4 << 30);
     d.parts = vec![
-        PartSummary { number: 1, start: 1 << 20, length: 1500 << 20, kind: "data".into(), mount: r"R:\".into() },
-        PartSummary { number: 2, start: 1501 << 20, length: 300 << 20, kind: "recov".into(), mount: "(no letter)".into() },
+        PartSummary { number: 1, start: 1 << 20, length: 1500 << 20, kind: "data".into(), id: None, mount: r"R:\".into() },
+        PartSummary { number: 2, start: 1501 << 20, length: 300 << 20, kind: "recov".into(), id: None, mount: "(no letter)".into() },
     ];
     let r = d.render("target");
     for want in [
@@ -251,6 +252,35 @@ fn identity_rendering() {
     assert_eq!(model("", "WDC WDS100T2B0A"), "WDC WDS100T2B0A");
     assert_eq!(model("JMicron", "Generic"), "JMicron Generic");
     assert_eq!(model(" ", ""), "(unknown model)");
+}
+
+#[test]
+fn expected_device_rejects_a_same_size_replacement_or_layout_change() {
+    let mut planned = disk("SN-ONE", 4 << 30);
+    planned.disk_guid = Some(Guid([1; 16]));
+    planned.parts = vec![PartSummary {
+        number: 1,
+        start: 1 << 20,
+        length: 3 << 30,
+        kind: "data".into(),
+        id: Some(Guid([2; 16])),
+        mount: "R:\\".into(),
+    }];
+    let expected = ExpectedDevice::from_identity(&planned);
+    assert!(expected.matches(&planned).is_ok());
+
+    let same_size_other_disk = DiskIdentity { serial: "SN-TWO".into(), ..planned.clone() };
+    assert!(expected.matches(&same_size_other_disk).unwrap_err().contains("serial changed"));
+
+    let rewritten_table = DiskIdentity {
+        parts: vec![PartSummary { id: Some(Guid([3; 16])), ..planned.parts[0].clone() }],
+        ..planned.clone()
+    };
+    assert!(expected.matches(&rewritten_table).unwrap_err().contains("partition table changed"));
+
+    // A malformed non-ASCII hex field is rejected rather than slicing in the
+    // middle of a UTF-8 character.
+    assert!(ExpectedDevice::parse("v2:1:é:-:-").is_err());
 }
 
 proptest! {

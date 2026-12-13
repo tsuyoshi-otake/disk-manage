@@ -268,6 +268,7 @@ function restorePlan(ctx, st) {
     keepGuids: st.mode === 'new' && !!st.keepGuids,
   });
   const args = () => ({ image: st.image.trim(), disk: st.disk, opts: opts(), allowSystem: d?.system === true });
+  const runArgs = () => ({ ...args(), expected: st.plan?.target });
   return opPlan(ctx, 'restore', {
     title: o.planTitle, stepIdx: 2, disk: d,
     back: () => ctx.go('restore/target'),
@@ -280,7 +281,7 @@ function restorePlan(ctx, st) {
       plan.keep_guids ? kv(o.guidLbl, o.keepGuids) : null,
       plan.grow_fs ? kv(o.growLbl, fmtBytes(plan.length)) : null,
       plan.mode === 'part' ? callout('danger', 'warn', o.overwriteWarn) : null),
-    cmd: 'plan_restore', args, runCmd: 'run_restore', runArgs: args,
+    cmd: 'plan_restore', args, runCmd: 'run_restore', runArgs,
     runDesc: () => `partmove restore "${st.image.trim()}" ${st.disk} ${st.mode === 'part' ? `--part ${st.partition}` : '--new'}`,
   });
 }

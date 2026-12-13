@@ -60,6 +60,17 @@ const SETTABLE: u32 = FILE_ATTRIBUTE_READONLY
     | FILE_ATTRIBUTE_OFFLINE
     | FILE_ATTRIBUTE_NOT_CONTENT_INDEXED;
 
+/// A sharing/access error is not evidence of an interrupted format.
+pub fn is_raw(root: &str) -> bool {
+    let path = wide(&format!("{}\\", root.trim_end_matches('\\')));
+    let mut name = [0u16; 64];
+    let ok = unsafe { GetVolumeInformationW(path.as_ptr(), null_mut(), 0, null_mut(), null_mut(), null_mut(), name.as_mut_ptr(), name.len() as u32) };
+    if ok == 0 {
+        return unsafe { GetLastError() } == 1005; // ERROR_UNRECOGNIZED_VOLUME
+    }
+    String::from_utf16_lossy(&name).trim_end_matches('\0') == "RAW"
+}
+
 fn wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(Some(0)).collect()
 }
@@ -527,10 +538,19 @@ fn list(path: &str) -> Result<([i64; 3], Vec<Item>), String> {
     let mut class = FileFullDirectoryRestartInfo;
     loop {
         if unsafe { GetFileInformationByHandleEx(h.0, class, buf.as_mut_ptr() as *mut c_void, bytes) } == 0 {
-            if unsafe { GetLastError() } == ERROR_NO_MORE_FILES {
+            let error = unsafe { GetLastError() };
+            if error == ERROR_NO_MORE_FILES {
                 break;
             }
-            return Err(last_err(&format!("list {path}")));
+            // An empty NTFS volume root can return FILE_NOT_FOUND on the
+            // first query. Confirm emptiness with a separate enumeration.
+            // Never mistake an interrupted enumeration for an empty tree.
+            if error == ERROR_FILE_NOT_FOUND && class == FileFullDirectoryRestartInfo
+                && std::fs::read_dir(long(path)?).is_ok_and(|mut entries| entries.next().is_none())
+            {
+                break;
+            }
+            return Err(format!("list {path} failed (Win32 error {error})"));
         }
         class = FileFullDirectoryInfo;
         let base = buf.as_ptr() as *const u8;
@@ -1142,6 +1162,48 @@ impl Fs for WinFs {
         }
         set_basic(&d, &info, dst)?;
         flush(&d, dst)
+    }
+
+    fn check_stage_path(&self, path: &str) -> Result<(), String> {
+        let p = long(path)?;
+        let mut parts = p[4..].split('\\');
+        let mut prefix = format!(r"\\?\{}", parts.next().unwrap_or_default());
+        for name in parts.filter(|s| !s.is_empty()) {
+            if name == "." || name == ".." || name.contains([':', '/']) {
+                return Err(format!("invalid stage path {path}"));
+            }
+            prefix.push('\\');
+            prefix.push_str(name);
+            if attrs_of(&prefix)?.is_some_and(|a| a & FILE_ATTRIBUTE_REPARSE_POINT != 0 || a & FILE_ATTRIBUTE_DIRECTORY == 0) {
+                return Err(format!("stage path crosses a link or file: {prefix}"));
+            }
+        }
+        Ok(())
+    }
+
+    fn create_marker(&mut self, path: &str, value: &str) -> Result<(), String> {
+        use std::io::Write as _;
+        let p = long(path)?;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&p)
+            .map_err(|e| format!("create stage marker {path}: {e}"))?;
+        f.write_all(value.as_bytes())
+            .and_then(|_| f.sync_all())
+            .map_err(|e| format!("write stage marker {path}: {e}"))
+    }
+
+    fn marker(&self, path: &str) -> Result<Option<String>, String> {
+        let p = long(path)?;
+        if attrs_of(path)?.is_some_and(|a| a & FILE_ATTRIBUTE_REPARSE_POINT != 0 || a & FILE_ATTRIBUTE_DIRECTORY != 0) {
+            return Err(format!("invalid stage marker {path}"));
+        }
+        match std::fs::read_to_string(&p) {
+            Ok(v) => Ok(Some(v)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("read stage marker {path}: {e}")),
+        }
     }
 
     fn carries(&self, e: &Entry, dst: &str) -> bool {
