@@ -281,8 +281,12 @@ fn hex_bytes<const N: usize>(s: &str) -> Option<[u8; N]> {
     Some(out)
 }
 
-fn hex(b: &[u8]) -> String {
+pub fn hex(b: &[u8]) -> String {
     b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+pub fn parse_sha256(s: &str) -> Option<[u8; 32]> {
+    hex_bytes(s)
 }
 
 /// Unsigned decimal, no sign, no leading zeros.
@@ -692,6 +696,10 @@ pub enum Manual {
 pub struct Check {
     pub current: Version,
     pub latest: Version,
+    /// SHA-256 of the exact signed manifest that supplied `latest`.  The UI
+    /// returns this with the user's confirmation so a later fetch cannot
+    /// silently install a different release.
+    pub manifest_sha256: [u8; 32],
     pub manual: Option<Manual>,
 }
 
@@ -707,7 +715,7 @@ impl Check {
 }
 
 #[cfg(windows)]
-fn build_version() -> Result<Version, String> {
+pub fn build_version() -> Result<Version, String> {
     parse_version(env!("CARGO_PKG_VERSION")).ok_or_else(|| "bad build version".into())
 }
 
@@ -767,7 +775,24 @@ pub fn check() -> Result<Check, String> {
             (m.minimum_updater_version > current).then_some(Manual::Updater(m.minimum_updater_version))
         }
     };
-    Ok(Check { current, latest: m.version, manual })
+    Ok(Check { current, latest: m.version, manifest_sha256: sha, manual })
+}
+
+/// A confirmation is bound to both the displayed version and the exact
+/// manifest bytes.  A newer release may appear between checking and pressing
+/// "Update"; require a fresh confirmation in that case.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ExpectedUpdate {
+    pub version: Version,
+    pub manifest_sha256: [u8; 32],
+}
+
+/// Stable marker the frontend recognizes to return to the refreshed
+/// confirmation screen rather than reporting a failed installation.
+pub const STALE_CONFIRMATION: &str = "UPDATE_CONFIRMATION_STALE";
+
+pub fn confirmation_matches(expected: ExpectedUpdate, version: Version, manifest_sha256: [u8; 32]) -> bool {
+    expected.version == version && expected.manifest_sha256 == manifest_sha256
 }
 
 /// A downloaded, verified installer, held by its guard until `launch`.
@@ -785,10 +810,13 @@ pub struct Staged {
 /// WinVerifyTrust on the guard's handle against the signed policy. On any
 /// failure the staged file is deleted.
 #[cfg(windows)]
-pub fn stage(dir: &Path, current: Version, floor: u64) -> Result<Staged, String> {
+pub fn stage(dir: &Path, current: Version, floor: u64, expected: ExpectedUpdate) -> Result<Staged, String> {
     std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     let apply = win::lock(&dir.join("apply.lock"), std::time::Duration::ZERO).map_err(|_| "another update is already running".to_string())?;
     let (m, sha) = fetch(current, floor)?;
+    if !confirmation_matches(expected, m.version, sha) {
+        return Err(STALE_CONFIRMATION.into());
+    }
     if authorize_stored(dir, current, floor, &m, sha)? != Decision::Available {
         return Err(format!("{current} is already the newest version"));
     }
@@ -840,6 +868,14 @@ fn download_verified(path: &Path, m: &Manifest, ua: &str) -> Result<win::Guard, 
 
 #[cfg(windows)]
 impl Staged {
+    /// Abandon a verified download when the post-download busy check finds
+    /// work that began while it was fetching.  The next attempt starts clean.
+    pub fn discard(self) {
+        let path = self.path.clone();
+        drop(self);
+        let _ = std::fs::remove_file(path);
+    }
+
     /// Write pending.txt and start setup, the guard held until its process
     /// exists. A setup that exits within the first moments (a refusal) is
     /// reported here, while the GUI is still open.
@@ -883,15 +919,6 @@ impl Staged {
         }
         Ok(self.version)
     }
-}
-
-/// 「今すぐ更新」: stage and launch from the installed copy.
-#[cfg(windows)]
-pub fn install() -> Result<Version, String> {
-    let current = build_version()?;
-    let floor = parse_sequence(SEQUENCE)?;
-    let app = win::installed_dir().ok_or("this copy is not the installed one: install the update from the release page")?;
-    stage(&app.join(STAGING), current, floor)?.launch()
 }
 
 /// The previous install attempt's result, read once at startup.
@@ -1259,7 +1286,7 @@ minimum_updater_version=0.6.4\nexpires_unix=1900000000\n";
         }
         assert!(Version(0, 10, 0) > Version(0, 9, 9));
         assert!(Version(1, 0, 0) > Version(0, 99, 99));
-        let c = |cur, lat, manual| Check { current: cur, latest: lat, manual };
+        let c = |cur, lat, manual| Check { current: cur, latest: lat, manifest_sha256: [0; 32], manual };
         assert!(c(Version(0, 6, 3), Version(0, 6, 4), None).newer());
         assert!(!c(Version(0, 6, 3), Version(0, 6, 3), None).newer());
         assert!(!c(Version(0, 6, 3), Version(0, 6, 2), None).newer());
@@ -1268,6 +1295,14 @@ minimum_updater_version=0.6.4\nexpires_unix=1900000000\n";
         assert!(!c(Version(0, 6, 4), Version(0, 6, 4), None).auto());
         assert!(!c(Version(0, 6, 3), Version(0, 6, 4), Some(Manual::Portable)).auto());
         assert!(!c(Version(0, 6, 3), Version(0, 6, 4), Some(Manual::Updater(Version(0, 6, 4)))).auto());
+    }
+
+    #[test]
+    fn confirmation_binds_the_version_and_exact_manifest() {
+        let expected = ExpectedUpdate { version: Version(0, 6, 6), manifest_sha256: [7; 32] };
+        assert!(confirmation_matches(expected, Version(0, 6, 6), [7; 32]));
+        assert!(!confirmation_matches(expected, Version(0, 6, 7), [7; 32]), "a newer release needs a new confirmation");
+        assert!(!confirmation_matches(expected, Version(0, 6, 6), [8; 32]), "different signed bytes need a new confirmation");
     }
 
     #[test]

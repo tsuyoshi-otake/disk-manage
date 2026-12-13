@@ -164,13 +164,11 @@ function checkOptions(ctx, st) {
 // event (its checks show on the run screen), then the chkdsk/surface result
 function startCheck(ctx, st, d) {
   const cmd = `partmove check ${st.disk} ${st.partition}${st.mode === 'surface' ? ' --surface' : ''}`;
-  ctx.beginRun('check', cmd);
-  ctx.go('check/run');
-  invoke('run_check', {
+  ctx.startRun('check', cmd, 'check/run', (runId) => invoke('run_check', {
     disk: st.disk, partition: st.partition,
     opts: { surface: st.mode === 'surface', repair: false },
-    allowSystem: allowSystem(d),
-  }).catch((e) => ctx.runError(String(e)));
+    allowSystem: allowSystem(d), runId,
+  }));
 }
 
 function checkPlan(ctx, st) {

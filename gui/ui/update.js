@@ -7,7 +7,7 @@ import { icon } from './icons.js';
 import { invoke } from './backend.js';
 
 const PREF = 'dm-update-check';
-// phase: idle | checking | done | error. install: null | confirm | running | launched | error
+// phase: idle | checking | done | error. install: null | confirm | running | launched | stale | error
 let st = { phase: 'idle', result: null, error: null, install: null, installError: null, outcome: null };
 const listeners = new Set();
 
@@ -46,11 +46,19 @@ export const failedUpdate = () => st.outcome && !st.outcome.ok;
 async function install() {
   set({ install: 'running', installError: null });
   try {
-    await invoke('install_update');
+    const r = st.result;
+    await invoke('install_update', { expectedVersion: r.latest, expectedManifestSha256: r.manifest_sha256 });
     // the backend exits the app a moment later; setup shows its own progress
     set({ install: 'launched' });
   } catch (e) {
-    set({ install: 'error', installError: String(e) });
+    // A later manifest did not match what this confirmation displayed.  Fetch
+    // again and make the user explicitly confirm the newly published release.
+    if (String(e).includes('UPDATE_CONFIRMATION_STALE')) {
+      set({ install: 'stale', installError: T('更新情報が変わったため、もう一度確認してください。', 'Update information changed; please confirm again.') });
+      await check();
+    } else {
+      set({ install: 'error', installError: String(e) });
+    }
   }
 }
 
@@ -142,7 +150,7 @@ export function openDialog(version) {
       h('p', { class: 'dlg-p' }, `disk-manage v${version ?? '?'}`),
       outcomeEl(),
       confirming ? confirmEl() : statusEl(),
-      st.install === 'error' ? callout('warn', 'warn', T('更新できませんでした', 'Could not update'), st.installError) : null,
+      (st.install === 'error' || st.install === 'stale') ? callout('warn', 'warn', T('更新できませんでした', 'Could not update'), st.installError) : null,
       h('label', { class: 'upd-pref' },
         h('div', { class: 'sw' }, sw, h('span', { class: 'sw-p' })),
         h('div', {},

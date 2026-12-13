@@ -56,11 +56,12 @@ export function opPlan(ctx, kind, { title, stepIdx, summary, cmd, args, runCmd, 
   const body = h('div', {}, h('div', { class: 'loading-line' }, icon('spinner', 18, 'spin'), S.common.loading));
   const foot = h('div', { class: 'wiz-foot' });
   const recheck = () => { st.plan = null; st.planErr = null; ctx.rerender(); };
-  const startRun = () => {
-    ctx.beginRun(kind, runDesc());
-    ctx.go(`${kind === 'recover' ? 'recover' : kind}/run`);
-    invoke(runCmd, runArgs()).catch((e) => ctx.runError(String(e)));
-  };
+  const startRun = () => ctx.startRun(
+    kind,
+    runDesc(),
+    `${kind === 'recover' ? 'recover' : kind}/run`,
+    (runId) => invoke(runCmd, { ...runArgs(), runId }),
+  );
   const render = () => {
     if (st.planErr) {
       body.replaceChildren(
@@ -686,7 +687,7 @@ function wipePlan(ctx, st) {
         whole ? T(`ディスク ${d.number} 全体 (${fmtBytes(plan.length ?? d.size)}) を消去します`, `Wipes the entire Disk ${d.number} (${fmtBytes(plan.length ?? d.size)})`) : T(`#${st.partition} (${fmtBytes(plan.length ?? p.length)}) を消去します`, `Wipes #${st.partition} (${fmtBytes(plan.length ?? p.length)})`),
         T(`${opts().verify ? '消去後に読み戻して検査します。' : ''}${opts().trim ? ' SSD に TRIM を送ります。' : ''}この操作は取り消せません。`, `${opts().verify ? 'Reads back and verifies after wiping. ' : ''}${opts().trim ? 'Sends TRIM to the SSD. ' : ''}This cannot be undone.`))),
     cmd: 'plan_wipe', args: () => ({ disk: st.disk, partition: st.partition, opts: opts(), allowSystem: allowSystem(d) }),
-    runCmd: 'run_wipe', runArgs: () => ({ disk: st.disk, partition: st.partition, opts: opts(), allowSystem: allowSystem(d) }),
+    runCmd: 'run_wipe', runArgs: () => ({ disk: st.disk, partition: st.partition, opts: opts(), allowSystem: allowSystem(d), expected: st.plan?.target }),
     runDesc: () => `partmove wipe ${st.disk}${st.partition != null ? ' ' + st.partition : ''}`,
   });
 }
@@ -714,10 +715,12 @@ function recoverScan(ctx, st) {
   );
   const start = () => {
     ctx.state.recover.candidates = null;
-    ctx.beginRun('recscan', `partmove recover ${st.disk}${st.deep ? ' --deep' : ''}`);
-    ctx.go('recover/scan');
-    invoke('scan_recover', { disk: st.disk, deep: !!st.deep, allowSystem: allowSystem(d) })
-      .catch((e) => ctx.runError(String(e)));
+    ctx.startRun(
+      'recscan',
+      `partmove recover ${st.disk}${st.deep ? ' --deep' : ''}`,
+      'recover/scan',
+      (runId) => invoke('scan_recover', { disk: st.disk, deep: !!st.deep, allowSystem: allowSystem(d), runId }),
+    );
   };
   if (scanning || (run?.kind === 'recscan' && run.exit == null)) {
     const ov = pct(run.overall.done, run.overall.total);
@@ -804,12 +807,12 @@ function recoverPick(ctx, st) {
     foot.replaceChildren(...wizNav(ctx, {
       back: () => ctx.go('recover/scan'),
       nextLabel: o.restoreBtn,
-      next: () => askConfirm(ctx, d, o.confirm, () => {
-        ctx.beginRun('recover', `partmove recover ${st.disk} --pick ${st.pick}`);
-        ctx.go('recover/run');
-        invoke('run_recover', { disk: st.disk, deep: !!st.deep, pick: st.pick, allowSystem: allowSystem(d) })
-          .catch((e) => ctx.runError(String(e)));
-      }),
+      next: () => askConfirm(ctx, d, o.confirm, () => ctx.startRun(
+        'recover',
+        `partmove recover ${st.disk} --pick ${st.pick}`,
+        'recover/run',
+        (runId) => invoke('run_recover', { disk: st.disk, deep: !!st.deep, pick: st.pick, allowSystem: allowSystem(d), runId }),
+      )),
       nextDisabled: !ok, nextTitle: ok ? '' : T('赤い項目を直してから進んでください', 'Fix the red items before continuing'),
     }));
   };

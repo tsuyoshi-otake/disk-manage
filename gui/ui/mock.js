@@ -101,6 +101,7 @@ export function setJournal(j) { journalState = j; }
 // `#…:preos-queued|preos-interrupted|preos-done|preos-failed|preos-failed-flying|preos-missing`
 // select each status the way journal/blockers pick theirs.
 let preosState = { version: 1, command: 'preos', status: 'idle', armed: null, journal: false };
+let staleUpdateChecks = 0;
 export function setPreos(status) {
   const q = {
     id: '7c0a1b2c', disk_guid: 'A1B2C3D4-E5F6-7890-ABCD-EF0123456789',
@@ -127,6 +128,7 @@ export function listen(name, cb) {
   return Promise.resolve(() => listeners[name].delete(cb));
 }
 function emit(name, payload) {
+  if ((name === 'run-event' || name === 'run-exit') && payload.run_id == null) payload = runPayload(payload);
   for (const cb of listeners[name] ?? []) cb({ payload });
 }
 
@@ -362,17 +364,23 @@ function movePlan({ disk: dnum, partition, to, allowSystem, preos }) {
 // --- simulated runs -------------------------------------------------------
 
 let timers = [];
+let mockRunId = null;
 
 export function cancelTimers() { timers.forEach(clearTimeout); timers = []; }
 function at(ms, fn) { timers.push(setTimeout(fn, ms)); }
 const FROZEN = () => window.__MOCK_FROZEN__;
 
+function runPayload(payload, runId = mockRunId) {
+  return runId == null ? payload : { ...payload, run_id: runId };
+}
+
 function simulate(kind, events, spanMs = 9000, code = 0, stderr = '') {
   if (FROZEN()) { return; } // frozen previews inject their own state
+  const runId = mockRunId;
   let t = 300;
   const step = spanMs / events.length;
-  for (const ev of events) { at(t, () => emit('run-event', ev)); t += step; }
-  at(t, () => emit('run-exit', { code, stderr }));
+  for (const ev of events) { at(t, () => emit('run-event', runPayload(ev, runId))); t += step; }
+  at(t, () => emit('run-exit', runPayload({ code, stderr }, runId)));
 }
 
 function cloneEvents(plan) {
@@ -1224,6 +1232,7 @@ function restoreRunMock({ image, disk: dnum, opts = {} }) {
 }
 
 export function invoke(cmd, a = {}) {
+  if (a.runId != null) mockRunId = a.runId;
   switch (cmd) {
     case 'app_info':
       return P({
@@ -1243,14 +1252,16 @@ export function invoke(cmd, a = {}) {
       const mods = (location.hash.split(':')[1] ?? '').split(',');
       if (mods.includes('update-fail')) return new Promise((_, rej) => setTimeout(() => rej('HTTP 404'), 400));
       const newer = mods.some((m) => ['update', 'update-portable', 'update-updater', 'update-busy', 'update-failed'].includes(m));
-      const latest = newer ? '9.9.9' : '0.2.0';
+      const stale = mods.includes('update-stale');
+      const latest = stale && staleUpdateChecks++ ? '10.0.0' : newer || stale ? '9.9.9' : '0.2.0';
       // #home:update offers the install; update-portable / update-updater do not
       const manual = mods.includes('update-portable') ? 'portable' : mods.includes('update-updater') ? 'updater' : null;
-      return new Promise((r) => setTimeout(() => r({ current: '0.2.0', latest, newer, auto: newer && !manual, manual }), 400));
+      return new Promise((r) => setTimeout(() => r({ current: '0.2.0', latest, manifest_sha256: latest === '10.0.0' ? 'b'.repeat(64) : 'a'.repeat(64), newer: newer || stale, auto: (newer || stale) && !manual, manual }), 400));
     }
     case 'install_update': {
       const mods = (location.hash.split(':')[1] ?? '').split(',');
       if (mods.includes('update-busy')) return new Promise((_, rej) => setTimeout(() => rej('partmove.exe が実行中です (予約バックアップの可能性もあります)。終わってから更新してください'), 600));
+      if (mods.includes('update-stale')) return new Promise((_, rej) => setTimeout(() => rej('UPDATE_CONFIRMATION_STALE'), 600));
       return new Promise((r) => setTimeout(() => r({ version: '9.9.9' }), 1500));
     }
     case 'update_outcome': {
@@ -1409,8 +1420,9 @@ export function invoke(cmd, a = {}) {
       }).catch((e) => {
         // a pre-decision refusal is an `error` event then a non-zero exit
         const msg = e?.message ?? String(e);
-        at(300, () => emit('run-event', { event: 'error', message: msg }));
-        at(600, () => emit('run-exit', { code: 1, stderr: msg }));
+        const runId = mockRunId;
+        at(300, () => emit('run-event', runPayload({ event: 'error', message: msg }, runId)));
+        at(600, () => emit('run-exit', runPayload({ code: 1, stderr: msg }, runId)));
       });
     case 'run_schedule_remove':
       return schedRemovePlanMock(a.name).then((dec) => {

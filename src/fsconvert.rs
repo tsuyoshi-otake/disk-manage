@@ -504,6 +504,9 @@ pub struct FcJournal {
     pub disk: u32,
     pub disk_guid: Guid,
     pub stage: String,
+    /// Fresh per run; the marker in `stage` prevents adopting a foreign folder.
+    pub stage_id: Guid,
+    pub proof: crate::stage::Proof,
     pub moved: Tally,
     pub steps: Vec<FcStep>,
     pub drops: Vec<String>,
@@ -557,6 +560,8 @@ impl FcJournal {
         let _ = writeln!(s, "disk={}", self.disk);
         let _ = writeln!(s, "disk_guid={}", self.disk_guid);
         let _ = writeln!(s, "stage={}", hex(&self.stage));
+        let _ = writeln!(s, "stage_id={}", self.stage_id);
+        let _ = writeln!(s, "proof={}:{}", self.proof.formatting, self.proof.digest);
         let _ = writeln!(s, "moved={}:{}", self.moved.files, self.moved.bytes);
         let _ = writeln!(s, "done={}", self.done);
         let _ = writeln!(s, "steps={}", self.steps.len());
@@ -571,8 +576,9 @@ impl FcJournal {
     }
 
     pub fn from_text(text: &str) -> Result<FcJournal, String> {
-        let (mut disk, mut disk_guid, mut stage, mut moved, mut done, mut nsteps, mut ndrops) =
-            (None, None, None, None, None, None, None);
+        let mut proof = None;
+        let (mut disk, mut disk_guid, mut stage, mut stage_id, mut moved, mut done, mut nsteps, mut ndrops) =
+            (None, None, None, None, None, None, None, None);
         let mut raw: Vec<(usize, String)> = Vec::new();
         let mut draw: Vec<(usize, String)> = Vec::new();
         for line in text.lines() {
@@ -586,6 +592,8 @@ impl FcJournal {
                 "disk" => disk = Some(v.parse::<u32>().map_err(|_| "journal: bad disk")?),
                 "disk_guid" => disk_guid = Some(Guid::parse(v).ok_or("journal: bad disk_guid")?),
                 "stage" => stage = Some(unhex(v)?),
+                "proof" => proof = Some(crate::stage::Proof::parse(v)?),
+                "stage_id" => stage_id = Some(Guid::parse(v).ok_or("journal: bad stage_id")?),
                 "moved" => {
                     let Some((f, b)) = v.split_once(':') else { return Err("journal: bad moved".into()) };
                     moved = Some(Tally {
@@ -605,8 +613,8 @@ impl FcJournal {
                 }
             }
         }
-        let (Some(disk), Some(disk_guid), Some(stage), Some(moved), Some(done), Some(nsteps), Some(ndrops)) =
-            (disk, disk_guid, stage, moved, done, nsteps, ndrops)
+        let (Some(disk), Some(disk_guid), Some(stage), Some(stage_id), Some(moved), Some(done), Some(nsteps), Some(ndrops)) =
+            (disk, disk_guid, stage, stage_id, moved, done, nsteps, ndrops)
         else {
             return Err("journal: missing field".into());
         };
@@ -620,7 +628,8 @@ impl FcJournal {
         }
         let steps = raw.iter().map(|(_, v)| fc_parse_step(v)).collect::<Result<Vec<_>, _>>()?;
         let drops = draw.iter().map(|(_, v)| unhex(v)).collect::<Result<Vec<_>, _>>()?;
-        Ok(FcJournal { disk, disk_guid, stage, moved, steps, drops, done })
+        let proof = proof.ok_or("missing staging proof; resume legacy operations with the original version")?;
+        Ok(FcJournal { disk, disk_guid, stage, stage_id, proof, moved, steps, drops, done })
     }
 }
 
@@ -634,6 +643,7 @@ pub trait FcOps {
     /// The volume's root as `fs` paths take it.
     fn root(&self, part: &Guid) -> Result<String, String>;
     fn fs(&mut self) -> &mut dyn Fs;
+    fn is_raw(&self, part: &Guid) -> bool;
     /// The filesystem the volume reports ("NTFS", "FAT32", …); an error is
     /// fine (a crash mid-format leaves no readable filesystem).
     fn fs_of(&self, part: &Guid) -> Result<String, String>;
@@ -687,32 +697,42 @@ pub fn fc_run<S: FcStore, O: FcOps>(
         }
         let step = j.steps[j.done].clone();
         on_step(n as u32, &step);
-        fc_run_step(ops, &mut j, &step, on_progress)?;
+        fc_run_step(store, ops, &mut j, &step, on_progress)?;
         j.done += 1;
         store.save(&j)?;
     }
+    crate::stage::cleanup(ops.fs(), &j.stage, j.stage_id)?;
     store.remove()
 }
 
 fn fc_tally_root(fs: &mut dyn Fs, root: &str) -> Result<Tally, String> {
-    Ok(fmove::tally(&fs.walk(root, &[])?))
+    Ok(fmove::tally(&fs.walk(root, &[FC_STAGE_MARKER])?))
 }
 
-fn fc_run_step<O: FcOps>(ops: &mut O, j: &mut FcJournal, step: &FcStep, on_progress: &mut dyn FnMut(Tally, Tally)) -> Result<(), String> {
+use crate::stage::MARKER as FC_STAGE_MARKER;
+
+#[cfg(test)]
+fn fc_marker_path(stage: &str) -> String {
+    fmove::join(stage, FC_STAGE_MARKER)
+}
+
+fn fc_run_step<S: FcStore, O: FcOps>(store: &mut S, ops: &mut O, j: &mut FcJournal, step: &FcStep, on_progress: &mut dyn FnMut(Tally, Tally)) -> Result<(), String> {
     match step {
         FcStep::Stage { part } => {
             let pr = ops.root(part)?;
             let total = fmove::tally(&ops.fs().walk(&pr, crate::splitmerge::ROOT_SKIP)?);
             let fs = ops.fs();
-            if !fs.exists(&j.stage)? {
-                fs.mkdir(&j.stage)?;
+            crate::stage::claim(fs, &j.stage, j.stage_id, &j.proof)?;
+            if j.proof.digest.is_empty() {
+                j.proof.digest = crate::stage::digest(fs, &pr, crate::splitmerge::ROOT_SKIP, Some(&j.stage))?;
+                store.save(j)?;
             }
-            // `carries` drops what cannot reach FAT32: the source goes, no copy
             fmove::move_tree(fs, &pr, &j.stage, crate::splitmerge::ROOT_SKIP, false, &mut |t| on_progress(t, total))?;
             j.moved = fc_tally_root(ops.fs(), &j.stage)?;
             Ok(())
         }
         FcStep::Format { part, label } => {
+            crate::stage::check(ops.fs(), &j.stage, j.stage_id)?;
             let staged = fc_tally_root(ops.fs(), &j.stage).map_err(|e| format!("cannot read the stage folder ({e}); refusing to format"))?;
             if staged != j.moved {
                 return Err(format!(
@@ -720,17 +740,31 @@ fn fc_run_step<O: FcOps>(ops: &mut O, j: &mut FcJournal, step: &FcStep, on_progr
                     staged.files, staged.bytes, j.moved.files, j.moved.bytes
                 ));
             }
-            match ops.fs_of(part) {
-                Ok(fs) if fs == "FAT32" => Ok(()), // an earlier run already formatted
+            let current = ops.fs_of(part);
+            match &current {
+                Ok(fs) if fs == "FAT32" && j.proof.formatting => Ok(()), // an earlier run already formatted
                 _ => {
-                    // the volume must hold nothing but ROOT_SKIP before it is
-                    // erased; a walk that fails means the fs is already gone
-                    let pr = ops.root(part)?;
-                    if let Ok(left) = ops.fs().walk(&pr, crate::splitmerge::ROOT_SKIP)
-                        && let Some(e) = left.first()
-                    {
-                        return Err(format!("refusing to format: {} is still on the volume", fmove::join(&pr, &e.rel)));
+                    if !j.proof.digest.is_empty() {
+                        crate::stage::verify(ops.fs(), &j.stage, true, &j.proof)?;
                     }
+                    // An interrupted format can leave a RAW volume. The
+                    // durable intent alone never excuses a failed listing on
+                    // a readable filesystem.
+                    let pr = ops.root(part)?;
+                    match ops.fs().walk(&pr, crate::splitmerge::ROOT_SKIP) {
+                        Ok(left) => {
+                            if let Some(e) = left.first() {
+                                return Err(format!("refusing to format: {} is still on the volume", fmove::join(&pr, &e.rel)));
+                            }
+                        }
+                        Err(_) if j.proof.formatting && current.is_err() && ops.is_raw(part) => {}
+                        Err(e) => return Err(format!("cannot read the source volume ({e}); refusing to format")),
+                    }
+                    if j.proof.digest.is_empty() {
+                        return Err("no staged content digest; refusing to format".into());
+                    }
+                    j.proof.formatting = true;
+                    store.save(j)?;
                     ops.format(part, label)?;
                     match ops.fs_of(part) {
                         Ok(fs) if fs == "FAT32" => Ok(()),
@@ -742,21 +776,13 @@ fn fc_run_step<O: FcOps>(ops: &mut O, j: &mut FcJournal, step: &FcStep, on_progr
         FcStep::Restore { part } => {
             let pr = ops.root(part)?;
             let fs = ops.fs();
-            if !fs.exists(&j.stage)? {
-                // the stage folder only goes once its contents verified on the
-                // volume: gone means an earlier run finished the move-back
-                let left = fs.walk(&pr, crate::splitmerge::ROOT_SKIP).unwrap_or_default();
-                return if !left.is_empty() || j.moved.files == 0 {
-                    Ok(())
-                } else {
-                    Err("the stage folder is gone and the volume is empty".into())
-                };
-            }
-            let total = fmove::tally(&fs.walk(&j.stage, &[])?);
+            crate::stage::check(fs, &j.stage, j.stage_id)
+                .map_err(|e| format!("restore incomplete: {e}"))?;
+            let total = fmove::tally(&fs.walk(&j.stage, &[FC_STAGE_MARKER])?);
             // on the FAT destination `carries` drops a post-scan link too, and
             // `copy` writes the default stream only
-            fmove::move_tree(fs, &j.stage, &pr, &[], false, &mut |t| on_progress(t, total))?;
-            fs.remove(&j.stage)
+            fmove::move_tree(fs, &j.stage, &pr, &[FC_STAGE_MARKER], false, &mut |t| on_progress(t, total))?;
+            crate::stage::verify(fs, &pr, false, &j.proof)
         }
     }
 }
@@ -952,6 +978,8 @@ mod tests {
             disk: 3,
             disk_guid: l.disk_guid,
             stage: "S:\\fc\\stage".into(),
+            stage_id: Guid([7; 16]),
+            proof: crate::stage::Proof::default(),
             moved: Tally { files: 2, bytes: 9 },
             steps: fc_steps(l.parts[0].id, "ラベル"),
             drops: vec!["con.txt".into(), "dir\\bad".into()],
@@ -1017,6 +1045,7 @@ mod tests {
         fn fs(&mut self) -> &mut dyn Fs {
             &mut self.w.src
         }
+        fn is_raw(&self, _part: &Guid) -> bool { self.w.fs_name == "RAW" }
         fn fs_of(&self, _part: &Guid) -> Result<String, String> {
             Ok(self.w.fs_name.clone())
         }
@@ -1054,11 +1083,18 @@ mod tests {
             disk: 0,
             disk_guid: w.lay.disk_guid,
             stage: stage.into(),
+            stage_id: Guid([7; 16]),
+            proof: crate::stage::Proof::default(),
             moved: Tally::default(),
             steps: fc_steps(w.part, "LBL"),
             drops: vec!["con.txt".into(), "goto".into()],
             done,
         }
+    }
+
+    fn fc_own_stage(ops: &mut WorldOps, j: &FcJournal) {
+        ops.w.src.nodes.insert(j.stage.clone(), crate::fmove::mem::Node::Dir);
+        ops.w.src.nodes.insert(fc_marker_path(&j.stage), crate::fmove::mem::Node::File(j.stage_id.to_string().into_bytes()));
     }
 
     #[test]
@@ -1103,6 +1139,40 @@ mod tests {
     }
 
     #[test]
+    fn fc_keep_marker_until_completion_is_durable() {
+        struct FailOnDone(Option<FcJournal>);
+        impl FcStore for FailOnDone {
+            fn save(&mut self, j: &FcJournal) -> Result<(), String> {
+                if j.done == 3 {
+                    return Err("lost power before done".into());
+                }
+                self.0 = Some(FcJournal::from_text(&j.to_text())?);
+                Ok(())
+            }
+            fn remove(&mut self) -> Result<(), String> {
+                panic!("removed progress before durable completion")
+            }
+        }
+        let stage = r"Q:\fc\s";
+        let mut ops = WorldOps { w: World::new() };
+        let j = fc_journal(&ops.w, stage, 0);
+        let mut fail = FailOnDone(None);
+        let e = fc_run(&mut fail, &mut ops, j, FcCrash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap_err();
+        assert_eq!(e, "lost power before done");
+        assert!(ops.w.src.nodes.contains_key(&fc_marker_path(stage)));
+        let mut store = MemStore { saved: vec![], removed: false };
+        let j = fail.0.unwrap();
+        assert_eq!(j.done, 2);
+        let keep = format!("V{}\\keep.txt", ops.w.part);
+        ops.w.src.nodes.insert(keep.clone(), crate::fmove::mem::Node::File(b"z".to_vec()));
+        assert!(fc_run(&mut store, &mut ops, j.clone(), FcCrash::default(), &mut |_, _| {}, &mut |_, _| {}).is_err());
+        assert!(!store.removed && ops.w.src.nodes.contains_key(stage));
+        ops.w.src.nodes.insert(keep, crate::fmove::mem::Node::File(b"k".to_vec()));
+        fc_run(&mut store, &mut ops, j, FcCrash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap();
+        assert!(store.removed && !ops.w.src.nodes.contains_key(stage));
+    }
+
+    #[test]
     fn fc_format_refuses_incomplete_stage() {
         let w = World::new();
         let stage = "Q:\\fc\\s";
@@ -1111,10 +1181,44 @@ mod tests {
         // pretend stage finished but the tally disagrees
         let mut j = fc_journal(&ops.w, stage, 1);
         j.moved = Tally { files: 5, bytes: 5 };
-        ops.w.src.nodes.insert(stage.into(), crate::fmove::mem::Node::Dir);
+        fc_own_stage(&mut ops, &j);
         ops.w.src.nodes.insert(format!("{stage}\\only.txt"), crate::fmove::mem::Node::File(b"o".to_vec()));
         let err = fc_run(&mut store, &mut ops, j, FcCrash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap_err();
         assert!(err.contains("refusing to format"), "{err}");
         assert!(!ops.w.formatted);
+    }
+
+    #[test]
+    fn fc_refuses_foreign_stage_and_unreadable_source() {
+        let w = World::new();
+        let stage = "Q:\\fc\\s";
+        let mut ops = WorldOps { w };
+        let j = fc_journal(&ops.w, stage, 0);
+        ops.w.src.nodes.insert(stage.into(), crate::fmove::mem::Node::Dir);
+        ops.w.src.nodes.insert(fc_marker_path(stage), crate::fmove::mem::Node::File(b"other".to_vec()));
+        let e = fc_run(&mut MemStore { saved: Vec::new(), removed: false }, &mut ops, j.clone(), FcCrash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap_err();
+        assert!(e.contains("another run"), "{e}");
+
+        let w = World::new();
+        let mut ops = WorldOps { w };
+        let j = fc_journal(&ops.w, stage, 1);
+        fc_own_stage(&mut ops, &j);
+        ops.w.src.nodes.remove(&format!("V{}", ops.w.part));
+        let e = fc_run(&mut MemStore { saved: Vec::new(), removed: false }, &mut ops, j, FcCrash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap_err();
+        assert!(e.contains("cannot read the source volume"), "{e}");
+        assert!(!ops.w.formatted);
+    }
+
+    #[test]
+    fn fc_missing_stage_needs_the_complete_restored_tally() {
+        let w = World::new();
+        let stage = "Q:\\fc\\s";
+        let mut ops = WorldOps { w };
+        let mut j = fc_journal(&ops.w, stage, 2);
+        j.moved = Tally { files: 2, bytes: 2 };
+        let root = format!("V{}", ops.w.part);
+        ops.w.src.nodes.retain(|k, _| !k.starts_with(&format!("{root}\\")) || k.ends_with("keep.txt"));
+        let e = fc_run(&mut MemStore { saved: Vec::new(), removed: false }, &mut ops, j, FcCrash::default(), &mut |_, _| {}, &mut |_, _| {}).unwrap_err();
+        assert!(e.contains("incomplete"), "{e}");
     }
 }

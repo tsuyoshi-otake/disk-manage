@@ -4,6 +4,7 @@
 //! not enough. Everything here except the stdin read is pure; win.rs fills `DiskIdentity`.
 
 use crate::runlog;
+use crate::guid::Guid;
 use std::io::{IsTerminal, Write};
 use std::path::PathBuf;
 use std::sync::OnceLock;
@@ -62,6 +63,8 @@ pub struct PartSummary {
     pub start: u64,
     pub length: u64,
     pub kind: String,
+    /// GPT partition GUID; absent for MBR/RAW layouts.
+    pub id: Option<Guid>,
     /// drive letters / mount points, "(no letter)", or empty when Windows has no volume there
     pub mount: String,
 }
@@ -87,6 +90,114 @@ pub struct DiskIdentity {
     /// fields (the `bus` string alone mixes both)
     pub bus_type: u32,
     pub adapter_bus_type: Option<u32>,
+    /// The GPT disk GUID, when this disk has a readable GPT layout.  Unlike a
+    /// bus number, it survives a re-enumeration and lets a GUI bind an apply
+    /// request to the disk it planned for.
+    pub disk_guid: Option<Guid>,
+}
+
+/// A device identity captured by a GUI dry run and supplied again for its
+/// `--apply` invocation.  A usable storage serial is sufficient for a raw
+/// target; a GPT target also carries its disk GUID.  Without either, the GUI
+/// must refuse to automate `--yes`: the OS disk number is not an identity.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedDevice {
+    pub serial: String,
+    pub size: u64,
+    pub disk_guid: Option<Guid>,
+    pub parts: Vec<ExpectedPart>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpectedPart {
+    pub number: u32,
+    pub start: u64,
+    pub length: u64,
+    pub id: Option<Guid>,
+}
+
+impl ExpectedDevice {
+    pub fn from_identity(id: &DiskIdentity) -> Self {
+        Self {
+            serial: id.serial.clone(),
+            size: id.size,
+            disk_guid: id.disk_guid,
+            parts: id
+                .parts
+                .iter()
+                .map(|part| ExpectedPart { number: part.number, start: part.start, length: part.length, id: part.id })
+                .collect(),
+        }
+    }
+
+    /// Compact, argv-safe representation.  The serial is UTF-8 hex so device
+    /// descriptors containing whitespace or punctuation need no shell quoting.
+    pub fn parse(s: &str) -> Result<Self, String> {
+        let mut fields = s.split(':');
+        let version = fields.next();
+        let size = fields.next().and_then(|v| v.parse().ok());
+        let serial_hex = fields.next();
+        let guid = fields.next();
+        let parts = fields.next();
+        if version != Some("v2") || fields.next().is_some() {
+            return Err("bad --expect-device".into());
+        }
+        let size = size.ok_or("bad --expect-device size")?;
+        let hex = serial_hex.ok_or("bad --expect-device serial")?;
+        if !hex.is_ascii() || !hex.len().is_multiple_of(2) {
+            return Err("bad --expect-device serial".into());
+        }
+        let bytes = (0..hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).map_err(|_| "bad --expect-device serial"))
+            .collect::<Result<Vec<_>, _>>()?;
+        let serial = String::from_utf8(bytes).map_err(|_| "bad --expect-device serial")?;
+        let disk_guid = match guid.ok_or("bad --expect-device guid")? {
+            "-" => None,
+            v => Some(Guid::parse(v).ok_or("bad --expect-device guid")?),
+        };
+        if serial.trim().is_empty() && disk_guid.is_none() {
+            return Err("cannot prove the target disk identity: it has neither a serial number nor a GPT disk GUID".into());
+        }
+        let parts = match parts.ok_or("bad --expect-device parts")? {
+            "-" => Vec::new(),
+            text => text
+                .split(';')
+                .map(|part| {
+                    let mut fields = part.split(',');
+                    let number = fields.next().and_then(|v| v.parse().ok()).ok_or("bad --expect-device part")?;
+                    let start = fields.next().and_then(|v| v.parse().ok()).ok_or("bad --expect-device part")?;
+                    let length = fields.next().and_then(|v| v.parse().ok()).ok_or("bad --expect-device part")?;
+                    let id = match fields.next().ok_or("bad --expect-device part")? {
+                        "-" => None,
+                        v => Some(Guid::parse(v).ok_or("bad --expect-device part")?),
+                    };
+                    if fields.next().is_some() { return Err("bad --expect-device part"); }
+                    Ok(ExpectedPart { number, start, length, id })
+                })
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        Ok(Self { serial, size, disk_guid, parts })
+    }
+
+    /// Refuse before a write if a disk number now denotes another physical
+    /// device, or if its GPT table was replaced after planning.
+    pub fn matches(&self, actual: &DiskIdentity) -> Result<(), String> {
+        if self.size != actual.size {
+            return Err("target disk size changed since the plan; re-run the dry run".into());
+        }
+        if self.serial.trim() != actual.serial.trim() {
+            return Err("target disk serial changed since the plan; re-run the dry run".into());
+        }
+        if self.disk_guid != actual.disk_guid {
+            return Err("target disk GUID changed since the plan; re-run the dry run".into());
+        }
+        let actual_parts = Self::from_identity(actual).parts;
+        if self.parts != actual_parts {
+            return Err("target partition table changed since the plan; re-run the dry run".into());
+        }
+        Ok(())
+    }
 }
 
 const GB: u64 = 1_000_000_000;

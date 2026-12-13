@@ -4,6 +4,7 @@ import { icon, iconHtml, logo } from './icons.js';
 import { h, chip, btn, callout, segmentsOf } from './components.js';
 import * as guide from './guide.js';
 import * as upd from './update.js';
+import { acceptsRunEvent, acceptsRunExit, activeRunRoute, runInFlight } from './run-id.mjs';
 import { invoke, listen, isMock } from './backend.js';
 import { homeScreen, resumeScreen, logsScreen } from './screens.js';
 import { cloneScreen, moveScreen, runScreen, doneScreen, placementIntervals, movable, moveSelectable } from './wizards.js';
@@ -47,10 +48,16 @@ const ctx = {
   state,
   route: 'home',
   mods: new Set(),
-  go: (r) => { location.hash = '#' + r; },
+  go: (r) => {
+    // Do not replace the active run screen with another wizard while its child
+    // is still alive.  In particular this keeps a rejected second start from
+    // navigating to that second operation's run page.
+    if (runInFlight(state.run) && r !== activeRunRoute(state.run)) return;
+    location.hash = '#' + r;
+  },
   rerender: () => render(),
   refresh,
-  beginRun, runError, cancelRun,
+  startRun, cancelRun,
   mockDone: null,
 };
 
@@ -264,7 +271,7 @@ function ensureRun(kind) {
   if (!state.run || state.run.kind !== kind) {
     beginRun(kind, '');
     if (isMock) {
-      for (const ev of frozenEvents(kind)) handleRunEvent(ev);
+      for (const ev of frozenEvents(kind)) handleRunEvent({ ...ev, run_id: state.run.id });
     }
   }
   return ctx;
@@ -275,7 +282,7 @@ function ensureDone(kind) {
     if (isMock) {
       ctx.mockDone = () => null;
       for (const ev of frozenDone(kind)) {
-        if (ev.__exit) { state.run.exit = ev.code; } else handleRunEvent(ev);
+        if (ev.__exit) { state.run.exit = ev.code; } else handleRunEvent({ ...ev, run_id: state.run.id });
       }
     }
   }
@@ -290,16 +297,32 @@ function setActiveNav(root) {
 
 // ---------- run state ----------
 
+let nextRunId = 1;
+
 function beginRun(kind, cmd) {
+  if (runInFlight(state.run)) return null;
+  const id = nextRunId++;
   state.run = {
-    kind, cmd, plan: null, parts: [], vss: null,
+    id, kind, cmd, plan: null, parts: [], vss: null,
     overall: { done: 0, total: 0 }, rate: 0, start: Date.now(),
     stepText: T('起動しています…', 'Starting…'), done: null, error: null, exit: null, stderr: null, cancelled: false,
   };
+  return id;
 }
 
-function runError(msg) {
-  if (state.run) { state.run.error = msg; rerenderIfRun(); }
+function startRun(kind, cmd, route, invokeRun) {
+  const id = beginRun(kind, cmd);
+  if (id == null) return false;
+  ctx.go(route);
+  // Events carry this id and are ignored if they arrive after a different run
+  // has taken the screen.
+  Promise.resolve().then(() => invokeRun(id)).catch((e) => {
+    if (state.run?.id !== id || state.run.exit != null) return;
+    state.run.error = String(e);
+    state.run.exit = -1;
+    rerenderIfRun();
+  });
+  return true;
 }
 
 function cancelRun() {
@@ -316,7 +339,7 @@ function partLabel(src, p) {
 
 function handleRunEvent(ev) {
   const r = state.run;
-  if (!r) return;
+  if (!acceptsRunEvent(r, ev)) return;
   switch (ev.event) {
     case 'plan':
       r.plan = ev;
@@ -515,12 +538,12 @@ function handleRunEvent(ev) {
 
 function handleRunExit(ev) {
   const r = state.run;
-  if (!r) return;
-  r.exit = ev.code;
+  if (!acceptsRunExit(r, ev)) return;
+  r.exit = ev.code ?? -1;
   r.stderr = ev.stderr;
   // `partmove check` exits with the chkdsk verdict (0-3); with a result event
   // that is a completed inspection, not a failure
-  const checkOk = r.kind === 'check' && r.result && r.exit != null && r.exit <= 3;
+  const checkOk = r.kind === 'check' && r.result && r.exit >= 0 && r.exit <= 3;
   const failed = r.error || (r.exit != null && r.exit !== 0 && !checkOk && !r.cancelled);
   if (failed || r.cancelled) { rerenderIfRun(); return; }
   if (r.kind === 'recscan') { state.run = null; ctx.go('recover/pick'); return; }

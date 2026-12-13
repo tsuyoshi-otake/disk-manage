@@ -19,6 +19,60 @@ pub struct CloneOpts {
     pub no_vss: bool,
 }
 
+/// The target identity returned by a dry-run plan.  It is passed back on the
+/// apply invocation so the CLI can reject a device-number reuse before it
+/// writes.  `diskGuid` is present for GPT targets; a raw target needs a serial.
+#[derive(serde::Deserialize)]
+pub struct ExpectedDisk {
+    pub serial: String,
+    pub size: u64,
+    #[serde(rename = "disk_guid", alias = "diskGuid")]
+    pub disk_guid: Option<String>,
+    #[serde(default)]
+    pub parts: Vec<ExpectedPart>,
+}
+
+#[derive(serde::Deserialize)]
+pub struct ExpectedPart {
+    pub number: u32,
+    pub start: u64,
+    pub length: u64,
+    pub id: Option<String>,
+}
+
+fn expected_device_arg(expected: Option<&ExpectedDisk>) -> Result<Option<String>, String> {
+    let Some(expected) = expected else { return Ok(None) };
+    let serial = expected.serial.as_bytes().iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let guid = expected.disk_guid.as_deref().filter(|s| !s.is_empty()).unwrap_or("-");
+    if expected.serial.trim().is_empty() && guid == "-" {
+        return Err("cannot prove the target disk identity: it has neither a serial number nor a GPT disk GUID".into());
+    }
+    let parts = if expected.parts.is_empty() {
+        "-".to_string()
+    } else {
+        expected
+            .parts
+            .iter()
+            .map(|part| format!(
+                "{},{},{},{}",
+                part.number,
+                part.start,
+                part.length,
+                part.id.as_deref().filter(|id| !id.is_empty()).unwrap_or("-")
+            ))
+            .collect::<Vec<_>>()
+            .join(";")
+    };
+    Ok(Some(format!("v2:{}:{serial}:{guid}:{parts}", expected.size)))
+}
+
+fn with_expected_device(mut args: Vec<String>, expected: Option<&ExpectedDisk>) -> Result<Vec<String>, String> {
+    if let Some(arg) = expected_device_arg(expected)? {
+        args.extend(["--expect-device".into(), arg]);
+    }
+    Ok(args)
+}
+
 fn path_arg(p: &Path) -> String {
     p.as_os_str().to_string_lossy().into_owned()
 }
@@ -239,7 +293,7 @@ pub fn shadows_delete_args(volume: &str) -> Result<Vec<String>, String> {
 }
 
 /// `ssdclone clone <src#> <dst#> [flags] [--apply --yes] --json`
-pub fn clone_args(source: u32, target: u32, opts: &CloneOpts, apply: bool) -> Result<Vec<String>, String> {
+pub fn clone_args(source: u32, target: u32, opts: &CloneOpts, apply: bool, expected: Option<&ExpectedDisk>) -> Result<Vec<String>, String> {
     if opts.decrypt && opts.no_vss {
         // the CLI refuses this too, but failing here keeps the message next to the toggles
         return Err("--decrypt reads BitLocker volumes through a VSS snapshot; drop --no-vss".into());
@@ -264,7 +318,7 @@ pub fn clone_args(source: u32, target: u32, opts: &CloneOpts, apply: bool) -> Re
         a.extend(["--apply".into(), "--yes".into()]);
     }
     a.push("--json".into());
-    Ok(a)
+    with_expected_device(a, expected)
 }
 
 /// One line of child stdout.
@@ -717,7 +771,7 @@ pub struct WipeOpts {
 }
 
 /// `partmove wipe <disk> [part] [--verify] [--trim]`; partition None = whole disk.
-pub fn wipe_args(disk: u32, partition: Option<u32>, o: &WipeOpts, journal: &Path, apply: bool, allow_system: bool) -> Vec<String> {
+pub fn wipe_args(disk: u32, partition: Option<u32>, o: &WipeOpts, apply: bool, allow_system: bool, expected: Option<&ExpectedDisk>) -> Result<Vec<String>, String> {
     let mut a = vec!["wipe".into(), disk.to_string()];
     if let Some(p) = partition {
         a.push(p.to_string());
@@ -728,8 +782,7 @@ pub fn wipe_args(disk: u32, partition: Option<u32>, o: &WipeOpts, journal: &Path
     if o.trim {
         a.push("--trim".into());
     }
-    a.extend(["--journal".into(), path_arg(journal)]);
-    tail(a, apply, allow_system)
+    with_expected_device(tail(a, apply, allow_system), expected)
 }
 
 /// `partmove recover <disk> [--deep] [--pick n --apply]`; apply needs a pick.
@@ -911,7 +964,7 @@ pub struct RestoreOpts {
 }
 
 /// `partmove restore <image> <disk> (--part <n> | --new) [--size N] [--offset O] [--base <img>] [--keep-guids]`
-pub fn restore_args(image: &str, disk: u32, o: &RestoreOpts, apply: bool, allow_system: bool) -> Result<Vec<String>, String> {
+pub fn restore_args(image: &str, disk: u32, o: &RestoreOpts, apply: bool, allow_system: bool, expected: Option<&ExpectedDisk>) -> Result<Vec<String>, String> {
     no_flag_opt(image, "image path")?;
     let mut a = vec!["restore".into(), image.into(), disk.to_string()];
     match o.partition {
@@ -931,7 +984,7 @@ pub fn restore_args(image: &str, disk: u32, o: &RestoreOpts, apply: bool, allow_
     if o.keep_guids {
         a.push("--keep-guids".into());
     }
-    Ok(tail(a, apply, allow_system))
+    with_expected_device(tail(a, apply, allow_system), expected)
 }
 
 /// `partmove schedule add` options (from the schedule wizard).
@@ -1290,8 +1343,23 @@ mod tests {
 
     #[test]
     fn clone_minimal_plan() {
-        let a = clone_args(0, 5, &CloneOpts::default(), false).unwrap();
+        let a = clone_args(0, 5, &CloneOpts::default(), false, None).unwrap();
         assert_eq!(a, ["clone", "0", "5", "--json"]);
+    }
+
+    #[test]
+    fn apply_forwards_the_planned_target_identity_and_layout() {
+        let expected = ExpectedDisk {
+            serial: "SN-01".into(),
+            size: 4 << 30,
+            disk_guid: Some("01010101-0101-0101-0101-010101010101".into()),
+            parts: vec![ExpectedPart { number: 2, start: 1 << 20, length: 3 << 30, id: Some("02020202-0202-0202-0202-020202020202".into()) }],
+        };
+        let args = wipe_args(5, Some(2), &WipeOpts::default(), true, false, Some(&expected)).unwrap();
+        assert_eq!(
+            args[args.iter().position(|a| a == "--expect-device").unwrap() + 1],
+            "v2:4294967296:534e2d3031:01010101-0101-0101-0101-010101010101:2,1048576,3221225472,02020202-0202-0202-0202-020202020202"
+        );
     }
 
     #[test]
@@ -1302,7 +1370,7 @@ mod tests {
             strict_writers: true,
             ..Default::default()
         };
-        let a = clone_args(0, 5, &o, true).unwrap();
+        let a = clone_args(0, 5, &o, true, None).unwrap();
         assert_eq!(
             a,
             [
@@ -1319,12 +1387,12 @@ mod tests {
             no_vss: true,
             ..Default::default()
         };
-        assert!(clone_args(0, 5, &o, true).is_err());
+        assert!(clone_args(0, 5, &o, true, None).is_err());
         let o2 = CloneOpts {
             decrypt: true,
             ..Default::default()
         };
-        let a = clone_args(0, 5, &o2, false).unwrap();
+        let a = clone_args(0, 5, &o2, false, None).unwrap();
         assert_eq!(a, ["clone", "0", "5", "--decrypt", "--json"]);
     }
 
@@ -1520,13 +1588,13 @@ mod tests {
     fn wipe_argv() {
         let o = WipeOpts { verify: true, trim: false };
         assert_eq!(
-            wipe_args(3, Some(1), &o, &jpath(), true, false),
-            ["wipe", "3", "1", "--verify", "--journal", r"C:\ProgramData\disk-manage\partmove.journal", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+            wipe_args(3, Some(1), &o, true, false, None).unwrap(),
+            ["wipe", "3", "1", "--verify", "--apply", "--yes", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
         );
         let o2 = WipeOpts { verify: true, trim: true };
         assert_eq!(
-            wipe_args(2, None, &o2, &jpath(), false, false),
-            ["wipe", "2", "--verify", "--trim", "--journal", r"C:\ProgramData\disk-manage\partmove.journal", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
+            wipe_args(2, None, &o2, false, false, None).unwrap(),
+            ["wipe", "2", "--verify", "--trim", "--json"].iter().map(|s| s.to_string()).collect::<Vec<_>>()
         );
     }
 
@@ -1662,7 +1730,7 @@ mod tests {
     fn restore_argv() {
         let o = RestoreOpts { image: r"E:\img\full.pmimg".into(), partition: Some(4), ..Default::default() };
         assert_eq!(
-            restore_args(&o.image, 1, &o, false, false).unwrap(),
+            restore_args(&o.image, 1, &o, false, false, None).unwrap(),
             ["restore", r"E:\img\full.pmimg", "1", "--part", "4", "--json"]
         );
         let n = RestoreOpts {
@@ -1674,15 +1742,15 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(
-            restore_args(&n.image, 1, &n, true, false).unwrap(),
+            restore_args(&n.image, 1, &n, true, false, None).unwrap(),
             [
                 "restore", r"E:\img\incr.pmimg", "1", "--new", "--size", "1073741824",
                 "--base", r"E:\img\full.pmimg", "--keep-guids", "--apply", "--yes", "--json"
             ]
         );
-        assert!(restore_args("--new", 1, &n, false, false).is_err());
+        assert!(restore_args("--new", 1, &n, false, false, None).is_err());
         let bad = RestoreOpts { image: n.image.clone(), base: Some("--part".into()), ..Default::default() };
-        assert!(restore_args(&bad.image, 1, &bad, false, false).is_err());
+        assert!(restore_args(&bad.image, 1, &bad, false, false, None).is_err());
     }
 
     #[test]

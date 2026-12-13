@@ -394,9 +394,12 @@ export function resumeScreen(ctx) {
           onclick: () => {
             const target = d ?? { number: j.disk, model: '?', serial: '', size: 0, bus: '?' };
             askConfirm(ctx, target, warnText, () => {
-              ctx.beginRun('resume', `partmove resume`);
-              ctx.go('resume/run');
-              invoke('resume_move', { allowSystem: d?.system === true }).catch((e) => ctx.runError(String(e)));
+              ctx.startRun(
+                'resume',
+                'partmove resume',
+                'resume/run',
+                (runId) => invoke('resume_move', { allowSystem: d?.system === true, runId }),
+              );
             });
           },
         }))));

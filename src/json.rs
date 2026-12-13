@@ -429,6 +429,7 @@ pub fn identity(id: &DiskIdentity) -> Val {
         .str("serial", id.serial.trim())
         .str("bus", &id.bus)
         .num("size", id.size)
+        .opt_str("disk_guid", id.disk_guid.map(|g| g.to_string()).as_deref())
         .bool("system", id.system)
         .bool("removable", id.removable)
         .str("style", &id.style)
@@ -442,6 +443,7 @@ pub fn identity(id: &DiskIdentity) -> Val {
                         .num("start", p.start)
                         .num("length", p.length)
                         .str("kind", &p.kind)
+                        .opt_str("id", p.id.map(|g| g.to_string()).as_deref())
                         .str("mount", &p.mount);
                     Val::Obj(e.0)
                 })
@@ -2245,7 +2247,7 @@ mod tests {
             size: 4 << 30,
             bus: "File Backed Virtual".into(),
             style: "GPT".into(),
-            parts: vec![PartSummary { number: 1, start: 1 << 20, length: 1 << 30, kind: "data".into(), mount: "R:\\".into() }],
+            parts: vec![PartSummary { number: 1, start: 1 << 20, length: 1 << 30, kind: "data".into(), id: None, mount: "R:\\".into() }],
             ..Default::default()
         }
     }
@@ -2255,8 +2257,8 @@ mod tests {
         let s = render(&identity(&disk_id()));
         for want in [
             r#"{"number":3,"model":"Msft Virtual Disk","serial":"SN001","bus":"File Backed Virtual","#,
-            r#""size":4294967296,"system":false,"removable":false,"style":"GPT","#,
-            r#""parts":[{"number":1,"start":1048576,"length":1073741824,"kind":"data","mount":"R:\\"}]}"#,
+            r#""size":4294967296,"disk_guid":null,"system":false,"removable":false,"style":"GPT","#,
+            r#""parts":[{"number":1,"start":1048576,"length":1073741824,"kind":"data","id":null,"mount":"R:\\"}]}"#,
         ] {
             assert!(s.contains(want), "missing {want:?} in {s}");
         }

@@ -114,7 +114,9 @@ Cancel == /\ AllowCancel /\ boot = "windows" /\ state
 \* person re-arming starts a fresh boot count.
 Rearm == /\ boot = "windows" /\ state /\ queue /\ ~armed
          /\ \/ result = "none"
-            \/ CancelGuard /\ result = "failed" /\ jexists /\ jinner
+            \* rearm_plan also accepts a still-valid queue after the interrupted
+            \* step finished on media. This model has no external layout changes.
+            \/ CancelGuard /\ result = "failed"
          /\ armed' = TRUE /\ result' = "none" /\ boots' = 0
          /\ UNCHANGED <<part, queue, jexists, jdone, jinner, state, boot, pc, cur, crashes, fallback, image, hiber>>
 
@@ -270,7 +272,31 @@ StepFail == /\ Failures /\ InPE /\ pc = "step" /\ crashes < MaxCrashes
 PEStep == RunStart \/ HiberRefuse \/ PinBoot \/ StepBegin \/ StepFinish \/ StepSkip \/ StepsDone \/ WriteResult \/ Unqueue \/ Unstage \/ Reboot
 
 \* (stuck without media: nothing more happens)
-Next == Reserve \/ Cancel \/ Rearm \/ Restart \/ HiberShutdown \/ PowerOn \/ MediaBoot \/ PEStep \/ StepFail \/ Crash
+\* A read/mount can fail even though journal.txt is present. Each failure
+\* consumes one fault, so the next attempt can read the same checkpoint.
+\* A failed PE run disarms as in StepFail. The live case injects this
+\* during a move (rearm or media available), not after a completed step.
+ReadBug == "none"
+LoseOnResume == "resume"
+LoseOnCancel == "cancel"
+ReadFailure ==
+    /\ jexists /\ queue /\ crashes < MaxCrashes
+    /\ crashes' = crashes + 1
+    /\ UNCHANGED <<part, state, boot, cur, image, hiber>>
+    /\ \/ /\ AllowCancel /\ boot = "windows" /\ state
+          /\ UNCHANGED <<result, pc, boots, armed, fallback>>
+          /\ IF ReadBug = "cancel"
+                THEN /\ queue' = FALSE /\ jexists' = FALSE /\ jdone' = 0 /\ jinner' = FALSE
+                ELSE UNCHANGED <<queue, jexists, jdone, jinner>>
+       \/ /\ InPE /\ pc = "run" /\ ~Refuses /\ (Failures \/ (HasMedia /\ jinner))
+          /\ result' = "failed" /\ pc' = "end"
+          /\ armed' = FALSE /\ boots' = 0 /\ fallback' = FALSE
+          /\ UNCHANGED <<queue, jexists>>
+          /\ IF ReadBug = "resume"
+                THEN jdone' = 0 /\ jinner' = FALSE
+                ELSE UNCHANGED <<jdone, jinner>>
+
+Next == ReadFailure \/ Reserve \/ Cancel \/ Rearm \/ Restart \/ HiberShutdown \/ PowerOn \/ MediaBoot \/ PEStep \/ StepFail \/ Crash
         \/ HiberRefuseOther
         \/ (boot = "stuck" /\ UNCHANGED vars)
 

@@ -218,6 +218,17 @@ pub fn build_target(src: &Header, raw_entries: &[u8], sector_size: u64, total_lb
     ])
 }
 
+/// Compare all five writes at the planned offsets. Never follow offsets from
+/// a potentially corrupt header to decide which sectors to verify.
+pub fn verify_target(expected: &[(u64, Vec<u8>)], mut read: impl FnMut(u64, u64) -> Result<Vec<u8>, String>) -> Result<(), String> {
+    for (off, bytes) in expected {
+        if read(*off, bytes.len() as u64)? != *bytes {
+            return Err(format!("target GPT read-back mismatch at byte {off}"));
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn protective_mbr(sector_size: usize, total_lba: u64) -> Vec<u8> {
     let mut s = vec![0u8; sector_size];
     let p = &mut s[446..462];
@@ -234,6 +245,32 @@ pub(crate) fn protective_mbr(sector_size: usize, total_lba: u64) -> Vec<u8> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_gpt_region_must_match_before_clone_success() {
+        for ss in [512, 4096] {
+            let entries = vec![0; 128 * 128];
+            let header = Header {
+                my_lba: 1, alt_lba: 32767, first_usable: 34, last_usable: 32734,
+                disk_guid: Guid([42; 16]), entries_lba: 2, num_entries: 128, entry_size: 128,
+                entries_crc: crc32(&entries),
+            };
+            let writes = build_target(&header, &entries, ss, 32768).unwrap();
+            assert_eq!(writes.len(), 5);
+            let verify = |damage: Option<u64>| verify_target(&writes, |off, len| {
+                let mut bytes = writes.iter().find(|r| r.0 == off).unwrap().1.clone();
+                assert_eq!(len, bytes.len() as u64);
+                if Some(off) == damage {
+                    bytes[0] ^= 1;
+                }
+                Ok(bytes)
+            });
+            verify(None).unwrap();
+            for (off, _) in &writes {
+                assert!(verify(Some(*off)).is_err());
+            }
+        }
+    }
 
     #[test]
     fn crc32_check_value() {

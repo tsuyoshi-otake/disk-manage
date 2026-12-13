@@ -184,8 +184,11 @@ With `--apply --yes`:
     partition's *current* type GUID (`type_name` for resume is `orig_type`'s name — the
     type it becomes when the move finishes; a partition mid-move reports kind `moving`).
   - `target`: the disk-identity object (`number`, `model`, `serial`, `bus`, `size`,
-    `system`, `removable`, `style`, `parts[{number,start,length,kind,mount}]`) — the same
-    identity the confirmation prompt renders.
+    `disk_guid`, `system`, `removable`, `style`, `parts[{number,start,length,kind,id,mount}]`).
+    The disk GUID and partition IDs are null when unavailable. As of v0.6.6
+    the GUI passes this object from the confirmed plan to wipe, restore and
+    clone. It needs a serial or GPT GUID. The CLI verifies the identity and
+    ranges on the write handle before modifying the target.
   - `partition` is null only in `resume` when the partition cannot be located by id.
   - `checks` (`move --preos` only, #99): the PreOS pre-checks in `allocate`'s check
     shape (`id`/`status`/`name`/`detail`/`fix`/`action`). They are `preos_hibernation`
@@ -749,6 +752,9 @@ has no volume to format (e.g. an MSR).
 With `--apply`: `plan`, `progress` (`phase:"format"`, percent), `done`.
 
 ## `partmove wipe <disk#> [<part#>] [--trim] [--verify] --json`
+
+Use a positional partition number. Omitting it selects the entire disk.
+Unsupported options such as `--part` and `--size` are rejected before opening the device.
 
 Zero-fills one partition's byte range (its GPT entry stays) or, without `<part#>`,
 the whole disk including the partition table. A partition wipe shares `delete`'s

@@ -219,7 +219,7 @@ Both are built with the static CRT and need no extra runtime (the WebView2 runti
 with Windows 10/11). Start `disk-manage-gui.exe` for the GUI (it asks for administrator
 rights). Run the CLIs from a **terminal opened as administrator**.
 
-### Checking for and installing a newer version (GUI; checking since v0.6.4, updating since v0.6.5)
+### Checking for and installing a newer version (GUI; checking since v0.6.4, updating since v0.6.6)
 
 Each time the GUI starts, it checks whether a newer version has been released.
 
@@ -247,7 +247,7 @@ Each time the GUI starts, it checks whether a newer version has been released.
   5. If it does not work out, the next time the GUI opens it says "Update did not finish" and
      shows where the installer's log is (`update\install.log`). The old version keeps running.
 - A GUI that was not installed with the installer, such as the zip, cannot update itself: get
-  the new version from the release page. v0.6.4 has no updater, so install v0.6.5 by hand.
+  the new version from the release page. v0.6.4 has no updater, so install v0.6.6 by hand.
 - The requests go through Windows' WinHTTP and follow the system proxy settings and certificate
   store. They are plain HTTPS requests (User-Agent `disk-manage/<version>`), and downloads stay
   on github.com and its download hosts. The CLIs (partmove / ssdclone) make no network requests.
@@ -510,7 +510,9 @@ partmove image-info <image-file> [--verify] [--base <image>] [--json]
   read only, never written). Blocks no longer in use are expressed in the map (a
   restore does not write them). A base that is not an image of the same partition is
   refused (mismatching disk/partition GUIDs, partition length, sector size or NTFS
-  geometry; output destination = the base itself is refused too). A version 1 full
+  geometry). Keep all files through the full image available. The output cannot replace
+  the base or any ancestor. An existing file with the additional suffix `.tmp`
+  also stops the backup. A version 1 full
   image can also be the base (its stored data is read and the map recomputed)
 - Refuses when: not NTFS, BitLocker, MOVING, the output is on the partition being
   imaged, the destination volume's free space is short of the estimate, `--base` is a
@@ -771,6 +773,10 @@ partmove recluster <disk#> <part#> --cluster <bytes> --stage <X:\dir> [--apply] 
 
 `--cluster` is a power of two from 512 B to 64 KiB (e.g. `4096`, `65536`). The
 procedure is 3 steps:
+
+Use a dedicated empty or new staging folder. After an interruption, leave the files and
+tracking information intact and resume with the original journal. Finish staged operations
+started in v0.6.4 or earlier with the original version before upgrading.
 
 1. **stage**: moves every file of the volume to `--stage` (a folder on another NTFS
    volume), one file at a time in the same "copy → SHA-256 verify → final name →

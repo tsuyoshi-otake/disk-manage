@@ -53,7 +53,15 @@ function Write-Rnd([string]$path, [int]$size) {
 }
 function Get-Hashes([string]$dir) {
     $h = @{}
-    Get-ChildItem -LiteralPath $dir -Recurse -File -Force -Attributes !ReparsePoint | ForEach-Object {
+    # VSS may create a protected System Volume Information between passes.
+    # Exclude it before descent, but still surface errors on user files.
+    Get-ChildItem -LiteralPath $dir -Force -Attributes !ReparsePoint |
+        Where-Object { $_.Name -notin 'System Volume Information', '$RECYCLE.BIN' } |
+        ForEach-Object {
+            if ($_.PSIsContainer) {
+                Get-ChildItem -LiteralPath $_.FullName -Recurse -File -Force -Attributes !ReparsePoint
+            } else { $_ }
+        } | ForEach-Object {
         $rel = $_.FullName.Substring($dir.Length)
         if ($rel -notmatch '^(System Volume Information|\$RECYCLE\.BIN)[\\/]') {
             $p = if ($_.FullName -like '\\?\*') { $_.FullName } else { '\\?\' + $_.FullName }
@@ -144,6 +152,14 @@ assign
     Write-Rnd "${ls}:\new2.bin" (12MB)
     Remove-Item "${ls}:\new1.bin"
     $h2 = Get-Hashes "${ls}:\"
+    # #130: never replace a dependency or truncate an unrelated partial.
+    $old = (Get-FileHash -LiteralPath $imgFull).Hash
+    PM-Refuse backup $src $pnum_s --to $imgFull --base $img1 --apply --yes
+    if ((Get-FileHash -LiteralPath $imgFull).Hash -ne $old) { throw 'ancestor was overwritten' }
+    [IO.File]::WriteAllText("$img2.tmp", 'preserve')
+    PM-Refuse backup $src $pnum_s --to $img2 --base $img1 --apply --yes
+    if ([IO.File]::ReadAllText("$img2.tmp") -ne 'preserve') { throw 'existing partial was changed' }
+    Remove-Item -LiteralPath "$img2.tmp"
     PM backup $src $pnum_s --to $img2 --base $img1 --compress --apply --yes
     $len2 = (Get-Item $img2).Length
     Write-Host "  incr2: $len2 bytes"
